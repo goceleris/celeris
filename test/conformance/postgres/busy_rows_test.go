@@ -474,21 +474,21 @@ func TestBusyConnFinishWithRowsOpen(t *testing.T) {
 				t.Logf("%s %s with an open Rows: err = %v in %v", car, how, err, el)
 				switch {
 				case car == "nativeTx" && how == "Commit" && !env.direct:
-					// The Rows is still open: Commit says so, sends nothing and leaves the
-					// Tx open, so that the caller can close the Rows and commit again, or
-					// roll back.
+					// Bot ruling 2026-11-26 (#1449 x #1452): Commit over an open streaming Rows sends
+					// nothing, ENDS the Tx, fails the connection with an explicit error and returns
+					// ErrRowsOpen; every later call on the Tx, Rollback included, is ErrTxDone.
 					if !isRowsOpen(err) {
 						t.Fatalf("native Tx Commit with a streaming Rows open: err = %v, want ErrRowsOpen", err)
 					}
-					if err := busyOnly(t, env, "Rollback after the refused Commit", env.rollback); err != nil {
-						t.Fatalf("Rollback after the refused Commit: %v", err)
+					if err := busyOnly(t, env, "Rollback after the refused Commit", env.rollback); !errors.Is(err, postgres.ErrTxDone) {
+						t.Fatalf("Rollback after the ended Commit: %v, want ErrTxDone", err)
 					}
 				case err != nil:
 					// database/sql closes the Rows first and finishes; a direct Pool has
 					// buffered the result; a native Rollback discards the conn: all nil.
 					t.Fatalf("%s %s with an open Rows: %v, want nil", car, how, err)
 				}
-				if car == "nativeTx" && how == "Rollback" && !env.direct {
+				if car == "nativeTx" && !env.direct {
 					// The conn was discarded under the open Rows: it must end with an
 					// error, not with a clean end that makes a truncated result look
 					// complete.

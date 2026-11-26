@@ -1467,8 +1467,8 @@ type Tx struct {
 // closed and replaced. The pool slot is released exactly once.
 //
 // A Rows of the Tx that is still streaming (see [ErrRowsOpen]) makes Commit fail with that
-// error before anything is sent and leaves the Tx open (integration resolution of #1449 with
-// #1452): close the Rows, or read it to the end, and Commit again.
+// error before anything is sent, ENDS the Tx and discards the connection (the open Rows ends with an
+// error matching [ErrClosed] and [io.ErrUnexpectedEOF]; a later Rollback returns [ErrTxDone]).
 //
 // A Commit of a transaction the server had already put in the aborted state
 // returns [ErrTxCommitRollback]: nothing was committed.
@@ -1478,14 +1478,22 @@ func (t *Tx) Commit() error {
 	}
 	err := t.inner.Commit()
 	if errors.Is(err, ErrRowsOpen) {
-		// Nothing was sent and the connection is intact: the Tx stays open (a Rows of it is still
-		// streaming); close the Rows and Commit again (integration resolution of #1449 with #1452).
-		t.done.Store(false)
+		// Bot ruling 2026-11-26 (#1449 x #1452): a Commit over an open streaming Rows sends nothing,
+		// ends the Tx (done stays set: every later call, Rollback included, returns ErrTxDone) and
+		// FAILS the connection with an explicit non-EOF error, as Rollback does, so the open Rows ends
+		// with an error and never with a clean end; the connection is discarded (the server rolls the
+		// transaction back when it ends) and the pool slot is released once.
+		t.conn.failAll(errCommitDiscard)
+		t.pool.inner.Discard(t.conn)
 		return err
 	}
 	t.pool.releaseAfterTxEnd(t.conn, err)
 	return err
 }
+
+// errCommitDiscard is what a Rows still open ends with when its Tx is committed over it: it matches
+// [ErrClosed] and [io.ErrUnexpectedEOF].
+var errCommitDiscard = fmt.Errorf("%w: %w: the transaction was ended by Commit while a Rows of it was still streaming", ErrClosed, io.ErrUnexpectedEOF)
 
 // Rollback rolls back the transaction and returns the conn to the pool. After
 // the tx is finished it returns an error that matches sql.ErrTxDone.
