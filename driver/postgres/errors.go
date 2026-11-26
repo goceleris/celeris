@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"database/sql"
 	"errors"
 
 	"github.com/goceleris/celeris/internal/driver/postgres/protocol"
@@ -80,6 +81,18 @@ var ErrTxCommitRollback = errors.New("celeris-postgres: commit unexpectedly resu
 // 64 MiB cap of [ErrResultTooBig], so a second statement there works while the
 // first Rows is open and this error does not occur.
 var ErrRowsOpen = errors.New("celeris-postgres: a Rows is still open on this connection; close it, or read it to the end, before the next statement")
+
+// ErrTxDone is returned by every method of a [Tx] after Commit or Rollback has
+// been called on it, whatever that call returned (a Commit that failed ends the
+// Tx too). Nothing is sent to the server. It keeps the message the driver always
+// had and matches [database/sql.ErrTxDone] with errors.Is, as code written against
+// database/sql expects.
+var ErrTxDone error = txDoneError{}
+
+type txDoneError struct{}
+
+func (txDoneError) Error() string { return "celeris-postgres: tx already finished" }
+func (txDoneError) Unwrap() error { return sql.ErrTxDone }
 
 // ErrBadConn is returned when a connection is in an unusable state; returning
 // it causes database/sql to evict the conn and open a fresh one.

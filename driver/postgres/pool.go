@@ -487,6 +487,27 @@ func (p *Pool) releaseChecked(c *pgConn) error {
 	return nil
 }
 
+// releaseAfterTxEnd frees the conn of a Tx that Commit or Rollback has ended, and
+// the pool slot with it, exactly once. err is what the COMMIT or ROLLBACK returned.
+// The conn goes back to the pool only if the driver knows its state: no error, the
+// sentinel ErrTxCommitRollback (the reply was read: the server answered COMMIT with
+// ROLLBACK), or an error the server reported (an ErrorResponse, which the server
+// follows with ReadyForQuery). For those, releaseChecked still discards a conn that
+// is closed or whose last ReadyForQuery said a transaction is open or failed (a
+// FATAL, which has no ReadyForQuery, leaves the status of BEGIN). Any other error
+// (the wire failed, a read or write error, a cancelled wait) leaves the state
+// unknown: the conn is closed, not reused, and no ROLLBACK is sent to rescue it.
+func (p *Pool) releaseAfterTxEnd(c *pgConn, err error) {
+	if err != nil && !errors.Is(err, ErrTxCommitRollback) {
+		var pgErr *PGError
+		if !errors.As(err, &pgErr) {
+			p.inner.Discard(c)
+			return
+		}
+	}
+	p.release(c)
+}
+
 // QueryContext runs query on an acquired conn, returns a Rows wrapper that
 // returns the conn to the pool when closed.
 //
@@ -1421,43 +1442,41 @@ type Tx struct {
 	done atomic.Bool
 }
 
-// txDoneError is returned by a Tx used after Commit or Rollback. It keeps the
-// message the driver always had and matches sql.ErrTxDone with errors.Is, as
-// code written against database/sql expects.
-type txDoneError struct{}
-
-func (txDoneError) Error() string { return "celeris-postgres: tx already finished" }
-func (txDoneError) Unwrap() error { return sql.ErrTxDone }
-
-var errTxDone error = txDoneError{}
-
-// Commit commits the transaction and returns the conn to the pool. A Rows of the
-// Tx that is still streaming (see [ErrRowsOpen]) makes it fail with that error
-// before anything is sent: close the Rows, or read it to the end, and Commit again.
-// On failure, done is left false so a deferred Rollback can still fire, except
-// for ErrTxCommitRollback: the server rolled the transaction back, so it is over
-// (done stays set, the conn is released) and a later Rollback returns "tx already
-// finished". After the tx is finished it returns an error that matches
-// sql.ErrTxDone. A Rollback from another goroutine that runs while the Commit is
-// still in flight also gets ErrTxDone, even if that Commit then fails; the
-// goroutine that called Commit can still Rollback after the failure.
+// Commit commits the transaction. A call to Commit ends the Tx whatever it
+// returns: every later call on it (Commit, Rollback, ExecContext, QueryContext,
+// QueryRow, Savepoint, ReleaseSavepoint, RollbackToSavepoint) returns [ErrTxDone]
+// and sends nothing, so a deferred Rollback after a failed Commit is safe, and a
+// failed Commit is not retried on the same Tx. When the error is one the server
+// reported (a *[PGError], for example a deferred constraint or a serialization
+// failure), PostgreSQL rolled the transaction back. When the connection failed on
+// the wire before the reply was read, the outcome is unknown: the transaction may
+// have been committed. The Tx is ended either way.
+//
+// The connection goes back to the pool only if the driver knows its state: the
+// server's reply was read up to ReadyForQuery and the session is idle, outside a
+// transaction. In every other case (the connection failed on the wire, the reply
+// did not arrive, ReadyForQuery reports a transaction still open or failed) it is
+// closed and replaced. The pool slot is released exactly once.
+//
+// A Rows of the Tx that is still streaming (see [ErrRowsOpen]) makes Commit fail with that
+// error before anything is sent and leaves the Tx open (integration resolution of #1449 with
+// #1452): close the Rows, or read it to the end, and Commit again.
+//
+// A Commit of a transaction the server had already put in the aborted state
+// returns [ErrTxCommitRollback]: nothing was committed.
 func (t *Tx) Commit() error {
 	if !t.done.CompareAndSwap(false, true) {
-		return errTxDone
+		return ErrTxDone
 	}
 	err := t.inner.Commit()
-	if errors.Is(err, ErrTxCommitRollback) {
-		// The server rolled the transaction back: it is over (done is set by the
-		// CAS above and stays), the conn is free.
-		t.pool.release(t.conn)
-		return err
-	}
-	if err != nil {
+	if errors.Is(err, ErrRowsOpen) {
+		// Nothing was sent and the connection is intact: the Tx stays open (a Rows of it is still
+		// streaming); close the Rows and Commit again (integration resolution of #1449 with #1452).
 		t.done.Store(false)
 		return err
 	}
-	t.pool.release(t.conn)
-	return nil
+	t.pool.releaseAfterTxEnd(t.conn, err)
+	return err
 }
 
 // Rollback rolls back the transaction and returns the conn to the pool. After
@@ -1469,9 +1488,14 @@ func (t *Tx) Commit() error {
 // Rows ends with an error that matches [ErrClosed] and [io.ErrUnexpectedEOF] (its
 // Next returns false and its Err reports it), never with a clean end. Close the
 // Rows first to keep the conn.
+//
+// Rollback rolls back the transaction. Like [Tx.Commit] it ends the Tx whatever it
+// returns: a later call on the Tx returns [ErrTxDone], and the connection goes back
+// to the pool only if the reply was read up to ReadyForQuery with the session idle
+// (a Rollback that failed on the wire discards it).
 func (t *Tx) Rollback() error {
 	if !t.done.CompareAndSwap(false, true) {
-		return errTxDone
+		return ErrTxDone
 	}
 	err := t.inner.Rollback()
 	if errors.Is(err, ErrRowsOpen) {
@@ -1484,7 +1508,7 @@ func (t *Tx) Rollback() error {
 		t.pool.inner.Discard(t.conn)
 		return nil
 	}
-	t.pool.release(t.conn)
+	t.pool.releaseAfterTxEnd(t.conn, err)
 	return err
 }
 
@@ -1495,7 +1519,7 @@ var errRollbackDiscard = fmt.Errorf("%w: %w: the transaction was rolled back whi
 // ExecContext runs a statement on the pinned conn.
 func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (Result, error) {
 	if t.done.Load() {
-		return Result{}, errTxDone
+		return Result{}, ErrTxDone
 	}
 	named, slot := anysToNamed(args)
 	r, err := t.conn.ExecContext(ctx, query, named)
@@ -1514,7 +1538,7 @@ func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (Result
 // end, or by an error, not by the cancellation of ctx.
 func (t *Tx) QueryContext(ctx context.Context, query string, args ...any) (*Rows, error) {
 	if t.done.Load() {
-		return nil, errTxDone
+		return nil, ErrTxDone
 	}
 	named, slot := anysToNamed(args)
 	drows, err := t.conn.QueryContext(ctx, query, named)
@@ -1538,7 +1562,7 @@ func (t *Tx) QueryRow(ctx context.Context, query string, args ...any) *Row {
 // avoid SQL-injection.
 func (t *Tx) Savepoint(ctx context.Context, name string) error {
 	if t.done.Load() {
-		return errTxDone
+		return ErrTxDone
 	}
 	return t.conn.Savepoint(ctx, name)
 }
@@ -1547,7 +1571,7 @@ func (t *Tx) Savepoint(ctx context.Context, name string) error {
 // Savepoint.
 func (t *Tx) ReleaseSavepoint(ctx context.Context, name string) error {
 	if t.done.Load() {
-		return errTxDone
+		return ErrTxDone
 	}
 	return t.conn.ReleaseSavepoint(ctx, name)
 }
@@ -1556,7 +1580,7 @@ func (t *Tx) ReleaseSavepoint(ctx context.Context, name string) error {
 // as Savepoint.
 func (t *Tx) RollbackToSavepoint(ctx context.Context, name string) error {
 	if t.done.Load() {
-		return errTxDone
+		return ErrTxDone
 	}
 	return t.conn.RollbackToSavepoint(ctx, name)
 }
