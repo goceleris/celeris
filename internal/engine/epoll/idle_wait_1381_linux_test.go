@@ -63,6 +63,7 @@ type idleStat1381 struct {
 	ticks      atomic.Int64 // sweeps made
 	empties    atomic.Int64 // consecutiveEmpty at the last sweep
 	liveSweeps atomic.Int64 // sweeps made while the loop held a connection
+	maxWait    atomic.Int64 // the longest adaptiveTimeoutMs(1), in ms, read at a sweep with more than 100 empty rounds behind it
 
 	mu      sync.Mutex
 	samples []waitSample1381 // one per sweep, in order
@@ -95,6 +96,11 @@ func probe1381(t *testing.T) *idleProbe1381 {
 		s.tid.Store(int64(unix.Gettid()))
 		s.ticks.Add(1)
 		s.empties.Store(int64(l.consecutiveEmpty))
+		if l.consecutiveEmpty > 100 { // the loop's own thread: the wait tier it is about to take
+			if w := int64(l.adaptiveTimeoutMs(1)); w > s.maxWait.Load() {
+				s.maxWait.Store(w)
+			}
+		}
 		s.mu.Lock()
 		s.samples = append(s.samples, waitSample1381{at: time.Now(), empties: l.consecutiveEmpty})
 		s.mu.Unlock()
@@ -340,6 +346,84 @@ func TestIdleLoopWakeupsAreBounded1381(t *testing.T) {
 		if rate > idleWakeBound1381 {
 			t.Errorf("loop %d woke %.0f times a second while idle, want at most %d: the loop does not take a long wait with nothing to serve",
 				i, rate, idleWakeBound1381)
+		}
+	}
+}
+
+// idleWaitFloor1381 is the least rate, per second, at which an idle loop goes
+// round: the wait of its idlest tier is 4 ms (about 250 rounds a second, and 570
+// to 610 in 2 s per loop measured on CI before celeris#1474). A loop that takes
+// a long wait with nothing to serve goes round about 10 times a second. The floor
+// sits between them.
+const idleWaitFloor1381 = 100
+
+// idleWaitMaxMs1381 is the longest wait, in milliseconds, an idle loop takes:
+// the 4 ms of its idlest tier. idleTickFloor1381 is the least number of sweep
+// timer ticks a second an idle loop makes: the timer ticks every 25 ms (40 a
+// second), and a loop that ticked it at 100 ms makes 10.
+const (
+	idleWaitMaxMs1381 = 4
+	idleTickFloor1381 = 20
+)
+
+// TestIdleLoopKeepsTheShortWait1381 fails on a loop that waits longer than the
+// 4 ms of v1.5.11 once it has been idle for a while: three idle loops, counted
+// for 2 s once every one of them has settled into its idlest wait, go round at
+// least idleWaitFloor1381 times a second. It reads the rounds as
+// TestIdleLoopWakeupsAreBounded1381 does (idleWaitRate1381). A window with an
+// event in it is taken again, up to three times.
+func TestIdleLoopKeepsTheShortWait1381(t *testing.T) {
+	p := probe1381(t)
+	r := start886(t, 3, 0, false)
+	loops := r.e.loopSnapshot()
+	waitIdle1381(t, p, loops)
+	const window = 2 * time.Second
+	var rates []float64
+	var rounds []uint32
+	var ticks []int64
+	for attempt := 0; attempt < 3; attempt++ {
+		from := time.Now()
+		ticks0 := make([]int64, len(loops))
+		for i, l := range loops {
+			ticks0[i] = p.of(l).ticks.Load()
+		}
+		time.Sleep(window) // the measurement window, not a synchronisation
+		rates, rounds, ticks = rates[:0], rounds[:0], ticks[:0]
+		for i, l := range loops {
+			ticks = append(ticks, p.of(l).ticks.Load()-ticks0[i])
+		}
+		complete := true
+		for _, l := range loops {
+			rate, n, ok := idleWaitRate1381(p, l, from, window)
+			if !ok {
+				complete = false
+				break
+			}
+			rates, rounds = append(rates, rate), append(rounds, n)
+		}
+		if complete {
+			break
+		}
+		rates = nil
+		waitIdle1381(t, p, loops)
+	}
+	if rates == nil {
+		t.Fatalf("no window of %v in three tries was one in which every loop stayed idle (its count of empty rounds at or above %d at every sweep, and two sweeps a second apart): events reached an idle loop, or the sweep hook did not run", window, idleEmpties1381)
+	}
+	t.Logf("celeris1381 SHORT-WAIT %d idle loops, rounds of the loop (epoll waits) in %v: %v, a second: %.1f (floor %d per second per loop); sweep timer ticks: %v (floor %d per second); longest wait tier read at a sweep: %d ms (at most %d)",
+		len(loops), window, rounds, rates, idleWaitFloor1381, ticks, idleTickFloor1381, p.of(loops[0]).maxWait.Load(), idleWaitMaxMs1381)
+	for i, l := range loops {
+		if w := p.of(l).maxWait.Load(); w < 1 || w > idleWaitMaxMs1381 {
+			t.Errorf("loop %d: the longest wait tier read at a sweep after 100 empty rounds was %d ms, want 1 to %d: it takes a wait longer than 4 ms with nothing to serve", i, w, idleWaitMaxMs1381)
+		}
+		if rate := float64(ticks[i]) / window.Seconds(); rate < idleTickFloor1381 {
+			t.Errorf("loop %d: its sweep timer ticked %.0f times a second while idle, want at least %d (it ticks every 25 ms): the timer is slower than v1.5.11's", i, rate, idleTickFloor1381)
+		}
+	}
+	for i, rate := range rates {
+		if rate < idleWaitFloor1381 {
+			t.Errorf("loop %d went round %.0f times a second while idle, want at least %d: it waits longer than 4 ms with nothing to serve",
+				i, rate, idleWaitFloor1381)
 		}
 	}
 }
