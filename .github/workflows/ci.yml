@@ -2707,15 +2707,16 @@ jobs:
             exit 1
           fi
 
-  # celeris#1381: an idle native-engine loop waits 100 ms where it waited 4 ms (epoll)
-  # or 25 ms (io_uring). The tests that guard the change run in the Unit job's race
-  # steps on x86; this job runs them, by name and with skipping forbidden, under
-  # -race on both architectures, and adds what no other job runs: ./test/server's
-  # idle test and the slowloris scenarios of ./test/integration under -race. It
-  # also runs the tests of celeris#1430 (epoll walks its connections when a
-  # deadline is due), tallied by name in the same way.
-  idle-wait:
-    name: Idle loop wait (celeris#1381, ${{ matrix.os }})
+  # celeris#1430: epoll walks its connections when a deadline is due. The tests that
+  # guard it run in the Unit job's race steps on x86; this job runs them, by name and
+  # with skipping forbidden, under -race on both architectures. The first six are end
+  # to end (walk counts, deadlines met on a loop that skips walks), the rest are the
+  # next-due computation, the structural guard over the sweep and the timer-accuracy
+  # model. It also runs the slowloris scenarios of ./test/integration under -race
+  # (the header deadline enforced on a loop that skips walks, on a fresh engine and
+  # after an idle period); no other job runs that package.
+  sweep-due:
+    name: Sweep when due (celeris#1430, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -2729,7 +2730,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27.4"
-      - name: Idle-wait tests under -race (skipping forbidden)
+      - name: Sweep-due tests under -race (skipping forbidden)
         shell: bash
         env:
           CELERIS_REQUIRE_IOURING_WORKERS: "1"
@@ -2737,39 +2738,6 @@ jobs:
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc), arch: $(uname -m)"
-          epoll=(
-            TestIdleLoopWakeupsAreBounded1381
-            TestIdleShutdownIsPrompt1381
-            TestBeginPauseAcceptReachesALoopThatIsIdle1381
-            TestFirstRequestAfterIdleIsNotStalled1381
-            TestLoopWalksItsConnectionsWhenDueAfterAnIdle1381
-            TestIdleTimeoutOfAConnectionAfterAnIdleIsOnTime1381
-            TestConnectionResetWhileTheLoopIsIdle1381
-            TestLoopIsIdleAgainAfterTheLastConnectionCloses1381
-            TestAdoptedConnectionAfterAnIdleIsServed1381
-            TestDriverConnectionOnAnIdleLoopReceives1381
-            TestIdleQuiescentIsFalseForAnythingTheLoopHolds1381
-            TestIdleWaitTier1381
-            TestSweepTimerFollowsWhatTheLoopHolds1381
-            TestTransplantDrainTakesTheLoopOffTheLongWait1381
-            TestLoopWithoutAnEventfdNeverTakesTheLongWait1381
-            TestSetSweepPeriodRecordsTheTimerOnlyOnceItIsArmed1381
-            TestSetSweepPeriodLeavesATimerATestDisarmedAlone1381
-          )
-          iouring=(
-            TestIdleWorkerWakeupsAreBounded1381
-            TestWorkerWithAConnectionKeepsTheShortWait1381
-            TestFirstRequestAfterIdleIsNotStalled1381
-            TestIdleShutdownIsPrompt1381
-            TestIdleWaitOfAWorkerThatHoldsNothing1381
-            TestDriverRegistrationReachesAnIdleWorker1381
-            TestAdoptedConnectionReachesAnIdleWorker1381
-          )
-          # celeris#1430 (the walk of the connections is made when a deadline is due):
-          # the tests that guard it, by name and with skipping forbidden, under -race on
-          # both architectures. The first six are end to end (walk counts, deadlines met
-          # on a loop that skips walks), the rest are the next-due computation, the
-          # structural guard over the sweep and the timer-accuracy model.
           epoll1430=(
             TestLoopThatHoldsIdleConnectionsWalksThemAboutOncePerSecond1430
             TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430
@@ -2788,25 +2756,16 @@ jobs:
             TestInlineH1SnapshotIsSnapshotH1Deadlines1430
             TestInlineH1SnapshotWalksLikeTheLockedOne1430
           )
-          server=(TestIdleServerFirstRequestAndShutdown1381)
           integration=(TestSlowlorisSynthetic TestSlowlorisSyntheticConcurrent TestSlowlorisAfterAnIdleEngine1381)
-          alt=$(IFS='|'; echo "${epoll[*]}")
-          failed=0
-          go test -race -count=1 -timeout=300s -v -run "^(${alt})\$" ./internal/engine/epoll/ 2>&1 | tee /tmp/idle-epoll.log || failed=$((failed + 1))
           alt=$(IFS='|'; echo "${epoll1430[*]}")
+          failed=0
           go test -race -count=1 -timeout=300s -v -run "^(${alt})\$" ./internal/engine/epoll/ 2>&1 | tee /tmp/sweep-due-epoll.log || failed=$((failed + 1))
-          alt=$(IFS='|'; echo "${iouring[*]}")
-          go test -race -count=1 -timeout=300s -v -run "^(${alt})\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/idle-iouring.log || failed=$((failed + 1))
-          go test -race -count=1 -timeout=300s -v -run '^TestIdleServerFirstRequestAndShutdown1381$' ./test/server/ 2>&1 | tee /tmp/idle-server.log || failed=$((failed + 1))
-          go test -race -count=1 -timeout=300s -v -run '^(TestSlowlorisSynthetic|TestSlowlorisSyntheticConcurrent|TestSlowlorisAfterAnIdleEngine1381)$' ./test/integration/ 2>&1 | tee /tmp/idle-integration.log || failed=$((failed + 1))
+          alt=$(IFS='|'; echo "${integration[*]}")
+          go test -race -count=1 -timeout=300s -v -run "^(${alt})\$" ./test/integration/ 2>&1 | tee /tmp/sweep-due-integration.log || failed=$((failed + 1))
           bad=0
-          .github/scripts/named-tally.sh 'celeris#1381 epoll' /tmp/idle-epoll.log "${epoll[@]}" || bad=$((bad + 1))
           .github/scripts/named-tally.sh 'celeris#1430 epoll' /tmp/sweep-due-epoll.log "${epoll1430[@]}" || bad=$((bad + 1))
-          .github/scripts/named-tally.sh 'celeris#1381 io_uring' /tmp/idle-iouring.log "${iouring[@]}" || bad=$((bad + 1))
-          .github/scripts/named-tally.sh 'celeris#1381 test/server' /tmp/idle-server.log "${server[@]}" || bad=$((bad + 1))
-          .github/scripts/named-tally.sh 'celeris#1381 test/integration' /tmp/idle-integration.log "${integration[@]}" || bad=$((bad + 1))
-          # The measured values of the run, for the before and after.
-          grep -h 'celeris1381 \|celeris1430 ' /tmp/idle-epoll.log /tmp/sweep-due-epoll.log /tmp/idle-iouring.log /tmp/idle-server.log || true
+          .github/scripts/named-tally.sh 'celeris#1430 test/integration' /tmp/sweep-due-integration.log "${integration[@]}" || bad=$((bad + 1))
+          grep -h 'celeris1430 ' /tmp/sweep-due-epoll.log || true
           echo "go test runs failed $failed (want 0), tallies failed $bad (want 0)"
           if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ]; then
             exit 1

@@ -14,13 +14,12 @@ import (
 	"github.com/goceleris/celeris"
 )
 
-// celeris#1381. A native-engine server with no connection waits longer between
-// wake-ups than it did (100 ms where an epoll loop waited 4 ms). What it must
-// not cost, through the public API: the first request after an idle, and the
-// time an idle server takes to shut down. Both are medians over several cycles
-// with a generous bound (the engines' own tests hold the tight ones): they
-// would be many times over it only if an idle loop were not woken by what
-// reaches it. The values are logged for the before/after comparison.
+// celeris#1381. What a native-engine server with no connection must answer,
+// through the public API: the first request after an idle (as in v1.5.11, where
+// an idle epoll loop waits 4 ms), and the time an idle server takes to shut down.
+// Both are medians over several cycles with a generous bound (the engines' own
+// tests hold the tight ones). The values are logged for the before/after
+// comparison.
 
 const (
 	idleCycles1381     = 3
