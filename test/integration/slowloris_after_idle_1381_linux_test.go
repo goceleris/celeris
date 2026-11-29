@@ -17,8 +17,7 @@ import (
 
 // TestSlowlorisAfterAnIdleEngine1381 is TestSlowlorisSynthetic's scenario on an
 // engine that has been idle for longer than its loops need to reach their
-// longest wait (celeris#1381: a loop that holds nothing waits 100 ms and ticks
-// its sweep timer at that period). The first connection after the idle must
+// longest wait (celeris#1381). The first connection after the idle must
 // have the header deadline enforced as on a fresh engine: the client sends a
 // partial request and nothing more, and the engine must close it at
 // ReadHeaderTimeout, within the same 2 s slack the synthetic test allows.
