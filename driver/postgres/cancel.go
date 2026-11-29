@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"sync/atomic"
 	"time"
 )
@@ -143,6 +144,44 @@ var testHookCtxWatch atomic.Pointer[func()]
 // statement's end certain to wait for it) gates on it. It is nil in production.
 var testHookCtxWatchArmed atomic.Pointer[func()]
 
+// testHookReadDeadline, when set, sees every read deadline that a statement's
+// context puts on the socket (the deadline of driveDirect, the "now" of the
+// watch's callback, and the clear of endCtxWatch) just before it is set: a test
+// that asserts a statement did, or did not, set one records them with it. It is
+// nil in production.
+var testHookReadDeadline atomic.Pointer[func(t time.Time)]
+
+// setCtxReadDeadline sets the read deadline of tcp on behalf of a statement's
+// context (see testHookReadDeadline).
+func setCtxReadDeadline(tcp *net.TCPConn, t time.Time) {
+	if h := testHookReadDeadline.Load(); h != nil {
+		(*h)(t)
+	}
+	_ = tcp.SetReadDeadline(t)
+}
+
+// timerCtxType is the type of the context that context.WithTimeout and
+// context.WithDeadline return (the standard library's *context.timerCtx),
+// taken from a real one so that it cannot drift from the library.
+var timerCtxType = func() reflect.Type {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	cancel()
+	return reflect.TypeOf(ctx)
+}()
+
+// endsAtItsDeadline reports whether ctx is exactly the standard library's timer
+// context, the one WithTimeout and WithDeadline return. Such a context closes its
+// Done channel at its own deadline (documented behaviour of WithDeadline), so the
+// context.AfterFunc of armCtxWatch fires at the deadline and the socket's read
+// deadline would only repeat it. The test is the type identity, a pointer
+// comparison that allocates nothing: not an assertion on a method set, which a
+// context of another type can satisfy without ever closing Done at its deadline.
+// A context that wraps one (WithValue, a framework's own type) or that is a
+// cancelCtx (WithTimeout under a parent whose deadline is earlier) is not one.
+func endsAtItsDeadline(ctx context.Context) bool {
+	return reflect.TypeOf(ctx) == timerCtxType
+}
+
 // ctxWatch is the wake of a direct conn's blocked read on the end of the
 // caller's context (armCtxWatch), the design of driver/redis's and
 // driver/memcached's armWake. It lives on the conn, and its callback is built
@@ -167,7 +206,8 @@ type ctxWatch struct {
 	// fired is written by the callback before it signals ran and read after the
 	// wait for ran, which orders the two: the callback set a read deadline of "now".
 	fired bool
-	// deadlineSet: driveDirect set the read deadline to the context's deadline,
+	// deadlineSet: driveDirect set the read deadline to the context's deadline
+	// (it does not for a context that endsAtItsDeadline and whose watch is armed),
 	// which endCtxWatch clears.
 	deadlineSet bool
 }
@@ -190,7 +230,7 @@ func (c *pgConn) armCtxWatch(ctx context.Context) bool {
 			if h := testHookCtxWatch.Load(); h != nil {
 				(*h)()
 			}
-			_ = tcp.SetReadDeadline(time.Now())
+			setCtxReadDeadline(tcp, time.Now())
 			w.fired = true
 			select {
 			case w.ran <- struct{}{}:
@@ -231,7 +271,7 @@ func (c *pgConn) endCtxWatch() {
 	c.settleCtxWatch()
 	w := &c.cw
 	if (w.deadlineSet || w.fired) && !c.closed.Load() {
-		_ = c.tcp.SetReadDeadline(time.Time{})
+		setCtxReadDeadline(c.tcp, time.Time{})
 	}
 	w.deadlineSet, w.fired = false, false
 }

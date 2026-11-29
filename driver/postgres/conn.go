@@ -1142,7 +1142,10 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 	// the end of the context is made to wake it (cancel.go, armCtxWatch):
 	//   - a context with a deadline: the socket's read deadline is the context's
 	//     deadline for this statement (a context of any type, one whose Done is
-	//     never closed included);
+	//     never closed included), except for the standard library's own timer
+	//     context (endsAtItsDeadline), which closes Done at its deadline and so
+	//     fires the callback below at the same instant: for that one the socket
+	//     deadline, and its clear, are skipped;
 	//   - a context that can end (Done() != nil): a context.AfterFunc sets a read
 	//     deadline of "now" when it does, which covers a cancel with or without a
 	//     deadline;
@@ -1157,17 +1160,25 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 	// which a timer context may not have set yet. The startup is bounded by
 	// startupBound and is left alone.
 	dl, hasDL := ctx.Deadline()
-	armed := false
+	armed, setDL := false, false
 	if req.kind != reqStartup {
-		if hasDL {
-			_ = c.tcp.SetReadDeadline(dl)
+		self := hasDL && endsAtItsDeadline(ctx)
+		if hasDL && !self {
+			setCtxReadDeadline(c.tcp, dl)
+			setDL = true
 		}
 		armed = c.armCtxWatch(ctx)
+		if self && !armed {
+			// A timer context that has already ended arms nothing, and has no
+			// callback to wake the read: the socket deadline, as for any context.
+			setCtxReadDeadline(c.tcp, dl)
+			setDL = true
+		}
 	} else {
 		hasDL = false
 	}
-	if hasDL || armed {
-		c.cw.deadlineSet = hasDL
+	if setDL || armed {
+		c.cw.deadlineSet = setDL
 		defer c.endCtxWatch()
 	}
 	for {
