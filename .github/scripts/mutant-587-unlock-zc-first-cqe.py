@@ -8,8 +8,10 @@ inline-egress guard on the dispatch goroutine reads them under the lock.
 handleSend takes the lock once, at its top (celeris#750), and the branch
 defers its release; the mutant releases it at once instead.
 
-TestSendZCWindowGuardUnderRace, run under -race against the mutated tree,
-MUST fail with a "WARNING: DATA RACE" report. If it does not, the race
+TestSendZCWindowGuardUnderRace, run under -race against the mutated tree in
+several processes (ten in CI), must fail with a "WARNING: DATA RACE" report in at
+least one of them (the CI step requires one kill in ten, because the detector
+sees the window only when the scheduler lands in it). If none does, the race
 detector is not watching the path the test claims to judge and the test's
 green run proves nothing.
 

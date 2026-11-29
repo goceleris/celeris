@@ -43,7 +43,10 @@ func dueLoop1430(cfg resource.Config, conns ...*connState) *Loop {
 // ("" when it does not): the walk's own tests, the accept budget of a connection
 // whose protocol is not decided, the header deadline, and timeoutsDue for the
 // idle and read timeouts. A connection the walk does not read for these
-// (hijacked, closing, detached) is not asked.
+// (hijacked, closing, detached) is not asked. What it does not mirror: the idle
+// deadline of a detached connection (the walk closes one past it), its write
+// clock and the closing drain bound. No row of the tests below has one of those,
+// so no row is wrong today; a row that adds one must extend this function.
 func expired1430(l *Loop, cs *connState) string {
 	now := l.lastSweep
 	if cs.hijacked.Load() {
