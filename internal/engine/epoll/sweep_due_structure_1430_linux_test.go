@@ -612,6 +612,9 @@ func TestInlineH1SnapshotWalksLikeTheLockedOne1430(t *testing.T) {
 				if cs.closeSince != 0 {
 					o.closeSince = 1 // a clock, whatever its time
 				}
+				// liveConns cannot shrink in this fixture (no l.conns, so closeConn
+				// finds nothing); what keeps the walk from closing the connection
+				// is the clock that stands still, above.
 				if o.live != 1 {
 					t.Fatalf("the walk closed the connection (async=%v): the row is built to close none", async)
 				}

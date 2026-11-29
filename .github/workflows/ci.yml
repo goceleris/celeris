@@ -2159,11 +2159,11 @@ jobs:
       #      it does not always: on the runners a process of the mutant
       #      passed now and then (one of three, in one of the runs), and
       #      the control, which asked a kill of every process of three,
-      #      failed on its own three times in three days with the code
-      #      unchanged (celeris#587). One kill is what the control is for:
-      #      it shows the detector watches this path and reports a race
-      #      here, which is what makes arm 1 evidence. Arms 1 and 2 keep
-      #      every process to the verdict.
+      #      failed on its own three times in three days, once on the first
+      #      attempt of a run whose second attempt passed (celeris#587).
+      #      One kill is what the control is for: it shows the detector
+      #      watches this path and reports a race here, which is what makes
+      #      arm 1 evidence. Arms 1 and 2 keep every process to the verdict.
       # This job is a CI check on every PR; it becomes a required gate only
       # if the celeris main ruleset lists it.
       # memlock is raised for the same reason as the `iouring` job: io_uring

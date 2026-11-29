@@ -46,10 +46,13 @@ func dueLoop1430(cfg resource.Config, conns ...*connState) *Loop {
 // (hijacked, closing, detached) is not asked.
 func expired1430(l *Loop, cs *connState) string {
 	now := l.lastSweep
+	if cs.hijacked.Load() {
+		return ""
+	}
 	if !cs.detected && cs.detectDeadline > 0 && now > cs.detectDeadline {
 		return "its accept budget"
 	}
-	if cs.hijacked.Load() || cs.closeSince != 0 {
+	if cs.closeSince != 0 {
 		return ""
 	}
 	if h1 := cs.h1State; h1 != nil {
@@ -348,7 +351,6 @@ func TestLowerNextDue1430(t *testing.T) {
 // sampled from the next tick on, so it must not leave the next walk a second
 // away.
 func TestHooksBringTheNextWalkForward1430(t *testing.T) {
-	t.Cleanup(mono.SetManual(mono.NewManual())) // the instants it compares are the clock's own
 	l := dueLoop1430(resource.Config{WriteTimeout: time.Hour})
 	cs := dueConn1430(mono.Now(), 3)
 	l.nextDue = mono.Now() + int64(time.Second)
