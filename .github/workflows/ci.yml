@@ -2139,23 +2139,31 @@ jobs:
       # ./middleware/websocket excluded) nor the websocket step
       # (-run '^TestBackpressure') reaches it.
       #
-      # Three arms, each run N=3 times as SEPARATE processes (the race
-      # detector reports a given race once per process), each process with
-      # its OWN log, and judged PER PROCESS on the "--- PASS:" / "--- FAIL:"
-      # lines and the race detector's reports (a SKIP is a failure:
+      # Three arms, each run as SEPARATE processes (the race detector
+      # reports a given race once per process), each process with its OWN
+      # log, and judged PER PROCESS on the "--- PASS:" / "--- FAIL:" lines
+      # and the race detector's reports (a SKIP is a failure:
       # CELERIS_REQUIRE_IOURING_WORKERS=1):
-      #   1. the tree as committed: every process PASS, no race report;
-      #   2. CELERIS_IOURING_SEND_ZC=off: every process PASS with every ZC
-      #      witness at 0 (the witnesses track SEND_ZC, not traffic), no race;
+      #   1. the tree as committed, 3 processes: every one PASS, no race
+      #      report;
+      #   2. CELERIS_IOURING_SEND_ZC=off, 3 processes: every one PASS with
+      #      every ZC witness at 0 (the witnesses track SEND_ZC, not
+      #      traffic), no race;
       #   3. the MUTANT (.github/scripts/mutant-587-unlock-zc-first-cqe.py
       #      releases detachMu before the writes of handleSend's CQE_F_MORE
-      #      branch):
-      #      EVERY process FAIL, and every process with its own
+      #      branch), 10 processes: AT LEAST ONE must FAIL with its own
       #      "WARNING: DATA RACE" report and "race detected during execution
-      #      of test" line. A process that fails for any other reason does
-      #      not count as a kill. This is what makes arm 1 evidence: it
-      #      proves the race detector watches this path in every run, not
-      #      by luck.
+      #      of test" line (a kill). A process that fails for any other
+      #      reason does not count as a kill. The race detector reports a
+      #      race only when it sees the two accesses, and in a given process
+      #      it does not always: on the runners a process of the mutant
+      #      passed now and then (one of three, in one of the runs), and
+      #      the control, which asked a kill of every process of three,
+      #      failed on its own three times in three days, once on the first
+      #      attempt of a run whose second attempt passed (celeris#587).
+      #      One kill is what the control is for: it shows the detector
+      #      watches this path and reports a race here, which is what makes
+      #      arm 1 evidence. Arms 1 and 2 keep every process to the verdict.
       # This job is a CI check on every PR; it becomes a required gate only
       # if the celeris main ruleset lists it.
       # memlock is raised for the same reason as the `iouring` job: io_uring
@@ -2168,10 +2176,10 @@ jobs:
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l)"
-          run() { # label, then env assignments; N separate processes, one log each
-            local label=$1; shift
+          run() { # label, number of processes, then env assignments; one log each
+            local label=$1 n=$2; shift 2
             local i rc
-            for i in 1 2 3; do
+            for i in $(seq 1 "$n"); do
               rc=0
               env "$@" go test -tags=validation -race -count=1 -timeout=300s -v \
                 -run '^TestSendZCWindowGuardUnderRace$' ./middleware/websocket/ \
@@ -2180,11 +2188,14 @@ jobs:
               grep -E 'ZCWIN|^--- (PASS|FAIL|SKIP): TestSendZCWindowGuardUnderRace' "/tmp/zc587-$label-$i.log" || true
             done
           }
-          # tally <label> <want: pass|kill>: every one of the 3 processes must
-          # meet the arm's verdict on its own log.
+          killed_log=
+          # tally <label> <want: pass|kill> <processes>: want=pass, every one of
+          # the processes must PASS with no race report on its own log; want=kill,
+          # at least one must be killed by the race detector (FAIL with its own
+          # DATA RACE report), the others may pass or fail, and none may SKIP.
           tally() {
-            local label=$1 want=$2 i log p f s r d bad=0
-            for i in 1 2 3; do
+            local label=$1 want=$2 n=$3 i log p f s r d bad=0 kills=0
+            for i in $(seq 1 "$n"); do
               log="/tmp/zc587-$label-$i.log"
               p=$(grep -cE '^--- PASS: TestSendZCWindowGuardUnderRace \(' "$log" || true)
               f=$(grep -cE '^--- FAIL: TestSendZCWindowGuardUnderRace \(' "$log" || true)
@@ -2197,24 +2208,29 @@ jobs:
                 if [ "$p" -ne 1 ] || [ "$f" -ne 0 ] || [ "$r" -ne 0 ] || [ "$d" -ne 0 ]; then
                   echo "$label run $i: want PASS=1 FAIL=0 and no race report"; bad=1
                 fi
-              else
-                if [ "$p" -ne 0 ] || [ "$f" -ne 1 ] || [ "$r" -lt 1 ] || [ "$d" -lt 1 ]; then
-                  echo "$label run $i: want FAIL=1 with its own DATA RACE report (the mutant was not killed by the race detector in this process)"; bad=1
-                fi
+              elif [ "$p" -eq 0 ] && [ "$f" -eq 1 ] && [ "$r" -ge 1 ] && [ "$d" -ge 1 ]; then
+                kills=$((kills + 1))
+                if [ -z "$killed_log" ]; then killed_log=$log; fi
               fi
             done
+            if [ "$want" = kill ]; then
+              echo "$label: the race detector killed the mutant in $kills of $n processes"
+              if [ "$kills" -lt 1 ]; then
+                echo "$label: want at least one process FAIL=1 with its own DATA RACE report (the mutant was not killed by the race detector in any of $n processes)"; bad=1
+              fi
+            fi
             return "$bad"
           }
-          run fixed CELERIS587_ZC_WINDOW_HOLD=2ms
-          run zcoff CELERIS587_ZC_WINDOW_HOLD=2ms CELERIS_IOURING_SEND_ZC=off
+          run fixed 3 CELERIS587_ZC_WINDOW_HOLD=2ms
+          run zcoff 3 CELERIS587_ZC_WINDOW_HOLD=2ms CELERIS_IOURING_SEND_ZC=off
           python3 .github/scripts/mutant-587-unlock-zc-first-cqe.py
-          run mutant CELERIS587_ZC_WINDOW_HOLD=2ms
+          run mutant 10 CELERIS587_ZC_WINDOW_HOLD=2ms
           git checkout -- internal/engine/iouring/worker.go
-          grep -h -A30 'WARNING: DATA RACE' /tmp/zc587-mutant-1.log | head -60 || true
           ok=0
-          tally fixed pass || ok=1
-          tally zcoff pass || ok=1
-          tally mutant kill || ok=1
+          tally fixed pass 3 || ok=1
+          tally zcoff pass 3 || ok=1
+          tally mutant kill 10 || ok=1
+          if [ -n "$killed_log" ]; then grep -h -A30 'WARNING: DATA RACE' "$killed_log" | head -60 || true; fi
           exit "$ok"
 
   recv-theft:

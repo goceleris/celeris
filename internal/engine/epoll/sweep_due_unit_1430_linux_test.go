@@ -39,7 +39,48 @@ func dueLoop1430(cfg resource.Config, conns ...*connState) *Loop {
 	return l
 }
 
+// expired1430 says why checkTimeouts closes cs at the instant of l's last walk
+// ("" when it does not): the walk's own tests, the accept budget of a connection
+// whose protocol is not decided, the header deadline, and timeoutsDue for the
+// idle and read timeouts. A connection the walk does not read for these
+// (hijacked, closing, detached) is not asked. What it does not mirror: the idle
+// deadline of a detached connection (the walk closes one past it), its write
+// clock and the closing drain bound. No row of the tests below has one of those,
+// so no row is wrong today; a row that adds one must extend this function.
+func expired1430(l *Loop, cs *connState) string {
+	now := l.lastSweep
+	if cs.hijacked.Load() {
+		return ""
+	}
+	if !cs.detected && cs.detectDeadline > 0 && now > cs.detectDeadline {
+		return "its accept budget"
+	}
+	if cs.closeSince != 0 {
+		return ""
+	}
+	if h1 := cs.h1State; h1 != nil {
+		if h1.Detached.Load() {
+			return ""
+		}
+		if dl := h1.HeaderDeadlineNs.Load(); dl > 0 && now > dl {
+			return "its header deadline"
+		}
+	}
+	if l.timeoutsDue(time.Duration(now - cs.lastActivity)) {
+		return "its idle or read timeout"
+	}
+	return ""
+}
+
 func TestNextDueIsTheEarliestOfWhatTheWalkSees1430(t *testing.T) {
+	// The clock stands still, so the walk reads s0 whenever it runs. Every row
+	// puts a deadline 100 ms to 2 s from s0 and compares nextDue with it exactly,
+	// and the walk closes a connection that is past its deadline and leaves that
+	// deadline out of nextDue. On the real clock a runner that was 143 ms late
+	// between the line that read s0 and the walk expired the 100 ms connection of
+	// one row, and nextDue was the next connection's (main's Coverage run
+	// 46267026298). The seam goes in before the first connection is built.
+	t.Cleanup(mono.SetManual(mono.NewManual()))
 	s0 := mono.Now()
 	hour := int64(time.Hour)
 	type want func(l *Loop, conns []*connState) int64
@@ -247,8 +288,16 @@ func TestNextDueIsTheEarliestOfWhatTheWalkSees1430(t *testing.T) {
 			if over := time.Duration(l.nextDue - l.lastSweep); over > time.Second {
 				t.Errorf("the next walk is %v after this one, want at most a second (the safety cap)", over)
 			}
-			if len(l.liveConns) != len(conns) {
-				t.Errorf("the walk closed %d of %d connections: the row is built to close none", len(conns)-len(l.liveConns), len(conns))
+			// "The row is built to close none" cannot be asked of liveConns:
+			// this loop has no l.conns, so closeConn finds no connection and
+			// returns, and liveConns never shrinks whatever the walk decided.
+			// It is asked of the walk's own tests instead, at the instant it
+			// read: a connection past its idle or read timeout, its header
+			// deadline or its accept budget is one the walk closes.
+			for _, cs := range conns {
+				if reason := expired1430(l, cs); reason != "" {
+					t.Errorf("the walk at %v found fd %d past %s: the row is built to close none, and nextDue leaves a closed connection out", l.lastSweep, cs.fd, reason)
+				}
 			}
 		})
 	}
