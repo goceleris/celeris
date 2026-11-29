@@ -114,6 +114,10 @@ func TestNextLookFloorAndCeiling1430(t *testing.T) {
 // ReadHeaderTimeout, and the second of a worker with no listener (which
 // sweptTimeout also returns from its transplant cap).
 func TestSweptTimeoutIsCappedAtTheNextLook1430(t *testing.T) {
+	// A stopped clock: the look is a time ahead of the instant the wait is worked
+	// out at, whatever the runner did between the two lines. On the real clock a
+	// look 30 ms ahead was already behind a runner that lost 30 ms.
+	t.Cleanup(mono.SetManual(mono.NewManual()))
 	for _, tc := range []struct {
 		name      string
 		noListen  bool
@@ -150,6 +154,9 @@ func TestSweptTimeoutIsCappedAtTheNextLook1430(t *testing.T) {
 // outstanding timer that would fire after a look that was lowered since is not
 // waited on untimed (sweepTickOK).
 func TestSweepTickFollowsTheNextLook1430(t *testing.T) {
+	// A stopped clock: the timer is armed for the time left to a look 200 ms
+	// ahead, which a slow runner would shorten past the 100 ms the test asks for.
+	t.Cleanup(mono.SetManual(mono.NewManual()))
 	f := newFDLFixture(t, false)
 	w := f.w
 	_ = takeSQEs(w.ring)
@@ -218,6 +225,11 @@ func TestArmSiteHelpers1430(t *testing.T) {
 // the next look the sweep leaves. The clocks are absolute, so the expected value
 // is exact.
 func TestCheckTimeoutsComputesTheNextLook1430(t *testing.T) {
+	// A stopped clock: base, the instant the state's clocks are set from, is also
+	// the instant the sweep reads. The rows put a deadline 50 ms to 300 ms ahead
+	// of base, and a sweep that ran later than that on a slow runner found the
+	// connection past it and closed it (the PREMISE below).
+	t.Cleanup(mono.SetManual(mono.NewManual()))
 	type rowT struct {
 		name string
 		cfg  func(w *Worker)
@@ -298,6 +310,9 @@ func TestCheckTimeoutsComputesTheNextLook1430(t *testing.T) {
 // sweep does not close contribute no look; the sweeps that were made before are
 // what meets them.
 func TestCheckTimeoutsLeavesWhatItCannotSeeToTheSweepsPeriod1430(t *testing.T) {
+	// A stopped clock: the connection read just now is 300 ms from its timeout at
+	// both sweeps, however long the runner takes between them.
+	t.Cleanup(mono.SetManual(mono.NewManual()))
 	f := newFDLFixture(t, true)
 	f.w.cfg.ReadTimeout = 300 * time.Millisecond
 	f.cs.lastActivity = mono.Now()
