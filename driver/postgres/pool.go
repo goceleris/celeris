@@ -435,9 +435,9 @@ type workerCtxKey struct{}
 // outside [0, that count) is spread round-robin, and a call whose hinted
 // worker has no idle connection takes an idle connection of another worker (or
 // dials one), so consecutive calls with the same hint can run on different
-// connections. The default number of loops is GOMAXPROCS minus a reserve (see
-// Config.Workers of the celeris package: 7 on 8 CPUs, so a hint of 7 is out of
-// range there). The Pool's own count, len(Stats().PerWorker), is the number to
+// connections. The default number of loops is GOMAXPROCS (see Config.Workers of the
+// celeris package), fewer on a big.LITTLE host or under an io_uring memlock
+// cap. The Pool's own count, len(Stats().PerWorker), is the number to
 // use (the engine's observe.EngineMetrics.Workers is the loops started, summed
 // over both sub-engines for the adaptive engine). Code that used GOMAXPROCS as
 // the worker count should read it instead.
