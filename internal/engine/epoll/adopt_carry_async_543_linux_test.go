@@ -364,7 +364,7 @@ func (e *Engine) connAsyncPromoted890(fd int) (promoted, found bool) {
 		}
 		l.driverMu.Unlock()
 		if cs != nil {
-			return cs.asyncPromoted, true
+			return cs.asyncPromoted.Load(), true
 		}
 	}
 	return false, false

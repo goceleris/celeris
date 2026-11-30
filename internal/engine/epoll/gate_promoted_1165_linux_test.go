@@ -61,7 +61,7 @@ func newPromoted1165(t *testing.T) *promoted1165 {
 	r.l.connCount++
 	r.l.activeConns.Add(1)
 	r.l.initProtocol(cs)
-	cs.asyncPromoted = true
+	cs.asyncPromoted.Store(true)
 	r.l.asyncPromoted.Add(1)
 	cs.asyncInMu.Lock()
 	cs.asyncRun, cs.asyncParked = true, true
@@ -218,7 +218,7 @@ func TestH1InProgressDecidesTheWaitOfALoopWithoutHTTP21166(t *testing.T) {
 		_ = conn.ProcessH1(context.Background(), []byte("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"), r.cs.h1State, r.l.handler, func([]byte) {})
 	}
 	plain := func(f func(r *promoted1165)) func(r *promoted1165) {
-		return func(r *promoted1165) { r.cs.asyncPromoted = false; f(r) }
+		return func(r *promoted1165) { r.cs.asyncPromoted.Store(false); f(r) }
 	}
 	cases := []struct {
 		name       string
@@ -282,7 +282,7 @@ func TestH1InProgressDecidesTheWaitOfALoopWithoutHTTP21166(t *testing.T) {
 	}
 	t.Run("request-unread-in-the-kernel-first-call-only", func(t *testing.T) {
 		r := newPromoted1165(t)
-		r.cs.asyncPromoted = false
+		r.cs.asyncPromoted.Store(false)
 		if _, err := unix.Write(r.peer, []byte("GET /y HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
 			t.Fatal(err)
 		}
@@ -302,7 +302,7 @@ func TestH1InProgressDecidesTheWaitOfALoopWithoutHTTP21166(t *testing.T) {
 // wait ends at sendDrainWait's end whatever the clients are doing.
 func TestPoolWaitSettledWaitsForARequestInProgressAndIsBounded1166(t *testing.T) {
 	r := newPromoted1165(t)
-	r.cs.asyncPromoted = false
+	r.cs.asyncPromoted.Store(false)
 	_ = conn.ProcessH1(context.Background(), []byte("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"), r.cs.h1State, r.l.handler, func([]byte) {})
 	if r.l.poolWaitSettled() {
 		t.Fatal("the loop is settled with a request in progress")
@@ -338,7 +338,7 @@ func TestPoolWaitSettledWaitsForARequestInProgressAndIsBounded1166(t *testing.T)
 // the shutdown's first call does. Run it under -race.
 func TestH1InProgressDoesNotReadADetachedStreamsWriteState1166(t *testing.T) {
 	r := newPromoted1165(t)
-	r.cs.asyncPromoted = false
+	r.cs.asyncPromoted.Store(false)
 	r.cs.h1State.Detached.Store(true)
 	stop := make(chan struct{})
 	done := make(chan struct{})

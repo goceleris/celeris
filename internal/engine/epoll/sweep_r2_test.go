@@ -58,7 +58,7 @@ func asyncConn(t *testing.T, l *Loop) (int, *connState) {
 	cs.protocol = engine.HTTP1
 	cs.detected = true
 	cs.h1State = conn.NewH1State()
-	cs.asyncPromoted = true
+	cs.asyncPromoted.Store(true)
 	l.conns[fd] = cs
 	l.addLiveConn(cs)
 	l.connCount++
