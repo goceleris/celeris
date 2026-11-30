@@ -20,8 +20,11 @@ import (
 // the route on the strength of one run over adaptiveBlockingThreshold; it
 // still counts in the consecutive-run streak, so a chain that blocks before
 // the detach on every upgrade is promoted after adaptivePromoteStreak
-// upgrades. A hijacked run is not excluded: the connection has left the
-// engine and its handler usually runs the whole session inline.
+// upgrades. Two kinds of run are not exempt. A hijacked run: the connection
+// has left the engine and its handler usually runs the whole session inline.
+// A detach on a stream with no engine hook (HTTP/2, std): the handler goes on
+// serving the stream inline on the loop after Detach, so the run is a blocking
+// run and promotes at once, as on main.
 //
 // The runs are timed by the handler's own sleep (a lower bound: Sleep returns
 // after at least d), so "over 2 ms" holds on any runner. Only two assertions
@@ -42,6 +45,7 @@ const (
 	endSSE                                 // SSE: Detach alone
 	endHijack                              // Hijack
 	endHijackDetach                        // Hijack, then Detach (allowed by the Hijack contract)
+	endInlineDetach                        // Detach on a stream with no engine hook (HTTP/2, std): the stream then runs inline
 )
 
 // detachRig is a server whose route "/r" (and, through a global middleware,
@@ -88,7 +92,7 @@ func (g *detachRig) chain(c *Context) error {
 		c.UpgradeWebSocket(func([]byte) {})
 		c.Detach()()
 		return nil
-	case endSSE:
+	case endSSE, endInlineDetach:
 		c.Detach()()
 		return nil
 	case endHijack, endHijackDetach:
@@ -113,7 +117,9 @@ func (g *detachRig) serve(path string, mode detachedRunMode, sleep time.Duration
 	g.mode.Store(int32(mode))
 	g.sleep.Store(int64(sleep))
 	st, _ := newTestStream("GET", path)
-	st.OnDetach = func() { g.detach.Add(1) }
+	if mode != endInlineDetach {
+		st.OnDetach = func() { g.detach.Add(1) }
+	}
 	st.OnWSUpgrade = func(func([]byte)) {}
 	st.ResponseWriter = &mockHijackerResponseWriter{
 		hijackFn: func(*stream.Stream) (net.Conn, error) {
@@ -145,7 +151,8 @@ func (g *detachRig) serve(path string, mode detachedRunMode, sleep time.Duration
 // promote the route, on a matched route and on the unmatched key alike, and a
 // run of the same length that does not detach still does (the control), as
 // does a hijack, with or without a Detach after it (the connection left the
-// engine at the Hijack, so a promotion costs it nothing).
+// engine at the Hijack, so a promotion costs it nothing), and a Detach on a
+// stream with no engine hook (the handler keeps the loop for the whole stream).
 func TestDetachedRunOverBlockingThresholdDoesNotPromote(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -156,6 +163,7 @@ func TestDetachedRunOverBlockingThresholdDoesNotPromote(t *testing.T) {
 		{"sse", endSSE, false},
 		{"hijack", endHijack, true},
 		{"hijack-then-detach", endHijackDetach, true},
+		{"inline-detach-no-hook", endInlineDetach, true},
 		{"plain", endPlain, true},
 	} {
 		for _, key := range []struct{ name, path, key string }{
