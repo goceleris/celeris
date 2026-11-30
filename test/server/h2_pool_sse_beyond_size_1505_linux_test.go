@@ -186,18 +186,19 @@ func runPoolBeyondSize1505(t *testing.T, kind celeris.EngineType, pool int) {
 
 	extra := h2cTransport1505(addr)
 	defer extra.CloseIdleConnections()
-	done := make(chan error, 1)
+	extraDone := make(chan opened, 1)
 	go func() {
 		b, err := open(extra)
-		if b != nil {
-			defer func() { _ = b.Close() }()
-		}
-		done <- err
+		extraDone <- opened{pool + 1, b, err}
 	}()
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("stream %d (pool size + 2): %v", pool+2, err)
+	case r := <-extraDone:
+		if r.err != nil {
+			t.Errorf("stream %d (pool size + 2): %v", pool+2, r.err)
+		} else {
+			// Kept open, like the others, until the check below: closing it
+			// here would end its handler and count as a stream that ended.
+			bodies = append(bodies, r.body)
 		}
 	case <-time.After(10 * time.Second):
 		t.Errorf("stream %d (pool size + 2): no first event within 10 s with %d streams open", pool+2, pool+1)

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"golang.org/x/net/http2/hpack"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/testhooks"
 	"github.com/goceleris/celeris/middleware/sse"
 )
 
@@ -46,12 +48,14 @@ const bystanderWait1505 = 5 * time.Second
 
 // warnLog1505 keeps what a server logged at Warn and above.
 type warnLog1505 struct {
-	mu   sync.Mutex
-	msgs []string
+	mu    sync.Mutex
+	msgs  []string
+	delay time.Duration // how long a record takes to log (a slow logger)
 }
 
 func (w *warnLog1505) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelWarn }
 func (w *warnLog1505) Handle(_ context.Context, r slog.Record) error {
+	time.Sleep(w.delay)
 	w.mu.Lock()
 	w.msgs = append(w.msgs, r.Message)
 	w.mu.Unlock()
@@ -90,7 +94,13 @@ func (r *rig1505) releaseAll() { r.rel.Do(func() { close(r.release) }) }
 
 func startRig1505(t *testing.T, cfg celeris.Config, routeAsync bool) *rig1505 {
 	t.Helper()
-	r := &rig1505{logs: &warnLog1505{}, started: make(chan struct{}), release: make(chan struct{})}
+	return startRigLog1505(t, cfg, routeAsync, &warnLog1505{})
+}
+
+// startRigLog1505 is startRig1505 with the logger's behaviour given.
+func startRigLog1505(t *testing.T, cfg celeris.Config, routeAsync bool, logs *warnLog1505) *rig1505 {
+	t.Helper()
+	r := &rig1505{logs: logs, started: make(chan struct{}), release: make(chan struct{})}
 	cfg.Workers = 2
 	cfg.ShutdownTimeout = 2 * time.Second
 	cfg.Logger = slog.New(r.logs)
@@ -250,19 +260,34 @@ func TestSSEOverH2CUnmarkedRouteIsRefusedNotHeld1505(t *testing.T) {
 			}
 			assertRefused1505(t, "first attempt", *got, r)
 
-			// The second attempt is refused the same way, on a new connection, and
-			// does not warn again.
+			// The second attempt, on a new connection. With AsyncHandlers off the
+			// route is not timed, and it is refused the same way. With AsyncHandlers
+			// on the adaptive classifier times every run of the route, and a first
+			// refusal that took over 2 ms (a loaded runner, a slow logger) promotes
+			// the route: the second stream is then served on the h2 worker pool for
+			// the length of the promotion (5 s). That is correct, and it is not
+			// something a test can order, so with AsyncHandlers on the second
+			// attempt is either refused or served, and in both outcomes the route
+			// warned once and the other connections are answered.
 			second := getH2C1505(r.addr, 15*time.Second)
-			assertRefused1505(t, "second attempt", second, r)
+			if cell.async && second.err == nil && second.status == 200 {
+				if second.proto != 2 || !strings.HasPrefix(second.ctype, "text/event-stream") ||
+					!strings.HasPrefix(second.body, "data: hello") || r.opened.Load() != 1 {
+					t.Errorf("second attempt served: HTTP/%d content-type %q body %q, %d handler runs; want an HTTP/2 event stream and 1 run",
+						second.proto, second.ctype, second.body, r.opened.Load())
+				}
+			} else {
+				assertRefused1505(t, "second attempt", second, r)
+			}
 			if n := len(r.logs.refusals()); n != 1 {
-				t.Errorf("%d warnings for 2 refused attempts on one route, want 1: %q", n, r.logs.refusals())
+				t.Errorf("%d warnings for 2 attempts on one route, want 1: %q", n, r.logs.refusals())
 			}
 			if ws := r.logs.refusals(); len(ws) == 1 {
 				if !strings.Contains(ws[0], "GET /events") || !strings.Contains(ws[0], ".Async()") {
 					t.Errorf("the warning %q does not name the route or say .Async()", ws[0])
 				}
-				if second.body != ws[0] {
-					t.Errorf("the error sent to the client is %q, want the warning's own sentence %q", second.body, ws[0])
+				if got.body != ws[0] {
+					t.Errorf("the error sent to the client is %q, want the warning's own sentence %q", got.body, ws[0])
 				}
 			}
 			if n := bystanders1505(r.addr, 16, bystanderWait1505); n > 0 {
@@ -294,6 +319,85 @@ func assertRefused1505(t *testing.T, what string, a answer1505, r *rig1505) {
 	}
 	if n := r.opened.Load(); n != 0 {
 		t.Errorf("%s: the SSE handler ran %d times, want 0", what, n)
+	}
+}
+
+// TestSSEOverH2CSlowRefusalPromotesTheRoute1505: with AsyncHandlers on, the
+// adaptive classifier times every run of an unmarked route, the refusal's too.
+// A refusal run over 2 ms (here a logger that takes 50 ms for the warning) is
+// a slow run like any other and promotes the route, and the streams of the next
+// 5 s are served on the h2 worker pool. That is correct, and it is why the
+// other cells do not assert that the second attempt is refused: whether a
+// refusal crosses 2 ms depends on the runner. The delay here only lengthens the
+// run, so this one cannot flake by being fast.
+func TestSSEOverH2CSlowRefusalPromotesTheRoute1505(t *testing.T) {
+	for _, cell := range loopCells1505(t) {
+		if !cell.async {
+			continue
+		}
+		t.Run(cell.name, func(t *testing.T) {
+			r := startRigLog1505(t, celeris.Config{Engine: cell.eng, AsyncHandlers: true}, false, &warnLog1505{delay: 50 * time.Millisecond})
+			assertRefused1505(t, "first attempt", getH2C1505(r.addr, 15*time.Second), r)
+			tr := h2cTransport1505(r.addr)
+			defer tr.CloseIdleConnections()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+r.addr+"/events", nil)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("second attempt: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			line, err := bufio.NewReader(resp.Body).ReadString('\n')
+			if resp.StatusCode != 200 || err != nil || !strings.HasPrefix(line, "data: hello") {
+				t.Fatalf("second attempt after a slow refusal: status %d, first line %q, %v; want the stream, served on the pool", resp.StatusCode, line, err)
+			}
+			if n := bystanders1505(r.addr, 16, bystanderWait1505); n > 0 {
+				t.Errorf("%d of 16 other connections were not answered while the promoted stream was open", n)
+			}
+			if n := len(r.logs.refusals()); n != 1 {
+				t.Errorf("%d warnings, want 1: %q", n, r.logs.refusals())
+			}
+			r.releaseAll()
+		})
+	}
+}
+
+// TestSSEGuardWarnsOncePerSentinelNotPerMethod1505: SSE mounted as server-level
+// middleware also runs on the chains of a request that matches no route, where
+// the method is whatever token the client sent. Fifty different methods to a
+// path with no route give one warning and one entry in the guard's dedupe set,
+// which is bounded by the routes and the sentinels, not by what clients send.
+func TestSSEGuardWarnsOncePerSentinelNotPerMethod1505(t *testing.T) {
+	logs := &warnLog1505{}
+	logger := slog.New(logs)
+	_, addr := startPickedPing1104(t, celeris.Config{Engine: celeris.Epoll, Workers: 2, ShutdownTimeout: 2 * time.Second, Logger: logger}, func(s *celeris.Server) {
+		s.Use(sse.New(sse.Config{
+			HeartbeatInterval: -1,
+			Skip:              func(c *celeris.Context) bool { return c.Path() == "/ping" },
+			Handler:           func(c *sse.Client) {},
+		}))
+		ping1104(s)
+	})
+	tr := h2cTransport1505(addr)
+	defer tr.CloseIdleConnections()
+	for i := range 50 {
+		req, _ := http.NewRequest("X"+strconv.Itoa(i), "http://"+addr+"/nope", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("method X%d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 500 || !strings.Contains(string(body), ".Async()") || strings.Contains(string(body), "X"+strconv.Itoa(i)+" ") {
+			t.Fatalf("method X%d: status %d body %q, want the 500 of the guard without the client's method", i, resp.StatusCode, body)
+		}
+	}
+	if n := len(logs.refusals()); n != 1 {
+		t.Errorf("%d warnings for 50 methods on one sentinel, want 1: %q", n, logs.refusals())
+	}
+	if n := testhooks.LoopStreamWarnEntries(logger); n != 1 {
+		t.Errorf("%d entries in the dedupe set for 50 methods on one sentinel, want 1", n)
 	}
 }
 
@@ -534,6 +638,12 @@ func TestSSEOverH2CUpgradeIsRefusedOnAnUnmarkedRoute1505(t *testing.T) {
 			r := startRig1505(t, celeris.Config{Engine: cell.eng, AsyncHandlers: cell.async}, true)
 			got := upgradeAndRead1505(r.addr, 15*time.Second, false)
 			t.Logf("upgrade, .Async() route: %+v", got)
+			// The head goes out before the handler runs (the middleware flushes it
+			// first), so the run is waited for, not read off the counter.
+			select {
+			case <-r.started:
+			case <-time.After(10 * time.Second):
+			}
 			if !got.switched || got.status != "200" || !strings.HasPrefix(got.ctype, "text/event-stream") || r.opened.Load() != 1 {
 				t.Errorf("want the 101 and then the head of a stream on stream 1 while the handler runs; got %+v, %d runs", got, r.opened.Load())
 			}

@@ -17,6 +17,7 @@
 package testhooks
 
 import (
+	"log/slog"
 	"net"
 	"time"
 
@@ -53,4 +54,8 @@ var (
 
 	// SetScheme sets the scheme override of a *celeris.Context.
 	SetScheme func(c any, scheme string)
+
+	// LoopStreamWarnEntries returns how many routes the guard of
+	// middleware/sse has warned about for logger (the size of its dedupe set).
+	LoopStreamWarnEntries func(logger *slog.Logger) int
 )
