@@ -882,10 +882,10 @@ type Config struct {
 	// within that bound instead of blocking an engine worker forever. On the
 	// native HTTP/1 engines a run that ends in a WebSocket upgrade or an SSE
 	// detach promotes the route only through the 8-run consecutive streak,
-	// never on one slow run, as that run measures the thread waiting for a CPU
-	// and the connection keeps the dispatch goroutine for life; a detach on a
-	// stream that stays on the loop (HTTP/2, std) is a blocking run and
-	// promotes at once.
+	// never on one slow run, as that run usually measures the thread waiting
+	// for a CPU and the connection keeps the dispatch goroutine for life; a
+	// detach on a stream that stays on the loop thread (for example HTTP/2) is
+	// a blocking run and promotes at once.
 	//
 	// Default: false.
 	AsyncHandlers bool

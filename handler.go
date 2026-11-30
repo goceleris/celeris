@@ -297,16 +297,16 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// Unambiguously a blocking I/O round-trip: promote on the first such
 			// run rather than waiting for adaptivePromoteStreak slow runs. Not a
 			// run that ended in an upgrade or a detach (WebSocket, SSE): its
-			// window is the upgrade request, which on a loaded host measures the
-			// thread waiting for a CPU, and the connection then keeps the
+			// window is the upgrade request, which on a loaded host usually
+			// measures the thread waiting for a CPU, and the connection then keeps the
 			// dispatch goroutine for life, as a detached connection never
 			// reverts. Such a run still feeds the streak below, so a chain that
 			// blocks before the detach on every upgrade is promoted all the same.
 			// The exemption is for a run that LEFT the loop: the stream has the
 			// engine's detach hook, the handler handed the connection over and
-			// returned. A detach on a stream with no hook (HTTP/2, std) runs its
-			// stream inline on the loop after Detach, so it is a blocking run,
-			// timed and promoted as a plain one. A hijacked run is not excluded
+			// returned. A detach on a stream with no hook (for example HTTP/2)
+			// runs its stream inline on the loop thread after Detach, so it is a
+			// blocking run, timed and promoted as a plain one. A hijacked run is not excluded
 			// either (Hijack, then Detach, is allowed): the connection has left
 			// the engine and its handler usually runs the session inline.
 			rt.promoteRouteImmediate(fullPath)
