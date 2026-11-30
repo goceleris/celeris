@@ -102,7 +102,7 @@ func returnsWhileHeld(t *testing.T, release func(), site func()) bool {
 // is on the detach queue when it returns.
 func exitDispatch(l *Loop, cs *connState) {
 	l.asyncWG.Add(1)
-	l.runAsyncHandler(cs)
+	l.runAsyncHandler(cs, "", "")
 }
 
 // fdOpen reports whether fd is still an open descriptor.
@@ -286,7 +286,7 @@ func TestAConnGivenUpMidHandlerIsHandedBack(t *testing.T) {
 
 			// The dispatch goroutine reaches its park.
 			l.asyncWG.Add(1)
-			go l.runAsyncHandler(cs)
+			go l.runAsyncHandler(cs, "", "")
 			for dl := time.Now().Add(5 * time.Second); l.detachQPending.Load() == 0; {
 				if time.Now().After(dl) {
 					t.Fatal("the dispatch goroutine parked without handing the conn back")

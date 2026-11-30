@@ -326,7 +326,22 @@ type connState struct {
 	// not come again, so the goroutine's hand-back (drainDetachQueue) runs
 	// onPeerHalfClose once more (celeris#885 items 27 and 36). Reset on
 	// release. (Declared here for the padding before recvPauseDesired.)
-	halfCloseOwed    bool
+	halfCloseOwed bool
+	// relinkOwed (guarded by asyncInMu) is set by the dirty pass or the
+	// EPOLLOUT resume when they give the conn up because its dispatch
+	// goroutine holds detachMu across a handler (celeris#669). The goroutine
+	// hands cs back through the detach queue at its next park, and
+	// drainDetachQueue puts it on the dirty list again. relinkPending
+	// (loop-thread-only) is the loop's side of the same debt: while it is
+	// set the conn is not offered to a transplant, because the loop has not
+	// yet seen it as the handler left it. Any entry that puts cs back on the
+	// dirty list clears it, the goroutine's own partial-flush entry included.
+	// A deferred hand-off does not rely on it for memory safety: that
+	// finishes only after the goroutine's exit and never pools cs. (Declared
+	// with halfCloseOwed, in the two bytes of padding before recvPauseDesired:
+	// TestConnStateStaysInItsSizeClass.)
+	relinkOwed       bool
+	relinkPending    bool
 	recvPauseDesired atomic.Bool // requested state from middleware goroutine
 
 	// Async handler dispatch (Config.AsyncHandlers=true, HTTP1 only):
@@ -369,12 +384,6 @@ type connState struct {
 	// hand-off finished on — so every later entry finds this set and does
 	// nothing (celeris#669).
 	transplanted bool
-	// asyncPromoted: once an async-marked route is observed on this conn
-	// while it ran inline on the event loop (per-handler async, celeris
-	// #300), the conn is promoted (sticky) — every subsequent recv goes
-	// straight to the dispatch goroutine instead of retrying the inline
-	// fast path. Reset on release.
-	asyncPromoted bool
 	// h2Switched is set by switchToH2Local, under asyncInMu, after it has
 	// written cs.h1State, cs.h2State and cs.protocol, and is what the loop
 	// thread reads of them for a promoted conn (drainRead's async gate, under
@@ -383,9 +392,32 @@ type connState struct {
 	// the loop thread does not take. A conn that is not switched is HTTP/1 by
 	// construction (a promoted conn started as one), so the gate never reads
 	// cs.protocol while the goroutine may be writing it (celeris#885 item 28).
-	// Declared beside asyncPromoted, in the byte of padding before the atomic
-	// that follows (TestConnStateStaysInItsSizeClass). Reset on release.
+	// Reset on release.
 	h2Switched bool
+	// dispatched (loop thread only) is set at every spawn of this conn's
+	// dispatch goroutine, and stays set until release: the conn has had a
+	// goroutine, so a detach-queue entry the goroutine made can still name cs
+	// after the goroutine is gone, and after a revert (asyncPromoted below) the
+	// conn is inline again, where the two sites that pool a connState for a
+	// conn with no goroutine (an inline Hijack, an immediate transplant) would
+	// pool it under that entry (celeris#654, #668, #669). Both leave a
+	// dispatched conn to the garbage collector instead. (Declared with
+	// h2Switched, in the byte of padding before the atomic that follows:
+	// TestConnStateStaysInItsSizeClass.) Reset on release.
+	dispatched bool
+	// asyncPromoted: once an async-marked route is observed on this conn
+	// while it ran inline on the event loop (per-handler async, celeris
+	// #300), the conn is promoted: every subsequent recv goes straight to the
+	// dispatch goroutine instead of retrying the inline fast path. It is
+	// reversible (celeris#364): the dispatch goroutine, at a park with nothing
+	// queued, clears it when the route that promoted the conn has de-promoted,
+	// and the conn is inline again (serveAsync). Atomic because the goroutine
+	// writes it while the loop thread reads it without a lock (drainRead's
+	// gate, the shutdown gates); the goroutine's last access to cs is the
+	// clear, under asyncInMu, so a loop that reads false owns every field the
+	// goroutine wrote. The loop sets it at promotion and at partial-state
+	// promotion, which has no route and never reverts. Reset on release.
+	asyncPromoted atomic.Bool
 	// asyncH2Promoted signals that runAsyncHandler observed ErrUpgradeH2C
 	// and completed the cs-local H1→H2 swap under detachMu. The worker
 	// must finish the promotion in drainDetachQueue (append fd to
@@ -451,20 +483,6 @@ type connState struct {
 	// conn its GOAWAY (celeris#759; Loop.h2PoolSettled). Loop thread; reset
 	// on release.
 	h2GoAwaySent bool
-
-	// relinkOwed (guarded by asyncInMu) is set by the dirty pass or the
-	// EPOLLOUT resume when they give the conn up because its dispatch
-	// goroutine holds detachMu across a handler (celeris#669). The goroutine
-	// hands cs back through the detach queue at its next park, and
-	// drainDetachQueue puts it on the dirty list again. relinkPending
-	// (loop-thread-only) is the loop's side of the same debt: while it is
-	// set the conn is not offered to a transplant, because the loop has not
-	// yet seen it as the handler left it. Any entry that puts cs back on the
-	// dirty list clears it, the goroutine's own partial-flush entry included.
-	// A deferred hand-off does not rely on it for memory safety: that
-	// finishes only after the goroutine's exit and never pools cs.
-	relinkOwed    bool
-	relinkPending bool
 
 	// closeOwed (guarded by asyncInMu) is set by closeConn when it finds
 	// detachMu held by this conn's RUNNING dispatch goroutine — i.e. held
@@ -603,7 +621,8 @@ func releaseConnState(cs *connState) {
 	cs.xferAsked.Store(false)
 	cs.transplantPending = false
 	cs.transplanted = false
-	cs.asyncPromoted = false
+	cs.asyncPromoted.Store(false)
+	cs.dispatched = false
 	cs.asyncDetachUnlocked = false
 	cs.asyncDetachPending = false
 	cs.detachCounted = false

@@ -114,10 +114,13 @@ type EngineMetrics struct {
 	// AsyncPromotedConns is the cumulative number of connections that
 	// have been promoted from inline-on-worker to the per-conn dispatch
 	// goroutine via per-handler async (celeris #300). Counts promotions,
-	// not currently-promoted conns — every fresh async-mode connection
-	// that hits an async route increments this once. Useful to observe
-	// how often the inline → goroutine handoff fires vs the pure-sync
-	// inline fast path.
+	// not currently-promoted conns — an async-mode connection that hits an
+	// async route increments this at each promotion. A connection returns
+	// to inline dispatch when the promotion of the route that sent it to
+	// the goroutine expires (celeris #364), and counts again if it is
+	// promoted again, so one connection can count more than once. Useful
+	// to observe how often the inline → goroutine handoff fires vs the
+	// pure-sync inline fast path.
 	AsyncPromotedConns uint64
 	// Workers is the number of I/O workers (io_uring) or event loops
 	// (epoll) the engine is running. Static after Listen. The adaptive
