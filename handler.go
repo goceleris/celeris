@@ -262,7 +262,9 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		if rt := a.server.router; rt.unmatchedAdaptive && rt.adaptiveLearning(unmatchedAdaptiveKey) {
 			start := time.Now()
 			a.handleUnmatched(c, s)
-			if dur := time.Since(start); dur > adaptiveBlockingThreshold {
+			// A detached run (a global upgrade middleware) only feeds the
+			// streak, as for a route below; a hijacked one still promotes.
+			if dur := time.Since(start); dur > adaptiveBlockingThreshold && (!c.detached || c.hijacked) {
 				rt.promoteRouteImmediate(unmatchedAdaptiveKey)
 			} else {
 				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
@@ -287,9 +289,18 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		start := time.Now()
 		err := c.Next()
 		dur := time.Since(start)
-		if dur > adaptiveBlockingThreshold {
+		if dur > adaptiveBlockingThreshold && (!c.detached || c.hijacked) {
 			// Unambiguously a blocking I/O round-trip: promote on the first such
-			// run rather than waiting for adaptivePromoteStreak slow runs.
+			// run rather than waiting for adaptivePromoteStreak slow runs. Not a
+			// run that ended in an upgrade or a detach (WebSocket, SSE): its
+			// window is the upgrade request, which on a loaded host measures the
+			// thread waiting for a CPU, and the connection then keeps the
+			// dispatch goroutine for life, as a detached connection never
+			// reverts. Such a run still feeds the streak below, so a chain that
+			// blocks before the detach on every upgrade is promoted all the same.
+			// A hijacked run is not excluded (Hijack, then Detach, is allowed):
+			// the connection has left the engine and its handler usually runs
+			// the session inline.
 			rt.promoteRouteImmediate(fullPath)
 		} else {
 			rt.recordInlineRun(fullPath, dur > adaptivePromoteThreshold)
