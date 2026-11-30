@@ -10,43 +10,53 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
-	"github.com/goceleris/celeris/middleware/sse"
 )
 
-// celeris#1504: an SSE stream over h2c on an adaptive route (Config.AsyncHandlers,
-// no .Async()) runs inline on the event loop for its whole life: an HTTP/2 stream
-// has no engine detach hook, so the middleware runs the stream in the handler. Its
-// timed run lasts the whole stream, so it is a blocking run and one stream promotes
-// the route, as it does for any handler that holds the loop. A detach that left the
-// loop (a native HTTP/1 stream) only feeds the consecutive-run streak; this one must
-// not be given that exemption, or each of the first eight streams would hold the
+// celeris#1504: a handler that calls Context.Detach on an HTTP/2 stream and goes
+// on writing runs inline on the event loop thread for the whole stream: an
+// HTTP/2 stream has no engine detach hook, so nothing hands it to a goroutine.
+// Its timed run lasts the whole stream, so it is a blocking run and one stream
+// promotes the adaptive route (Config.AsyncHandlers, no .Async()), as it does
+// for any handler that holds the loop. A detach that left the loop (a native
+// HTTP/1 stream) only feeds the consecutive-run streak; this one must not be
+// given that exemption, or each of the first eight such streams would hold the
 // event loop for its whole length.
+//
+// The handler is the user's own, not the SSE middleware: an SSE stream over
+// HTTP/2 on a native engine is refused (a 500) by the guard of celeris#1506
+// before it runs, so it cannot show this.
 //
 // The signal is when the response headers reach the client. An inline stream's
 // headers go out when the handler returns, after the whole stream; a promoted
-// route's go out at once, while the handler runs.
+// route's go out while the handler runs, from the worker pool.
 
-const h2cAdaptiveStream1504 = 200 * time.Millisecond
+const h2cDetachStream1504 = 200 * time.Millisecond
 
-func TestSSEOverH2CPromotesTheAdaptiveRouteOnTheFirstStream1504(t *testing.T) {
-	h := sse.New(sse.Config{
-		HeartbeatInterval: -1,
-		Handler: func(c *sse.Client) {
-			if c.Send(sse.Event{Data: "tick"}) != nil {
-				return
-			}
-			select {
-			case <-c.Context().Done():
-			case <-time.After(h2cAdaptiveStream1504):
-			}
-		},
-	})
+// detachAndWrite1504 writes the headers, detaches, and keeps writing for
+// h2cDetachStream1504, sleeping between the writes (it holds its thread).
+func detachAndWrite1504(c *celeris.Context) error {
+	sw := c.StreamWriter()
+	if err := sw.WriteHeader(200, [][2]string{{"content-type", "text/plain"}}); err != nil {
+		return err
+	}
+	done := c.Detach()
+	defer done()
+	for end := time.Now().Add(h2cDetachStream1504); time.Now().Before(end); {
+		if _, err := sw.Write([]byte("tick\n")); err != nil {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return sw.Close()
+}
+
+func TestDetachOnH2CStreamPromotesTheAdaptiveRouteOnTheFirstStream1504(t *testing.T) {
 	addr, shutdown := startSSEServerCfg(t, celeris.Config{
 		Engine:          celeris.Epoll,
 		Workers:         2,
 		AsyncHandlers:   true,
 		ShutdownTimeout: 2 * time.Second,
-	}, false, h)
+	}, false, detachAndWrite1504)
 	defer shutdown()
 	tr := h2cClient889(addr)
 	defer tr.CloseIdleConnections()
@@ -58,7 +68,6 @@ func TestSSEOverH2CPromotesTheAdaptiveRouteOnTheFirstStream1504(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/events", nil)
-		req.Header.Set("Accept", "text/event-stream")
 		began := time.Now()
 		resp, err := tr.RoundTrip(req)
 		if err != nil {
@@ -83,10 +92,10 @@ func TestSSEOverH2CPromotesTheAdaptiveRouteOnTheFirstStream1504(t *testing.T) {
 	for n := 2; n <= 3; n++ {
 		head := stream(n)
 		t.Logf("stream %d: headers after %v", n, head.Round(time.Millisecond))
-		if head > h2cAdaptiveStream1504/2 {
+		if head > h2cDetachStream1504/2 {
 			t.Fatalf("stream %d: headers after %v, want them while the handler runs (it holds %v): "+
 				"one inline stream of %v must promote the route", n, head.Round(time.Millisecond),
-				h2cAdaptiveStream1504, h2cAdaptiveStream1504)
+				h2cDetachStream1504, h2cDetachStream1504)
 		}
 	}
 }
