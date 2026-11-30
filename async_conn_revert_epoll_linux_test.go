@@ -150,7 +150,9 @@ func TestEpollPromotedConnRevertsToInline(t *testing.T) {
 		t.Fatalf("AsyncPromotedConns = %d after the promotion, want 1", got)
 	}
 
-	// The route's promotion expires: step the router's clock past the TTL.
+	// The route's promotion expires: step the router's clock past the TTL,
+	// with the conn's goroutine parked (see waitDispatchParked).
+	waitDispatchParked(t)
 	now.Add(int64(adaptivePromoteTTL) + int64(time.Second))
 	if s.router.isPromoted("/slow") {
 		t.Fatal("/slow must read un-promoted once the clock is past the TTL")

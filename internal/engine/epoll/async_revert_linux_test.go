@@ -29,23 +29,24 @@ func TestRevertReturnsConnToInlineAtItsFirstGap(t *testing.T) {
 	r := newRevertRig(t, 2, nil)
 	c := r.dial()
 	r.promote(c)
-	c.get("/r/p")
+	r.getFed(c, "/r/p")
 	if got := r.promotions(); got != 1 {
 		t.Fatalf("AsyncPromotedConns = %d, want 1", got)
 	}
-	if r.handoffs.Load() < 2 {
-		t.Fatalf("hand-offs = %d after three requests on a promoted conn, want at least 2", r.handoffs.Load())
+	r.settle(c)
+	if r.handoffsOf(c) < 2 {
+		t.Fatalf("hand-offs = %d after three requests on a promoted conn, want at least 2", r.handoffsOf(c))
 	}
 
 	cs := r.revertCycle(c)
 	if p, run := connPromotedRunning(cs); p || run {
 		t.Fatalf("after the revert asyncPromoted=%v asyncRun=%v, want both false", p, run)
 	}
-	h0 := r.handoffs.Load()
+	h0 := r.handoffsOf(c)
 	for i := 0; i < 20; i++ {
 		c.get(fmt.Sprintf("/r/inline%d", i))
 	}
-	if got := r.handoffs.Load(); got != h0 {
+	if got := r.handoffsOf(c); got != h0 {
 		t.Fatalf("hand-offs rose from %d to %d on a reverted conn: it still pays the dispatch", h0, got)
 	}
 	if got := r.reverts.Load(); got != 1 {
@@ -56,12 +57,13 @@ func TestRevertReturnsConnToInlineAtItsFirstGap(t *testing.T) {
 	// a conn that is promoted does not promote again.
 	r.h.async.Store(true)
 	for i := 0; i < 6; i++ {
-		c.get(fmt.Sprintf("/r/again%d", i))
+		r.getFed(c, fmt.Sprintf("/r/again%d", i))
 	}
+	r.settle(c)
 	if got := r.promotions(); got != 2 {
 		t.Fatalf("AsyncPromotedConns = %d after the route promoted again, want 2", got)
 	}
-	if r.handoffs.Load() <= h0 {
+	if r.handoffsOf(c) <= h0 {
 		t.Fatalf("hand-offs did not rise after the re-promotion")
 	}
 	if got := r.reverts.Load(); got != 1 {
@@ -83,6 +85,7 @@ func TestRevertWaitsForQueuedOutput(t *testing.T) {
 	cs := r.lastConn()
 
 	r.h.async.Store(false)
+	c.fed++ // the /r/big request is fed to the goroutine
 	c.send(revertReq("/r/big"))
 	waitFor(t, "the response to be queued", func() bool {
 		cs.detachMu.Lock()
@@ -110,11 +113,12 @@ func TestRevertWaitsForQueuedOutput(t *testing.T) {
 	r.noRevertFor(100*time.Millisecond, "right after the drain: the goroutine has not parked again")
 
 	// The next request ends at a park with nothing queued: the revert.
-	c.get("/r/after")
+	r.getFed(c, "/r/after")
 	r.waitReverted()
-	h0 := r.handoffs.Load()
+	r.settle(c)
+	h0 := r.handoffsOf(c)
 	c.get("/r/inline")
-	if r.handoffs.Load() != h0 {
+	if r.handoffsOf(c) != h0 {
 		t.Fatal("the reverted conn was handed to a goroutine")
 	}
 }
@@ -267,14 +271,16 @@ func TestRevertWithBytesReadWhilePromoted(t *testing.T) {
 	testHookFeedGate.Store(&gate)
 
 	r.h.async.Store(false)
+	c.fed++ // /r/x is fed to the goroutine
 	c.send(revertReq("/r/x"))
 	<-atWindow // the goroutine has answered and decided to revert
 	body, err := c.read()
 	if err != nil || body != "/r/x" {
 		t.Fatalf("first response: %q, %v", body, err)
 	}
+	r.settle(c) // the hook of /r/x is counted before the burst is sent
 	gateArmed.Store(true)
-	h0 := r.handoffs.Load()
+	h0 := r.handoffsOf(c)
 	c.send(revertReq("/r/1") + revertReq("/r/2") + revertReq("/r/3"))
 	for _, want := range []string{"/r/1", "/r/2", "/r/3"} {
 		got, err := c.read()
@@ -285,7 +291,7 @@ func TestRevertWithBytesReadWhilePromoted(t *testing.T) {
 	if r.reverts.Load() != 1 {
 		t.Fatalf("reverts = %d, want 1", r.reverts.Load())
 	}
-	if got := r.handoffs.Load(); got != h0 {
+	if got := r.handoffsOf(c); got != h0 {
 		t.Fatalf("the burst was handed to a goroutine (%d hand-offs after the gate, %d before)", got, h0)
 	}
 	if p, run := connPromotedRunning(r.lastConn()); p || run {
@@ -424,6 +430,23 @@ func TestRevertAndCloseLandsInsideTheFlip(t *testing.T) {
 		}
 	}
 	r.onReverted.Store(&onReverted)
+
+	// The flip holds asyncInMu while it waits for the loop to store
+	// asyncClosed, and a loop thread that is itself waiting for asyncInMu, in the
+	// read it makes after every hand-off (readPromoted), could never store it.
+	// So the goroutine does not start the flip until the loop has made those
+	// reads: three in all since the promotion (the promoting request's, then
+	// /r/x's data and its end).
+	var promotedReads atomic.Int64
+	countRead := func(int, *connState) { promotedReads.Add(1) }
+	testHookReadPromoted.Store(&countRead)
+	t.Cleanup(func() { testHookReadPromoted.Store(nil) })
+	window := func(*connState) {
+		for dl := time.Now().Add(5 * time.Second); promotedReads.Load() < 3 && time.Now().Before(dl); {
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+	testHookRevertWindow.Store(&window)
 
 	r.h.async.Store(false)
 	d0 := r.disconnects.Load()

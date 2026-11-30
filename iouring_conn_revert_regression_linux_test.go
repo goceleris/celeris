@@ -384,6 +384,7 @@ func TestIOUringChunkedBodyAcrossRouteExpiry(t *testing.T) {
 			})
 			c, br := ioRevertDial(t, addr)
 			ioRevertPromote(t, s, c, br)
+			promoted0 := s.EngineInfo().Metrics.AsyncPromotedConns
 			if pl.expireAt == 0 {
 				step(6 * time.Second)
 			}
@@ -433,13 +434,15 @@ func TestIOUringChunkedBodyAcrossRouteExpiry(t *testing.T) {
 			}
 			// The conn did go back to inline after the upload, which is what
 			// made the cases above worth running: a conn that is still promoted
-			// cannot promote again, so the count rises only if it reverted. Not
-			// asserted with multishot recv (opt-in), where the revert does not
-			// exist.
-			before := s.EngineInfo().Metrics.AsyncPromotedConns
+			// cannot promote again, so the count rises above what it was once
+			// the conn was promoted only if it reverted. (Against that figure,
+			// not one taken here: a run a loaded host stretched past 2 ms can
+			// promote the route again, and the reverted conn with it, before
+			// this point.) Not asserted with multishot recv (opt-in), where the
+			// revert does not exist.
 			ioRevertGet(t, c, br, "/slow") // inline, over 2 ms: promotes the route again
 			ioRevertGet(t, c, br, "/slow") // the conn follows
-			if after := s.EngineInfo().Metrics.AsyncPromotedConns; after <= before && os.Getenv("CELERIS_IOURING_MULTISHOT_RECV") != "1" {
+			if after := s.EngineInfo().Metrics.AsyncPromotedConns; after <= promoted0 && os.Getenv("CELERIS_IOURING_MULTISHOT_RECV") != "1" {
 				t.Fatalf("AsyncPromotedConns stayed at %d: the conn never reverted to inline, so the chunk edges were never read inline", after)
 			}
 		})

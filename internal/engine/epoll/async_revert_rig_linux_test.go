@@ -130,8 +130,11 @@ type revertRig struct {
 	h    *revertHandler
 	stop func() bool
 
-	handoffs    atomic.Int64 // testHookAsyncHandoff: reads handed to a goroutine
-	reverts     atomic.Int64 // testHookReverted
+	handoffs    atomic.Int64              // testHookAsyncHandoff: reads handed to a goroutine
+	last        atomic.Pointer[connState] // the conn of the latest hand-off
+	claimed     []*connState              // conns promote has matched to their clients (test goroutine only)
+	perConn     sync.Map                  // *connState -> *atomic.Int64: its hand-offs
+	reverts     atomic.Int64              // testHookReverted
 	onReverted  atomic.Pointer[func(*connState)]
 	revertedCh  chan *connState
 	disconnects atomic.Int64
@@ -147,6 +150,9 @@ func newRevertRig(t *testing.T, workers int, mod func(*resource.Config)) *revert
 	r := &revertRig{t: t, h: newRevertHandler(), revertedCh: make(chan *connState, 4096)}
 
 	handoff := func(_ int, cs *connState) {
+		r.last.Store(cs)
+		n, _ := r.perConn.LoadOrStore(cs, new(atomic.Int64))
+		n.(*atomic.Int64).Add(1)
 		r.handoffs.Add(1)
 		r.mu.Lock()
 		if len(r.css) == 0 || r.css[len(r.css)-1] != cs {
@@ -254,15 +260,13 @@ func (r *revertRig) noRevertFor(d time.Duration, what string) {
 	}
 }
 
-// lastConn returns the conn most recently handed a read.
+// lastConn returns the conn most recently handed a read. The loop makes the
+// hand-off hook's call after it has woken the goroutine, so the response can
+// reach the test first: it waits for the first.
 func (r *revertRig) lastConn() *connState {
 	r.t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.css) == 0 {
-		r.t.Fatal("no conn was handed to a goroutine")
-	}
-	return r.css[len(r.css)-1]
+	waitFor(r.t, "a conn to be handed to a goroutine", func() bool { return r.last.Load() != nil })
+	return r.last.Load()
 }
 
 // connPromotedRunning reads cs's promotion and goroutine state in a way the
@@ -279,6 +283,9 @@ type revertClient struct {
 	t  *testing.T
 	c  net.Conn
 	br *bufio.Reader
+
+	cs  *connState // the conn's state, once promote has found it
+	fed int64      // requests sent that go down the hand-off path (each owes one hook call)
 }
 
 func (r *revertRig) dial() *revertClient { return r.dialWith(nil) }
@@ -344,20 +351,94 @@ func (c *revertClient) get(path string) {
 }
 
 // promote makes the conn's next request go to a goroutine: the route is
-// promoted (async set), and one request promotes the conn.
+// promoted (async set), and one request promotes the conn. c must be a conn
+// that has not been handed a read yet. It returns once the conn's goroutine
+// has PARKED with nothing queued (parked, idle, no request running): the
+// response is written before the goroutine reaches its park, and a route
+// flipped to un-promoted in that gap makes the goroutine revert the conn at
+// that very park, before the next request the test means to be served by it.
+// A test that wants the revert right after the promotion says so
+// (revertCycle); everything else flips the route only after promote returns.
 func (r *revertRig) promote(c *revertClient) {
 	r.t.Helper()
 	r.h.async.Store(true)
-	c.get("/r/p")
+	r.getFed(c, "/r/p")
+	// The loop counts the hand-off after it has woken the goroutine, so the
+	// response can come first: the conn is the one with a hand-off that no
+	// earlier promote has claimed.
+	waitFor(r.t, "the promoting read to be handed to the goroutine", func() bool {
+		r.perConn.Range(func(k, _ any) bool {
+			cs := k.(*connState)
+			for _, known := range r.claimed {
+				if known == cs {
+					return true
+				}
+			}
+			c.cs = cs
+			return false
+		})
+		return c.cs != nil
+	})
+	r.claimed = append(r.claimed, c.cs)
+	r.settle(c)
+	r.waitParked(c)
+}
+
+// handoffsOf is the number of hand-offs counted for c's conn. A count of the
+// conn's own, not the rig's total: the total is raised after the conn's, by a
+// hook that can be preempted between the two.
+func (r *revertRig) handoffsOf(c *revertClient) int64 {
+	n, ok := r.perConn.Load(c.cs)
+	if !ok {
+		return 0
+	}
+	return n.(*atomic.Int64).Load()
+}
+
+// waitParked waits until the conn's goroutine is parked with nothing queued.
+// Every flip of the route to un-promoted comes after it: see promote.
+func (r *revertRig) waitParked(c *revertClient) {
+	r.t.Helper()
+	waitFor(r.t, "the dispatch goroutine to park", func() bool {
+		c.cs.asyncInMu.Lock()
+		defer c.cs.asyncInMu.Unlock()
+		return c.cs.asyncRun && c.cs.asyncParked && len(c.cs.asyncInBuf) == 0
+	})
+}
+
+// getFed is get for a request that goes down the hand-off path (the conn is
+// promoted, or the request promotes it): the request owes one call of
+// testHookAsyncHandoff, which the loop makes AFTER it has queued the bytes and
+// woken the goroutine, so the response can come first.
+func (r *revertRig) getFed(c *revertClient, path string) {
+	r.t.Helper()
+	c.fed++
+	c.get(path)
+}
+
+// settle waits until every hand-off the conn's fed requests owe has been
+// counted. A count taken before it can miss a hook that the loop, descheduled
+// between the wake and the hook, calls later, and read it as a hand-off of a
+// request sent after. c.fed counts the requests sent with getFed and the ones
+// a test adds by hand (c.fed++ before a send that goes down the hand-off path).
+func (r *revertRig) settle(c *revertClient) {
+	r.t.Helper()
+	waitFor(r.t, "the hand-offs of the conn's requests to be counted", func() bool {
+		n, ok := r.perConn.Load(c.cs)
+		return ok && n.(*atomic.Int64).Load() >= c.fed
+	})
 }
 
 // revertCycle de-promotes the route and sends the request that ends at a park
 // with the route un-promoted, and waits for the revert. It returns the conn.
 func (r *revertRig) revertCycle(c *revertClient) *connState {
 	r.t.Helper()
+	r.waitParked(c)
 	r.h.async.Store(false)
-	c.get("/r/x")
-	return r.waitReverted()
+	r.getFed(c, "/r/x")
+	cs := r.waitReverted()
+	r.settle(c)
+	return cs
 }
 
 func (c *revertClient) rst() {

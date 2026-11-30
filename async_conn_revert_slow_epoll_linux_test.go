@@ -114,6 +114,28 @@ func waitNoDispatchGoroutine(t *testing.T) {
 	}
 }
 
+// waitDispatchParked waits until an epoll dispatch goroutine is alive and
+// parked in the condition variable of its park loop, read from the goroutine
+// dump. The response of a request is written before the goroutine reaches its
+// park: a clock stepped in that gap is read by the park's revert decision, which
+// a test of an idle expiry must not have happen.
+func waitDispatchParked(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for dl := time.Now().Add(10 * time.Second); ; {
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(g, "epoll.(*Loop).serveAsync") && strings.Contains(g, "sync.Cond.Wait") {
+				return
+			}
+		}
+		if time.Now().After(dl) {
+			t.Fatal("no dispatch goroutine parked")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (r *slowRevertRig) promotions() uint64 { return r.s.EngineInfo().Metrics.AsyncPromotedConns }
 
 // TestEpollSlowHandlerRevertsAndIsPromotedAgain: the TTL expires while a
@@ -188,6 +210,7 @@ func TestEpollSlowHandlerDoesNotFlapWhenTheTTLExpiresIdle(t *testing.T) {
 	if got := r.promotions(); got != 1 {
 		t.Fatalf("AsyncPromotedConns = %d, want 1", got)
 	}
+	waitDispatchParked(t)
 	r.now.Add(int64(adaptivePromoteTTL) + int64(time.Second)) // idle: expires between requests
 	for i := 0; i < 5; i++ {
 		time.Sleep(20 * time.Millisecond)
