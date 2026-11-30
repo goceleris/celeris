@@ -91,7 +91,7 @@ On plaintext GET with 1024 connections on linux/amd64, celeris's best configurat
 | linux/amd64 | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] |
 | linux/arm64 | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] |
 
-Celeris is not ahead on every row: the full results show where another server is level or ahead, and [Known limits](#known-limits) lists a light-load tail-latency gap.
+Celeris is not ahead on every row: the full results show where another server is level or ahead, and [Known limits](#known-limits) lists the measured costs against v1.5.11 and a light-load tail-latency gap.
 
 The figures come from a cross-framework benchmark on dedicated x86-64 and arm64 machines, driven by one load generator ([loadgen](https://github.com/goceleris/loadgen)) from a separate host. No tail-latency ranking is claimed from these runs: their latency passes carry a known load-generator limit ([loadgen#102](https://github.com/goceleris/loadgen/issues/102)). [How the numbers are made](https://goceleris.dev/methodology/); [full results and how to read them](https://goceleris.dev/docs/results).
 
@@ -113,7 +113,11 @@ The figures come from a cross-framework benchmark on dedicated x86-64 and arm64 
 - **No TLS in the native engines.** celeris has no TLS configuration: the io_uring, epoll and `Adaptive` engines serve cleartext only, `Std` serves HTTPS only from a TLS listener you pass in, and otherwise you terminate TLS in a proxy in front ([#446](https://github.com/goceleris/celeris/issues/446)).
 - **Linux is the production platform.** macOS and Windows run the `Std` engine, for development and testing.
 - **The database clients are beta** (see Status above).
-- **Idle CPU with open connections.** On the native engines, a server that holds connections open and is otherwise idle uses more CPU than a plain `net/http` server ([#1478](https://github.com/goceleris/celeris/issues/1478)).
+- **Idle CPU.** An idle server on the native engines (epoll, io_uring and adaptive) uses more CPU than the same server on `net/http` or the `Std` engine.
+- **PostgreSQL reads on a native Pool, amd64.** In paired runs on the amd64 benchmark host, a native Pool read ran 1 to 4 % below v1.5.11 on the configurations that run handlers async (p99 5 to 14 % higher, most on io_uring) and 1 to 2 % below on sync handlers (p99 2 % higher). This is the price of ending a cancelled or timed-out query ([#1447](https://github.com/goceleris/celeris/pull/1447)); a cheaper form is planned for v1.6.1 ([#1501](https://github.com/goceleris/celeris/issues/1501)).
+- **Simple GET on arm64.** On the arm64 benchmark host, whose CPUs differ in capacity, the median latency of a simple GET was 18 to 38 % higher than v1.5.11's on the epoll and adaptive configurations, at 0 to 3 % more throughput and, in four of the five, a lower p99. Measured; the cause is not isolated, and the loop plan for such hosts ([#1049](https://github.com/goceleris/celeris/pull/1049)) is the suspect.
+- **WebSocket echo on arm64.** On the same host, WebSocket echo ran 13 to 17 % faster than v1.5.11 on all eight engines, with a p99 11 to 30 % higher. Measured; the cause is not isolated, and the same loop plan ([#1049](https://github.com/goceleris/celeris/pull/1049)) is the suspect.
+- **The amd64 request path.** In paired runs on the amd64 benchmark host, simple GET (0.98 of v1.5.11), WebSocket echo (0.98), large-message WebSocket echo (0.99) and the native PostgreSQL read (0.98), each the median over the eight engine configurations, ran about 2 % below v1.5.11; this is measured, and no function in a profile of simple GET explains it.
 - **Light-load tail latency.** At light load the native engines' WebSocket echo p99 was about twice the `Std` engine's in two arm64 measurements ([#1318](https://github.com/goceleris/celeris/issues/1318), [#1380](https://github.com/goceleris/celeris/issues/1380)); not measured for HTTP. Where tail latency at light load matters more to you than peak throughput, use the `Std` engine.
 
 The full list for v1.6.0, with issue links, is in [Known limits in v1.6.0](https://goceleris.dev/docs/known-limits).
