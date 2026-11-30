@@ -312,9 +312,15 @@ func TestRevertWithPipelinedRequestsQueued(t *testing.T) {
 	r.h.async.Store(false)
 	c.send(revertReq("/r/hold"))
 	<-r.h.holdEntered
-	c.send(revertReq("/r/2") + revertReq("/r/3"))
-	// Let the loop queue the two behind the held request.
-	time.Sleep(50 * time.Millisecond)
+	queued := revertReq("/r/2") + revertReq("/r/3")
+	c.send(queued)
+	// Wait until the loop has queued the two behind the held request.
+	cs := r.lastConn()
+	waitFor(t, "the loop to queue the two requests", func() bool {
+		cs.asyncInMu.Lock()
+		defer cs.asyncInMu.Unlock()
+		return len(cs.asyncInBuf) >= len(queued)
+	})
 	close(release)
 	for _, want := range []string{"held", "/r/2", "/r/3"} {
 		got, err := c.read()
@@ -546,7 +552,9 @@ func TestPartialStatePromotionNeverReverts(t *testing.T) {
 	r.h.async.Store(false)
 	c := r.dial()
 	c.send("GET /r/split HTTP/1.1\r\nHo")
-	time.Sleep(50 * time.Millisecond)
+	// The loop has read the head and left it in the parser: the conn is
+	// promoted (the engine's counter), and the rest is a read of its own.
+	waitFor(t, "the partial head to promote the conn", func() bool { return r.promotions() == 1 })
 	c.send("st: x\r\n\r\n")
 	if got, err := c.read(); err != nil || got != "/r/split" {
 		t.Fatalf("response: %q, %v", got, err)

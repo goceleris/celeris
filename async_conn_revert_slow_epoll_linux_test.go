@@ -7,6 +7,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -95,6 +97,23 @@ func (r *slowRevertRig) onGoroutine(call int) bool {
 	return r.kinds[call-1]
 }
 
+// waitNoDispatchGoroutine waits until no epoll dispatch goroutine is alive,
+// read from the goroutine dump: serveAsync is on the stack of every one.
+func waitNoDispatchGoroutine(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for dl := time.Now().Add(10 * time.Second); ; {
+		n := runtime.Stack(buf, true)
+		if !strings.Contains(string(buf[:n]), "epoll.(*Loop).serveAsync") {
+			return
+		}
+		if time.Now().After(dl) {
+			t.Fatal("the dispatch goroutine did not exit: the conn did not revert")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (r *slowRevertRig) promotions() uint64 { return r.s.EngineInfo().Metrics.AsyncPromotedConns }
 
 // TestEpollSlowHandlerRevertsAndIsPromotedAgain: the TTL expires while a
@@ -128,8 +147,9 @@ func TestEpollSlowHandlerRevertsAndIsPromotedAgain(t *testing.T) {
 	}
 
 	// The conn has reverted at its park: the next request is inline, slow, and
-	// promotes the route again. The gap lets the goroutine reach the park.
-	time.Sleep(100 * time.Millisecond)
+	// promotes the route again. Wait until the goroutine has gone: it leaves
+	// at the revert, and only conn a is promoted.
+	waitNoDispatchGoroutine(t)
 	call := r.get(a)
 	if r.onGoroutine(call) {
 		t.Fatal("after the revert the conn's request still ran on the dispatch goroutine")

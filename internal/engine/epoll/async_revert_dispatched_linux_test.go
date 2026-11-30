@@ -148,7 +148,7 @@ func TestSpawnSitesSetDispatched(t *testing.T) {
 	r.h.async.Store(false)
 	b := r.dial()
 	b.send("GET /r/split HTTP/1.1\r\nHo") // partial-state promotion, then the feed that spawns
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "the partial head to promote the conn", func() bool { return r.promotions() == 2 })
 	b.send("st: x\r\n\r\n")
 	if got, err := b.read(); err != nil || got != "/r/split" {
 		t.Fatalf("response: %q, %v", got, err)
