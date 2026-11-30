@@ -263,13 +263,15 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			hook := s.OnDetach != nil // a snapshot: the stream is not read after a detach
 			start := time.Now()
 			a.handleUnmatched(c, s)
-			// A run that left the loop through a detach (a global upgrade
-			// middleware) only feeds the streak, as for a route below; a
-			// hijacked run, and a detach on a stream that stays on the loop,
-			// still promote.
-			if dur := time.Since(start); dur > adaptiveBlockingThreshold && (!c.detached || c.hijacked || !hook) {
+			// An upgrade or a detach that left the loop is not a measurement of
+			// a blocking handler; see the route's block below.
+			dur := time.Since(start)
+			switch {
+			case c.detached && hook && !c.hijacked:
+				// not classified
+			case dur > adaptiveBlockingThreshold:
 				rt.promoteRouteImmediate(unmatchedAdaptiveKey)
-			} else {
+			default:
 				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
 			}
 			return nil
@@ -293,24 +295,31 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		start := time.Now()
 		err := c.Next()
 		dur := time.Since(start)
-		if dur > adaptiveBlockingThreshold && (!c.detached || c.hijacked || !hook) {
+		switch {
+		case c.detached && hook && !c.hijacked:
+			// A run that ends in an upgrade or an SSE detach on a native HTTP/1
+			// stream (the stream has the engine's detach hook: the handler handed
+			// the connection over and returned) is not a measurement of a blocking
+			// handler, so it is not classified at all: no promotion, no streak, no
+			// settle count. Its window is the upgrade request, which on a loaded
+			// host usually measures the thread waiting for a CPU, and a promotion
+			// would leave the connection on a dispatch goroutine for life, as a
+			// detached connection never reverts. So the classifier never moves a
+			// WebSocket or SSE upgrade to a goroutine: a route whose code before
+			// the upgrade blocks is marked .Async() by its owner. A route that
+			// only ever sees upgrades stays in learning, timed on every request
+			// (two clock reads), as before.
+			//
+			// Not exempt: a hijacked run (Hijack, then Detach, is allowed: the
+			// connection has left the engine and its handler usually runs the
+			// session inline), and a detach on a stream with no hook (for example
+			// HTTP/2), whose handler goes on serving the stream inline on the loop
+			// thread after Detach: a blocking run, timed as a plain one.
+		case dur > adaptiveBlockingThreshold:
 			// Unambiguously a blocking I/O round-trip: promote on the first such
-			// run rather than waiting for adaptivePromoteStreak slow runs. Not a
-			// run that ended in an upgrade or a detach (WebSocket, SSE): its
-			// window is the upgrade request, which on a loaded host usually
-			// measures the thread waiting for a CPU, and the connection then keeps the
-			// dispatch goroutine for life, as a detached connection never
-			// reverts. Such a run still feeds the streak below, so a chain that
-			// blocks before the detach on every upgrade is promoted all the same.
-			// The exemption is for a run that LEFT the loop: the stream has the
-			// engine's detach hook, the handler handed the connection over and
-			// returned. A detach on a stream with no hook (for example HTTP/2)
-			// runs its stream inline on the loop thread after Detach, so it is a
-			// blocking run, timed and promoted as a plain one. A hijacked run is not excluded
-			// either (Hijack, then Detach, is allowed): the connection has left
-			// the engine and its handler usually runs the session inline.
+			// run rather than waiting for adaptivePromoteStreak slow runs.
 			rt.promoteRouteImmediate(fullPath)
-		} else {
+		default:
 			rt.recordInlineRun(fullPath, dur > adaptivePromoteThreshold)
 		}
 		if err != nil {

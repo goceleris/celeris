@@ -880,12 +880,13 @@ type Config struct {
 	// concurrently-executing inline handler per tick, ~120 ns each — so a
 	// handler whose backend turns slow after it settled is still promoted
 	// within that bound instead of blocking an engine worker forever. On the
-	// native HTTP/1 engines a run that ends in a WebSocket upgrade or an SSE
-	// detach promotes the route only through the 8-run consecutive streak,
-	// never on one slow run, as that run usually measures the thread waiting
-	// for a CPU and the connection keeps the dispatch goroutine for life; a
-	// detach on a stream that stays on the loop thread (for example HTTP/2) is
-	// a blocking run and promotes at once.
+	// native HTTP/1 engines the classifier never moves a WebSocket or SSE
+	// upgrade to a goroutine, as an upgrade's timed run usually measures the
+	// thread waiting for a CPU and its connection would keep the goroutine for
+	// life: if the code before the upgrade blocks (a database or network call),
+	// mark the route .Async(), and know that its connections are then served on
+	// a goroutine for life. A detach on a stream that stays on the loop thread
+	// (for example HTTP/2) is a blocking run and promotes at once.
 	//
 	// Default: false.
 	AsyncHandlers bool

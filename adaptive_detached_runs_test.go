@@ -3,6 +3,7 @@ package celeris
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,29 +11,25 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
-// A run that ends in an upgrade or a detach (a WebSocket upgrade, an SSE
-// stream) is not an unambiguous blocking run. Its timed window is the upgrade
-// request: the 101 or the headers, the detach, the goroutine spawn. On a
-// loaded host, with many connections upgrading at once, that window measures
-// the request thread waiting for a CPU, not a blocking handler, and the
-// connection can never leave the dispatch goroutine a promotion sends it to
-// (a detached connection never reverts). So a detached run does not promote
-// the route on the strength of one run over adaptiveBlockingThreshold; it
-// still counts in the consecutive-run streak, so a chain that blocks before
-// the detach on every upgrade is promoted after adaptivePromoteStreak
-// upgrades. Two kinds of run are not exempt. A hijacked run: the connection
-// has left the engine and its handler usually runs the whole session inline.
-// A detach on a stream with no engine hook (HTTP/2, std): the handler goes on
-// serving the stream inline on the loop after Detach, so the run is a blocking
-// run and promotes at once, as on main.
+// A run that ends in an upgrade or a detach on a native HTTP/1 stream (a
+// WebSocket upgrade, an SSE stream) is not a measurement of a blocking
+// handler. Its timed window is the upgrade request: the 101 or the headers,
+// the detach, the goroutine spawn. On a loaded host, with many connections
+// upgrading at once, that window usually measures the request thread waiting
+// for a CPU, and the connection can never leave the dispatch goroutine a
+// promotion sends it to (a detached connection never reverts). So such a run
+// is not classified at all: it does not promote the route (not on one run over
+// adaptiveBlockingThreshold, not on any number of them) and it does not move
+// the route's slow or fast counts. A route whose code before the upgrade
+// blocks is marked .Async() by its owner. Two kinds of run are not exempt. A
+// hijacked run: the connection has left the engine and its handler usually
+// runs the whole session inline. A detach on a stream with no engine hook
+// (HTTP/2): the handler goes on serving the stream inline on the loop after
+// Detach, so the run is a blocking run and promotes at once, as on main.
 //
 // The runs are timed by the handler's own sleep (a lower bound: Sleep returns
-// after at least d), so "over 2 ms" holds on any runner. Only two assertions
-// need a run to be short: the fast runs of the "slow run between fast ones"
-// test must not make eight consecutive runs over adaptivePromoteThreshold, and
-// the 500 us band of the "blocks on every upgrade" test must not promote
-// before its eighth run, which holds whatever the runner does (a run that
-// overshoots 2 ms is a detached one and only feeds the streak). The handler.go
+// after at least d), so "over 2 ms" holds on any runner, and every assertion
+// that a route is NOT promoted holds however long a run takes. The handler.go
 // timing reads the wall clock directly, so there is no clock to step and the
 // sleeps never order events.
 
@@ -186,15 +183,14 @@ func TestDetachedRunOverBlockingThresholdDoesNotPromote(t *testing.T) {
 }
 
 // TestDetachedSlowRunBetweenFastOnesDoesNotPromote: the starved run is one
-// among fast upgrades. Nothing promotes, however many follow, and the slow
-// streak is reset by the fast runs.
+// among fast upgrades. Nothing promotes, however many follow.
 func TestDetachedSlowRunBetweenFastOnesDoesNotPromote(t *testing.T) {
 	g := newDetachRig(t)
 	for range 3 {
 		g.serve("/r", endUpgrade, 0)
 	}
 	g.serve("/r", endUpgrade, 3*time.Millisecond)
-	for range 3 * adaptivePromoteStreak {
+	for range 24 {
 		g.serve("/r", endUpgrade, 0)
 	}
 	if g.rt.isPromoted("/r") {
@@ -202,14 +198,16 @@ func TestDetachedSlowRunBetweenFastOnesDoesNotPromote(t *testing.T) {
 	}
 }
 
-// TestDetachedRunsThatBlockOnEveryUpgradePromote: a chain that blocks before
-// the detach on every upgrade (an auth or session lookup in front of it) is
-// still promoted, after adaptivePromoteStreak upgrades and not before. Both
-// bands: over adaptivePromoteThreshold only (500 us: the streak is the only
-// path) and over adaptiveBlockingThreshold too (3 ms: the single-run path is
-// closed for a detached run, the streak is the way), for an upgrade and an SSE
-// detach, on a route and on the unmatched key.
-func TestDetachedRunsThatBlockOnEveryUpgradePromote(t *testing.T) {
+// TestDetachedRunsThatBlockOnEveryUpgradeAreNeverPromoted: a chain that blocks
+// before the detach on every upgrade (an auth or session lookup in front of
+// it) is not promoted by the classifier, however many times: after sixteen
+// upgrades the route is not promoted and routeAsync, the engines' decision, is
+// false, so its connections stay inline. Its owner marks the route .Async().
+// Both bands (500 us, over adaptivePromoteThreshold only, and 3 ms, over
+// adaptiveBlockingThreshold too), for an upgrade and an SSE detach, on a route
+// and on the unmatched key.
+func TestDetachedRunsThatBlockOnEveryUpgradeAreNeverPromoted(t *testing.T) {
+	const upgrades = 16
 	for _, mode := range []struct {
 		name string
 		m    detachedRunMode
@@ -217,28 +215,64 @@ func TestDetachedRunsThatBlockOnEveryUpgradePromote(t *testing.T) {
 		for _, band := range []struct {
 			name string
 			d    time.Duration
-		}{{"over-300us", 500 * time.Microsecond}, {"over-2ms", 3 * time.Millisecond}} {
+		}{{"500us", 500 * time.Microsecond}, {"3ms", 3 * time.Millisecond}} {
 			for _, key := range []struct{ name, path, key string }{
 				{"route", "/r", "/r"},
 				{"unmatched", "/nope", unmatchedAdaptiveKey},
 			} {
 				t.Run(mode.name+"/"+band.name+"/"+key.name, func(t *testing.T) {
 					g := newDetachRig(t)
-					for i := 1; i <= adaptivePromoteStreak; i++ {
-						// Not before the streak is complete: in the band under 2 ms
-						// only the streak promotes. Over 2 ms it is the same path,
-						// which the single-run test above covers.
-						if band.d < adaptiveBlockingThreshold && g.rt.isPromoted(key.key) {
-							t.Fatalf("promoted after %d runs, before %d consecutive slow ones", i-1, adaptivePromoteStreak)
-						}
+					for i := 1; i <= upgrades; i++ {
 						g.serve(key.path, mode.m, band.d)
+						if g.rt.isPromoted(key.key) {
+							t.Fatalf("promoted after %d upgrades that each block for %v before the detach", i, band.d)
+						}
 					}
-					if !g.rt.isPromoted(key.key) {
-						t.Fatalf("a chain that blocks before the detach on every one of %d upgrades was not promoted",
-							adaptivePromoteStreak)
+					if g.rt.routeAsync("GET", key.path) {
+						t.Fatalf("routeAsync(GET %s) = true after %d blocking upgrades: its connections would be moved to a goroutine", key.path, upgrades)
 					}
 				})
 			}
 		}
+	}
+}
+
+// TestRouteThatOnlySeesUpgradesStaysInLearning: upgrades do not move a route's
+// counts, so a route that only ever sees upgrades is never settled: it stays
+// in learning, timed on every request (two clock reads, as on main), and its
+// first plain request that blocks is still timed and promoted. A plain fast
+// route settles after adaptiveSettleStreak runs (the control).
+func TestRouteThatOnlySeesUpgradesStaysInLearning(t *testing.T) {
+	g := newDetachRig(t)
+	for range 2 * adaptiveSettleStreak {
+		g.serve("/r", endUpgrade, 0)
+	}
+	if !g.rt.adaptiveLearning("/r") {
+		t.Fatalf("a route that saw %d fast upgrades is no longer learning", 2*adaptiveSettleStreak)
+	}
+	for _, c := range []struct {
+		name string
+		m    *sync.Map
+	}{{"fastStreak", &g.rt.fastStreak}, {"slowStreak", &g.rt.slowStreak}} {
+		if v, ok := c.m.Load("/r"); ok && v.(*atomic.Int32).Load() != 0 {
+			t.Errorf("%s of the route = %d after upgrades only, want untouched", c.name, v.(*atomic.Int32).Load())
+		}
+	}
+	g.serve("/r", endPlain, 3*time.Millisecond)
+	if !g.rt.isPromoted("/r") {
+		t.Error("a plain run over 2 ms on a route that only saw upgrades before was not promoted")
+	}
+
+	// The control: plain fast runs settle the route (a slow run on a loaded
+	// runner restarts the count, so allow several rounds).
+	ctl := newDetachRig(t)
+	for i := 0; i < 8*adaptiveSettleStreak && ctl.rt.adaptiveLearning("/r"); i++ {
+		ctl.serve("/r", endPlain, 0)
+	}
+	if ctl.rt.isPromoted("/r") {
+		t.Skip("a fast run took over adaptiveBlockingThreshold on this runner and promoted the control route")
+	}
+	if ctl.rt.adaptiveLearning("/r") {
+		t.Errorf("control: a route with plain fast runs is still learning after %d runs", 8*adaptiveSettleStreak)
 	}
 }
