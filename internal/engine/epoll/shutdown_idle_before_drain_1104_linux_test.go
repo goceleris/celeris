@@ -141,7 +141,7 @@ func TestShutdownIdlePassTearsAConnThatServedARequestDownOnce1104(t *testing.T) 
 			if async {
 				// A dispatch goroutine answers the request and parks, as the loop
 				// starts one: with the conn marked promoted and counted.
-				cs.asyncPromoted = true
+				cs.asyncPromoted.Store(true)
 				l.asyncPromoted = &atomic.Uint64{} // the cumulative promotion counter
 				l.asyncPromoted.Add(1)
 				cs.asyncInMu.Lock()
@@ -149,7 +149,7 @@ func TestShutdownIdlePassTearsAConnThatServedARequestDownOnce1104(t *testing.T) 
 				cs.asyncRun = true
 				cs.asyncInMu.Unlock()
 				l.asyncWG.Add(1)
-				go l.runAsyncHandler(cs)
+				go l.runAsyncHandler(cs, "", "")
 				for dl := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 					cs.asyncInMu.Lock()
 					parked := cs.asyncParked && cs.asyncRun && len(cs.asyncInBuf) == 0

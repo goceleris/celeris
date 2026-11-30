@@ -46,7 +46,7 @@ func stepClock1176(t *testing.T) (step func(time.Duration)) {
 func TestH1InProgressPacingIgnoresABackwardClockStep1176(t *testing.T) {
 	step := stepClock1176(t)
 	r := newPromoted1165(t)
-	r.cs.asyncPromoted = false
+	r.cs.asyncPromoted.Store(false)
 	_ = conn.ProcessH1(context.Background(), []byte("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"), r.cs.h1State, r.l.handler, func([]byte) {})
 	if !r.l.h1InProgress() {
 		t.Fatal("premise: a request with a partial body is not in progress")
@@ -66,7 +66,7 @@ func TestH1InProgressPacingIgnoresABackwardClockStep1176(t *testing.T) {
 func TestPoolWaitGatePacingIgnoresABackwardClockStep1176(t *testing.T) {
 	step := stepClock1176(t)
 	r := newPromoted1165(t)
-	r.cs.asyncPromoted = false
+	r.cs.asyncPromoted.Store(false)
 	_ = conn.ProcessH1(context.Background(), []byte("POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"), r.cs.h1State, r.l.handler, func([]byte) {})
 	r.l.h2DrainStart = time.Now().Add(-2 * poolWaitGrace)
 	r.l.poolWaitGate()

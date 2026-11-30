@@ -212,7 +212,7 @@ func TestOnDetachPanicRecoveredRequestAnswersUnderDetachMu889(t *testing.T) {
 func TestOnDetachPanicThenPromotedWrite889(t *testing.T) {
 	r := newRig889(true)
 	r.panicking(t, faultEarly889, r.h1.OnDetach)
-	r.cs.asyncPromoted = true
+	r.cs.asyncPromoted.Store(true)
 	within889(t, "promoted serveAsync write under detachMu through the leftover guard", func() {
 		r.lockedWrite(r.cs.writeFn, "HTTP/1.1 200 OK\r\n\r\n")
 	})

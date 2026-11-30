@@ -123,7 +123,7 @@ func hijackRaceConn(t *testing.T) *hijackRaceRig {
 	cs.detachMu = &sync.Mutex{}
 	cs.asyncCond.L = &cs.asyncInMu
 	cs.asyncRun = true
-	cs.asyncPromoted = true
+	cs.asyncPromoted.Store(true)
 	cs.h1State = conn.NewH1State()
 	// Older than ReadTimeout, so the sweep reaps it. Nothing refreshes this
 	// while a handler runs — that is the whole reachability argument.

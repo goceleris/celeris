@@ -296,7 +296,7 @@ func (l *Loop) replayCarriedAsync(cs *connState, fd int, data []byte, recvCounte
 		// Any response already written inline (a sync request ahead of the
 		// async one) stays in cs.writeBuf and the dispatch path flushes it in
 		// order, as in drainRead.
-		cs.asyncPromoted = true
+		cs.asyncPromoted.Store(true)
 		l.asyncPromoted.Add(1)
 		stashed := cs.h1State.TakeBufferedBytes()
 		cs.asyncInMu.Lock()
@@ -307,8 +307,10 @@ func (l *Loop) replayCarriedAsync(cs *connState, fd int, data []byte, recvCounte
 		}
 		cs.asyncInMu.Unlock()
 		if starting {
+			// No route recorded: an adopted conn stays promoted, as before.
+			cs.dispatched = true
 			l.asyncWG.Add(1)
-			go l.runAsyncHandler(cs)
+			go l.runAsyncHandler(cs, "", "")
 		} else {
 			cs.asyncCond.Signal()
 		}
@@ -322,7 +324,7 @@ func (l *Loop) replayCarriedAsync(cs *connState, fd int, data []byte, recvCounte
 	// Inline served the bytes, but if they ended inside a request its
 	// continuation must run on the dispatch goroutine, as in drainRead.
 	if cs.h1State.NeedsDispatchGoroutine() {
-		cs.asyncPromoted = true
+		cs.asyncPromoted.Store(true)
 		l.asyncPromoted.Add(1)
 	}
 	l.flushCarriedReplay(cs, fd)

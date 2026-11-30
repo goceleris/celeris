@@ -89,7 +89,7 @@ func parkedAsyncConn863(t *testing.T, l *Loop) (int, *connState) {
 	cs.asyncRun = true
 	cs.asyncInMu.Unlock()
 	l.asyncWG.Add(1)
-	go l.runAsyncHandler(cs)
+	go l.runAsyncHandler(cs, "", "")
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {

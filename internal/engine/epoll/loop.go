@@ -1566,6 +1566,26 @@ func (l *Loop) growConns(fd int) {
 // goroutine), not per read.
 var testHookAsyncHandoff atomic.Pointer[func(fd int, cs *connState)]
 
+// testHookFeedGate, when set, runs on the loop thread in drainRead between
+// the read of cs.asyncPromoted that sends a read to the dispatch goroutine and
+// the lock that hand-off takes: the window in which the goroutine can revert
+// the conn (celeris#364). A test holds the loop here while the goroutine
+// reverts, to show the bytes just read are served inline and not queued for a
+// goroutine that has gone. One load per read of a promoted conn.
+var testHookFeedGate atomic.Pointer[func(fd int, cs *connState)]
+
+// testHookRevertWindow, when set, runs on the dispatch goroutine in serveAsync
+// after it has decided that its conn may revert to inline and before it takes
+// asyncInMu: the window in which the decision is only a hint (a route
+// promoted again, a close, a detach). One load per request the goroutine
+// serves.
+var testHookRevertWindow atomic.Pointer[func(cs *connState)]
+
+// testHookReverted, when set, runs on the dispatch goroutine inside the
+// revert's critical section, after the conn is inline again and before
+// asyncInMu is released. One load per revert.
+var testHookReverted atomic.Pointer[func(cs *connState)]
+
 // testHookReadPromoted, when set, runs in readPromoted between the hijacked
 // check and the read(2), inside the critical section. It is how a test shows
 // the check and the read are one critical section: a hijack that gets through
@@ -1738,7 +1758,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 		}
 		var n int
 		var err error
-		if cs.asyncPromoted {
+		if cs.asyncPromoted.Load() {
 			// The conn's dispatch goroutine can hijack it, and so close
 			// this descriptor, at any moment: read only while it has not
 			// (celeris#936).
@@ -1917,7 +1937,29 @@ func (l *Loop) drainRead(fd int, now int64) {
 		// HTTP/1; one it has switched is read below, after the lock that
 		// orders those reads. lockAsyncInUnlessSwitched returns with
 		// cs.asyncInMu held when it is HTTP/1, which the block releases.
-		if l.async && cs.asyncPromoted && cs.lockAsyncInUnlessSwitched() {
+		feed := l.async && cs.asyncPromoted.Load()
+		if feed {
+			if h := testHookFeedGate.Load(); h != nil {
+				(*h)(fd, cs)
+			}
+			feed = cs.lockAsyncInUnlessSwitched()
+		}
+		// The dispatch goroutine reverts the conn (clears asyncPromoted, exits)
+		// under asyncInMu, at a park with nothing queued (serveAsync): a read
+		// that took the flag as set above may be here after that. Queueing its
+		// bytes would spawn a goroutine (asyncRun is false) for a conn the flag
+		// says is inline, and the loop's next read would serve the conn inline
+		// while that goroutine serves the queue: two consumers of one parser,
+		// and a promotion no counter saw. The flag is read again under the
+		// lock, which orders it after the goroutine's last write to the conn;
+		// false sends the bytes just read down the inline path below, which
+		// owns the conn again, and a later promotion spawns a new goroutine
+		// there, on the route that promotes it.
+		if feed && !cs.asyncPromoted.Load() {
+			cs.asyncInMu.Unlock()
+			feed = false
+		}
+		if feed {
 			// Backpressure: drop the conn if the dispatch goroutine is
 			// falling behind. A client that pipelines faster than we
 			// can process would otherwise grow asyncInBuf without bound.
@@ -1937,8 +1979,12 @@ func (l *Loop) drainRead(fd int, now int64) {
 			}
 			cs.asyncInMu.Unlock()
 			if starting {
+				// Promoted with no route recorded (a partial request left on
+				// the conn, drainRead's NeedsDispatchGoroutine site), so the
+				// goroutine has no route to revert the conn on.
+				cs.dispatched = true
 				l.asyncWG.Add(1)
-				go l.runAsyncHandler(cs)
+				go l.runAsyncHandler(cs, "", "")
 			} else {
 				// Goroutine is parked in asyncCond.Wait — wake it.
 				cs.asyncCond.Signal()
@@ -1977,7 +2023,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 		// Per-handler async (celeris #300): on an async-mode HTTP1 conn not
 		// yet promoted, run ProcessH1 inline in InlineMode so it bails
 		// (ErrAsyncDispatch) on the first async route.
-		tryInline := l.async && !cs.asyncPromoted && cs.h1State != nil &&
+		tryInline := l.async && !cs.asyncPromoted.Load() && cs.h1State != nil &&
 			cs.protocol == engine.HTTP1
 		switch cs.protocol {
 		case engine.HTTP1:
@@ -1999,7 +2045,15 @@ func (l *Loop) drainRead(fd int, now int64) {
 				// goroutine. Any response already written inline (a
 				// preceding pipelined sync request) stays in cs.writeBuf
 				// and is flushed in order by the dispatch path.
-				cs.asyncPromoted = true
+				//
+				// The route that promoted the conn goes to its goroutine as
+				// spawn arguments, so it can revert the conn when the route's
+				// promotion expires (celeris#364). Cloned: the parsed strings
+				// are views of cs.buf, which the loop reuses for the conn's
+				// next read (celeris#631), and the goroutine outlives it.
+				method, path := cs.h1State.CurrentRoute()
+				method, path = strings.Clone(method), strings.Clone(path)
+				cs.asyncPromoted.Store(true)
 				l.asyncPromoted.Add(1)
 				stashed := cs.h1State.TakeBufferedBytes()
 				cs.asyncInMu.Lock()
@@ -2010,8 +2064,9 @@ func (l *Loop) drainRead(fd int, now int64) {
 				}
 				cs.asyncInMu.Unlock()
 				if starting {
+					cs.dispatched = true
 					l.asyncWG.Add(1)
-					go l.runAsyncHandler(cs)
+					go l.runAsyncHandler(cs, method, path)
 				} else {
 					cs.asyncCond.Signal()
 				}
@@ -2067,7 +2122,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 		// dispatch goroutine — the partial-state parse paths must not run
 		// inline (only the fresh-parse site honors the async check).
 		if tryInline && processErr == nil && cs.h1State.NeedsDispatchGoroutine() {
-			cs.asyncPromoted = true
+			cs.asyncPromoted.Store(true)
 			l.asyncPromoted.Add(1)
 		}
 
@@ -2844,10 +2899,10 @@ func (l *Loop) hijackConn(fd int) (net.Conn, error) {
 		// dirty links but never repairs l.dirtyHead or a predecessor's
 		// dirtyNext, so handing back a still-linked connState leaves the
 		// loop's dirty pass walking into pooled, reissued memory
-		// (celeris#654). This branch is the inline one — sync mode, or an
-		// async conn not yet promoted — so it is on the loop thread and may
-		// touch the list; the deferred branch is unlinked in
-		// drainDetachQueue, which also runs there.
+		// (celeris#654). This branch is the inline one — sync mode, an
+		// async conn not yet promoted, or one reverted to inline — so it is on
+		// the loop thread and may touch the list; the deferred branch is
+		// unlinked in drainDetachQueue, which also runs there.
 		l.removeDirty(cs)
 		l.dropAsk(cs) // celeris#657 P8: never pool a connState an ask still names
 		// The request's strings are views of cs.buf (celeris#733). The
@@ -2859,9 +2914,24 @@ func (l *Loop) hijackConn(fd int) (net.Conn, error) {
 		// Dropping it costs one buffer allocation per hijack, when that
 		// connState is next acquired.
 		cs.buf = nil
-		releaseConnState(cs)
-		if h := testHookHijackReleased.Load(); h != nil {
-			(*h)(l, cs)
+		if cs.dispatched {
+			// A conn that has had a dispatch goroutine and was reverted to
+			// inline (serveAsync, celeris#364): an entry the goroutine made
+			// (a partial flush, a relink hand-back) may still sit in the detach
+			// queue naming cs, and a pooled, reissued connState under it is the
+			// celeris#654 class. Settled here, on the loop thread, as the
+			// drain's hijacked branch settles an off-thread hijack (the live
+			// set, the connection count, the dirty list and the ask are done
+			// above; every later entry finds hijackSettled and does nothing),
+			// and left to the garbage collector as that branch leaves its
+			// conn.
+			cs.hijacked.Store(true)
+			cs.hijackSettled = true
+		} else {
+			releaseConnState(cs)
+			if h := testHookHijackReleased.Load(); h != nil {
+				(*h)(l, cs)
+			}
 		}
 	}
 	return c, err
@@ -2959,7 +3029,7 @@ func (l *Loop) initProtocol(cs *connState) {
 			// the hook used after it had allocated detachMu: in sync mode l.async is false
 			// either way, and in async mode detachMu was allocated at acquireConnState,
 			// so prevMu is not nil.
-			unlockDetachMu := l.async && cs.asyncPromoted && prevMu != nil && !cs.asyncDetachUnlocked
+			unlockDetachMu := l.async && cs.asyncPromoted.Load() && prevMu != nil && !cs.asyncDetachUnlocked
 			if !unlockDetachMu {
 				// A conn that is not on the promoted async path goes on after a panic
 				// out of this hook: Context.Detach has not marked the Context detached,
@@ -3529,7 +3599,10 @@ func readFullAt(file *os.File, buf []byte, offset int64) error {
 // ProcessH1, where this goroutine holds cs.detachMu, or from the park loop,
 // where it holds cs.asyncInMu; abortAsyncHandler releases what it still holds
 // and gives the conn the teardown a handler error gets.
-func (l *Loop) runAsyncHandler(cs *connState) {
+//
+// method and path are the route whose promotion sent the conn here, cloned by
+// the loop (see serveAsync), or empty for a conn promoted with no route.
+func (l *Loop) runAsyncHandler(cs *connState, method, path string) {
 	defer l.asyncWG.Done()
 	// holds: the locks this goroutine holds (see dispatchHolds). returned:
 	// serveAsync returned, so neither a panic nor a Goexit is unwinding
@@ -3541,7 +3614,7 @@ func (l *Loop) runAsyncHandler(cs *connState) {
 			l.abortAsyncHandler(cs, recover(), &holds)
 		}
 	}()
-	l.serveAsync(cs, &holds)
+	l.serveAsync(cs, &holds, method, path)
 	returned = true
 }
 
@@ -3698,8 +3771,25 @@ func panicText(r any) (msg string) {
 //
 // holds tracks its Lock and Unlock of cs.detachMu, and of cs.asyncInMu in the
 // park loop, for abortAsyncHandler (see dispatchHolds).
-func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds) {
+//
+// REVERT (celeris#364, as io_uring's serveAsync). method and path are the
+// route whose promotion sent the conn here. When that route has de-promoted
+// (its TTL expired), the goroutine returns the conn to inline dispatch at its
+// first park with nothing queued, and exits: the loop serves the conn's next
+// read itself, as it served a conn that was never promoted, and promotes it
+// again, with a new goroutine, if the route is promoted again. The goroutine
+// does it itself, between two requests, so nothing of its own is in flight:
+// no handler, no write. canRevertToInline decides, before the lock, whether
+// the conn may; the park loop then flips the conn under asyncInMu, where the
+// queue is known to be empty. The flip is the goroutine's last access to cs.
+func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds, method, path string) {
 	for {
+		revert := cs.canRevertToInline(holds, method, path)
+		if revert {
+			if h := testHookRevertWindow.Load(); h != nil {
+				(*h)(cs)
+			}
+		}
 		cs.asyncInMu.Lock()
 		holds.asyncInMu = true
 		if cs.relinkOwed {
@@ -3713,6 +3803,40 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds) {
 		}
 		cs.asyncParked = true
 		for len(cs.asyncInBuf) == 0 && !cs.asyncClosed.Load() && !cs.asyncQuiesce.Load() {
+			if revert {
+				// Nothing is queued, the conn is not closing and no transplant
+				// is quiescing it (this loop's condition, read under the lock):
+				// return the conn to inline dispatch. The loop's feed reads
+				// asyncPromoted and, under this lock, reads it again, so it
+				// either queues bytes before this section, which the condition
+				// above sees, or finds the flag clear after it and serves them
+				// inline. A close that sets asyncClosed after the check runs
+				// after this section too (closeConn takes the lock to wake us,
+				// and finds no running goroutine): it closes the conn inline,
+				// as it closes any conn, with detachMu free.
+				//
+				// The flag is cleared last, after asyncRun, and is the last
+				// write to cs: a loop thread that reads false owns the conn
+				// and every field this goroutine wrote, and spawns a new
+				// goroutine under this lock only after asyncRun is false.
+				// Nothing is owed here in practice (a relink is settled at
+				// the top of this loop, and a close sets asyncClosed first and
+				// is seen by the condition above), but the result is read all
+				// the same, as every other exit does, so a debt added later
+				// is not lost.
+				cs.asyncParked = false
+				owed := cs.endDispatch()
+				cs.asyncPromoted.Store(false)
+				if h := testHookReverted.Load(); h != nil {
+					(*h)(cs)
+				}
+				holds.asyncInMu = false
+				cs.asyncInMu.Unlock()
+				if owed {
+					l.enqueueDetach(cs)
+				}
+				return
+			}
 			// Park until the worker appends more bytes or the conn is
 			// being torn down. Stays alive across keep-alive requests
 			// so we don't pay the ~1.5µs goroutine spawn cost per
@@ -3951,6 +4075,62 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds) {
 			return
 		}
 	}
+}
+
+// canRevertToInline reports whether cs, a conn promoted by the route
+// (method, path), may go back to inline dispatch: the route has de-promoted
+// (RouteAsync reads false for it), the conn holds no part of a request, and
+// nothing is queued for the peer. Dispatch goroutine, between two requests,
+// holding no lock; it is a hint, and serveAsync's park loop takes the decision
+// under asyncInMu.
+//
+// What it reads, and why that is safe without asyncInMu:
+//
+//   - path empty: a conn promoted with no route (a partial request, an adopted
+//     conn) never reverts.
+//   - asyncDetachUnlocked and Detached: a WebSocket or SSE conn is shuttled by
+//     this goroutine for its whole life and never reverts. Both are written by
+//     this goroutine, inside ProcessH1 (Detached is atomic).
+//   - hijacked and asyncClosed (atomics): a hijack is made on this goroutine,
+//     which then leaves through its error path and never gets here, and a
+//     closing conn is the park loop's exit; read as a belt.
+//   - RouteAsync: the route's router state, safe from any goroutine, and called
+//     with no lock held, as the inline path calls it. A conn whose route is
+//     still promoted (an explicit .Async() route always is) stops here, one
+//     RouteAsync per request and no lock.
+//   - the parser (HasPendingData: buffered partial headers or a body still
+//     arriving, AtRequestBoundary: a chunked body, an h2c upgrade) and the
+//     output (csWritePending: bytes queued for the peer, a partial write the
+//     loop owns now): read under detachMu, with TryLock, because closeConn
+//     writes the parser's fields (CloseH1) and the loop flushes the output,
+//     both under that lock, once this goroutine has released it. A lock that
+//     is held is a close or a flush in progress: no revert now, and the next
+//     park asks again. A request in progress continues in this conn's parser,
+//     whose state the inline path would inherit mid-request; queued output is
+//     the loop's to finish. Nothing produces output while the goroutine is
+//     between requests, so what is read holds until the park.
+//
+// The TryLock window is recorded in holds (celeris#791, #844) and holds plain
+// loads only, so a panic cannot leave the lock held.
+func (cs *connState) canRevertToInline(holds *dispatchHolds, method, path string) bool {
+	h1 := cs.h1State
+	if path == "" || h1 == nil || h1.RouteAsync == nil {
+		return false
+	}
+	if cs.asyncDetachUnlocked || h1.Detached.Load() || cs.hijacked.Load() || cs.asyncClosed.Load() {
+		return false
+	}
+	if h1.RouteAsync(method, path) {
+		return false
+	}
+	if !cs.detachMu.TryLock() {
+		return false
+	}
+	holds.detachMu = true
+	ok := !h1.HasPendingData() && h1.AtRequestBoundary() && !csWritePending(cs)
+	holds.detachMu = false
+	cs.detachMu.Unlock()
+	return ok
 }
 
 // endDispatch marks cs's dispatch goroutine as gone and reports whether a
