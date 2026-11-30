@@ -3,40 +3,103 @@ package postgres
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// What a statement pays by kind of context: a context that can never end
-// (Background, a value context over it) registers nothing and allocates exactly
-// what Background does; a context that can end pays context.AfterFunc's
-// registration, and no more than that.
+// minAllocsPerRun is the smallest of several testing.AllocsPerRun rounds.
+// AllocsPerRun counts every allocation of the process, not only f's: another
+// goroutine (a backend, a leftover of an earlier test, the runtime under -race or
+// -cover) can only add to a round, never take from it, so the smallest round is the
+// one closest to f's own cost. The runs per round are many so that the average,
+// which AllocsPerRun truncates to a whole number, absorbs a stray allocation or two.
+func minAllocsPerRun(rounds, runs int, f func()) float64 {
+	m := testing.AllocsPerRun(runs, f)
+	for range rounds - 1 {
+		m = min(m, testing.AllocsPerRun(runs, f))
+	}
+	return m
+}
+
+// What a statement pays for the watch of its context, by kind of context: a
+// context that can never end (Background, a value context over it) registers
+// nothing and allocates nothing; a context that can end pays context.AfterFunc's
+// registration, visibly, and no more than that.
+//
+// It measures the watch itself, armCtxWatch and settleCtxWatch (what every
+// statement runs and what its end runs), on a bare conn, and not a whole statement
+// through the pool: a whole statement is a count of the process, with the backend
+// of the test serving it in the same process, and what it allocates varies by a few
+// from run to run, which is as much as the registration costs.
 func TestAContextThatCannotEndAllocatesNothingExtra(t *testing.T) {
-	f := startSilentPG(t, 0)
-	p := openDirectPool(t, f.addr)
-	run := func(ctx context.Context) func() {
+	type kv struct{}
+	c := &pgConn{}
+	watch := func(ctx context.Context) func() {
 		return func() {
-			if _, err := p.ExecContext(ctx, "SELECT 1"); err != nil {
-				t.Fatal(err)
-			}
+			c.armCtxWatch(ctx)
+			c.settleCtxWatch()
 		}
 	}
-	type kv struct{}
-	run(context.Background())() // dial, warm the pools
-	bg := testing.AllocsPerRun(200, run(context.Background()))
-	val := testing.AllocsPerRun(200, run(context.WithValue(context.Background(), kv{}, 1)))
 	cctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cancelOnly := testing.AllocsPerRun(200, run(cctx))
-	// the process-wide count includes the fake backend, hence the 1 of slack
-	if val > bg+1 {
-		t.Fatalf("allocs per statement: background %v, with a value %v: a context that can never end must cost the same", bg, val)
+	vctx := context.WithValue(context.Background(), kv{}, 1)
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		armed bool
+	}{
+		{"background", context.Background(), false},
+		{"value", vctx, false},
+		{"cancel-only", cctx, true},
+	} {
+		if got := c.armCtxWatch(tc.ctx); got != tc.armed {
+			t.Fatalf("%s: armCtxWatch reported %v, want %v", tc.name, got, tc.armed)
+		}
+		c.settleCtxWatch()
 	}
-	if cancelOnly <= bg {
-		t.Fatalf("allocs per statement: background %v, cancel-only %v: the registration is not visible, the test no longer measures the watch", bg, cancelOnly)
+	const rounds, runs = 5, 1000
+	watch(cctx)() // the callback, the map of the context's children
+	bg := minAllocsPerRun(rounds, runs, watch(context.Background()))
+	val := minAllocsPerRun(rounds, runs, watch(vctx))
+	cancelOnly := minAllocsPerRun(rounds, runs, watch(cctx))
+	t.Logf("allocs per watch: background %v, with a value %v, cancel-only %v", bg, val, cancelOnly)
+	if bg != 0 || val != 0 {
+		t.Fatalf("allocs per watch: background %v, with a value %v: a context that can never end must register nothing and cost nothing", bg, val)
 	}
-	if cancelOnly > bg+3 { // AfterFunc: the registration and its stop func
-		t.Fatalf("allocs per statement: background %v, cancel-only %v: more than context.AfterFunc's registration", bg, cancelOnly)
+	if cancelOnly < 1 {
+		t.Fatalf("allocs per watch: background %v, cancel-only %v: the registration is not visible, the test no longer measures the watch", bg, cancelOnly)
+	}
+	if cancelOnly > 3 { // AfterFunc: the registration and its stop func
+		t.Fatalf("allocs per watch: background %v, cancel-only %v: more than context.AfterFunc's registration", bg, cancelOnly)
+	}
+}
+
+// A statement through the pool reaches the watch: each one under a context that
+// can end arms it. This asserts only that the arming happened at least once per
+// statement (the hook is process-wide, so a statement of another test can add,
+// never take away); that a statement under a context that cannot end arms none is
+// the test above.
+func TestAStatementUnderACancellableContextArmsItsWatch(t *testing.T) {
+	f := startSilentPG(t, 0)
+	p := openDirectPool(t, f.addr)
+	if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil { // dial
+		t.Fatal(err)
+	}
+	var armed atomic.Int64
+	count := func() { armed.Add(1) }
+	testHookCtxWatchArmed.Store(&count)
+	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const n = 50
+	for range n {
+		if _, err := p.ExecContext(ctx, "SELECT 1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := armed.Load(); got < n {
+		t.Fatalf("%d statements under a cancellable context armed the watch %d times", n, got)
 	}
 }
 
