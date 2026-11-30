@@ -228,8 +228,20 @@ func (r *Route) Use(middleware ...HandlerFunc) *Route {
 
 // Async marks this route for the per-conn dispatch goroutine, overriding
 // any group-level or server-level (Config.AsyncHandlers) default.
-// SAFETY: do NOT call .Sync() on a WebSocket / SSE handler — detached flows
-// run async by construction.
+//
+// A route needs this mark for a stream that is served over HTTP/2 on the
+// native engines (epoll, io_uring, adaptive). On HTTP/2 there is no hook that
+// hands a detached stream to a goroutine, so the handler of such a stream runs
+// for as long as the stream does, on the event loop thread unless the route is
+// async, and holds that loop: every other connection of the loop waits.
+// Server-Sent Events over HTTP/2 on the native engines need .Async() on their
+// route: the SSE middleware refuses the stream with a 500 and logs one warning
+// for the route when it is not marked (middleware/sse). A handler of your own
+// that calls [Context.Detach] on an HTTP/2 stream and keeps writing needs
+// .Async() as well, or it holds the loop until it returns. On HTTP/1.1 the SSE
+// and WebSocket middleware hand the connection to a goroutine and return at
+// once, as before, and the std engine has no event loop; neither needs the
+// mark. WebSocket is not served over HTTP/2 (the middleware answers 426).
 //
 // An async route's handler does not run on the event loop, so a
 // [runtime.Goexit] in it (t.FailNow, t.Fatal and t.SkipNow in a test's
@@ -263,10 +275,13 @@ func (r *Route) Async() *Route {
 //	api.GET("/products", productHandler)            // async (from group)
 //	api.GET("/healthz", healthHandler).Sync()       // opt this one back to sync
 //
-// SAFETY: do NOT call .Sync() on a handler that hijacks/detaches the
-// connection (WebSocket upgrade, SSE). Detached flows run async by
-// construction (a middleware goroutine owns the connection after Detach),
-// so the per-route flag cannot downgrade them to sync.
+// SAFETY: .Sync() on a route that streams over HTTP/2 on the native engines
+// holds the event loop for as long as the stream lasts (see [Route.Async]).
+// An SSE route marked Sync is refused over HTTP/2 on those engines, as one
+// that is not marked is; a handler of your own that detaches on HTTP/2 and keeps
+// writing holds the loop. On HTTP/1.1 the SSE and WebSocket middleware hand the
+// connection to a goroutine of their own and return at once, so the flag does
+// not hold anything there, and the std engine has no event loop.
 //
 // SAFETY: a handler that runs inline must not call [runtime.Goexit], which is
 // what t.FailNow, t.Fatal and t.SkipNow in a test's handler do, and what some

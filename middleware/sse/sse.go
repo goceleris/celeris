@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // Handler is the function signature for SSE endpoint handlers.
@@ -416,6 +417,20 @@ func New(config ...Config) celeris.HandlerFunc {
 		// the engine keeps receiving into that buffer on a detached
 		// connection.
 		lastEventID := strings.Clone(c.Header("last-event-id"))
+
+		// A stream that cannot be handed to a goroutine (no OnDetach hook:
+		// HTTP/2) and is run by an event loop thread would hold that loop, and
+		// send nothing, until it ends. It is refused here, before anything of
+		// it is written and before OnConnect runs; the check at the end of this
+		// function (EngineSupportsAsyncDetach) is the same test that runs the
+		// stream inline. A HEAD request is answered at once below and holds
+		// nothing. Nothing changes for HTTP/1, the std engine or a route on the
+		// h2 worker pool (marked Async).
+		if c.Method() != "HEAD" && !c.EngineSupportsAsyncDetach() {
+			if err := ctxkit.RefuseLoopStream(c, "SSE stream"); err != nil {
+				return err
+			}
+		}
 
 		sw := c.StreamWriter()
 		if sw == nil {
