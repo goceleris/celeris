@@ -87,7 +87,7 @@ func TestAbortAfterPeerCloseHandsTheConnBack844(t *testing.T) {
 			cs.asyncRun = true
 			cs.asyncInMu.Unlock()
 			l.asyncWG.Add(1)
-			go l.runAsyncHandler(cs)
+			go l.runAsyncHandler(cs, "", "")
 			select {
 			case <-h.entered:
 			case <-time.After(5 * time.Second):
@@ -219,7 +219,7 @@ func TestCloseOfADetachedConnTheDrainNeverCounted844(t *testing.T) {
 			l.async = true
 			l.detachedCount = 1 // another detached conn is live on this loop
 			cs.asyncRun = false
-			cs.asyncPromoted = true
+			cs.asyncPromoted.Store(true)
 			cs.h1State.Detached.Store(true) // OnDetach's window panic publishes it
 			cs.asyncDetachPending = !tc.counted
 			cs.detachCounted = tc.counted

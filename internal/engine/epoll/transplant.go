@@ -270,10 +270,20 @@ func (l *Loop) detachFromEpoll(fd int, cs *connState) {
 // socket receive buffer until the destination arms its first read.
 func (l *Loop) detachForTransplant(fd int, cs *connState) {
 	l.detachFromEpoll(fd, cs)
+	l.dropAsk(cs) // celeris#657 P8: never pool a connState an ask still names
+	if cs.dispatched {
+		// A conn that has had a dispatch goroutine and was reverted to inline
+		// (serveAsync, celeris#364): an entry the goroutine made may still sit
+		// in the detach queue naming cs, and a pooled, reissued connState under
+		// it is the celeris#669 class. Marked handed over instead, so every
+		// entry finds transplanted and does nothing, and left to the garbage
+		// collector, as finishTransplantHandoff leaves its conn.
+		cs.transplanted = true
+		return
+	}
 	// Return the epoll connState to the pool. This clears h1State/buffers but
 	// does NOT close the fd (that is closeConn's job) — the fd lives on under
 	// the io_uring engine.
-	l.dropAsk(cs) // celeris#657 P8: never pool a connState an ask still names
 	releaseConnState(cs)
 }
 

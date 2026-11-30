@@ -107,7 +107,12 @@ func refusesRecv(cs *connState) bool {
 	if !cs.detected {
 		return cs.detectN == 0
 	}
-	if cs.asyncPromoted {
+	if cs.asyncPromoted.Load() {
+		// A true read may be stale: the dispatch goroutine reverts a conn
+		// (serveAsync, celeris#364) at a park, and the look under its locks that
+		// follows finds a conn with no goroutine (asyncRun false) and reads it
+		// as an idle or a busy conn by its parser, as it reads a promoted conn
+		// whose goroutine has not started. A false read is a loop-owned conn.
 		// protocol, h1State and h2State are the dispatch goroutine's, which
 		// writes them in switchToH2Local under detachMu: not read here but
 		// under the lock (promotedRequestInProgress). The conn is HTTP/1 until the
@@ -191,7 +196,12 @@ func (l *Loop) closeIdleH1(first bool, now int64) int {
 		// closeConn takes the lock itself, and a goroutine that is parked exits on
 		// the asyncClosed it sets.
 		ended, promotedIdle := false, false
-		if cs.asyncPromoted {
+		// A true read may be stale: the dispatch goroutine reverts a conn
+		// (serveAsync, celeris#364) at a park, and the look under its locks that
+		// follows finds a conn with no goroutine (asyncRun false) and reads it
+		// as an idle or a busy conn by its parser, as it reads a promoted conn
+		// whose goroutine has not started. A false read is a loop-owned conn.
+		if cs.asyncPromoted.Load() {
 			ended, promotedIdle = promotedGateState(cs)
 			if !ended && !promotedIdle {
 				continue
@@ -328,7 +338,9 @@ func (l *Loop) stopDetachedProducers() {
 		// h1State is read before the lock only on a conn the loop owns: on a
 		// promoted conn the dispatch goroutine sets it to nil in the h2c switch,
 		// under detachMu, so it is read under the lock (celeris#885 item 28).
-		promoted := cs.asyncPromoted
+		// A true read may be stale (a revert, serveAsync): the lock and the
+		// re-read of h1State below are what make either value safe.
+		promoted := cs.asyncPromoted.Load()
 		if !promoted && (cs.h1State == nil || !cs.h1State.Detached.Load()) {
 			continue
 		}
@@ -457,7 +469,9 @@ func (l *Loop) h1InProgress() bool {
 		if cs.hijacked.Load() {
 			continue
 		}
-		if cs.asyncPromoted {
+		// A true read may be stale (a revert, serveAsync): the look under the
+		// conn's locks reads a conn with no goroutine by its parser.
+		if cs.asyncPromoted.Load() {
 			if promotedRequestInProgress(cs, first) {
 				l.h1InProgressNext = now + int64(h2PoolDrainPollMs*time.Millisecond)
 				return true

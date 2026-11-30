@@ -405,8 +405,12 @@ func (r *router) isPromoted(fullPath string) bool {
 		return false
 	}
 	if nowNano()-v.(int64) > int64(adaptivePromoteTTL) {
-		// Expired: re-enter the learning/inline path to re-evaluate.
-		r.promoted.Delete(fullPath)
+		// Expired: re-enter the learning/inline path to re-evaluate. Deleted
+		// only if the stamp is still the one read above: a promotion stored
+		// since (promoteRoute from another loop) is a fresh one, and a plain
+		// Delete erased it, so the route read un-promoted at once and the
+		// conns that follow it back to inline (celeris#364) reverted early.
+		r.promoted.CompareAndDelete(fullPath, v)
 		if sv, ok := r.slowStreak.Load(fullPath); ok {
 			sv.(*atomic.Int32).Store(0)
 		}
