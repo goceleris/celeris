@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 
@@ -130,6 +131,19 @@ type FrameWriter interface {
 // All engine adapters, test recorders, and stdlib bridges implement this.
 type ResponseWriter interface {
 	WriteResponse(stream *Stream, status int, headers [][2]string, body []byte) error
+}
+
+// EventLoopRun is an optional interface of a ResponseWriter. Only the writer
+// that the processor gives an inline handler implements it: that handler runs on
+// the thread that called the processor, which on the native engines is an event
+// loop. A stream run on the worker pool, and a stream of the std engine, never
+// has such a writer. The celeris Context asks for it (and so tells a handler
+// that would hold an event loop from one that cannot) without any state on the
+// stream or any work on the request path.
+type EventLoopRun interface {
+	// EventLoopLogger is the logger of the server that owns the event loop;
+	// nil when none is set.
+	EventLoopLogger() *slog.Logger
 }
 
 // FileResponder is an optional interface a ResponseWriter may implement
