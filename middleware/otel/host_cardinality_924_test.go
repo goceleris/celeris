@@ -159,12 +159,28 @@ func TestMetricsKeepTheirSeriesUnderManyHostsOnARealServer924(t *testing.T) {
 		get(fmt.Sprintf("h%d.attacker.example", i))
 	}
 	get("api.example.com")
-	m := findMetric(collectMetrics(t, reader), "http.server.request.duration")
-	if m == nil {
-		t.Fatal("no http.server.request.duration")
-	}
-	hist := m.Data.(metricdata.Histogram[float64])
+	// The server writes and flushes an answer inside the handler, before the
+	// middleware records the request's duration, so the client can have the
+	// last answer a moment before the last request is counted (the earlier
+	// ones are counted: a connection serves one request at a time). Collect
+	// until the count is all of them, with a deadline, not after a fixed wait.
+	var hist metricdata.Histogram[float64]
 	var count uint64
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		m := findMetric(collectMetrics(t, reader), "http.server.request.duration")
+		if m == nil {
+			t.Fatal("no http.server.request.duration")
+		}
+		hist = m.Data.(metricdata.Histogram[float64])
+		count = 0
+		for _, dp := range hist.DataPoints {
+			count += dp.Count
+		}
+		if count >= n+1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	for _, dp := range hist.DataPoints {
 		if v, ok := dp.Attributes.Value("otel.metric.overflow"); ok && v.AsBool() {
 			t.Errorf("an overflow series: %d requests in it", dp.Count)
@@ -172,7 +188,6 @@ func TestMetricsKeepTheirSeriesUnderManyHostsOnARealServer924(t *testing.T) {
 		if _, ok := dp.Attributes.Value(semconv.ServerAddressKey); ok {
 			t.Errorf("a series carries server.address")
 		}
-		count += dp.Count
 	}
 	if len(hist.DataPoints) != 1 || count != n+1 {
 		t.Errorf("%d series holding %d requests, want 1 series holding %d", len(hist.DataPoints), count, n+1)
