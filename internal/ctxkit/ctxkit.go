@@ -39,6 +39,16 @@ var ReclaimUnusedStreamWriter func(c any) bool
 var FileFromDir func(c any, baseDir, userPath, contentType string,
 	onOpen func(modTime time.Time, size int64), hidden func(rel string) bool) error
 
+// RefuseLoopStream is registered by the celeris package at init time: it is
+// Context.refuseLoopStream for middleware that run a long-lived stream in the
+// handler on HTTP/2 (middleware/sse). c is the *celeris.Context and what names
+// the stream in the message ("SSE stream"). It returns nil when the stream may
+// run: HTTP/1, the std engine, a stream on the h2 worker pool, or an engine
+// with a detach hook. Otherwise the stream would hold the event loop thread that
+// runs it, and it returns the error to answer the request with, after one
+// warning for the route (not one per request).
+var RefuseLoopStream func(c any, what string) error
+
 // workerIDKey is the private context key carrying the event-loop worker ID
 // that accepted / is servicing the current connection. Engines set it at
 // accept time via WithWorkerID; handlers read it via
