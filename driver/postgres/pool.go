@@ -151,6 +151,16 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // worker N preferentially acquires conns whose event-loop callbacks land on
 // worker N.
 //
+// # Context
+//
+// A call ends when its context ends: it returns the context's error and cancels
+// the statement on the server. On a connection in direct mode (the mode of a Pool
+// opened without an engine, or with one that runs handlers asynchronously) a
+// cancel is noticed up to 2 ms after it lands, plus the platform's timer latency;
+// a statement that finishes in that window returns its result (a result that
+// arrived is a result); a deadline is not delayed: the call ends at the deadline.
+// A statement that has waited longer than 2 ms ends as soon as its context does.
+//
 // # Session state
 //
 // Every call (QueryContext, ExecContext, QueryRow, Ping) takes a connection

@@ -12,9 +12,12 @@ import (
 
 // A statement under a context that is exactly the standard library's timer
 // context (context.WithTimeout, context.WithDeadline) does not put the context's
-// deadline on the socket: the context.AfterFunc of armCtxWatch fires at the
-// deadline and wakes the read, as it does for an explicit cancel. Every other
-// context keeps the socket deadline. These tests observe the deadlines a
+// deadline on the socket, unless the deadline is inside the bound of the watch
+// (ctxWatchBound): the context.AfterFunc of armCtxWatch, armed once the statement
+// has waited past the bound, fires at the deadline and wakes the read, as it does
+// for an explicit cancel. Every other context keeps the socket deadline. Until the
+// statement has waited past the bound the socket carries a rolling deadline
+// (prepareRead), which is the "roll" below. These tests observe the deadlines a
 // statement's context sets with testHookReadDeadline.
 
 // readDeadlineLog records every read deadline a statement's context sets on the
@@ -22,6 +25,7 @@ import (
 type readDeadlineLog struct {
 	mu  sync.Mutex
 	got []time.Time
+	at  []time.Time // when each was seen
 }
 
 func logReadDeadlines(t *testing.T) *readDeadlineLog {
@@ -30,6 +34,7 @@ func logReadDeadlines(t *testing.T) *readDeadlineLog {
 	h := func(d time.Time) {
 		l.mu.Lock()
 		l.got = append(l.got, d)
+		l.at = append(l.at, time.Now())
 		l.mu.Unlock()
 	}
 	testHookReadDeadline.Store(&h)
@@ -44,15 +49,20 @@ func (l *readDeadlineLog) all() []time.Time {
 }
 
 // describe names each recorded deadline: "zero" (a clear), "dl" (the context's
-// deadline), or "now" (anything else: the callback's wake).
+// deadline), "roll" (a deadline in the future of the moment it was set: the
+// rolling deadline), or "now" (anything else: the callback's wake).
 func (l *readDeadlineLog) describe(dl time.Time) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	var out []string
-	for _, d := range l.all() {
+	for i, d := range l.got {
 		switch {
 		case d.IsZero():
 			out = append(out, "zero")
 		case d.Equal(dl):
 			out = append(out, "dl")
+		case d.After(l.at[i]):
+			out = append(out, "roll")
 		default:
 			out = append(out, "now")
 		}
@@ -121,9 +131,11 @@ func TestEndsAtItsDeadlineIsTheTypeOfTheStandardTimerContext(t *testing.T) {
 	}
 }
 
-// A statement under a timer context that answers in time sets no read deadline
-// and clears none, and the context's expiry after the statement touches nothing.
-func TestTimerCtxStatementThatAnswersTouchesNoSocketDeadline(t *testing.T) {
+// A statement under a timer context that answers in time puts nothing of the
+// context's on the socket: not its deadline, and no clear, only the rolling
+// deadline of the bound; and the context's expiry after the statement touches
+// nothing. The statement after it, under no context, clears the rolling deadline.
+func TestTimerCtxStatementThatAnswersPutsOnlyTheRollingDeadlineOnTheSocket(t *testing.T) {
 	f := startMarkerPG(t)
 	p := openMarkerPool(t, f)
 	if _, err := marker(context.Background(), p, "warm"); err != nil {
@@ -138,26 +150,35 @@ func TestTimerCtxStatementThatAnswersTouchesNoSocketDeadline(t *testing.T) {
 			t.Fatalf("statement %d: %q, %v", i, got, err)
 		}
 	}
-	if got := l.all(); len(got) != 0 {
-		t.Fatalf("a timer-context statement set or cleared the socket deadline: %v", got)
+	dl, _ := ctx.Deadline()
+	rolls := l.describe(dl)
+	if len(rolls) == 0 || len(rolls) > 3 {
+		t.Fatalf("socket deadlines set = %v, want the rolling deadline (once, or again if the runner was slow)", rolls)
+	}
+	for _, d := range rolls {
+		if d != "roll" {
+			t.Fatalf("a timer-context statement that answered set %v on the socket, want only the rolling deadline", rolls)
+		}
 	}
 	// the context's deadline passes between statements: nothing happens to the conn
 	time.Sleep(120 * time.Millisecond)
 	if got, err := marker(context.Background(), p, "after"); err != nil || got != "after" {
 		t.Fatalf("the statement after the expiry: %q, %v", got, err)
 	}
-	if got := l.all(); len(got) != 0 {
-		t.Fatalf("the expiry between statements touched the socket deadline: %v", got)
+	if got := l.describe(dl); !sameStrings(got, append(rolls, "zero")) {
+		t.Fatalf("socket deadlines set = %v, want %v and a clear for the statement under no context", got, rolls)
 	}
 	if got := f.sessionCount(); got != 1 {
 		t.Fatalf("sessions = %d, want 1", got)
 	}
 }
 
-// A timer context ends a statement at its deadline without a socket deadline: the
-// call returns the context's error at (not before) the deadline, the only
-// deadline set on the socket is the callback's "now", and the clear that follows.
-func TestTimerCtxEndsTheCallAtItsDeadlineWithoutASocketDeadline(t *testing.T) {
+// A timer context ends a statement at its deadline without its deadline on the
+// socket: the call returns the context's error at (not before) the deadline; the
+// deadlines set on the socket are the rolling deadline, its clear when the
+// statement has waited past the bound, the callback's "now", and the clear that
+// follows.
+func TestTimerCtxEndsTheCallAtItsDeadlineWithoutItsDeadlineOnTheSocket(t *testing.T) {
 	for _, mk := range []struct {
 		name string
 		mk   func() (context.Context, context.CancelFunc)
@@ -195,11 +216,11 @@ func TestTimerCtxEndsTheCallAtItsDeadlineWithoutASocketDeadline(t *testing.T) {
 				if ended.Before(dl) {
 					t.Fatalf("the call returned %v before the deadline", dl.Sub(ended))
 				}
-				if got, want := l.describe(dl), []string{"now", "zero"}; !sameStrings(got, want) {
+				if got, want := l.describe(dl), []string{"roll", "zero", "now", "zero"}; !sameStrings(got, want) {
 					t.Fatalf("socket deadlines set = %v, want %v (the context's own deadline must not be put on the socket)", got, want)
 				}
-				if first := l.all()[0]; first.Before(dl) {
-					t.Fatalf("the wake was set %v before the deadline", dl.Sub(first))
+				if wake := l.all()[2]; wake.Before(dl) {
+					t.Fatalf("the wake was set %v before the deadline", dl.Sub(wake))
 				}
 				if _, err := p.ExecContext(context.Background(), "SELECT next"); err != nil {
 					t.Fatalf("the next statement failed: %v", err)
@@ -212,9 +233,9 @@ func TestTimerCtxEndsTheCallAtItsDeadlineWithoutASocketDeadline(t *testing.T) {
 	}
 }
 
-// Every other context that ends mid-statement keeps what it had: the socket
-// deadline is its deadline (a context without one sets none; its cancel is the
-// callback's "now").
+// Every other context that ends mid-statement keeps what it had once the
+// statement has waited past the bound: the socket deadline is its deadline (a
+// context without one sets none; its cancel is the callback's "now").
 func TestOtherContextsKeepTheSocketDeadline(t *testing.T) {
 	type kv struct{}
 	const d = 100 * time.Millisecond
@@ -273,11 +294,14 @@ func TestOtherContextsKeepTheSocketDeadline(t *testing.T) {
 			if len(got) < 2 || got[len(got)-1] != "zero" {
 				t.Fatalf("socket deadlines set = %v, want them cleared at the end", got)
 			}
-			if tc.hasDL && got[0] != "dl" {
-				t.Fatalf("socket deadlines set = %v, want the context's deadline first", got)
+			if got[0] != "roll" {
+				t.Fatalf("socket deadlines set = %v, want the rolling deadline first", got)
 			}
-			if !tc.hasDL && !sameStrings(got, []string{"now", "zero"}) {
-				t.Fatalf("socket deadlines set = %v, want [now zero]", got)
+			if tc.hasDL && got[1] != "dl" {
+				t.Fatalf("socket deadlines set = %v, want the context's deadline once the statement waited past the bound", got)
+			}
+			if !tc.hasDL && !sameStrings(got, []string{"roll", "zero", "now", "zero"}) {
+				t.Fatalf("socket deadlines set = %v, want [roll zero now zero]", got)
 			}
 			if _, err := p.ExecContext(context.Background(), "SELECT next"); err != nil {
 				t.Fatalf("the next statement failed: %v", err)
@@ -380,7 +404,7 @@ func TestTimerCtxDeadlineWakesTheBlockedReadLikeAnExplicitCancel(t *testing.T) {
 				t.Fatalf("no CancelRequest was sent: %v", f.events())
 			}
 			shapes[i] = l.describe(dl)
-			if want := []string{"now", "zero"}; !sameStrings(shapes[i], want) {
+			if want := []string{"roll", "zero", "now", "zero"}; !sameStrings(shapes[i], want) {
 				t.Fatalf("socket deadlines set = %v, want %v", shapes[i], want)
 			}
 			if _, err := p.ExecContext(context.Background(), "SELECT next"); err != nil {
@@ -441,8 +465,8 @@ func TestTimerCtxCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 	if el < 130*time.Millisecond {
 		t.Fatalf("the call returned after %v, before the held callback had run to its end", el)
 	}
-	if got, want := l.describe(dl), []string{"now", "zero"}; !sameStrings(got, want) {
-		t.Fatalf("socket deadlines set = %v, want %v (the callback's wake, cleared)", got, want)
+	if got, want := l.describe(dl), []string{"roll", "zero", "now", "zero"}; !sameStrings(got, want) {
+		t.Fatalf("socket deadlines set = %v, want %v (the rolling deadline, its clear, the callback's wake, cleared)", got, want)
 	}
 	f.onQuery.Store(nil)
 	requireCleanOrReplaced(t, f, p, 1, false)

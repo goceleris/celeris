@@ -533,7 +533,10 @@ func TestDirectCancelAtEachPointOfAStatement(t *testing.T) {
 // the callback has run to its end, and the deadline it set is cleared, so the next
 // statement on the conn is not poisoned. The held callback is the one case in
 // which stopping the watch fails (the context ended first), so this is the test
-// of the wait.
+// of the wait. The watch is armed once a statement has waited past the bound
+// (ctxWatchBound), so the backend holds the statement's reply back for 12 ms; the
+// context ends 8 ms into the statement (before the reply) or as the reply is
+// written (after it).
 func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -543,12 +546,19 @@ func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 		{"cancel-before-the-reply", func(f *markerPG, cancel context.CancelFunc) {
 			h := func(q string) {
 				if q == "SELECT held" {
-					cancel()
+					time.AfterFunc(8*time.Millisecond, cancel)
+					time.Sleep(12 * time.Millisecond)
 				}
 			}
 			f.onQuery.Store(&h)
 		}},
 		{"cancel-after-the-reply", func(f *markerPG, cancel context.CancelFunc) {
+			wait := func(q string) {
+				if q == "SELECT held" {
+					time.Sleep(12 * time.Millisecond)
+				}
+			}
+			f.onQuery.Store(&wait)
 			h := func(q string) {
 				if q == "SELECT held" {
 					cancel()
@@ -794,30 +804,45 @@ func spin(d time.Duration) {
 	}
 }
 
-// Nothing is armed for a context that can never end; a context that can end arms
-// one watch per statement and leaves none behind. Each case has a pool, and so a
-// conn, of its own: the callback is built once per conn.
+// Nothing is armed for a context that can never end, nor for a statement that is
+// answered at once; a context that can end arms one watch per statement that
+// waits past the bound (the backend holds the reply back for 10 ms) and leaves none
+// behind. Each case has a pool, and so a conn, of its own: the callback is built
+// once per conn.
 func TestDirectCtxWatchIsArmedOnlyForAContextThatCanEnd(t *testing.T) {
 	type kv struct{}
 	for _, tc := range []struct {
 		name  string
 		mk    func() (context.Context, context.CancelFunc)
 		armed bool
+		quick bool // answered at once, not after 10 ms
 	}{
-		{"background", func() (context.Context, context.CancelFunc) { return context.Background(), func() {} }, false},
+		{"background", func() (context.Context, context.CancelFunc) { return context.Background(), func() {} }, false, false},
 		{"background with a value", func() (context.Context, context.CancelFunc) {
 			return context.WithValue(context.Background(), kv{}, 1), func() {}
-		}, false},
-		{"cancel only", func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, true},
+		}, false, false},
+		{"cancel only", func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, true, false},
+		{"cancel only, answered at once", func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }, false, true},
 		{"deadline", func() (context.Context, context.CancelFunc) {
 			return context.WithTimeout(context.Background(), time.Hour)
-		}, true},
+		}, true, false},
+		{"deadline, answered at once", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), time.Hour)
+		}, false, true},
 		{"foreign with a deadline and no Done", func() (context.Context, context.CancelFunc) {
 			return &noDoneCtx{dl: time.Now().Add(time.Hour)}, func() {}
-		}, false},
+		}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startMarkerPG(t)
+			if !tc.quick {
+				hold := func(q string) {
+					if q == "SELECT x" {
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				f.onQuery.Store(&hold)
+			}
 			p := openMarkerPool(t, f)
 			ctx, cancel := tc.mk()
 			defer cancel()
