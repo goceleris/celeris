@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"os"
@@ -51,6 +53,22 @@ func TestAQuickStatementUnderACancellableContextArmsNoWatch(t *testing.T) {
 	}
 }
 
+// execWithin runs p.ExecContext in a goroutine and fails the test if the call has
+// not returned after 5 s, so that a call that hangs fails the test where it stands
+// and does not wait for go test's own timeout.
+func execWithin(ctx context.Context, t *testing.T, p *Pool, query string, args ...any) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { _, err := p.ExecContext(ctx, query, args...); done <- err }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%q did not return within 5 s", query)
+		return nil
+	}
+}
+
 // A statement that waits well past any bound (the backend sends nothing until a
 // cancel reaches it) is watched: the watch is armed once, and a cancel that lands
 // while it waits ends the call promptly with the context's error.
@@ -67,7 +85,7 @@ func TestAStatementThatWaitsIsWatched(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 	start := time.Now()
-	_, err := p.ExecContext(ctx, "SELECT slow")
+	err := execWithin(ctx, t, p, "SELECT slow")
 	took := time.Since(start)
 	cancel()
 	if !errors.Is(err, context.Canceled) {
@@ -94,7 +112,7 @@ func TestACancelAtAnyInstantEndsAWaitingStatementWithinABound(t *testing.T) {
 		after := time.Duration(rng.Int63n(int64(6 * time.Millisecond)))
 		time.AfterFunc(after, cancel)
 		start := time.Now()
-		_, err := p.ExecContext(ctx, "SELECT slow")
+		err := execWithin(ctx, t, p, "SELECT slow")
 		took := time.Since(start)
 		cancel()
 		if !errors.Is(err, context.Canceled) {
@@ -445,27 +463,49 @@ func TestAStatementThatFinishesInsideTheBoundReturnsItsResult(t *testing.T) {
 	}
 }
 
-// A deadline is not delayed by the bound: inside it, the socket carries the
-// deadline; beyond it, the watch armed once the statement has waited puts it
-// there.
+// A deadline is not delayed by the bound. With a bound far longer than the
+// deadline, the socket carries the context's deadline, and the call ends at it, not
+// at the bound; with a bound shorter than the deadline, the watch armed once the
+// statement has waited ends it at the deadline. Both for the standard library's
+// timer context and for a value context over one (which takes the socket's
+// deadline instead of the context's own timer).
 func TestADeadlineIsNotDelayedByTheBound(t *testing.T) {
-	withBound(t, 100*time.Millisecond)
+	const slack = 300 * time.Millisecond // a timer's lateness on a loaded runner
+	type kv struct{}
 	f := startPartialPG(t)
 	p := openDirectPool(t, f.addr)
 	for _, tc := range []struct {
-		name string
-		d    time.Duration
-	}{{"inside the bound", 20 * time.Millisecond}, {"beyond the bound", 300 * time.Millisecond}} {
-		ctx, cancel := context.WithTimeout(context.Background(), tc.d)
-		start := time.Now()
-		_, err := p.ExecContext(ctx, "SELECT hang")
-		took := time.Since(start)
-		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("%s: got %v, want context.DeadlineExceeded", tc.name, err)
-		}
-		if took < tc.d || took > tc.d+250*time.Millisecond {
-			t.Fatalf("%s: a deadline of %v ended the call after %v", tc.name, tc.d, took)
+		name  string
+		bound time.Duration
+		d     time.Duration
+	}{
+		{"inside a long bound, 30 ms", 1500 * time.Millisecond, 30 * time.Millisecond},
+		{"inside a long bound, 200 ms", 1500 * time.Millisecond, 200 * time.Millisecond},
+		{"beyond the bound, 300 ms", 100 * time.Millisecond, 300 * time.Millisecond},
+	} {
+		for _, wrapped := range []bool{false, true} {
+			name := tc.name
+			if wrapped {
+				name += ", under a value context"
+			}
+			t.Run(name, func(t *testing.T) {
+				withBound(t, tc.bound)
+				timer, cancel := context.WithTimeout(context.Background(), tc.d)
+				defer cancel()
+				ctx := timer
+				if wrapped {
+					ctx = context.WithValue(timer, kv{}, 1)
+				}
+				dl, _ := ctx.Deadline()
+				err := execWithin(ctx, t, p, "SELECT hang")
+				ended := time.Now()
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("got %v, want context.DeadlineExceeded", err)
+				}
+				if ended.Before(dl) || ended.Sub(dl) >= slack {
+					t.Fatalf("a deadline of %v with a bound of %v ended the call %v after it", tc.d, tc.bound, ended.Sub(dl))
+				}
+			})
 		}
 	}
 }
@@ -509,6 +549,228 @@ func TestEveryReadDeadlineIsSetThroughTheMethods(t *testing.T) {
 			if !ok {
 				t.Errorf("%s:%d sets a read deadline outside setReadDeadline, setCtxDeadline and rollDeadline: %s", name, n, line)
 			}
+		}
+	}
+}
+
+// twoTripPG is a backend that answers the extended protocol in rounds, each ended by
+// a Sync. A write with arguments (UPDATE ... $1) that the conn has not prepared takes
+// two rounds in one call, as the driver prepares and caches it: Parse + Describe +
+// Sync, then Bind + Execute + Sync.
+//
+//	the prepare round   answered after prepareDelay
+//	the execute round   of a statement whose text contains "hang": no byte until a
+//	                    CancelRequest reaches it; then 57014 + ReadyForQuery. Of any
+//	                    other: answered at once
+type twoTripPG struct {
+	addr         string
+	prepareDelay time.Duration
+	syncs        atomic.Int64
+	// executing is signalled each time an execute round that hangs begins.
+	executing chan struct{}
+	cancel    chan struct{}
+	done      chan struct{}
+}
+
+func startTwoTripPG(t *testing.T, prepareDelay time.Duration) *twoTripPG {
+	t.Helper()
+	f := &twoTripPG{prepareDelay: prepareDelay, executing: make(chan struct{}, 16), cancel: make(chan struct{}, 8), done: make(chan struct{})}
+	f.addr = startFakePG(t, f.serve)
+	t.Cleanup(func() { close(f.done) })
+	return f
+}
+
+func twoTripCstr(b []byte) (string, []byte) {
+	i := bytes.IndexByte(b, 0)
+	if i < 0 {
+		return string(b), nil
+	}
+	return string(b[:i]), b[i+1:]
+}
+
+func (f *twoTripPG) serve(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	var lenBuf [4]byte
+	if _, err := readFull(c, lenBuf[:]); err != nil {
+		return
+	}
+	n := int(binary.BigEndian.Uint32(lenBuf[:]))
+	body := make([]byte, n-4)
+	if _, err := readFull(c, body); err != nil {
+		return
+	}
+	if n == 16 && int32(binary.BigEndian.Uint32(body[:4])) == cancelRequestCode {
+		select {
+		case f.cancel <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if writeAuthOK(c) != nil || writeBackendKeyData(c, 7, 9) != nil || writeReadyForQuery(c, 'I') != nil {
+		return
+	}
+	stmts := map[string]string{} // statement name -> text
+	var out []byte
+	add := func(typ byte, payload []byte) {
+		out = append(out, typ, 0, 0, 0, 0)
+		binary.BigEndian.PutUint32(out[len(out)-4:], uint32(4+len(payload)))
+		out = append(out, payload...)
+	}
+	var bound string // text of the statement of the last Bind of this round
+	for {
+		typ, payload, err := readMsg(c)
+		if err != nil || typ == protocol.MsgTerminate {
+			return
+		}
+		switch typ {
+		case protocol.MsgParse:
+			name, rest := twoTripCstr(payload)
+			text, _ := twoTripCstr(rest)
+			stmts[name] = text
+			add(protocol.BackendParseComplete, nil)
+		case protocol.MsgDescribe:
+			add(protocol.BackendParameterDesc, []byte{0, 1, 0, 0, 0, 23})
+			add(protocol.BackendNoData, nil)
+		case protocol.MsgBind:
+			_, rest := twoTripCstr(payload)
+			name, _ := twoTripCstr(rest)
+			bound = stmts[name]
+			add(protocol.BackendBindComplete, nil)
+		case protocol.MsgExecute:
+			add(protocol.BackendCommandComplete, append([]byte("SELECT 0"), 0))
+		case protocol.MsgSync:
+			f.syncs.Add(1)
+			switch {
+			case bound == "": // the prepare round
+				select {
+				case <-time.After(f.prepareDelay):
+				case <-f.done:
+					return
+				}
+			case strings.Contains(bound, "hang"):
+				for len(f.cancel) > 0 {
+					<-f.cancel
+				}
+				select {
+				case f.executing <- struct{}{}:
+				default:
+				}
+				if len(out) > 0 {
+					_, _ = c.Write(out)
+					out = out[:0]
+				}
+				select {
+				case <-f.cancel:
+				case <-f.done:
+					return
+				}
+				_ = writeMsg(c, protocol.BackendErrorResponse, []byte("SERROR\x00VERROR\x00C57014\x00Mcanceling statement due to user request\x00\x00"))
+			}
+			add(protocol.BackendReadyForQuery, []byte{'I'})
+			_, _ = c.Write(out)
+			out = out[:0]
+			bound = ""
+		}
+	}
+}
+
+// A call with two rounds, each slower than the bound, is watched in the second round
+// as in the first. A cancel during the second round ends the call: inside the bound
+// of that round at the latest when the bound ends, after it at once.
+func TestACancelDuringTheSecondOfTwoSlowRoundsEndsTheCall(t *testing.T) {
+	const bound = 50 * time.Millisecond
+	withBound(t, bound)
+	f := startTwoTripPG(t, 3*bound) // the prepare round is slower than the bound
+	p := openDirectPool(t, f.addr)
+	// The setup: an ordinary statement with an argument takes two rounds.
+	before := f.syncs.Load()
+	if err := execWithin(context.Background(), t, p, "UPDATE ok SET v = $1 /*setup*/", 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.syncs.Load() - before; got != 2 {
+		t.Fatalf("a statement with an argument took %d rounds, the test needs 2", got)
+	}
+	for i, tc := range []struct {
+		name  string
+		after time.Duration // into the second round
+		max   time.Duration // the call must end within this after the cancel
+	}{
+		{"inside the bound of the second round", 10 * time.Millisecond, bound + 250*time.Millisecond},
+		{"after the bound of the second round", 3 * bound, 250 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := p.ExecContext(ctx, fmt.Sprintf("UPDATE hang SET v = $1 /*%d*/", i), 1); done <- err }()
+			select {
+			case <-f.executing:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the second round never began")
+			}
+			time.Sleep(tc.after)
+			at := time.Now()
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v, want context.Canceled", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("a cancel during the second round did not end the call within 5 s")
+			}
+			if took := time.Since(at); took > tc.max {
+				t.Fatalf("a cancel %v into the second round ended the call after %v, want within %v", tc.after, took, tc.max)
+			}
+			if err := execWithin(context.Background(), t, p, "UPDATE ok SET v = $1 /*next*/", 1); err != nil {
+				t.Fatalf("the next statement: %v", err)
+			}
+		})
+	}
+}
+
+// A deadline that falls inside the second of two slow rounds is not delayed: the call
+// ends at the deadline, inside the bound of that round (the socket's deadline) and
+// after it (the watch). For the standard library's timer context and a value context.
+func TestADeadlineInsideTheSecondOfTwoSlowRoundsIsNotDelayed(t *testing.T) {
+	const bound = 50 * time.Millisecond
+	const slack = 300 * time.Millisecond
+	const prepare = 3 * bound
+	withBound(t, bound)
+	f := startTwoTripPG(t, prepare)
+	p := openDirectPool(t, f.addr)
+	type kv struct{}
+	n := 0
+	for _, tc := range []struct {
+		name string
+		d    time.Duration // from the start of the call
+	}{
+		{"inside the bound of the second round", prepare + bound/3},
+		{"after the bound of the second round", prepare + 3*bound},
+	} {
+		for _, wrapped := range []bool{false, true} {
+			name := tc.name
+			if wrapped {
+				name += ", under a value context"
+			}
+			t.Run(name, func(t *testing.T) {
+				n++
+				timer, cancel := context.WithTimeout(context.Background(), tc.d)
+				defer cancel()
+				ctx := timer
+				if wrapped {
+					ctx = context.WithValue(timer, kv{}, 1)
+				}
+				dl, _ := ctx.Deadline()
+				err := execWithin(ctx, t, p, fmt.Sprintf("UPDATE hang SET v = $1 /*d%d*/", n), 1)
+				ended := time.Now()
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("got %v, want context.DeadlineExceeded", err)
+				}
+				if ended.Before(dl) || ended.Sub(dl) >= slack {
+					t.Fatalf("a deadline of %v ended the call %v after it", tc.d, ended.Sub(dl))
+				}
+			})
 		}
 	}
 }

@@ -1142,7 +1142,10 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 	// the end of the context is made to wake it. A statement that gets its reply
 	// quickly pays nothing for that; one that waits longer than ctxWatchBound is
 	// watched (cancel.go, armCtxWatch):
-	//   - a context that can never end (Background): the socket carries no deadline;
+	//   - context.Background() itself: the socket carries no deadline. Every other
+	//     context that can never end (context.TODO(), a value context over
+	//     Background, WithoutCancel) takes the rolling deadline below and, once the
+	//     statement is past the bound, gets one wake that watchPastBound then clears;
 	//   - a context with a deadline inside the bound: the socket's read deadline is
 	//     the context's deadline for this statement, exactly (prepareRead);
 	//   - any other context: the socket carries a rolling read deadline, refreshed

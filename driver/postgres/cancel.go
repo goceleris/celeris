@@ -330,11 +330,11 @@ func (c *pgConn) prepareRead(ctx context.Context, dl time.Time, hasDL bool) {
 // waited past the bound, so from here it is watched as a statement was before the
 // bound existed. The socket's deadline is settled first (the context's own
 // deadline, except for a stdlib timer context, whose Done closes at its deadline,
-// or none), the watch armed second: a context that ends in between runs the
-// callback, which sets a read deadline of "now" after this deadline and so wakes
-// the next read, and one that ended earlier is seen by the ctx.Err() check at the
-// top of driveDirect's loop. The other order would let this clear a wake the
-// callback had already set.
+// or none), the watch armed second: a context that ends after that runs the
+// callback, which sets a read deadline of "now" and so wakes the next read, and
+// one that ended before the watch was armed is seen by the ctx.Err() check at the
+// top of driveDirect's loop, which is also what catches the other order (arming
+// first). The order is kept because it is the one that needs no such argument.
 func (c *pgConn) watchPastBound(ctx context.Context, dl time.Time, hasDL bool) {
 	w := &c.cw
 	if hasDL && !endsAtItsDeadline(ctx) {
