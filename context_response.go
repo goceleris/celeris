@@ -1641,9 +1641,9 @@ func (c *Context) SetWSIdleDeadline(ns int64) {
 
 // EngineSupportsAsyncDetach reports whether the active engine has the
 // machinery to keep the connection alive after the request handler
-// returns. True on native engines (epoll, io_uring) and on stream
-// transports that have wired an OnDetach hook; false on the std engine
-// (which closes the conn the moment the request handler returns).
+// returns. True for an HTTP/1.1 connection on the native engines (epoll,
+// io_uring) and where an OnDetach hook is wired; false for an HTTP/2 stream (no
+// hook) and on the std engine (which closes the conn when the handler returns).
 //
 // Middleware that spawns a goroutine to drive a long-lived stream
 // (Server-Sent Events, WebSocket, chunked progress) should consult
