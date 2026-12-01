@@ -76,12 +76,15 @@ func TestAContextThatCannotEndAllocatesNothingExtra(t *testing.T) {
 }
 
 // A statement through the pool reaches the watch: each one under a context that
-// can end arms it. This asserts only that the arming happened at least once per
-// statement (the hook is process-wide, so a statement of another test can add,
-// never take away); that a statement under a context that cannot end arms none is
-// the test above.
-func TestAStatementUnderACancellableContextArmsItsWatch(t *testing.T) {
+// can end, and that waits past the bound of the watch (the backend answers after
+// 30 ms, far past ctxWatchBound), arms it. This asserts only that the arming
+// happened at least once per statement (the hook is process-wide, so a statement
+// of another test can add, never take away); that a statement under a context that
+// cannot end arms none is the test above, and that a statement answered at once
+// arms none is the test of ctx_lazy_watch_test.go.
+func TestAStatementThatWaitsUnderACancellableContextArmsItsWatch(t *testing.T) {
 	f := startSilentPG(t, 0)
+	f.slowDelay = 30 * time.Millisecond
 	p := openDirectPool(t, f.addr)
 	if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil { // dial
 		t.Fatal(err)
@@ -92,14 +95,14 @@ func TestAStatementUnderACancellableContextArmsItsWatch(t *testing.T) {
 	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	const n = 50
+	const n = 10
 	for range n {
-		if _, err := p.ExecContext(ctx, "SELECT 1"); err != nil {
+		if _, err := p.ExecContext(ctx, "SELECT slow"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if got := armed.Load(); got < n {
-		t.Fatalf("%d statements under a cancellable context armed the watch %d times", n, got)
+		t.Fatalf("%d statements that waited under a cancellable context armed the watch %d times", n, got)
 	}
 }
 

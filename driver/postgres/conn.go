@@ -1139,47 +1139,37 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 		c.directBuf = make([]byte, 16<<10)
 	}
 	// A direct conn waits in a socket read that does not look at the context, so
-	// the end of the context is made to wake it (cancel.go, armCtxWatch):
-	//   - a context with a deadline: the socket's read deadline is the context's
-	//     deadline for this statement (a context of any type, one whose Done is
-	//     never closed included), except for the standard library's own timer
-	//     context (endsAtItsDeadline), which closes Done at its deadline and so
-	//     fires the callback below at the same instant: for that one the socket
-	//     deadline, and its clear, are skipped;
-	//   - a context that can end (Done() != nil): a context.AfterFunc sets a read
-	//     deadline of "now" when it does, which covers a cancel with or without a
-	//     deadline;
-	//   - a context that can never end (Done() == nil: Background, a value
-	//     context over it) registers nothing and costs a Deadline() call and a
-	//     nil check.
+	// the end of the context is made to wake it. A statement that gets its reply
+	// quickly pays nothing for that; one that waits longer than ctxWatchBound is
+	// watched (cancel.go, armCtxWatch):
+	//   - context.Background() itself: the socket carries no deadline. Every other
+	//     context that can never end (context.TODO(), a value context over
+	//     Background, WithoutCancel) takes the rolling deadline below and, once the
+	//     statement is past the bound, gets one wake that watchPastBound then clears;
+	//   - a context with a deadline inside the bound: the socket's read deadline is
+	//     the context's deadline for this statement, exactly (prepareRead);
+	//   - any other context: the socket carries a rolling read deadline, refreshed
+	//     only when less than half the bound is left (prepareRead). A read that
+	//     times out on it with the context still alive has waited past the bound:
+	//     watchPastBound puts the context's own deadline on the socket (a stdlib
+	//     timer context closes Done at its deadline, so it needs none) and arms a
+	//     context.AfterFunc that sets a read deadline of "now" when the context
+	//     ends, which covers a cancel with or without a deadline. From then on the
+	//     statement is watched as it was before the bound existed.
 	// A read woken by the context's end takes the cancel path below
 	// (cancelDrainDirect). Either way, endCtxWatch, deferred here, waits for a
-	// callback that has started and clears the deadline, so nothing of this
-	// statement's context reaches the next statement on the conn. A timeout is
-	// recognised by the clock against the context's deadline, not by ctx.Err(),
+	// callback that has started and clears a deadline the statement set, so
+	// nothing of this statement's context reaches the next statement on the conn;
+	// the rolling deadline is left on the socket for the next statement. A timeout
+	// is recognised by the clock against the context's deadline, not by ctx.Err(),
 	// which a timer context may not have set yet. The startup is bounded by
 	// startupBound and is left alone.
 	dl, hasDL := ctx.Deadline()
-	armed, setDL := false, false
 	if req.kind != reqStartup {
-		self := hasDL && endsAtItsDeadline(ctx)
-		if hasDL && !self {
-			setCtxReadDeadline(c.tcp, dl)
-			setDL = true
-		}
-		armed = c.armCtxWatch(ctx)
-		if self && !armed {
-			// A timer context that has already ended arms nothing, and has no
-			// callback to wake the read: the socket deadline, as for any context.
-			setCtxReadDeadline(c.tcp, dl)
-			setDL = true
-		}
+		c.prepareRead(ctx, dl, hasDL)
+		defer c.endCtxWatch()
 	} else {
 		hasDL = false
-	}
-	if setDL || armed {
-		c.cw.deadlineSet = setDL
-		defer c.endCtxWatch()
 	}
 	for {
 		if req.doneAtom.Load() != 0 {
@@ -1222,6 +1212,12 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 					}
 					return c.cancelDrainDirect(req, cerr)
 				}
+				if c.cw.rollOn {
+					// The read timed out on the rolling deadline with the context
+					// alive: the statement has waited past the bound.
+					c.watchPastBound(ctx, dl, hasDL)
+					continue
+				}
 			}
 			c.failAll(err)
 			_ = c.closeDirect()
@@ -1254,7 +1250,7 @@ func (c *pgConn) cancelDrainDirect(req *pgRequest, err error) error {
 	// Bounded wait for the server's Error + RFQ response so we leave the wire
 	// aligned. If the server doesn't drain within cancelDrainTimeout we fail the
 	// conn to prevent a stuck reader.
-	_ = c.tcp.SetReadDeadline(time.Now().Add(cancelDrainTimeout))
+	c.setReadDeadline(time.Now().Add(cancelDrainTimeout))
 	for req.doneAtom.Load() == 0 {
 		n, rerr := c.tcp.Read(c.directBuf)
 		if n > 0 {
@@ -1273,7 +1269,7 @@ func (c *pgConn) cancelDrainDirect(req *pgRequest, err error) error {
 		_ = c.closeDirect()
 		return err
 	}
-	_ = c.tcp.SetReadDeadline(time.Time{})
+	c.setReadDeadline(time.Time{})
 	return err
 }
 
@@ -1296,6 +1292,8 @@ func (c *pgConn) closeDirect() error {
 // the stop signal — this avoids needing a separate wakeup path while
 // keeping worst-case shutdown latency bounded.
 func (c *pgConn) startDirectReader() func() {
+	// The reader sets its own deadlines on the socket: the rolling one ends here.
+	c.setReadDeadline(time.Time{})
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -1325,9 +1323,9 @@ func (c *pgConn) startDirectReader() func() {
 		close(stop)
 		// Unstick any pending tcp.Read by setting the deadline to now,
 		// then wait for the goroutine to observe stop and exit.
-		_ = c.tcp.SetReadDeadline(time.Now())
+		c.setReadDeadline(time.Now())
 		<-done
-		_ = c.tcp.SetReadDeadline(time.Time{})
+		c.setReadDeadline(time.Time{})
 	}
 }
 

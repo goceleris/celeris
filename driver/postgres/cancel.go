@@ -160,6 +160,48 @@ func setCtxReadDeadline(tcp *net.TCPConn, t time.Time) {
 	_ = tcp.SetReadDeadline(t)
 }
 
+// ctxWatchBound is how long a direct-mode statement may wait before its context is
+// watched. A statement that gets its reply inside half of it never arms anything
+// (no context.AfterFunc, no per-statement socket deadline); one that waits longer
+// is watched exactly as before (armCtxWatch). A cancel that lands inside the bound
+// is therefore noticed up to ctxWatchBound later, and a statement that finishes in
+// that window returns its result; a context deadline is not delayed (see
+// prepareRead). A var so the tests can change it.
+var ctxWatchBound = 2 * time.Millisecond
+
+// The read deadline of a direct conn's socket has three owners: the statement's
+// context (setCtxDeadline, rollDeadline), the cancel drain and the COPY reader
+// (setReadDeadline), and the watch's callback, which sets "now" through
+// setCtxReadDeadline while the rolling deadline is off (the flag is false from the
+// moment a statement arms its watch until it ends: nothing arms while it is on).
+// Every one of them but the callback and the COPY reader's own loop goes through
+// the three methods below, which is what keeps ctxWatch.rollOn true only while the
+// socket really carries the rolling deadline: a flag left true after something
+// cleared the deadline would leave the next statement with no wake and no watch,
+// and a cancel of it would never be noticed. TestEveryReadDeadlineIsSetThroughTheMethods
+// keeps it that way.
+
+// setReadDeadline sets (or, with the zero time, clears) the read deadline of the
+// socket and ends the rolling deadline.
+func (c *pgConn) setReadDeadline(t time.Time) {
+	c.cw.rollOn = false
+	_ = c.tcp.SetReadDeadline(t)
+}
+
+// setCtxDeadline is setReadDeadline on behalf of a statement's context (it is
+// seen by testHookReadDeadline).
+func (c *pgConn) setCtxDeadline(t time.Time) {
+	c.cw.rollOn = false
+	setCtxReadDeadline(c.tcp, t)
+}
+
+// rollDeadline puts the rolling read deadline, until, on the socket.
+func (c *pgConn) rollDeadline(until time.Time) {
+	c.cw.rollUntil = until
+	setCtxReadDeadline(c.tcp, until)
+	c.cw.rollOn = true
+}
+
 // timerCtxType is the type of the context that context.WithTimeout and
 // context.WithDeadline return (the standard library's *context.timerCtx),
 // taken from a real one so that it cannot drift from the library.
@@ -210,6 +252,11 @@ type ctxWatch struct {
 	// (it does not for a context that endsAtItsDeadline and whose watch is armed),
 	// which endCtxWatch clears.
 	deadlineSet bool
+	// rollOn: the socket carries the rolling read deadline, rollUntil (see
+	// prepareRead). Written only by setReadDeadline, setCtxDeadline (false) and
+	// rollDeadline (true), on the goroutine the conn is pinned to.
+	rollOn    bool
+	rollUntil time.Time
 }
 
 // armCtxWatch arranges that, when ctx ends, the read deadline of the direct conn
@@ -246,6 +293,59 @@ func (c *pgConn) armCtxWatch(ctx context.Context) bool {
 	return true
 }
 
+// prepareRead is driveDirect's start of a statement's read (a non-startup one):
+// it arranges that the read wakes if the statement waits longer than
+// ctxWatchBound, and arms nothing else.
+//
+//   - Background: nothing can end it. A rolling deadline an earlier statement
+//     left on the socket is cleared.
+//   - A deadline inside the bound: the socket's read deadline is the context's
+//     deadline, exactly, and endCtxWatch clears it.
+//   - Anything else: the rolling read deadline (now + bound), put on the socket
+//     only when less than half the bound is left of the one already there. A
+//     statement that gets its reply in under half the bound never reaches it.
+//
+// A read that times out on the rolling deadline is handled by watchPastBound.
+func (c *pgConn) prepareRead(ctx context.Context, dl time.Time, hasDL bool) {
+	w := &c.cw
+	if ctx == context.Background() {
+		if w.rollOn {
+			c.setCtxDeadline(time.Time{})
+		}
+		return
+	}
+	now := time.Now()
+	if hasDL && dl.Sub(now) < ctxWatchBound {
+		c.setCtxDeadline(dl)
+		w.deadlineSet = true
+		return
+	}
+	if !w.rollOn || w.rollUntil.Sub(now) < ctxWatchBound/2 {
+		c.rollDeadline(now.Add(ctxWatchBound))
+	}
+}
+
+// watchPastBound is driveDirect's reaction to a read that timed out on the rolling
+// deadline with the context alive and its deadline not reached: the statement has
+// waited past the bound, so from here it is watched as a statement was before the
+// bound existed. The socket's deadline is settled first (the context's own
+// deadline, except for a stdlib timer context, whose Done closes at its deadline,
+// or none), the watch armed second: a context that ends after that runs the
+// callback, which sets a read deadline of "now" and so wakes the next read, and
+// one that ended before the watch was armed is seen by the ctx.Err() check at the
+// top of driveDirect's loop, which is also what catches the other order (arming
+// first). The order is kept because it is the one that needs no such argument.
+func (c *pgConn) watchPastBound(ctx context.Context, dl time.Time, hasDL bool) {
+	w := &c.cw
+	if hasDL && !endsAtItsDeadline(ctx) {
+		c.setCtxDeadline(dl)
+		w.deadlineSet = true
+	} else {
+		c.setCtxDeadline(time.Time{})
+	}
+	c.armCtxWatch(ctx)
+}
+
 // settleCtxWatch ends the wake armed by armCtxWatch; it does nothing if none is
 // armed. When the callback could not be stopped, the context has ended and the
 // callback has been started on a goroutine of its own: it is waited for, so that
@@ -271,7 +371,7 @@ func (c *pgConn) endCtxWatch() {
 	c.settleCtxWatch()
 	w := &c.cw
 	if (w.deadlineSet || w.fired) && !c.closed.Load() {
-		setCtxReadDeadline(c.tcp, time.Time{})
+		c.setCtxDeadline(time.Time{})
 	}
 	w.deadlineSet, w.fired = false, false
 }
