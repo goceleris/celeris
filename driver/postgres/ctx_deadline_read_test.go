@@ -76,28 +76,35 @@ func TestAContextThatCannotEndAllocatesNothingExtra(t *testing.T) {
 }
 
 // A statement through the pool reaches the watch: each one under a context that
-// can end, and that waits past the bound of the watch (the backend answers after
-// 30 ms, far past ctxWatchBound), arms it. This asserts only that the arming
-// happened at least once per statement (the hook is process-wide, so a statement
-// of another test can add, never take away); that a statement under a context that
-// cannot end arms none is the test above, and that a statement answered at once
-// arms none is the test of ctx_lazy_watch_test.go.
+// can end, and that waits past the bound of the watch, arms it. The backend answers
+// only when the watch has been armed (slowGate, sent by the hook of the arming), so
+// the statement waits past the bound however slow the machine is. This asserts only
+// that the arming happened at least once per statement (the hook is process-wide, so
+// a statement of another test can add, never take away); that a statement under a
+// context that cannot end arms none is the test above, and that a statement answered
+// at once arms none is the test of ctx_lazy_watch_test.go.
 func TestAStatementThatWaitsUnderACancellableContextArmsItsWatch(t *testing.T) {
 	f := startSilentPG(t, 0)
-	f.slowDelay = 30 * time.Millisecond
+	f.slowGate = make(chan struct{}, 1)
 	p := openDirectPool(t, f.addr)
 	if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil { // dial
 		t.Fatal(err)
 	}
 	var armed atomic.Int64
-	count := func() { armed.Add(1) }
+	count := func() {
+		armed.Add(1)
+		select {
+		case f.slowGate <- struct{}{}:
+		default:
+		}
+	}
 	testHookCtxWatchArmed.Store(&count)
 	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	const n = 10
 	for range n {
-		if _, err := p.ExecContext(ctx, "SELECT slow"); err != nil {
+		if err := execWithin(ctx, t, p, "SELECT slow"); err != nil {
 			t.Fatal(err)
 		}
 	}

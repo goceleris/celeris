@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,7 +27,13 @@ import (
 // bounded time and leaves the conn usable for the next one.
 
 // A statement that is answered at once under a context that can end arms no watch.
+//
+// The bound is longBound here (withBound): what is asserted is that a statement
+// answered inside the bound arms nothing, not how fast a loaded machine answers;
+// with the default 2 ms a runner that did not run the client for 2 ms between the
+// write and the reply would make a quick statement a waiting one.
 func TestAQuickStatementUnderACancellableContextArmsNoWatch(t *testing.T) {
+	withBound(t, longBound)
 	f := startSilentPG(t, 0)
 	p := openDirectPool(t, f.addr)
 	if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil { // dial
@@ -53,46 +60,81 @@ func TestAQuickStatementUnderACancellableContextArmsNoWatch(t *testing.T) {
 	}
 }
 
+// allStacks is the stack of every goroutine, for a test that fails because a call did
+// not return: what the statement's goroutine, and the backend's, were waiting in.
+func allStacks() []byte {
+	buf := make([]byte, 1<<20)
+	return buf[:runtime.Stack(buf, true)]
+}
+
+// goStatement runs fn, a statement of the test, on a goroutine of its own and returns
+// a channel that is closed when it has ended. The test does not end before it has:
+// a cleanup, registered here and so run before the ones registered earlier (those
+// that restore a package variable such as withBound's, and close the pool and the
+// backend), calls stop (it ends the statement's context, and releases whatever
+// holds it) and waits for the goroutine. A test that fails with its statement still
+// inside the driver would otherwise restore ctxWatchBound under it, and the race
+// detector would report that on top of the failure.
+func goStatement(t *testing.T, stop func(), fn func()) <-chan struct{} {
+	t.Helper()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		fn()
+	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-exited:
+		case <-time.After(2 * time.Minute): // a failure only: the statement ends by the context, or by the cancel drain's own 30 s
+			t.Error("a statement of the test was still running 2 minutes after its context ended")
+		}
+	})
+	return exited
+}
+
 // execWithin runs p.ExecContext in a goroutine and fails the test if the call has
 // not returned after 5 s, so that a call that hangs fails the test where it stands
 // and does not wait for go test's own timeout.
 func execWithin(ctx context.Context, t *testing.T, p *Pool, query string, args ...any) error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { _, err := p.ExecContext(ctx, query, args...); done <- err }()
+	goStatement(t, func() {}, func() { _, err := p.ExecContext(ctx, query, args...); done <- err })
 	select {
 	case err := <-done:
 		return err
 	case <-time.After(5 * time.Second):
-		t.Fatalf("%q did not return within 5 s", query)
+		t.Fatalf("%q did not return within 5 s\n%s", query, allStacks())
 		return nil
 	}
 }
 
 // A statement that waits well past any bound (the backend sends nothing until a
 // cancel reaches it) is watched: the watch is armed once, and a cancel that lands
-// while it waits ends the call promptly with the context's error.
+// while it waits ends the call promptly with the context's error. The cancel is
+// made by the arming of the watch (testHookCtxWatchArmed), so it lands while the
+// statement waits and the watch is armed, whatever the speed of the machine: a
+// timer would land before the statement was sent, or before the watch was armed,
+// on a machine that did not run the client for as long as the timer.
 func TestAStatementThatWaitsIsWatched(t *testing.T) {
 	f := startSilentPG(t, 0)
 	p := openDirectPool(t, f.addr)
 	if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil { // dial
 		t.Fatal(err)
 	}
-	var armed atomic.Int64
-	count := func() { armed.Add(1) }
-	testHookCtxWatchArmed.Store(&count)
-	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(100*time.Millisecond, cancel)
-	start := time.Now()
+	defer cancel()
+	var armed atomic.Int64
+	cancelOnArm := func() {
+		armed.Add(1)
+		cancel()
+	}
+	testHookCtxWatchArmed.Store(&cancelOnArm)
+	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
 	err := execWithin(ctx, t, p, "SELECT slow")
-	took := time.Since(start)
 	cancel()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
-	}
-	if took > 300*time.Millisecond {
-		t.Fatalf("a cancel at 100 ms ended the call after %v", took)
 	}
 	if got := armed.Load(); got != 1 {
 		t.Fatalf("the watch was armed %d times for one waiting statement, want 1", got)
@@ -100,32 +142,51 @@ func TestAStatementThatWaitsIsWatched(t *testing.T) {
 }
 
 // A cancel that lands at any instant of a waiting statement ends the call with the
-// context's error within a bounded time, and the next statement on the same conn
-// is answered, and can be cancelled in turn.
+// context's error, and the next statement on the same conn is answered, and can be
+// cancelled in turn.
+//
+// The instant is the point of this test: a cancel 0 to 6 ms after the backend
+// received the statement, on both sides of the 2 ms bound, so that the cancel is
+// noticed by the check before the read, by the read's timeout on the bound, or by
+// the watch. It is a timer, counted from the event of the backend's receipt (so that
+// it cannot land before the statement is sent). What is asserted is that the call
+// ends: a statement that is never woken fails after 5 s (execWithin). How soon after
+// the cancel it ends is asserted by TestACancelInsideTheBoundIsNoticedWhenTheBoundEnds,
+// with a bound that is long compared to what a stalled runner adds.
 func TestACancelAtAnyInstantEndsAWaitingStatementWithinABound(t *testing.T) {
 	f := startSilentPG(t, 0)
 	p := openDirectPool(t, f.addr)
+	if _, err := p.ExecContext(context.Background(), "SELECT warm"); err != nil { // dial and startup, not under a context that ends
+		t.Fatal(err)
+	}
 	rng := rand.New(rand.NewSource(1))
-	const slack = 250 * time.Millisecond // the bound of the watch plus a loaded runner
 	for i := range 60 {
 		ctx, cancel := context.WithCancel(context.Background())
 		after := time.Duration(rng.Int63n(int64(6 * time.Millisecond)))
-		time.AfterFunc(after, cancel)
-		start := time.Now()
+		go func() {
+			select {
+			case <-f.slowSeen:
+				time.Sleep(after)
+				cancel()
+			case <-f.done:
+			}
+		}()
 		err := execWithin(ctx, t, p, "SELECT slow")
-		took := time.Since(start)
 		cancel()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("iteration %d: got %v, want context.Canceled", i, err)
-		}
-		if took > after+slack {
-			t.Fatalf("iteration %d: a cancel at %v ended the call after %v", i, after, took)
 		}
 		if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil {
 			t.Fatalf("iteration %d: the next statement: %v", i, err)
 		}
 	}
 }
+
+// longBound is a bound that no statement of a test comes near: the tests that
+// assert what a statement answered INSIDE the bound does or does not do use it, so
+// that they depend on no timer. It is shorter than the hour of the deadlines some of
+// them use, as a deadline inside the bound is put on the socket as it is.
+const longBound = 10 * time.Minute
 
 // withBound sets ctxWatchBound for one test.
 func withBound(t *testing.T, d time.Duration) {
@@ -137,25 +198,36 @@ func withBound(t *testing.T, d time.Duration) {
 
 // partialPG is a backend for the interleavings that a cancel drain can start in:
 //
-//	SELECT hang      no byte until a CancelRequest reaches it; then 57014 + ReadyForQuery
+//	SELECT hang      no byte until a CancelRequest of its own conn reaches it; then
+//	                 57014 + ReadyForQuery
 //	SELECT partial   a RowDescription 500 us after the statement arrives, then as hang
 //	anything else    a row at once
+//
+// A CancelRequest is routed to the conn whose key it carries (fakeSessions), and one
+// that reaches the backend before it has read the statement waits for it and cancels
+// it: it is never dropped. A conn that the client closes ends its goroutine.
+//
+// seen receives one value each time "SELECT hang" or "SELECT partial" has been
+// received, before the backend answers it or waits for a cancel (a value that finds
+// it full is dropped).
 type partialPG struct {
-	addr   string
-	cancel chan struct{}
-	done   chan struct{}
+	addr string
+	keys fakeSessions
+	seen chan struct{}
+	done chan struct{}
 }
 
 func startPartialPG(t *testing.T) *partialPG {
 	t.Helper()
-	f := &partialPG{cancel: make(chan struct{}, 8), done: make(chan struct{})}
+	f := &partialPG{seen: make(chan struct{}, 16), done: make(chan struct{})}
 	f.addr = startFakePG(t, f.serve)
 	t.Cleanup(func() { close(f.done) })
 	return f
 }
 
-func (f *partialPG) serve(c net.Conn) {
-	defer func() { _ = c.Close() }()
+func (f *partialPG) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	c := &pushConn{Conn: conn}
 	var lenBuf [4]byte
 	if _, err := readFull(c, lenBuf[:]); err != nil {
 		return
@@ -166,13 +238,12 @@ func (f *partialPG) serve(c net.Conn) {
 		return
 	}
 	if n == 16 && int32(uint32(body[0])<<24|uint32(body[1])<<16|uint32(body[2])<<8|uint32(body[3])) == cancelRequestCode {
-		select {
-		case f.cancel <- struct{}{}:
-		default:
-		}
+		f.keys.deliver(cancelKey(body))
 		return
 	}
-	if writeAuthOK(c) != nil || writeBackendKeyData(c, 7, 9) != nil || writeReadyForQuery(c, 'I') != nil {
+	pid, secret, tokens := f.keys.open()
+	defer f.keys.close(pid)
+	if writeAuthOK(c) != nil || writeBackendKeyData(c, pid, secret) != nil || writeReadyForQuery(c, 'I') != nil {
 		return
 	}
 	for {
@@ -186,18 +257,23 @@ func (f *partialPG) serve(c net.Conn) {
 		q := string(bytes.TrimRight(payload, "\x00"))
 		switch q {
 		case "SELECT hang", "SELECT partial":
-			for len(f.cancel) > 0 { // a cancel that found the backend idle is dropped
-				<-f.cancel
+			select {
+			case f.seen <- struct{}{}:
+			default:
 			}
 			if q == "SELECT partial" {
 				time.Sleep(500 * time.Microsecond)
 				_ = writeMsg(c, protocol.BackendRowDescription, markerRowDesc())
 			}
+			gone, stop := c.watchClose()
 			select {
-			case <-f.cancel:
+			case <-tokens:
+			case <-gone:
+				return
 			case <-f.done:
 				return
 			}
+			stop()
 			_ = writeMsg(c, protocol.BackendErrorResponse, []byte("SERROR\x00VERROR\x00C57014\x00Mcanceling statement due to user request\x00\x00"))
 			_ = writeReadyForQuery(c, 'I')
 		default:
@@ -209,15 +285,20 @@ func (f *partialPG) serve(c net.Conn) {
 	}
 }
 
-// hangUntilCancelled runs "SELECT hang" under a context that is cancelled after
-// the given time, and returns how long the call took after the cancel.
-func hangUntilCancelled(t *testing.T, p *Pool, after time.Duration) time.Duration {
+// hangUntilCancelled runs "SELECT hang" under a context that is cancelled when the
+// backend has received the statement (an event, not a timer), and returns how long
+// the call took after the cancel.
+func hangUntilCancelled(t *testing.T, f *partialPG, p *Pool) time.Duration {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, err := p.ExecContext(ctx, "SELECT hang"); done <- err }()
-	time.Sleep(after)
+	goStatement(t, cancel, func() { _, err := p.ExecContext(ctx, "SELECT hang"); done <- err })
+	select {
+	case <-f.seen:
+	case <-time.After(5 * time.Second): // a failure only
+		t.Fatalf("the backend did not receive the statement within 5 s\n%s", allStacks())
+	}
 	at := time.Now()
 	cancel()
 	select {
@@ -226,9 +307,21 @@ func hangUntilCancelled(t *testing.T, p *Pool, after time.Duration) time.Duratio
 			t.Fatalf("a cancelled statement returned %v, want context.Canceled", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("a statement cancelled after %v did not return within 5 s of the cancel", after)
+		t.Fatalf("a cancelled statement did not return within 5 s of the cancel\n%s", allStacks())
 	}
 	return time.Since(at)
+}
+
+// cancelWhenSeen cancels when the backend has received a statement: the cancel lands
+// while the statement is in flight, whatever the speed of the machine.
+func cancelWhenSeen(f *partialPG, cancel context.CancelFunc) {
+	go func() {
+		select {
+		case <-f.seen:
+			cancel()
+		case <-f.done:
+		}
+	}()
 }
 
 // The rolling deadline must not survive a cancel drain. The path: the context
@@ -242,15 +335,18 @@ func TestTheRollingDeadlineDoesNotSurviveACancelDrain(t *testing.T) {
 	withBound(t, 400*time.Millisecond)
 	f := startPartialPG(t)
 	p := openDirectPool(t, f.addr)
+	if _, err := p.ExecContext(context.Background(), "SELECT warm"); err != nil { // dial and startup, not under a context that ends
+		t.Fatal(err)
+	}
 	for i := range 4 {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		time.AfterFunc(200*time.Microsecond, cancel)
+		cancelWhenSeen(f, cancel) // the cancel lands while the statement's reply (500 us after it arrives) is on its way
 		_, err := p.ExecContext(ctx, "SELECT partial")
 		cancel()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("iteration %d: the statement cancelled while its reply arrived returned %v", i, err)
 		}
-		d := hangUntilCancelled(t, p, 10*time.Millisecond)
+		d := hangUntilCancelled(t, f, p)
 		if d > 2*time.Second {
 			t.Fatalf("iteration %d: the next statement noticed its cancel after %v", i, d)
 		}
@@ -270,7 +366,7 @@ func TestTheRollingDeadlineDoesNotSurviveACopy(t *testing.T) {
 		}
 		cancel()
 		cctx, ccancel := context.WithCancel(context.Background())
-		h := func(string) { time.Sleep(30 * time.Millisecond); ccancel() }
+		h := func(string) { ccancel() } // the backend has sent the rows and waits: the cancel lands now
 		f.afterReply.Store(&h)
 		err := p.CopyTo(cctx, "SELECT copyout", func([]byte) error { return nil })
 		f.afterReply.Store(nil)
@@ -279,23 +375,32 @@ func TestTheRollingDeadlineDoesNotSurviveACopy(t *testing.T) {
 			t.Fatalf("iteration %d: CopyTo returned %v", i, err)
 		}
 		sctx, scancel := context.WithTimeout(context.Background(), time.Hour)
-		time.AfterFunc(10*time.Millisecond, scancel)
+		// the cancel lands when the backend has the statement and waits for it
+		hs := func(q string) {
+			if q == "waiting" {
+				scancel()
+			}
+		}
+		f.afterReply.Store(&hs)
 		done := make(chan error, 1)
-		go func() { _, err := p.ExecContext(sctx, "SELECT slow"); done <- err }()
+		goStatement(t, scancel, func() { _, err := p.ExecContext(sctx, "SELECT slow"); done <- err })
 		select {
 		case err := <-done:
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("iteration %d: the statement after the COPY returned %v", i, err)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatalf("iteration %d: the statement after the COPY, cancelled after 10 ms, did not return within 5 s", i)
+			t.Fatalf("iteration %d: the statement after the COPY, cancelled while it waited, did not return within 5 s\n%s", i, allStacks())
 		}
+		f.afterReply.Store(nil)
+		scancel()
 	}
 }
 
 // A statement under no context clears a rolling deadline an earlier statement left
 // on the socket, so that it does not wake on it for nothing.
 func TestABackgroundStatementClearsTheRollingDeadline(t *testing.T) {
+	withBound(t, longBound) // a statement answered inside the bound: see TestAQuickStatementUnderACancellableContextArmsNoWatch
 	f := startMarkerPG(t)
 	p := openMarkerPool(t, f)
 	if _, err := marker(context.Background(), p, "warm"); err != nil {
@@ -327,7 +432,10 @@ func TestABackgroundStatementClearsTheRollingDeadline(t *testing.T) {
 // The rolling deadline is refreshed only when less than half the bound is left: quick
 // statements under one context put it on the socket once.
 func TestQuickStatementsSetTheRollingDeadlineOnce(t *testing.T) {
-	withBound(t, 400*time.Millisecond)
+	// The deadline is refreshed once half the bound has passed: with longBound the
+	// 20 statements are inside the first half unless the client did not run for 5
+	// minutes.
+	withBound(t, longBound)
 	f := startMarkerPG(t)
 	p := openMarkerPool(t, f)
 	if _, err := marker(context.Background(), p, "warm"); err != nil {
@@ -350,7 +458,10 @@ func TestQuickStatementsSetTheRollingDeadlineOnce(t *testing.T) {
 // life of the rolling deadline it starts: the deadline is refreshed before it can
 // expire in the middle of one.
 func TestAStatementShorterThanHalfTheBoundIsNeverWatched(t *testing.T) {
-	withBound(t, 200*time.Millisecond)
+	// A statement starts with at least half the bound (300 ms) left on the rolling
+	// deadline and takes 60 ms: it is watched only if the client was kept from
+	// reading its reply for 240 ms more.
+	withBound(t, 600*time.Millisecond)
 	f := startSilentPG(t, 0)
 	f.slowDelay = 60 * time.Millisecond
 	p := openDirectPool(t, f.addr)
@@ -369,7 +480,7 @@ func TestAStatementShorterThanHalfTheBoundIsNeverWatched(t *testing.T) {
 		}
 	}
 	if got := armed.Load(); got != 0 {
-		t.Fatalf("statements of 60 ms under a bound of 200 ms armed the watch %d times, want none", got)
+		t.Fatalf("statements of 60 ms under a bound of 600 ms armed the watch %d times, want none", got)
 	}
 }
 
@@ -395,7 +506,7 @@ func TestTheRollingDeadlineDoesNotSurviveAStatementUnderNoContext(t *testing.T) 
 		if _, err := p.ExecContext(context.Background(), "SELECT 2"); err != nil { // clears it
 			t.Fatal(err)
 		}
-		if d := hangUntilCancelled(t, p, 10*time.Millisecond); d > 2*time.Second {
+		if d := hangUntilCancelled(t, f, p); d > 2*time.Second {
 			t.Fatalf("iteration %d: the statement after one under no context noticed its cancel after %v", i, d)
 		}
 	}
@@ -438,7 +549,10 @@ func TestACancelInsideTheBoundIsNoticedWhenTheBoundEnds(t *testing.T) {
 	withBound(t, 60*time.Millisecond)
 	f := startPartialPG(t)
 	p := openDirectPool(t, f.addr)
-	d := hangUntilCancelled(t, p, 5*time.Millisecond)
+	if _, err := p.ExecContext(context.Background(), "SELECT warm"); err != nil { // dial and startup, not under a context that ends
+		t.Fatal(err)
+	}
+	d := hangUntilCancelled(t, f, p)
 	if d > 60*time.Millisecond+250*time.Millisecond {
 		t.Fatalf("a cancel inside a bound of 60 ms was noticed after %v", d)
 	}
@@ -446,21 +560,69 @@ func TestACancelInsideTheBoundIsNoticedWhenTheBoundEnds(t *testing.T) {
 
 // A statement that finishes inside the window in which a cancel is not yet noticed
 // returns its result: a result that arrived is a result.
+//
+// The order of events is made by events, and no timer is in it. The conn is dialled
+// and started up by a call under context.Background() first, so that no dial is
+// under the context (a cancel that lands during the dial ends the call before any
+// statement is sent, which is correct and is not what this test is about). The
+// context is cancelled when the backend reports that it has received the statement,
+// and the backend answers only when the test has cancelled the context (slowGate):
+// so the cancel lands while the statement is in flight and before its reply, on any
+// machine. The bound is longBound (10 minutes): the cancel is noticed only if the read
+// times out on the rolling deadline before the reply is read, which would take a
+// client that did not run for the 10 minutes.
+//
+// One instant is not covered by the backend's report: the client writes the
+// statement and only then reaches the check of its context that precedes its first
+// read (driveDirect, the top of the loop), and a client that loses the CPU between
+// the two lets the backend report, and the cancel land, before that check. The call
+// then returns context.Canceled at once, which is correct (the context had ended
+// before the statement was waited for), and the attempt did not have its premise.
+// Such an attempt is told by its outcome and is made again; the test fails if none
+// of 100 attempts returned the result, which is what a conn that notices a cancel
+// at once does in every one of them.
 func TestAStatementThatFinishesInsideTheBoundReturnsItsResult(t *testing.T) {
-	withBound(t, 400*time.Millisecond)
+	withBound(t, longBound)
 	f := startSilentPG(t, 0)
-	f.slowDelay = 30 * time.Millisecond
+	f.slowGate = make(chan struct{}, 1)
 	p := openDirectPool(t, f.addr)
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(5*time.Millisecond, cancel)
-	_, err := p.ExecContext(ctx, "SELECT slow")
-	cancel()
-	if err != nil {
-		t.Fatalf("a statement that finished inside the bound after its context was cancelled returned %v, want its result", err)
+	if _, err := p.ExecContext(context.Background(), "SELECT warm"); err != nil { // dial and startup
+		t.Fatal(err)
 	}
-	if _, err := p.ExecContext(context.Background(), "SELECT 1"); err != nil {
-		t.Fatalf("the next statement: %v", err)
+	const attempts = 100
+	var cancelled int
+	for range attempts {
+		ctx, cancel := context.WithCancel(context.Background())
+		landed := make(chan struct{})
+		go func() {
+			defer close(landed)
+			select {
+			case <-f.slowSeen:
+				cancel()
+				f.slowGate <- struct{}{} // the backend answers now that the cancel has landed
+			case <-f.done:
+			}
+		}()
+		_, err := p.ExecContext(ctx, "SELECT slow")
+		select {
+		case <-landed:
+		case <-time.After(5 * time.Second): // a failure only
+			t.Fatalf("the backend reported no statement\n%s", allStacks())
+		}
+		cancel()
+		if _, nerr := p.ExecContext(context.Background(), "SELECT 1"); nerr != nil {
+			t.Fatalf("the next statement: %v", nerr)
+		}
+		switch {
+		case err == nil:
+			return // the cancel landed while the statement was in flight, and the result came
+		case errors.Is(err, context.Canceled):
+			cancelled++ // the cancel landed before the client began to wait: another attempt
+		default:
+			t.Fatalf("a statement whose context was cancelled while it was in flight returned %v, want its result", err)
+		}
 	}
+	t.Fatalf("a statement that finished inside the bound after its context was cancelled returned context canceled in %d of %d attempts, want its result", cancelled, attempts)
 }
 
 // A deadline is not delayed by the bound. With a bound far longer than the
@@ -474,6 +636,9 @@ func TestADeadlineIsNotDelayedByTheBound(t *testing.T) {
 	type kv struct{}
 	f := startPartialPG(t)
 	p := openDirectPool(t, f.addr)
+	if _, err := p.ExecContext(context.Background(), "SELECT warm"); err != nil { // dial and startup, not under a deadline
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name  string
 		bound time.Duration
@@ -558,23 +723,26 @@ func TestEveryReadDeadlineIsSetThroughTheMethods(t *testing.T) {
 // two rounds in one call, as the driver prepares and caches it: Parse + Describe +
 // Sync, then Bind + Execute + Sync.
 //
-//	the prepare round   answered after prepareDelay
+//	the prepare round   answered after prepareDelay; of a statement whose text
+//	                    contains "hang" and when prepareGate is set: answered when a
+//	                    value is sent on prepareGate, and not before
 //	the execute round   of a statement whose text contains "hang": no byte until a
 //	                    CancelRequest reaches it; then 57014 + ReadyForQuery. Of any
 //	                    other: answered at once
 type twoTripPG struct {
 	addr         string
 	prepareDelay time.Duration
+	prepareGate  chan struct{}
 	syncs        atomic.Int64
 	// executing is signalled each time an execute round that hangs begins.
 	executing chan struct{}
-	cancel    chan struct{}
+	keys      fakeSessions
 	done      chan struct{}
 }
 
 func startTwoTripPG(t *testing.T, prepareDelay time.Duration) *twoTripPG {
 	t.Helper()
-	f := &twoTripPG{prepareDelay: prepareDelay, executing: make(chan struct{}, 16), cancel: make(chan struct{}, 8), done: make(chan struct{})}
+	f := &twoTripPG{prepareDelay: prepareDelay, executing: make(chan struct{}, 16), done: make(chan struct{})}
 	f.addr = startFakePG(t, f.serve)
 	t.Cleanup(func() { close(f.done) })
 	return f
@@ -588,8 +756,9 @@ func twoTripCstr(b []byte) (string, []byte) {
 	return string(b[:i]), b[i+1:]
 }
 
-func (f *twoTripPG) serve(c net.Conn) {
-	defer func() { _ = c.Close() }()
+func (f *twoTripPG) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	c := &pushConn{Conn: conn}
 	var lenBuf [4]byte
 	if _, err := readFull(c, lenBuf[:]); err != nil {
 		return
@@ -600,13 +769,12 @@ func (f *twoTripPG) serve(c net.Conn) {
 		return
 	}
 	if n == 16 && int32(binary.BigEndian.Uint32(body[:4])) == cancelRequestCode {
-		select {
-		case f.cancel <- struct{}{}:
-		default:
-		}
+		f.keys.deliver(cancelKey(body))
 		return
 	}
-	if writeAuthOK(c) != nil || writeBackendKeyData(c, 7, 9) != nil || writeReadyForQuery(c, 'I') != nil {
+	pid, secret, tokens := f.keys.open()
+	defer f.keys.close(pid)
+	if writeAuthOK(c) != nil || writeBackendKeyData(c, pid, secret) != nil || writeReadyForQuery(c, 'I') != nil {
 		return
 	}
 	stmts := map[string]string{} // statement name -> text
@@ -616,7 +784,8 @@ func (f *twoTripPG) serve(c net.Conn) {
 		binary.BigEndian.PutUint32(out[len(out)-4:], uint32(4+len(payload)))
 		out = append(out, payload...)
 	}
-	var bound string // text of the statement of the last Bind of this round
+	var bound string  // text of the statement of the last Bind of this round
+	var parsed string // text of the statement of the last Parse of this round
 	for {
 		typ, payload, err := readMsg(c)
 		if err != nil || typ == protocol.MsgTerminate {
@@ -627,6 +796,7 @@ func (f *twoTripPG) serve(c net.Conn) {
 			name, rest := twoTripCstr(payload)
 			text, _ := twoTripCstr(rest)
 			stmts[name] = text
+			parsed = text
 			add(protocol.BackendParseComplete, nil)
 		case protocol.MsgDescribe:
 			add(protocol.BackendParameterDesc, []byte{0, 1, 0, 0, 0, 23})
@@ -642,15 +812,25 @@ func (f *twoTripPG) serve(c net.Conn) {
 			f.syncs.Add(1)
 			switch {
 			case bound == "": // the prepare round
-				select {
-				case <-time.After(f.prepareDelay):
-				case <-f.done:
-					return
+				// A cancel that reaches the backend during this round finds nothing to
+				// cancel (the round is not a statement that can be), and is spent.
+				if f.prepareGate != nil && strings.Contains(parsed, "hang") {
+					select {
+					case <-f.prepareGate:
+					case <-f.done:
+						return
+					}
+				} else {
+					select {
+					case <-time.After(f.prepareDelay):
+					case <-f.done:
+						return
+					}
+				}
+				for len(tokens) > 0 {
+					<-tokens
 				}
 			case strings.Contains(bound, "hang"):
-				for len(f.cancel) > 0 {
-					<-f.cancel
-				}
 				select {
 				case f.executing <- struct{}{}:
 				default:
@@ -659,11 +839,15 @@ func (f *twoTripPG) serve(c net.Conn) {
 					_, _ = c.Write(out)
 					out = out[:0]
 				}
+				gone, stop := c.watchClose()
 				select {
-				case <-f.cancel:
+				case <-tokens:
+				case <-gone:
+					return
 				case <-f.done:
 					return
 				}
+				stop()
 				_ = writeMsg(c, protocol.BackendErrorResponse, []byte("SERROR\x00VERROR\x00C57014\x00Mcanceling statement due to user request\x00\x00"))
 			}
 			add(protocol.BackendReadyForQuery, []byte{'I'})
@@ -677,11 +861,34 @@ func (f *twoTripPG) serve(c net.Conn) {
 // A call with two rounds, each slower than the bound, is watched in the second round
 // as in the first. A cancel during the second round ends the call: inside the bound
 // of that round at the latest when the bound ends, after it at once.
+//
+// The order of events is made by events. The prepare round of the statement is
+// answered when its watch has been armed (the hook of the arming sends on
+// prepareGate), which is what makes it slower than the bound on any machine; the
+// cancel of the first case lands when the backend reports that the second round
+// began, and that of the second when the watch of the second round has been armed.
+// What remains of time is the bound itself, the thing under test: the second case
+// waits for the read of the second round to time out on it, and the first must end
+// within the bound plus 250 ms of its cancel.
 func TestACancelDuringTheSecondOfTwoSlowRoundsEndsTheCall(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	withBound(t, bound)
-	f := startTwoTripPG(t, 3*bound) // the prepare round is slower than the bound
+	f := startTwoTripPG(t, 0)
+	f.prepareGate = make(chan struct{}, 1)
 	p := openDirectPool(t, f.addr)
+	armedCh := make(chan struct{}, 16)
+	onArm := func() {
+		select {
+		case armedCh <- struct{}{}:
+		default:
+		}
+		select {
+		case f.prepareGate <- struct{}{}:
+		default:
+		}
+	}
+	testHookCtxWatchArmed.Store(&onArm)
+	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
 	// The setup: an ordinary statement with an argument takes two rounds.
 	before := f.syncs.Load()
 	if err := execWithin(context.Background(), t, p, "UPDATE ok SET v = $1 /*setup*/", 1); err != nil {
@@ -691,24 +898,36 @@ func TestACancelDuringTheSecondOfTwoSlowRoundsEndsTheCall(t *testing.T) {
 		t.Fatalf("a statement with an argument took %d rounds, the test needs 2", got)
 	}
 	for i, tc := range []struct {
-		name  string
-		after time.Duration // into the second round
-		max   time.Duration // the call must end within this after the cancel
+		name       string
+		afterArmed bool          // the cancel lands when the second round is watched, not when it begins
+		max        time.Duration // the call must end within this after the cancel
 	}{
-		{"inside the bound of the second round", 10 * time.Millisecond, bound + 250*time.Millisecond},
-		{"after the bound of the second round", 3 * bound, 250 * time.Millisecond},
+		{"inside the bound of the second round", false, bound + 250*time.Millisecond},
+		{"after the bound of the second round", true, 250 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			for len(f.prepareGate) > 0 { // the arming of the previous call's second round
+				<-f.prepareGate
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { _, err := p.ExecContext(ctx, fmt.Sprintf("UPDATE hang SET v = $1 /*%d*/", i), 1); done <- err }()
+			goStatement(t, cancel, func() { _, err := p.ExecContext(ctx, fmt.Sprintf("UPDATE hang SET v = $1 /*%d*/", i), 1); done <- err })
 			select {
 			case <-f.executing:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the second round never began")
+			case <-time.After(5 * time.Second): // a failure only
+				t.Fatalf("the second round never began\n%s", allStacks())
 			}
-			time.Sleep(tc.after)
+			if tc.afterArmed {
+				for len(armedCh) > 0 { // the arming of the first round, which came before the second began
+					<-armedCh
+				}
+				select {
+				case <-armedCh:
+				case <-time.After(5 * time.Second): // a failure only
+					t.Fatalf("the second round was never watched\n%s", allStacks())
+				}
+			}
 			at := time.Now()
 			cancel()
 			select {
@@ -716,11 +935,14 @@ func TestACancelDuringTheSecondOfTwoSlowRoundsEndsTheCall(t *testing.T) {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("got %v, want context.Canceled", err)
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("a cancel during the second round did not end the call within 5 s")
+			case <-time.After(5 * time.Second): // a failure only
+				t.Fatalf("a cancel during the second round did not end the call within 5 s\n%s", allStacks())
 			}
 			if took := time.Since(at); took > tc.max {
-				t.Fatalf("a cancel %v into the second round ended the call after %v, want within %v", tc.after, took, tc.max)
+				t.Fatalf("a cancel during the second round ended the call after %v, want within %v", took, tc.max)
+			}
+			for len(armedCh) > 0 {
+				<-armedCh
 			}
 			if err := execWithin(context.Background(), t, p, "UPDATE ok SET v = $1 /*next*/", 1); err != nil {
 				t.Fatalf("the next statement: %v", err)
@@ -739,6 +961,11 @@ func TestADeadlineInsideTheSecondOfTwoSlowRoundsIsNotDelayed(t *testing.T) {
 	withBound(t, bound)
 	f := startTwoTripPG(t, prepare)
 	p := openDirectPool(t, f.addr)
+	// dial and startup, and the first of two rounds of a statement with an argument,
+	// not under a deadline: this backend does not answer a statement without one
+	if err := execWithin(context.Background(), t, p, "UPDATE ok SET v = $1 /*setup*/", 1); err != nil {
+		t.Fatal(err)
+	}
 	type kv struct{}
 	n := 0
 	for _, tc := range []struct {
