@@ -22,7 +22,10 @@ import (
 // next one on the conn) and a conn that is not clean are visible, which a reply
 // that is the same for every statement hides. Like a real backend it acts on a
 // CancelRequest only while a statement is running (one that waits for it); a cancel
-// that reaches an idle backend is dropped. Statements:
+// that reaches an idle backend is dropped. A CancelRequest is routed to the conn whose
+// key it carries (fakeSessions), a cancel that reaches the backend after it has read
+// a statement that waits is not lost whenever it arrives, and a conn that the client
+// closes ends its goroutine. Statements:
 //
 //	SELECT <x>         one row, x, at once
 //	SELECT slow        no byte until a cancel; then 57014 + ReadyForQuery
@@ -51,13 +54,14 @@ type markerPG struct {
 	log      []string
 	sessions int
 	cancels  int
-	waiting  chan struct{} // non-nil while a statement waits for a cancel
+	keys     fakeSessions
 	done     chan struct{}
 }
 
 func startMarkerPG(t *testing.T) *markerPG {
 	t.Helper()
 	f := &markerPG{done: make(chan struct{})}
+	f.keys.dropIdle = true
 	f.addr = startFakePG(t, f.serve)
 	t.Cleanup(func() { close(f.done) })
 	return f
@@ -96,30 +100,28 @@ func (f *markerPG) cancelCount() int {
 	return f.cancels
 }
 
-// waitCancel blocks until a cancel reaches the backend while it waits.
-func (f *markerPG) waitCancel() bool {
-	ch := make(chan struct{}, 1)
-	f.mu.Lock()
-	f.waiting = ch
-	f.mu.Unlock()
-	defer func() {
-		f.mu.Lock()
-		f.waiting = nil
-		f.mu.Unlock()
-	}()
+// waitCancel blocks until a cancel of this conn reaches the backend (one that
+// arrived since the statement was read is already there), and reports false when the
+// conn ends first.
+func (f *markerPG) waitCancel(c *pushConn, tokens <-chan struct{}) bool {
+	gone, stop := c.watchClose()
 	if h := f.afterReply.Load(); h != nil {
 		(*h)("waiting")
 	}
 	select {
-	case <-ch:
+	case <-tokens:
+		stop()
 		return true
+	case <-gone:
+		return false
 	case <-f.done:
 		return false
 	}
 }
 
-func (f *markerPG) serve(c net.Conn) {
-	defer func() { _ = c.Close() }()
+func (f *markerPG) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	c := &pushConn{Conn: conn}
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
 		return
@@ -135,15 +137,9 @@ func (f *markerPG) serve(c net.Conn) {
 	if n == 16 && int32(binary.BigEndian.Uint32(body[0:4])) == cancelRequestCode {
 		f.mu.Lock()
 		f.cancels++
-		w := f.waiting
 		f.mu.Unlock()
 		f.record("cancel-request")
-		if w != nil {
-			select {
-			case w <- struct{}{}:
-			default:
-			}
-		}
+		f.keys.deliver(cancelKey(body))
 		if f.cancelHold > 0 {
 			select {
 			case <-time.After(f.cancelHold):
@@ -156,8 +152,18 @@ func (f *markerPG) serve(c net.Conn) {
 	f.mu.Lock()
 	f.sessions++
 	f.mu.Unlock()
-	if writeAuthOK(c) != nil || writeBackendKeyData(c, 7, 9) != nil || writeReadyForQuery(c, 'I') != nil {
+	pid, secret, tokens := f.keys.open()
+	defer f.keys.close(pid)
+	if writeAuthOK(c) != nil || writeBackendKeyData(c, pid, secret) != nil || writeReadyForQuery(c, 'I') != nil {
 		return
+	}
+	// end: the statement is over, the backend is idle, and a cancel that came for it
+	// and was not needed is spent
+	end := func() {
+		f.keys.setBusy(pid, false)
+		for len(tokens) > 0 {
+			<-tokens
+		}
 	}
 	for {
 		typ, payload, err := readMsg(c)
@@ -167,6 +173,7 @@ func (f *markerPG) serve(c net.Conn) {
 		if typ != protocol.MsgQuery {
 			continue
 		}
+		f.keys.setBusy(pid, true)
 		q := string(bytes.TrimRight(payload, "\x00"))
 		f.record("query:" + q)
 		if h := f.onQuery.Load(); h != nil {
@@ -187,7 +194,7 @@ func (f *markerPG) serve(c net.Conn) {
 				}
 				_ = writeMsg(c, protocol.BackendDataRow, markerDataRow("more"))
 			}
-			if !f.waitCancel() {
+			if !f.waitCancel(c, tokens) {
 				return
 			}
 			if q == "SELECT draindelay" || q == "SELECT drip2" {
@@ -198,19 +205,22 @@ func (f *markerPG) serve(c net.Conn) {
 				}
 			}
 			f.writeCancelled(c)
+			end()
 		case q == "SELECT copyout":
 			_ = writeMsg(c, protocol.BackendCopyOutResponse, []byte{0, 0, 1, 0, 0})
 			for i := range 3 {
 				_ = writeMsg(c, protocol.BackendCopyData, fmt.Appendf(nil, "row%d\n", i))
 			}
-			if !f.waitCancel() {
+			if !f.waitCancel(c, tokens) {
 				return
 			}
 			f.writeCancelled(c)
+			end()
 		case len(q) > 4 && q[:4] == "COPY" && bytes.Contains([]byte(q), []byte("FROM STDIN")):
-			if !f.serveCopyIn(c) {
+			if !f.serveCopyIn(c, tokens) {
 				return
 			}
+			end()
 		default:
 			marker := q
 			if len(q) > 7 && q[:7] == "SELECT " {
@@ -220,6 +230,7 @@ func (f *markerPG) serve(c net.Conn) {
 			_ = writeMsg(c, protocol.BackendDataRow, markerDataRow(marker))
 			_ = writeCommandComplete(c, "SELECT 1")
 			_ = writeReadyForQuery(c, 'I')
+			end()
 			if h := f.afterReply.Load(); h != nil {
 				(*h)(q)
 			}
@@ -235,17 +246,8 @@ func (f *markerPG) writeCancelled(c net.Conn) {
 // serveCopyIn runs a COPY FROM STDIN: it reads the client's frames until CopyDone
 // (CommandComplete), CopyFail (57014) or a cancel. It reports whether the session
 // goes on.
-func (f *markerPG) serveCopyIn(c net.Conn) bool {
+func (f *markerPG) serveCopyIn(c net.Conn, tokens <-chan struct{}) bool {
 	_ = writeMsg(c, protocol.BackendCopyInResponse, []byte{0, 0, 1, 0, 0})
-	cancelled := make(chan struct{}, 1)
-	f.mu.Lock()
-	f.waiting = cancelled
-	f.mu.Unlock()
-	defer func() {
-		f.mu.Lock()
-		f.waiting = nil
-		f.mu.Unlock()
-	}()
 	if h := f.afterReply.Load(); h != nil {
 		(*h)("copyin")
 	}
@@ -265,7 +267,7 @@ func (f *markerPG) serveCopyIn(c net.Conn) bool {
 	}()
 	for {
 		select {
-		case <-cancelled:
+		case <-tokens:
 			f.writeCancelled(c)
 			// the reader goroutine still takes the frames the client sends until
 			// it ends its copy; wait for it
@@ -528,44 +530,35 @@ func TestDirectCancelAtEachPointOfAStatement(t *testing.T) {
 	}
 }
 
-// A callback of the context watch held in flight (it sleeps 100 ms before it sets
-// the deadline) across the end of the statement: the call does not return before
-// the callback has run to its end, and the deadline it set is cleared, so the next
-// statement on the conn is not poisoned. The held callback is the one case in
-// which stopping the watch fails (the context ended first), so this is the test
-// of the wait. The watch is armed once a statement has waited past the bound
-// (ctxWatchBound), so the backend holds the statement's reply back for 12 ms; the
-// context ends 8 ms into the statement (before the reply) or as the reply is
-// written (after it).
+// A callback of the context watch held in flight across the end of the statement:
+// the call does not return before the callback has run to its end, and the deadline
+// it set is cleared, so the next statement on the conn is not poisoned. The held
+// callback is the one case in which stopping the watch fails (the context ended
+// first), so this is the test of the wait.
+//
+// The order of events is made by events, and no timer or bound is in it. The watch is
+// armed once a statement has waited past the bound (ctxWatchBound), and the backend
+// holds the statement's reply back until the watch has been armed (the hook of the
+// arming), so the callback is registered when the context ends. The callback is
+// held (testHookCtxWatch) from the moment it signals that it has started until the
+// test releases it. In the first case the backend ends the context itself when the
+// watch has been armed and answers when the callback has started, so that the
+// callback is in flight when the reply is written, on any machine. In the second the
+// context ends as the reply is written, and whether the callback has started before
+// the statement's end stops the watch is a race of the two: such an attempt is told
+// by what happened (the call returned with no callback started: the watch was
+// stopped, nothing to wait for) and made again, up to 200 times. When the callback
+// is in flight the call must still be waiting for it when the reply is written (it is
+// waited for a short while to see that it does not return, a window that can only
+// make the check pass without checking, never fail), and returns once the callback
+// is released.
 func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		// when the context ends, relative to the statement
-		at func(f *markerPG, cancel context.CancelFunc)
+		name        string
+		beforeReply bool // the context ends before the reply is written, not as it is written
 	}{
-		{"cancel-before-the-reply", func(f *markerPG, cancel context.CancelFunc) {
-			h := func(q string) {
-				if q == "SELECT held" {
-					time.AfterFunc(8*time.Millisecond, cancel)
-					time.Sleep(12 * time.Millisecond)
-				}
-			}
-			f.onQuery.Store(&h)
-		}},
-		{"cancel-after-the-reply", func(f *markerPG, cancel context.CancelFunc) {
-			wait := func(q string) {
-				if q == "SELECT held" {
-					time.Sleep(12 * time.Millisecond)
-				}
-			}
-			f.onQuery.Store(&wait)
-			h := func(q string) {
-				if q == "SELECT held" {
-					cancel()
-				}
-			}
-			f.afterReply.Store(&h)
-		}},
+		{"cancel-before-the-reply", true},
+		{"cancel-after-the-reply", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startMarkerPG(t)
@@ -573,36 +566,95 @@ func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 			if _, err := marker(context.Background(), p, "warm"); err != nil {
 				t.Fatal(err)
 			}
-			var ran atomic.Int64
-			hold := func() { ran.Add(1); time.Sleep(100 * time.Millisecond) }
-			testHookCtxWatch.Store(&hold)
-			t.Cleanup(func() { testHookCtxWatch.Store(nil) })
-			// A cancel that lands after the statement ended finds the watch stopped
-			// and no callback runs (nothing to wait for): such an attempt is only
-			// checked for a clean conn, and the case is tried again until a callback
-			// was held in flight (the first attempt, for a cancel before the reply).
+			armedCh := make(chan struct{}, 4)
+			onArm := func() {
+				select {
+				case armedCh <- struct{}{}:
+				default:
+				}
+			}
+			testHookCtxWatchArmed.Store(&onArm)
+			t.Cleanup(func() {
+				testHookCtxWatchArmed.Store(nil)
+				testHookCtxWatch.Store(nil)
+				f.onQuery.Store(nil)
+				f.afterReply.Store(nil)
+			})
 			for attempt := 0; ; attempt++ {
 				if attempt == 200 {
 					t.Fatal("no attempt put the callback in flight across the end of the statement")
 				}
+				for len(armedCh) > 0 {
+					<-armedCh
+				}
 				ctx, cancel := context.WithCancel(context.Background())
-				tc.at(f, cancel)
-				before := ran.Load()
+				started := make(chan struct{})
+				release := make(chan struct{})
+				rel := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(rel)
+				hold := func() { close(started); <-release }
+				testHookCtxWatch.Store(&hold)
+				onQuery := func(q string) {
+					if q != "SELECT held" {
+						return
+					}
+					select {
+					case <-armedCh:
+					case <-time.After(5 * time.Second): // a failure only: the checks below report it
+						return
+					}
+					if tc.beforeReply {
+						cancel()
+						select {
+						case <-started:
+						case <-time.After(5 * time.Second): // a failure only
+						}
+					}
+				}
+				f.onQuery.Store(&onQuery)
+				if !tc.beforeReply {
+					afterReply := func(q string) {
+						if q == "SELECT held" {
+							cancel()
+						}
+					}
+					f.afterReply.Store(&afterReply)
+				}
+				done := make(chan error, 1)
+				goStatement(t, func() { cancel(); rel() }, func() { _, err := p.ExecContext(ctx, "SELECT held"); done <- err })
 				var err error
-				start := time.Now()
-				watchdog(t, 5*time.Second, "the statement", func() { _, err = p.ExecContext(ctx, "SELECT held") })
-				el := time.Since(start)
+				select {
+				case err = <-done:
+					cancel()
+					if err != nil && !errors.Is(err, context.Canceled) {
+						t.Fatalf("err = %v", err)
+					}
+					requireCleanOrReplaced(t, f, p, 1, false)
+					if tc.beforeReply {
+						t.Fatal("the context ended with the watch armed, and no callback started")
+					}
+					continue // the watch was stopped before the context ended: another attempt
+				case <-started:
+				case <-time.After(5 * time.Second): // a failure only
+					t.Fatalf("the statement neither returned nor had its callback start\n%s", allStacks())
+				}
+				select {
+				case <-done:
+					rel()
+					t.Fatal("the call returned before the held callback had run to its end: it could run during the next statement")
+				case <-time.After(100 * time.Millisecond): // a window that can only make this check pass without checking
+				}
+				rel()
+				select {
+				case err = <-done:
+				case <-time.After(5 * time.Second): // a failure only
+					t.Fatalf("the call did not return after the callback was released\n%s", allStacks())
+				}
 				cancel()
 				if err != nil && !errors.Is(err, context.Canceled) {
 					t.Fatalf("err = %v", err)
 				}
 				requireCleanOrReplaced(t, f, p, 1, false)
-				if ran.Load() == before {
-					continue
-				}
-				if el < 90*time.Millisecond {
-					t.Fatalf("the call returned after %v, before the held callback (100 ms) had run to its end: it could run during the next statement", el)
-				}
 				return
 			}
 		})
@@ -806,16 +858,19 @@ func spin(d time.Duration) {
 
 // Nothing is armed for a context that can never end, nor for a statement that is
 // answered at once; a context that can end arms one watch per statement that
-// waits past the bound (the backend holds the reply back for 10 ms) and leaves none
-// behind. Each case has a pool, and so a conn, of its own: the callback is built
-// once per conn.
+// waits past the bound (the backend holds the reply back until the watch is armed,
+// which it is when the read has timed out on the bound) and leaves none behind. The
+// statements answered at once run with a bound of longBound: what is asserted is
+// that a statement answered inside the bound arms nothing, not how fast a loaded
+// machine answers. Each case has a pool, and so a conn, of its own: the callback is
+// built once per conn.
 func TestDirectCtxWatchIsArmedOnlyForAContextThatCanEnd(t *testing.T) {
 	type kv struct{}
 	for _, tc := range []struct {
 		name  string
 		mk    func() (context.Context, context.CancelFunc)
 		armed bool
-		quick bool // answered at once, not after 10 ms
+		quick bool // answered at once, not after 100 ms
 	}{
 		{"background", func() (context.Context, context.CancelFunc) { return context.Background(), func() {} }, false, false},
 		{"background with a value", func() (context.Context, context.CancelFunc) {
@@ -835,10 +890,24 @@ func TestDirectCtxWatchIsArmedOnlyForAContextThatCanEnd(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startMarkerPG(t)
-			if !tc.quick {
+			if tc.quick {
+				withBound(t, longBound)
+			} else if tc.armed {
+				armedCh := make(chan struct{}, 4)
+				onArm := func() {
+					select {
+					case armedCh <- struct{}{}:
+					default:
+					}
+				}
+				testHookCtxWatchArmed.Store(&onArm)
+				t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
 				hold := func(q string) {
 					if q == "SELECT x" {
-						time.Sleep(10 * time.Millisecond)
+						select {
+						case <-armedCh:
+						case <-time.After(5 * time.Second): // a failure only: the assertion below reports it
+						}
 					}
 				}
 				f.onQuery.Store(&hold)

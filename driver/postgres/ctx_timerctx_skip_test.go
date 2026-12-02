@@ -23,23 +23,36 @@ import (
 // readDeadlineLog records every read deadline a statement's context sets on the
 // socket (testHookReadDeadline), in order.
 type readDeadlineLog struct {
-	mu  sync.Mutex
-	got []time.Time
-	at  []time.Time // when each was seen
+	mu   sync.Mutex
+	got  []time.Time
+	wake int // the number of deadlines recorded when the watch's callback started; -1: it did not
 }
 
+// logReadDeadlines starts a log, and installs testHookCtxWatch to mark where the
+// callback of the watch started (markWake): the deadline it sets is the next one
+// recorded. A test that installs a hook of its own after this calls markWake in it.
 func logReadDeadlines(t *testing.T) *readDeadlineLog {
 	t.Helper()
-	l := &readDeadlineLog{}
+	l := &readDeadlineLog{wake: -1}
 	h := func(d time.Time) {
 		l.mu.Lock()
 		l.got = append(l.got, d)
-		l.at = append(l.at, time.Now())
 		l.mu.Unlock()
 	}
 	testHookReadDeadline.Store(&h)
 	t.Cleanup(func() { testHookReadDeadline.Store(nil) })
+	mark := l.markWake
+	testHookCtxWatch.Store(&mark)
+	t.Cleanup(func() { testHookCtxWatch.Store(nil) })
 	return l
+}
+
+// markWake notes that the callback of the watch has started: the next deadline
+// recorded is its wake.
+func (l *readDeadlineLog) markWake() {
+	l.mu.Lock()
+	l.wake = len(l.got)
+	l.mu.Unlock()
 }
 
 func (l *readDeadlineLog) all() []time.Time {
@@ -49,8 +62,11 @@ func (l *readDeadlineLog) all() []time.Time {
 }
 
 // describe names each recorded deadline: "zero" (a clear), "dl" (the context's
-// deadline), "roll" (a deadline in the future of the moment it was set: the
-// rolling deadline), or "now" (anything else: the callback's wake).
+// deadline), "now" (from the one the callback of the watch sets: it started before
+// it was recorded, see markWake), or "roll" (anything else: the rolling deadline).
+// It is told by the order of events and not by a clock: a clock that a stalled
+// runner can overtake would take the rolling deadline, a bound into the future of
+// the moment it is set, for the callback's wake.
 func (l *readDeadlineLog) describe(dl time.Time) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -61,10 +77,10 @@ func (l *readDeadlineLog) describe(dl time.Time) []string {
 			out = append(out, "zero")
 		case d.Equal(dl):
 			out = append(out, "dl")
-		case d.After(l.at[i]):
-			out = append(out, "roll")
-		default:
+		case l.wake >= 0 && i >= l.wake:
 			out = append(out, "now")
+		default:
+			out = append(out, "roll")
 		}
 	}
 	return out
@@ -135,14 +151,21 @@ func TestEndsAtItsDeadlineIsTheTypeOfTheStandardTimerContext(t *testing.T) {
 // context's on the socket: not its deadline, and no clear, only the rolling
 // deadline of the bound; and the context's expiry after the statement touches
 // nothing. The statement after it, under no context, clears the rolling deadline.
+//
+// The bound is 100 ms and the deadline 600 ms (the bound is shorter than the deadline,
+// which is what puts the rolling deadline on the socket and not the context's own):
+// a quick statement here is one answered within 100 ms (the default 2 ms is too
+// little for a loaded machine), and the three of them are inside the deadline
+// unless the client did not run for half a second.
 func TestTimerCtxStatementThatAnswersPutsOnlyTheRollingDeadlineOnTheSocket(t *testing.T) {
+	withBound(t, 100*time.Millisecond)
 	f := startMarkerPG(t)
 	p := openMarkerPool(t, f)
 	if _, err := marker(context.Background(), p, "warm"); err != nil {
 		t.Fatal(err)
 	}
 	l := logReadDeadlines(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 	defer cancel()
 	for i := range 3 {
 		want := fmt.Sprintf("m%d", i)
@@ -161,7 +184,7 @@ func TestTimerCtxStatementThatAnswersPutsOnlyTheRollingDeadlineOnTheSocket(t *te
 		}
 	}
 	// the context's deadline passes between statements: nothing happens to the conn
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(650 * time.Millisecond)
 	if got, err := marker(context.Background(), p, "after"); err != nil || got != "after" {
 		t.Fatalf("the statement after the expiry: %q, %v", got, err)
 	}
@@ -202,12 +225,12 @@ func TestTimerCtxEndsTheCallAtItsDeadlineWithoutItsDeadlineOnTheSocket(t *testin
 				defer cancel()
 				dl, _ := ctx.Deadline()
 				errc := make(chan error, 1)
-				go func() { errc <- runSlow(ctx, p, stmt == "query") }()
+				goStatement(t, cancel, func() { errc <- runSlow(ctx, p, stmt == "query") })
 				var err error
 				select {
 				case err = <-errc:
 				case <-time.After(3 * time.Second):
-					t.Fatal("the deadline passed mid-statement and the call did not return")
+					t.Fatalf("the deadline passed mid-statement and the call did not return\n%s", allStacks())
 				}
 				ended := time.Now()
 				if !errors.Is(err, context.DeadlineExceeded) {
@@ -280,12 +303,12 @@ func TestOtherContextsKeepTheSocketDeadline(t *testing.T) {
 			defer cancel()
 			dl, _ := ctx.Deadline()
 			errc := make(chan error, 1)
-			go func() { errc <- runSlow(ctx, p, false) }()
+			goStatement(t, cancel, func() { errc <- runSlow(ctx, p, false) })
 			var err error
 			select {
 			case err = <-errc:
 			case <-time.After(3 * time.Second):
-				t.Fatal("the context ended mid-statement and the call did not return")
+				t.Fatalf("the context ended mid-statement and the call did not return\n%s", allStacks())
 			}
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				t.Fatalf("err = %v, want the context's error", err)
@@ -379,20 +402,33 @@ func TestTimerCtxDeadlineWakesTheBlockedReadLikeAnExplicitCancel(t *testing.T) {
 				t.Fatal(err)
 			}
 			var ran atomic.Int64
-			count := func() { ran.Add(1) }
-			testHookCtxWatch.Store(&count)
-			t.Cleanup(func() { testHookCtxWatch.Store(nil) })
 			l := logReadDeadlines(t)
-			ctx, cancel := ctxEnds(kind, 100*time.Millisecond)
+			count := func() { ran.Add(1); l.markWake() }
+			testHookCtxWatch.Store(&count)
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if kind == "deadline" {
+				ctx, cancel = ctxEnds(kind, 100*time.Millisecond)
+			} else {
+				// The cancel is made by the arming of the watch, so that it lands once
+				// the statement has waited past the bound and is watched, whatever the
+				// speed of the machine (a timer of 100 ms lands before the watch is
+				// armed on a machine that did not run the client for 98 ms). The
+				// deadline is a timer by nature: it has 98 ms over the 2 ms bound.
+				ctx, cancel = context.WithCancel(context.Background())
+				onArm := func() { cancel() }
+				testHookCtxWatchArmed.Store(&onArm)
+				t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
+			}
 			defer cancel()
 			dl, _ := ctx.Deadline()
 			errc := make(chan error, 1)
-			go func() { errc <- runSlow(ctx, p, false) }()
+			goStatement(t, cancel, func() { errc <- runSlow(ctx, p, false) })
 			var err error
 			select {
 			case err = <-errc:
 			case <-time.After(3 * time.Second):
-				t.Fatal("the context ended mid-statement and the call did not return")
+				t.Fatalf("the context ended mid-statement and the call did not return\n%s", allStacks())
 			}
 			if want := ctx.Err(); !errors.Is(err, want) {
 				t.Fatalf("err = %v, want the context's error (%v)", err, want)
@@ -420,55 +456,107 @@ func TestTimerCtxDeadlineWakesTheBlockedReadLikeAnExplicitCancel(t *testing.T) {
 	}
 }
 
-// The deadline of a timer context reaches the statement through the callback, so
-// the callback held in flight (it sleeps 100 ms) when the statement's reply
-// arrives is the case the settle handshake is for: the deadline passes at 40 ms,
-// the callback starts and sleeps, the reply arrives at 120 ms, and the call does
-// not return before the callback has run to its end (about 140 ms): it could
-// otherwise set its deadline during the next statement on the conn, which is
-// clean and returns its own marker. The reply is several writes, so the read wakes
-// for the first and the loop, seeing the ended context before the reply is
-// complete, takes the cancel path: the call returns the deadline's error, or its
-// result when the whole reply came first; either is the outcome the same race has
-// for an explicit cancel.
+// The end of a timer context reaches the statement through the callback, so the
+// callback held in flight when the statement's reply arrives is the case the settle
+// handshake is for: the call must not return before the callback has run to its
+// end. Otherwise the callback could set its deadline during the next statement on
+// the conn, which is clean and returns its own marker.
+//
+// The order of events is made by events, and no timer or bound is in it:
+//   - the context is the standard library's timer context (a deadline of an hour),
+//     ended by its cancel function when the watch has been armed, which is when the
+//     statement has waited past the bound and the callback is registered;
+//   - the callback signals that it has started and is held until the test releases
+//     it (testHookCtxWatch);
+//   - the backend answers when the callback has started, and the test releases the
+//     callback after the backend has written the reply: the callback is in flight
+//     when the reply arrives, on any machine;
+//   - the call must still be waiting for the callback when the reply is written; it
+//     is waited for a short while to see that it does not return (a window that can
+//     only make the test pass without checking, never fail), and returns once the
+//     callback is released.
+//
+// The context's end, for the call, is the end of the context whatever made it: the
+// call returns the context's error, or its result when the whole reply came first;
+// either is the outcome the same race has for an explicit cancel. The sequence of
+// socket deadlines is the rolling deadline, its clear when the statement is watched,
+// the callback's wake, and the clear of the end of the statement; the callback is
+// told from the others by the moment it started (after two deadlines were set), not
+// by a clock.
 func TestTimerCtxCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 	f := startMarkerPG(t)
 	p := openMarkerPool(t, f)
 	if _, err := marker(context.Background(), p, "warm"); err != nil {
 		t.Fatal(err)
 	}
-	var ran atomic.Int64
-	hold := func() { ran.Add(1); time.Sleep(100 * time.Millisecond) }
+	l := logReadDeadlines(t)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	rel := sync.OnceFunc(func() { close(release) })
+	var ran, setBeforeStart atomic.Int64
+	hold := func() {
+		ran.Add(1)
+		setBeforeStart.Store(int64(len(l.all())))
+		started <- struct{}{}
+		<-release
+	}
 	testHookCtxWatch.Store(&hold)
 	t.Cleanup(func() { testHookCtxWatch.Store(nil) })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	if !endsAtItsDeadline(ctx) {
+		t.Fatal("the test needs a timer context")
+	}
+	onArm := func() { cancel() }
+	testHookCtxWatchArmed.Store(&onArm)
+	t.Cleanup(func() { testHookCtxWatchArmed.Store(nil) })
+	replied := make(chan struct{}, 1)
 	slowReply := func(q string) {
 		if q == "SELECT held" {
-			time.Sleep(120 * time.Millisecond)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second): // a failure only: the checks below report it
+			}
 		}
 	}
 	f.onQuery.Store(&slowReply)
-	t.Cleanup(func() { f.onQuery.Store(nil) })
-	l := logReadDeadlines(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
-	dl, _ := ctx.Deadline()
+	afterReply := func(q string) {
+		if q == "SELECT held" {
+			replied <- struct{}{}
+		}
+	}
+	f.afterReply.Store(&afterReply)
+	t.Cleanup(func() { f.onQuery.Store(nil); f.afterReply.Store(nil) })
 	var err error
-	start := time.Now()
-	watchdog(t, 5*time.Second, "the statement", func() { _, err = marker(ctx, p, "held") })
-	el := time.Since(start)
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	done := goStatement(t, func() { cancel(); rel() }, func() { _, err = marker(ctx, p, "held") })
+	select {
+	case <-replied:
+	case <-time.After(5 * time.Second): // a failure only
+		t.Fatalf("the backend never answered: the callback of the watch did not start\n%s", allStacks())
+	}
+	select {
+	case <-done:
+		t.Fatal("the call returned before the held callback had run to its end: it could run during the next statement")
+	case <-time.After(100 * time.Millisecond): // a window that can only make this check pass without checking
+	}
+	rel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second): // a failure only
+		t.Fatalf("the call did not return after the callback was released\n%s", allStacks())
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
 	if ran.Load() != 1 {
 		t.Fatalf("the callback ran %d times, want 1", ran.Load())
 	}
-	if el < 130*time.Millisecond {
-		t.Fatalf("the call returned after %v, before the held callback had run to its end", el)
-	}
-	if got, want := l.describe(dl), []string{"roll", "zero", "now", "zero"}; !sameStrings(got, want) {
-		t.Fatalf("socket deadlines set = %v, want %v (the rolling deadline, its clear, the callback's wake, cleared)", got, want)
+	got := l.all()
+	if len(got) != 4 || setBeforeStart.Load() != 2 || got[0].IsZero() || !got[1].IsZero() || got[2].IsZero() || !got[3].IsZero() {
+		t.Fatalf("socket deadlines set = %v, the callback started after %d of them, want the rolling deadline, its clear, the callback's wake (started after two), cleared", got, setBeforeStart.Load())
 	}
 	f.onQuery.Store(nil)
+	f.afterReply.Store(nil)
 	requireCleanOrReplaced(t, f, p, 1, false)
 }
 
