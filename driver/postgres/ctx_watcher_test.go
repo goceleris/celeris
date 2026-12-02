@@ -140,9 +140,9 @@ func (p *pushConn) watchClose() (gone <-chan struct{}, stop func()) {
 		}
 	}()
 	return g, func() {
-		_ = p.Conn.SetReadDeadline(time.Now())
+		_ = p.SetReadDeadline(time.Now())
 		<-done
-		_ = p.Conn.SetReadDeadline(time.Time{})
+		_ = p.SetReadDeadline(time.Time{})
 	}
 }
 
