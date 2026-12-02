@@ -153,13 +153,29 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 //
 // # Context
 //
-// A call ends when its context ends: it returns the context's error and cancels
-// the statement on the server. On a connection in direct mode (the mode of a Pool
-// opened without an engine, or with one that runs handlers asynchronously) a
-// cancel is noticed up to 2 ms after it lands, plus the platform's timer latency;
-// a statement that finishes in that window returns its result (a result that
-// arrived is a result); a deadline is not delayed: the call ends at the deadline.
-// A statement that has waited longer than 2 ms ends as soon as its context does.
+// A call whose context ends asks the server to cancel the statement, and
+// returns the context's error (on the event loop it can return instead the
+// server's answer to the cancel, a *[PGError] with SQLSTATE 57014). It does
+// not return at the instant the context ends: it returns when the connection
+// is clean again, so that the connection can be reused.
+//
+// On a connection in direct mode (the mode of a Pool opened without an engine,
+// or with one that runs handlers asynchronously) a cancel is noticed after at
+// most 2 ms of waiting, plus the platform's timer latency: a read waits at most
+// that long before the watch of the context is armed. A statement that
+// finishes in that window returns its result (a result that arrived is a
+// result). A deadline is not delayed: it is noticed at the deadline.
+//
+// Once the context has ended, the driver sends the cancel request on a
+// connection of its own and waits for the server to close it (dial, write and
+// that wait take at most one second). It then reads and discards the rest of
+// the cancelled statement's reply until the server has finished the statement,
+// for at most 30 seconds. If the cancel request is not confirmed within its
+// second, or the reply has not ended after the 30 seconds, the connection is
+// discarded and the call returns. In the rare case that the cancel reaches the
+// server before it has started the statement, the server ignores it, and the
+// call waits for the statement to finish or for the 30 second bound, whichever
+// comes first.
 //
 // # Session state
 //

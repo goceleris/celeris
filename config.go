@@ -363,13 +363,19 @@ type Config struct {
 	// detached connection with bytes queued for its peer, which takes none of
 	// them for WriteTimeout, is closed (the stream's context ends and its
 	// OnDisconnect runs), whatever the middleware's idle deadline or the last
-	// read of the connection. A peer that reads, however slowly, and a
+	// read of the connection. "Queued" means bytes the engine holds because
+	// the kernel's send buffer for the connection was full: a write the kernel
+	// takes is not queued, so a client that reads nothing is first noticed
+	// when that buffer is full, and the buffer grows on its own up to the
+	// maximum of net.ipv4.tcp_wmem (4 MiB by default); [Config.SocketSendBuf]
+	// fixes its size. A peer that reads, however slowly, and a
 	// connection with nothing queued are not closed (there is no minimum
 	// rate; an HTTP/2 stream whose client lets its flow-control window run out
-	// is bounded by the minimum rate described below); -1 sets no such bound. The close comes between about 3/4
+	// is bounded by the minimum rate described below); -1 sets no such bound. Once the
+	// clock runs, the close comes between about 3/4
 	// and 5/4 of WriteTimeout after the peer last took a byte (its progress
-	// is sampled every quarter of WriteTimeout; a SEND completion restarts the
-	// clock at once), plus the engine's sweep interval (25 ms on
+	// is sampled every quarter of WriteTimeout; on io_uring a send completion
+	// that took bytes restarts the clock at once), plus the engine's sweep interval (25 ms on
 	// epoll, up to 2 s on io_uring; a WriteTimeout shorter than that can
 	// double). An h2c stream is not covered yet (celeris#884).
 	// On the std engine net/http arms WriteTimeout as one deadline for the
@@ -381,8 +387,10 @@ type Config struct {
 	// time: a Write or Flush that has not finished within WriteTimeout fails
 	// (for an SSE event, which is small, that means the client has stopped
 	// reading: a client that stays connected and reads nothing ends the stream
-	// that way; one very large write to a client that reads too slowly for it
-	// fails the same; -1 sets no such bound), and when ShutdownTimeout runs
+	// that way, once the kernel's send buffer for the connection is full, as a
+	// write the buffer takes does not block, and [Config.SocketSendBuf] does
+	// not apply to std; one very large write to a client that reads too slowly
+	// for it fails the same; -1 sets no such bound), and when ShutdownTimeout runs
 	// out the writes of the streams still running fail. A response that is not detached, such as
 	// a large download or a chunked body written with [Context.StreamWriter]
 	// without Detach, stays under WriteTimeout as an absolute deadline for the
@@ -661,8 +669,18 @@ type Config struct {
 	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default).
 	BufferSize int
 	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default).
+	// The std engine ignores it, and so do the native engines in the
+	// unsupported io_uring fixed-files mode.
 	SocketRecvBuf int
 	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default).
+	// With a value set, the kernel stops growing the send buffer of the
+	// connection on its own (on Linux it doubles the value, and net.core.wmem_max
+	// caps it); with 0 the buffer grows on its own up to the maximum of
+	// net.ipv4.tcp_wmem (4 MiB by default). A fixed buffer also bounds how long a
+	// stream whose client reads nothing stays open: the engine starts queueing
+	// bytes, and WriteTimeout starts, only once the buffer is full (see
+	// [Config.WriteTimeout]). The std engine ignores it, and so do the native
+	// engines in the unsupported io_uring fixed-files mode.
 	SocketSendBuf int
 	// SocketBusyPoll turns on SO_BUSY_POLL, the Linux per-socket busy polling
 	// of the network device's receive queue (NAPI), for the connections the
@@ -718,23 +736,27 @@ type Config struct {
 	// 0 neither option is touched, and the socket keeps what the kernel gave
 	// it (net.core.busy_read, 0 by default).
 	//
-	// Why it is off: turning it off was faster on both hosts measured. The
-	// cell was 512 connections, GET, io_uring, 90 s runs, and "off" is a build
-	// of the same source with the option removed (a second build of the same
-	// binary differed by 0.4% on amd64). On msr1 (arm64 big.LITTLE, a
-	// single-queue Realtek r8127 NIC), 32 runs per arm: ksoftirqd on the CPU
-	// of one loop took over the receive processing in 5 runs with it on and in
-	// none with it off (Fisher p = 0.026), requests of 1 s or more (the
-	// longest 6.7 s) occurred in 4 runs and in none (p = 0.057), and median
-	// throughput was 3.0% higher off (502.0k against 517.2k requests per
-	// second). The mechanism is inferred, not observed: that a loop polling
-	// the device on a CPU already saturated by receive softirq captured the
-	// NIC's receive NAPI there. The stall result is indicative, not firm. On
-	// msa2-server (amd64, Intel i40e with 16 queues), 8 runs per arm,
-	// throughput was 1.11% higher off (90% CI 0.94% to 1.42%), p99 0.3% lower
-	// and p99.99 1.7% higher, with no stall in either arm. Set it only where
-	// you have measured a gain for your own traffic and NIC, and keep the
-	// NIC's interrupt vectors off the CPUs that run loops when you do.
+	// What measuring it showed. Run on and off from one binary on every native
+	// engine, on an amd64 host (Intel i40e NIC, 16 queues) and on an arm64 host
+	// (big.LITTLE, a single-queue Realtek r8127 NIC), the option moved plain
+	// GET throughput only a little: a little up on amd64, not up on arm64. It
+	// did not help WebSocket echo, and a request that reads from PostgreSQL was
+	// slightly slower with it on. An earlier comparison on the arm64 host
+	// (512 connections, GET, io_uring, 90 s runs, 32 runs per arm, the "off"
+	// arm a build of the same source with the option removed) saw ksoftirqd on
+	// the CPU of one loop take over the receive processing in 5 runs with the
+	// option on and in none with it off (Fisher p = 0.026), and requests of 1 s
+	// or more (the longest 6.7 s) in 4 runs and in none (p = 0.057). The
+	// mechanism is inferred, not observed: that a loop polling the device on a
+	// CPU already saturated by receive softirq captured the NIC's receive NAPI
+	// there. The stall result is indicative, not firm. The gain measured is
+	// small and in one place, and one host showed stalls with it on.
+	//
+	// Busy polling spends CPU: a read that finds a socket empty runs a pass of
+	// device polling on the calling CPU instead of returning at once. What that
+	// costs was not measured here. Set it only where you have measured a gain
+	// for your own traffic and NIC, and keep the NIC's interrupt vectors off the
+	// CPUs that run loops when you do.
 	SocketBusyPoll time.Duration
 	// MaxConns is the max simultaneous connections per worker (0 = unlimited);
 	// the server-wide limit is MaxConns times the loops started, see [Config.Workers].

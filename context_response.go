@@ -1677,12 +1677,16 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // on the native engines. ReadTimeout never cuts a stream there: net/http has
 // stopped it by the time the handler runs. In its place, each Write or Flush
 // of the detached stream fails if it has not finished within WriteTimeout (a
-// client that stays connected and reads nothing ends the stream that way; no
-// bound at WriteTimeout -1), and when Shutdown's budget runs out the writes of
-// the streams still running fail. A handler that detaches for a long-poll or a
+// client that stays connected and reads nothing ends the stream that way, once
+// the kernel's send buffer for the connection is full; no bound at
+// WriteTimeout -1), and when Shutdown's budget runs out the writes of the
+// streams still running fail. A handler that detaches for a long-poll or a
 // stream of its own gets the same. The writes may come from more than one
 // goroutine, as far as the response writer allows it; the bound is kept per
-// stream. The native engines apply neither timeout to a detached connection.
+// stream. The native engines apply neither timeout to a detached connection as
+// a whole: ReadTimeout and IdleTimeout not at all, WriteTimeout only as "no
+// progress for WriteTimeout" on the bytes the engine has queued for the peer
+// (see [Config.WriteTimeout]).
 //
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the
