@@ -438,10 +438,14 @@ func (w *Worker) noteClosingAcked(cs *connState, now int64) {
 // for WriteTimeout (celeris#888 items 38 and 39, celeris#884 item 69). The
 // middleware owns the stream's lifecycle, so no ReadTimeout, IdleTimeout or
 // absolute WriteTimeout applies to it; but a client that stays connected and
-// reads nothing never fails a write on a native engine (the write only queues),
-// and nothing else ended its stream short of the cap on what the engine holds
-// for it. The close reaches the middleware as any engine close does
-// (OnDetachClose: an SSE stream's context ends and OnDisconnect runs).
+// reads nothing never fails a write on a native engine (the kernel takes every
+// write until its send buffer for the conn is full, and the engine queues only
+// what the kernel did not take), and nothing else ended its stream short of the
+// cap on what the engine holds for it. So this clock starts once that buffer is
+// full, not when the peer stops reading: until then nothing is queued and
+// nothing here looks at the conn. The close reaches the middleware as any
+// engine close does (OnDetachClose: an SSE stream's context ends and
+// OnDisconnect runs).
 //
 // The clock is cs.stallSince, started at the first sweep that finds bytes
 // queued and restarted by evidence that the peer takes them: a SEND that

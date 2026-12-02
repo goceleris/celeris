@@ -5275,10 +5275,14 @@ func h2ServerOwes(cs *connState) (open, ok bool) {
 // for WriteTimeout (celeris#888 items 38 and 39, celeris#884 item 69). The
 // middleware owns the stream's lifecycle, so no ReadTimeout, IdleTimeout or
 // absolute WriteTimeout applies to it; but a client that stays connected and
-// reads nothing never fails a write on a native engine (the write only queues),
-// and nothing else ended its stream short of the 64 MiB cap on what the engine
-// holds for it. The close reaches the middleware as any engine close does
-// (OnDetachClose, so an SSE stream's context ends and OnDisconnect runs).
+// reads nothing never fails a write on a native engine (the kernel takes every
+// write until its send buffer for the conn is full, and the engine queues only
+// what the kernel did not take), and nothing else ended its stream short of the
+// 64 MiB cap on what the engine holds for it. So this clock starts once that
+// buffer is full, not when the peer stops reading: until then nothing is queued
+// and nothing here looks at the conn. The close reaches the middleware as any
+// engine close does (OnDetachClose, so an SSE stream's context ends and
+// OnDisconnect runs).
 //
 // The clock is closeSince, the one a conn whose close is deferred behind its
 // response has (a detached conn is never in that state: closeWhenFlushed closes
