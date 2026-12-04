@@ -2,9 +2,38 @@ package websocket
 
 import (
 	"io"
+	"math"
+	"os"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// wsSpinMaxUS is the largest CELERIS_WS_SPIN_US accepted. A larger value is
+// treated as 0 (spin off) rather than clamped, so a typo cannot turn into a
+// long busy-wait on the handler goroutine.
+const wsSpinMaxUS = 200
+
+// wsSpinYieldEvery is how many empty polls the spin makes between
+// runtime.Gosched calls (and between clock reads).
+const wsSpinYieldEvery = 64
+
+// wsSpin is the bounded spin in next(), read once from CELERIS_WS_SPIN_US
+// (integer microseconds) when the package initialises. Zero, unset, malformed,
+// negative or above wsSpinMaxUS means off, and then next() behaves exactly as
+// it did before the spin existed. Each chanReader copies it at construction.
+var wsSpin = spinFromEnv(os.Getenv("CELERIS_WS_SPIN_US"))
+
+// spinFromEnv parses the CELERIS_WS_SPIN_US value.
+func spinFromEnv(v string) time.Duration {
+	us, err := strconv.Atoi(v)
+	if err != nil || us <= 0 || us > wsSpinMaxUS {
+		return 0
+	}
+	return time.Duration(us) * time.Microsecond
+}
 
 // chanReader is the engine-integrated read source. The engine event loop
 // calls Append with each inbound chunk; the WebSocket reader goroutine
@@ -88,6 +117,17 @@ type chanReader struct {
 	// metrics
 	dropped atomic.Uint64 // chunks dropped because the spill limit was hit
 	spilled atomic.Uint64 // chunks that had to spill past the channel
+
+	// Adaptive spin state, used only by nextSpin. spin is the spin bound
+	// copied from wsSpin at construction; zero means off and next() takes the
+	// original path. lastWait is how long the reader waited for the chunk it
+	// got the last time it had to wait, and spinEntered counts spins started.
+	// Read is the only consumer and next() is called only from it, on the one
+	// handler goroutine, so these three are touched by that goroutine alone
+	// and need no atomics.
+	spin        time.Duration
+	lastWait    time.Duration
+	spinEntered uint64
 }
 
 // newChanReader creates a chanReader with the given backpressure capacity
@@ -114,6 +154,11 @@ func newChanReader(capacity, highPct, lowPct int) *chanReader {
 		// one full extra channel of headroom absorbs it with margin
 		// (measured worst case at the 256 default: 71 chunks).
 		spillMax: capacity,
+		spin:     wsSpin,
+	}
+	if r.spin > 0 {
+		// Start cold: the first wait, and any idle connection, parks.
+		r.lastWait = math.MaxInt64
 	}
 	// Single-pass clamp: highWater must be ≥ 1, lowWater must satisfy
 	// 0 < lowWater < highWater so resume always has somewhere to fire.
@@ -407,7 +452,20 @@ promote:
 
 // next returns the next chunk in stream order. It blocks until one arrives,
 // and reports the close only once nothing buffered is left to deliver.
+//
+// With the spin off (CELERIS_WS_SPIN_US unset or 0, the default) it is
+// nextPark, the original implementation unchanged. With it on it is nextSpin,
+// which differs only in when the reader blocks.
 func (r *chanReader) next() ([]byte, error) {
+	if r.spin == 0 {
+		return r.nextPark()
+	}
+	return r.nextSpin()
+}
+
+// nextPark is next without the spin: the reader checks the channel and the
+// spill and then parks on the channel.
+func (r *chanReader) nextPark() ([]byte, error) {
 	for {
 		// The close flag is read FIRST, before the buffers are looked at, and
 		// the close is reported below only if it was already set here. The
@@ -462,6 +520,112 @@ func (r *chanReader) next() ([]byte, error) {
 			// ready cases), so loop: the flag is read again, and the
 			// channel and the spill are checked again, before the close
 			// is reported.
+		}
+	}
+}
+
+// nextSpin is nextPark with a bounded, adaptive spin before the reader parks.
+// Every step of nextPark is here in the same order (the closed flag first,
+// the channel, promoteSpill, the close only after the buffers); read the
+// comments there. The spin replaces WHEN the reader blocks, never what it
+// returns: it hands back a chunk exactly as the first select does, and on
+// anything else (bound reached, done closed, a spilled chunk) it goes round
+// the loop again, so every check runs again, in order, before the call parks.
+// It spins only if the wait before the previous chunk was shorter than the
+// bound, so an idle or slow connection never spins.
+func (r *chanReader) nextSpin() ([]byte, error) {
+	var (
+		spun bool      // the spin has run for this call; park next time
+		t0   time.Time // when this call first found nothing to return
+	)
+	for {
+		// The close flag is read FIRST, as in nextPark (celeris#484).
+		closed := r.closed.Load()
+		select {
+		case chunk := <-r.ch:
+			return chunk, nil
+		default:
+		}
+		// Promote spilled chunks under spillMu before anything can park
+		// (celeris#705), as in nextPark.
+		if r.promoteSpill() {
+			continue
+		}
+		// Buffered chunks go out before the close, as in nextPark.
+		if closed {
+			// closeWith sets the flag, then stores the error, then closes
+			// done. A reader that is awake (the spin keeps it so) can read
+			// the flag in the gap before the store and would report io.EOF
+			// in place of the real error. The closer is between its CAS and
+			// close(done), a few instructions at most, so this wait ends at
+			// once and orders the error store before the read below.
+			<-r.done
+			return nil, r.closeErr()
+		}
+		// Spin, only where nextPark would park. t0 is when this call first
+		// found nothing to return, so the wait it records is the real one.
+		if t0.IsZero() {
+			t0 = time.Now()
+		}
+		if !spun && r.lastWait < r.spin {
+			spun = true
+			r.spinEntered++
+			if chunk, ok := r.spinPoll(t0); ok {
+				r.lastWait = time.Since(t0)
+				return chunk, nil
+			}
+			// A spin that ended without a chunk counts as a wait of at least
+			// the bound, so the next call does not spin unless a real wait
+			// turns out short. Go round the loop, do not fall into the
+			// select: every check above must run again first.
+			r.lastWait = r.spin
+			continue
+		}
+		// Block for the next chunk, waking on close via done. r.ch is
+		// never closed, so a closed-channel receive can't be the wake
+		// signal here.
+		select {
+		case chunk := <-r.ch:
+			r.lastWait = time.Since(t0)
+			return chunk, nil
+		case <-r.done:
+			// The close landed after the flag was read above, possibly
+			// together with a final chunk (select picks randomly among
+			// ready cases), so loop: the flag is read again, and the
+			// channel and the spill are checked again, before the close
+			// is reported.
+		}
+	}
+}
+
+// spinPoll polls the channel without blocking for at most r.spin, yielding
+// the processor every wsSpinYieldEvery empty polls. It returns a chunk if one
+// arrives. It returns false at the bound, or at once when it sees done closed
+// or a spilled chunk: the caller then re-runs next's checks in their usual
+// order. It polls done, not the closed flag, on purpose: closeWith sets the
+// flag BEFORE it stores the close error, and closes done only after, so a
+// reader that saw the flag alone could go round and report io.EOF in place of
+// the real error. Seeing done closed orders the error store before the read.
+func (r *chanReader) spinPoll(t0 time.Time) ([]byte, bool) {
+	for i := 1; ; i++ {
+		select {
+		case chunk := <-r.ch:
+			return chunk, true
+		default:
+		}
+		select {
+		case <-r.done:
+			return nil, false
+		default:
+		}
+		if r.spillLen.Load() > 0 {
+			return nil, false
+		}
+		if i%wsSpinYieldEvery == 0 {
+			runtime.Gosched()
+			if time.Since(t0) >= r.spin {
+				return nil, false
+			}
 		}
 	}
 }
