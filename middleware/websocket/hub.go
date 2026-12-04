@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -75,6 +76,11 @@ type Hub struct {
 	// counter is incremented under RLock at snapshot time and
 	// decremented when dispatch returns.
 	inflight sync.WaitGroup
+	// workers selects the per-broadcast worker dispatch (dispatchWorkers)
+	// instead of one goroutine per Conn. EXPERIMENT ONLY: it is read once
+	// per Hub in NewHub from CELERIS_WS_HUB_WORKERS=1 and is false, which
+	// keeps dispatch as it was, when the variable is unset or anything else.
+	workers bool
 }
 
 // NewHub constructs a Hub with the given config.
@@ -82,6 +88,8 @@ func NewHub(cfg HubConfig) *Hub {
 	return &Hub{
 		cfg:   cfg,
 		conns: make(map[*Conn]struct{}),
+		// EXPERIMENT ONLY switch, see Hub.workers.
+		workers: os.Getenv("CELERIS_WS_HUB_WORKERS") == "1",
 	}
 }
 
@@ -190,6 +198,9 @@ func (h *Hub) snapshot() ([]*Conn, bool) {
 // Removals/closes triggered by OnSlowConn are deferred until after the
 // broadcast so the snapshot we are iterating is not mutated mid-loop.
 func (h *Hub) dispatch(snap []*Conn, pm *PreparedMessage, pred func(*Conn) bool) (int, error) {
+	if h.workers {
+		return h.dispatchWorkers(snap, pm, pred)
+	}
 	var (
 		delivered atomic.Int64
 		mu        sync.Mutex
@@ -280,6 +291,146 @@ func (h *Hub) dispatch(snap []*Conn, pm *PreparedMessage, pred func(*Conn) bool)
 		_ = c.Close()
 	}
 	return int(delivered.Load()), firstErr
+}
+
+// hubInlineMax is the largest number of matching Conns a broadcast writes to
+// on the calling goroutine, without starting any worker.
+const hubInlineMax = 8
+
+// hubDispatch is the state one broadcast shares between its workers.
+type hubDispatch struct {
+	h  *Hub
+	pm *PreparedMessage
+
+	mu       sync.Mutex
+	firstErr error
+	toRemove []*Conn
+	toClose  []*Conn
+}
+
+// writeOne writes pm to c and applies the OnSlowConn policy to a failure. It
+// reports whether the write was delivered. A panic in c.WritePreparedMessage
+// or in OnSlowConn is recovered here, so the goroutine that called writeOne
+// carries on with its next Conn: the panic becomes firstErr (if none is set)
+// and c is closed after the broadcast, exactly as dispatch does.
+func (d *hubDispatch) writeOne(c *Conn) (delivered bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			delivered = false
+			d.mu.Lock()
+			if d.firstErr == nil {
+				d.firstErr = fmt.Errorf("panic in dispatch goroutine: %v", r)
+			}
+			d.toClose = append(d.toClose, c)
+			d.mu.Unlock()
+		}
+	}()
+	err := c.WritePreparedMessage(d.pm)
+	if err == nil {
+		return true
+	}
+	policy := HubPolicyClose
+	if d.h.cfg.OnSlowConn != nil {
+		policy = d.h.cfg.OnSlowConn(c, err)
+	}
+	d.mu.Lock()
+	if d.firstErr == nil {
+		d.firstErr = err
+	}
+	switch policy {
+	case HubPolicyDrop:
+		// keep registered; skip this delivery
+	case HubPolicyRemove:
+		d.toRemove = append(d.toRemove, c)
+	case HubPolicyClose:
+		d.toClose = append(d.toClose, c)
+	}
+	d.mu.Unlock()
+	return false
+}
+
+// dispatchWorkers is dispatch with a fixed set of workers per broadcast in
+// place of one goroutine per Conn and a semaphore channel.
+//
+// pred is evaluated here, on the calling goroutine and in snapshot order,
+// exactly as dispatch does, so it is never called concurrently. The matching
+// Conns are then taken one at a time from a shared atomic cursor by
+// min(W, matching) workers, W being MaxConcurrency (0 = DefaultHubConcurrency,
+// negative = one worker per matching Conn). The caller is one of the workers,
+// so a broadcast starts W-1 goroutines. At most hubInlineMax matching Conns
+// are written on the caller with no goroutine at all.
+//
+// A Conn whose write blocks holds one worker; the cursor hands the Conns that
+// worker would have taken to the others. Removals and closes are applied
+// after every worker is done, as in dispatch.
+func (h *Hub) dispatchWorkers(snap []*Conn, pm *PreparedMessage, pred func(*Conn) bool) (int, error) {
+	targets := snap
+	if pred != nil {
+		targets = make([]*Conn, 0, len(snap))
+		for _, c := range snap {
+			if pred(c) {
+				targets = append(targets, c)
+			}
+		}
+	}
+	n := len(targets)
+	d := &hubDispatch{h: h, pm: pm}
+
+	var delivered int64
+	switch {
+	case n == 0:
+	case n <= hubInlineMax:
+		for _, c := range targets {
+			if d.writeOne(c) {
+				delivered++
+			}
+		}
+	default:
+		w := h.cfg.MaxConcurrency
+		if w == 0 {
+			w = DefaultHubConcurrency()
+		}
+		if w < 0 || w > n {
+			w = n
+		}
+		var (
+			next  atomic.Int64
+			total atomic.Int64
+			wg    sync.WaitGroup
+		)
+		work := func() {
+			var mine int64
+			defer func() { total.Add(mine) }()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					break
+				}
+				if d.writeOne(targets[i]) {
+					mine++
+				}
+			}
+		}
+		wg.Add(w - 1)
+		for range w - 1 {
+			go func() {
+				defer wg.Done()
+				work()
+			}()
+		}
+		work()
+		wg.Wait()
+		delivered = total.Load()
+	}
+
+	for _, c := range d.toRemove {
+		h.unregister(c)
+	}
+	for _, c := range d.toClose {
+		h.unregister(c)
+		_ = c.Close()
+	}
+	return int(delivered), d.firstErr
 }
 
 func (h *Hub) unregister(c *Conn) {
