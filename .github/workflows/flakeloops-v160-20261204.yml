@@ -1,0 +1,58 @@
+name: flakeloops-v160-20261204
+on:
+  push:
+    branches: [ab/flakeloops-v160-20261204]
+permissions:
+  contents: read
+jobs:
+  ramp:
+    name: ramp pair x30 (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [race, plain]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: loop TestRampH1Sync and TestRampH1Async, 30 runs, memlock raised
+        run: |
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          flag=""; [ "${{ matrix.mode }}" = race ] && flag="-race"
+          go test $flag -c -o /tmp/adaptive.test ./internal/adaptive/
+          fail=0
+          for i in $(seq 1 30); do
+            CELERIS_REQUIRE_UPSWITCH=1 /tmp/adaptive.test -test.count=1 -test.timeout=300s -test.v -test.run '^(TestRampH1Sync|TestRampH1Async)$' > /tmp/ramp-$i.log 2>&1 || { fail=$((fail+1)); echo "RUN $i FAILED"; tail -40 /tmp/ramp-$i.log; }
+            echo "run $i: pass=$(grep -c '^--- PASS' /tmp/ramp-$i.log) fail=$(grep -c '^--- FAIL' /tmp/ramp-$i.log) skip=$(grep -c '^--- SKIP' /tmp/ramp-$i.log) reset=$(grep -c 'reset' /tmp/ramp-$i.log)"
+          done
+          echo "ramp runs failed: $fail of 30"
+          grep -h "ramp complete" /tmp/ramp-*.log | head -80
+          [ "$fail" = 0 ]
+  promotion683:
+    name: promotion683 x200 (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [race, plain]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: loop the 683 late-listener tests, 200 runs, memlock raised
+        run: |
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          flag=""; [ "${{ matrix.mode }}" = race ] && flag="-race"
+          go test $flag -c -o /tmp/adaptive.test ./internal/adaptive/
+          CELERIS_REQUIRE_UPSWITCH=1 /tmp/adaptive.test -test.count=200 -test.timeout=3000s -test.v -test.run '683$' > /tmp/p683.log 2>&1 || { echo "FAILED"; grep -n -B2 -A25 -- '--- FAIL' /tmp/p683.log | head -120; exit 1; }
+          echo "PASS lines: $(grep -c '^--- PASS' /tmp/p683.log), FAIL: $(grep -c '^--- FAIL' /tmp/p683.log), SKIP: $(grep -c '^--- SKIP' /tmp/p683.log)"
+          grep -h '^--- PASS' /tmp/p683.log | sed 's/ (.*//' | sort | uniq -c
