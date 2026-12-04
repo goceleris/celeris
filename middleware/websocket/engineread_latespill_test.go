@@ -446,9 +446,9 @@ func TestChanReaderCloseKeepsChunksAppendedBeforeIt(t *testing.T) {
 			}()
 			got := readAsync(r)
 			waitLockWaiter(t, "(*chanReader).promoteSpill", nil)
-			if len(r.ch) != 0 || len(r.spill) != 0 || r.closed.Load() {
+			if len(r.ch) != 0 || len(r.spill) != 0 || r.isClosed() {
 				t.Fatalf("harness: want an empty, open reader, got depth %d spill %d closed %v",
-					len(r.ch), len(r.spill), r.closed.Load())
+					len(r.ch), len(r.spill), r.isClosed())
 			}
 
 			tc.worker(r)
@@ -538,7 +538,7 @@ func TestChanReaderPauseRecheckHoldsWhileSpilled(t *testing.T) {
 
 	// The next Append, up to its requestPause: spillLen is non-zero, so the
 	// chunk queues behind the spill.
-	if r.closed.Load() || r.spillLen.Load() == 0 {
+	if r.isClosed() || r.spillLen.Load() == 0 {
 		t.Fatal("harness: Append would not take its spill path")
 	}
 	if spilled, ok := r.spillChunk([]byte{'d'}); !ok || !spilled {
