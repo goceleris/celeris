@@ -56,6 +56,14 @@
 // (SELECT col::text) to get the same value on every path. On the simple
 // protocol the text is the value.
 //
+// The formats are fixed when a statement is prepared. A RegisterType made after
+// a statement is cached does not change that statement until it is prepared
+// again or evicted. After an ALTER TABLE that changes a cached query's result
+// type the server answers the next call with SQLSTATE 0A000 (cached plan must
+// not change result type); the driver returns that error and drops the cached
+// statement, so the call after it prepares the query again. A statement from
+// Prepare keeps the server's copy and the error: prepare it again.
+//
 // A type the driver does not know at all (an enum, a composite, an extension
 // type) is left as it was on every path: in binary, where an enum's form is its
 // text. Typed codecs are tracked in goceleris/celeris#1352.

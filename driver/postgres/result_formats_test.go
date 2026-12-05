@@ -343,6 +343,45 @@ func TestResultFormatsRecomputedOnReprepare(t *testing.T) {
 	}
 }
 
+// The server's SQLSTATE 0A000 for a statement whose result type changed drops
+// the cached statement: the call returns the error, the next call prepares the
+// statement again and takes the formats of the description it gets then. Another
+// error leaves the cache alone.
+func TestResultFormatsCachedPlanChangedDropsTheStatement(t *testing.T) {
+	q := "SELECT c FROM t WHERE id = $1"
+	s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4()} })
+	c, ctx := openFormatConn(t, s, true, 16)
+	rows, err := c.QueryContext(ctx, q, oneArg)
+	drainOne(t, rows, err)
+	prep, _ := c.stmtCache.get(q)
+
+	s.failNext(prep.Name, "23505")
+	if _, err := c.QueryContext(ctx, q, oneArg); err == nil {
+		t.Fatal("no error")
+	}
+	if _, ok := c.stmtCache.get(q); !ok || s.parseCount() != 1 {
+		t.Fatalf("another error dropped the statement: cached=%v parses=%d", ok, s.parseCount())
+	}
+
+	s.setCols(func(string) []fakeCol { return []fakeCol{cellInet()} })
+	s.failNext(prep.Name, "0A000")
+	if _, err := c.QueryContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
+		t.Fatalf("got %v, want the 0A000 error", err)
+	}
+	if _, ok := c.stmtCache.get(q); ok {
+		t.Fatal("the statement is still cached after 0A000")
+	}
+	rows, err = c.QueryContext(ctx, q, oneArg)
+	dest, _ := drainOne(t, rows, err)
+	wantCodes(t, "after 0A000", s.lastBind(t), []int16{0})
+	if got, _ := dest[0].([]byte); string(got) != "192.168.1.5/24" {
+		t.Errorf("after 0A000: %q, want the text of the inet", dest[0])
+	}
+	if s.parseCount() != 2 {
+		t.Errorf("parses = %d, want 2", s.parseCount())
+	}
+}
+
 // A statement evicted from the cache is prepared again by the next call, and
 // that prepare computes the formats from the description it gets then.
 func TestResultFormatsRecomputedAfterEviction(t *testing.T) {

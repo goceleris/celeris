@@ -2535,7 +2535,18 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 		if stmt, ok := c.stmtCache.get(query); ok {
 			// Cached: skip the server-side Describe round-trip; we
 			// already know the row description from the initial prep.
-			return c.doExtendedQuery(ctx, stmt.Name, query, args, stmt.Columns, stmt.ResultFormats)
+			rows, err := c.doExtendedQuery(ctx, stmt.Name, query, args, stmt.Columns, stmt.ResultFormats)
+			if err != nil && isCachedPlanChanged(err) {
+				// The server refuses the statement for good: the result type of its
+				// plan changed (ALTER TABLE ... TYPE). Drop the cache entry and the
+				// server's copy, so the next call prepares it again and takes the
+				// columns and result formats of the new description. This call
+				// returns the server's error, as before; it is not retried (inside a
+				// transaction the error has aborted it).
+				c.stmtCache.remove(query)
+				c.dropPreparedAsync(stmt)
+			}
+			return rows, err
 		}
 		// Cache miss with autoCache on — prepare + cache + execute.
 		name := c.mintStmtName()

@@ -41,12 +41,12 @@ type fakeFormatServer struct {
 	mu       sync.Mutex
 	colsFor  func(query string) []fakeCol
 	binds    []fakeBind
-	loseNext map[string]bool // statement names whose next Bind gets 26000
+	loseNext map[string]string // statement name -> SQLSTATE its next Bind gets
 	parses   int
 }
 
 func newFakeFormatServer(colsFor func(query string) []fakeCol) *fakeFormatServer {
-	return &fakeFormatServer{colsFor: colsFor, loseNext: map[string]bool{}}
+	return &fakeFormatServer{colsFor: colsFor, loseNext: map[string]string{}}
 }
 
 func (s *fakeFormatServer) setCols(colsFor func(query string) []fakeCol) {
@@ -55,9 +55,12 @@ func (s *fakeFormatServer) setCols(colsFor func(query string) []fakeCol) {
 	s.mu.Unlock()
 }
 
-func (s *fakeFormatServer) lose(stmt string) {
+func (s *fakeFormatServer) lose(stmt string) { s.failNext(stmt, "26000") }
+
+// failNext makes the next Bind of stmt fail with the SQLSTATE code.
+func (s *fakeFormatServer) failNext(stmt, code string) {
 	s.mu.Lock()
-	s.loseNext[stmt] = true
+	s.loseNext[stmt] = code
 	s.mu.Unlock()
 }
 
@@ -213,7 +216,7 @@ func (s *fakeFormatServer) serve(c net.Conn) {
 			stmt, codes := bindResultCodes(p)
 			s.mu.Lock()
 			s.binds = append(s.binds, fakeBind{stmt: stmt, codes: codes})
-			lost := s.loseNext[stmt]
+			code, lost := s.loseNext[stmt]
 			delete(s.loseNext, stmt)
 			s.mu.Unlock()
 			if lost {
@@ -222,9 +225,9 @@ func (s *fakeFormatServer) serve(c net.Conn) {
 				e = append(e, 'S')
 				e = append(e, "ERROR\x00"...)
 				e = append(e, 'C')
-				e = append(e, "26000\x00"...)
+				e = append(e, code+"\x00"...)
 				e = append(e, 'M')
-				e = append(e, "prepared statement does not exist\x00"...)
+				e = append(e, "error\x00"...)
 				e = append(e, 0)
 				buf = fakeFormatMsg(buf, protocol.BackendErrorResponse, e)
 				continue
