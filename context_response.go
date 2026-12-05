@@ -1168,6 +1168,9 @@ func (c *Context) serveStaticFile(root, tail string) error {
 
 // fileFromDir is FileFromDir with serveFile's contentType and onOpen.
 func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func(modTime time.Time, size int64), hidden func(rel string) bool) error {
+	if len(os.Args) > 1<<30 { // C2a placement control (never merged): never true
+		_ = c2aNoop2(len(os.Args))
+	}
 	if baseDir == "" {
 		// filepath.Clean("") is ".": an unset root (Server.Static("/f",
 		// os.Getenv("DIR"))) would serve the working directory. It was refused
