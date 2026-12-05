@@ -748,6 +748,11 @@ func (c *Conn) WritePing(data []byte) error {
 //
 // messageType must be a control opcode ([OpClose], [OpPing], [OpPong]).
 // data must be <= 125 bytes.
+//
+// A connection sends one close frame (RFC 6455 section 5.5.1: nothing
+// follows a close frame). A WriteControl with [OpClose] when a close frame
+// has already gone out (an earlier call, [Conn.GracefulClose], or the echo of
+// the peer's close) sends nothing and returns nil.
 func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) error {
 	op := Opcode(messageType)
 	if !op.IsControl() {
@@ -781,8 +786,8 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 	}
 
-	if op == OpClose {
-		c.closeSent.Store(true)
+	if op == OpClose && c.closeSent.Swap(true) {
+		return nil // a close frame already went out: send no second one
 	}
 	err := writeFrame(c.bw, true, op, data, c.writeHdr[:])
 	if err != nil {
@@ -811,7 +816,9 @@ func (c *Conn) writeCloseFrame(code int, text string) error {
 	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	c.closeSent.Store(true)
+	if c.closeSent.Swap(true) {
+		return nil // a close frame already went out: send no second one
+	}
 	err := writeCloseFrame(c.bw, code, text, c.writeHdr[:])
 	if err != nil {
 		return err
