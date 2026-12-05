@@ -1,5 +1,7 @@
 package celeris
 
+import "fmt"
+
 type nodeType uint8
 
 const (
@@ -339,7 +341,16 @@ func cleanPath(path string) string {
 	return string(buf)
 }
 
+// validatePath panics on a pattern that cannot be registered: a repeated slash
+// (a request path is collapsed before the lookup, so no request could reach
+// it), an empty parameter or catch-all name, a catch-all that is not a whole
+// segment or not the last one. The messages that name the pattern say why.
 func validatePath(path string) {
+	for i := 1; i < len(path); i++ {
+		if path[i] == '/' && path[i-1] == '/' {
+			panic(fmt.Sprintf("celeris: route %q has a repeated slash: a request path is collapsed before the lookup, so no request reaches it; write the pattern with single slashes", path))
+		}
+	}
 	for i := 0; i < len(path); i++ {
 		switch path[i] {
 		case ':':
@@ -351,6 +362,9 @@ func validatePath(path string) {
 				panic("path contains empty parameter name")
 			}
 		case '*':
+			if path[i-1] != '/' {
+				panic(fmt.Sprintf("celeris: route %q has a catch-all inside a segment: a catch-all is a whole last segment (/*name)", path))
+			}
 			if i+1 >= len(path) {
 				panic("path contains empty catchAll name")
 			}

@@ -12,7 +12,7 @@ import (
 // A catch-all value is the rest of the path with its leading slash, at the
 // prefix as below it.
 func TestCatchAllValueHasOneForm(t *testing.T) {
-	r := routeSet("/files/*rest", "/a/b/*tail", "/m/x*mid")
+	r := routeSet("/files/*rest", "/a/b/*tail")
 	checkLookups(t, r, []lookupCase{
 		{"/files/", "/files/*rest", map[string]string{"rest": "/"}},
 		{"/files//", "/files/*rest", map[string]string{"rest": "/"}},
@@ -21,8 +21,6 @@ func TestCatchAllValueHasOneForm(t *testing.T) {
 		{"/files/a/", "/files/*rest", map[string]string{"rest": "/a/"}},
 		{"/a/b/", "/a/b/*tail", map[string]string{"tail": "/"}},
 		{"/a/b/c", "/a/b/*tail", map[string]string{"tail": "/c"}},
-		{"/m/x", "/m/x*mid", map[string]string{"mid": "/"}},
-		{"/m/xy", "/m/x*mid", map[string]string{"mid": "/y"}},
 		{"/files", "", nil},
 	})
 	// Through a handler, under another name, behind a static prefix node.
@@ -87,5 +85,54 @@ func TestCatchAllValueThroughBindParams(t *testing.T) {
 		if got := serve421(t, s, "GET", path); got.body != want {
 			t.Errorf("GET %s body %q, want %q", path, got.body, want)
 		}
+	}
+}
+
+// A catch-all at the root answers "/" with the value "/", as /files/*rest
+// answers /files/; a route registered for "/" itself wins over it, and the
+// other methods and the dispatch decision see it the same way.
+func TestRootCatchAllAnswersTheRoot(t *testing.T) {
+	r := routeSet("/*all")
+	checkLookups(t, r, []lookupCase{
+		{"/", "/*all", map[string]string{"all": "/"}},
+		{"//", "/*all", map[string]string{"all": "/"}},
+		{"/a", "/*all", map[string]string{"all": "/a"}},
+		{"/a/b/", "/*all", map[string]string{"all": "/a/b/"}},
+	})
+	r = routeSet("/*all", "/")
+	checkLookups(t, r, []lookupCase{
+		{"/", "/", map[string]string{}},
+		{"/a", "/*all", map[string]string{"all": "/a"}},
+	})
+	r = routeSet("/*all", "/a", "/:id")
+	checkLookups(t, r, []lookupCase{
+		{"/", "/*all", map[string]string{"all": "/"}},
+		{"/a", "/a", map[string]string{}},
+		{"/b", "/:id", map[string]string{"id": "b"}},
+		{"/b/c", "/*all", map[string]string{"all": "/b/c"}},
+	})
+
+	s := New(Config{})
+	s.GET("/*all", func(c *Context) error { return c.String(200, "[%s]", c.Param("all")) }).Async()
+	s.POST("/x", noopHandler)
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		body, allow  string
+	}{
+		{"GET", "/", 200, "[/]", ""},
+		{"GET", "//", 200, "[/]", ""},
+		{"HEAD", "/", 200, "", ""},
+		{"OPTIONS", "/", 200, "", "GET, HEAD, OPTIONS"},
+		{"POST", "/", 405, "405 Method Not Allowed", "GET, HEAD, OPTIONS"},
+	} {
+		got := serve421(t, s, tc.method, tc.path)
+		if got.status != tc.status || (tc.method != "HEAD" && got.body != tc.body) || got.header("allow") != tc.allow {
+			t.Errorf("%s %s = %d %q allow %q, want %d %q allow %q", tc.method, tc.path, got.status, got.body, got.header("allow"), tc.status, tc.body, tc.allow)
+		}
+	}
+	a := &routerAdapter{server: s}
+	if !a.RouteAsync("GET", "/") || !a.RouteAsync("HEAD", "/?x=1") {
+		t.Error("RouteAsync does not see the async root catch-all at /")
 	}
 }
