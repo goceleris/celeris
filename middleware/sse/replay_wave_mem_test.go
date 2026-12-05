@@ -20,16 +20,20 @@ import (
 )
 
 // A reconnect wave: many clients come back at once with an old Last-Event-ID, and
-// the heap the server holds for them at its peak is measured. It is a
-// measurement, not a gate: it runs only with CELERIS_REPLAY_WAVE set, as
+// the heap the server holds for them at its peak is measured. By default it is a
+// small wave (50 clients, 10,000 events retained in a ring) that must be served
+// completely and hold less than 16 MB at its peak: the catch-up reads the store in
+// pieces, and a replay that held every missed event of every client at once would
+// hold about 28 MB (50 x 10,000 x 56 bytes) and fail. With CELERIS_REPLAY_WAVE set
+// it is a measurement, with no bound, of the wave the environment describes:
 //
 //	CELERIS_REPLAY_WAVE=ring CELERIS_WAVE_RETAIN=10000 CELERIS_WAVE_CLIENTS=2000 \
 //	    go test ./middleware/sse -run TestReplayWaveMemory -v
 //
-// (CELERIS_REPLAY_WAVE is ring or kv). The streams write to a counting sink, so
+// (CELERIS_REPLAY_WAVE is ring or kv.) The streams write to a counting sink, so
 // the heap is the replay's, not the client's, and each write takes the time a
-// client on a network would take (100 us and 100 MB/s); GOGC is lowered to 10 for the run so
-// that uncollected garbage does not stand for live memory.
+// client on a network would take (100 us and 100 MB/s); GOGC is lowered to 10 for
+// the run so that uncollected garbage does not stand for live memory.
 
 type waveSink struct {
 	events atomic.Int64
@@ -58,11 +62,15 @@ func envInt(name string, def int) int {
 
 func TestReplayWaveMemory(t *testing.T) {
 	kind := os.Getenv("CELERIS_REPLAY_WAVE")
-	if kind == "" {
-		t.Skip("a measurement: set CELERIS_REPLAY_WAVE=ring or kv")
+	measure := kind != ""
+	if !measure {
+		kind = "ring"
 	}
 	retain := envInt("CELERIS_WAVE_RETAIN", 10000)
-	clients := envInt("CELERIS_WAVE_CLIENTS", 2000)
+	clients := envInt("CELERIS_WAVE_CLIENTS", 50)
+	if measure {
+		clients = envInt("CELERIS_WAVE_CLIENTS", 2000)
+	}
 	var st ReplayStore
 	switch kind {
 	case "ring":
@@ -151,6 +159,9 @@ func TestReplayWaveMemory(t *testing.T) {
 	runtime.ReadMemStats(&end)
 	close(release)
 	hw.Wait()
+	if over := peak.Load() - base.HeapAlloc; !measure && over > 16<<20 {
+		t.Errorf("the wave held %d MB at its peak, want less than 16 MB (a replay that holds all it reads for every client at once would hold about %d MB)", over>>20, clients*retain*56>>20)
+	}
 	fmt.Printf("WAVE store=%s retained=%d clients=%d events/client=%d elapsed=%v peak_heap_over_base=%dMB total_alloc=%dMB\n",
 		kind, retain, clients, want, elapsed.Round(time.Millisecond), (peak.Load()-base.HeapAlloc)>>20, (end.TotalAlloc-base.TotalAlloc)>>20)
 }
