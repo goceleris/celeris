@@ -81,6 +81,9 @@ type Engine struct {
 		// each (celeris#624).
 		transplantHandoffRefused atomic.Uint64
 		transplantAdoptRefused   atomic.Uint64
+		// connLimitRejected counts accepts closed at once for want of a slot
+		// of Config.MaxConns (EngineMetrics.ConnLimitRejected).
+		connLimitRejected atomic.Uint64
 		// closeMissingConnState counts finishClose calls that moved the
 		// gauge and closeCount for an already-nil connState, which skips
 		// OnDisconnect — the silent close path of celeris#624.
@@ -140,6 +143,10 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
+	// The server-wide limit of Config.MaxConns: the adaptive engine hands in
+	// the one limiter both its sub-engines share, a standalone engine builds
+	// its own, and with no MaxConns set there is none (nil).
+	cfg.ConnLimiter = cfg.ConnLimit()
 
 	profile := probe.Probe()
 	if !profile.IOUringTier.Available() {
@@ -591,6 +598,7 @@ func (e *Engine) createWorkers(tier TierStrategy, cpus []int,
 		w.closeMissingConnState = &e.metrics.closeMissingConnState
 		w.transplantHandoffRefused = &e.metrics.transplantHandoffRefused
 		w.transplantAdoptRefused = &e.metrics.transplantAdoptRefused
+		w.connLimitRejected = &e.metrics.connLimitRejected
 		w.handoffLoss = &e.metrics.handoffLoss // celeris#657 witnesses
 		w.sweepCnt = &e.metrics.sweep          // celeris#657 P9 sweep witnesses
 		w.asyncCancelFlags = e.asyncCancelFlags
@@ -700,6 +708,7 @@ func (e *Engine) Metrics() engine.EngineMetrics {
 		TransplantAdoptSlotOccupied: e.metrics.transplantSlotOccupied.Load(),
 		TransplantHandoffRefused:    e.metrics.transplantHandoffRefused.Load(),
 		TransplantAdoptRefused:      e.metrics.transplantAdoptRefused.Load(),
+		ConnLimitRejected:           e.metrics.connLimitRejected.Load(),
 		CloseMissingConnState:       e.metrics.closeMissingConnState.Load(),
 
 		StaleRecvDataClosed:       e.metrics.handoffLoss.staleRecvDataClosed.Load(),

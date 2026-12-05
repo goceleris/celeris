@@ -16,6 +16,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/epoll"
 	"github.com/goceleris/celeris/internal/engine/iouring"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
@@ -140,7 +141,11 @@ type Engine struct {
 	userFreezes     atomic.Int32  // calls to FreezeSwitching not yet matched by UnfreezeSwitching
 	driverFDs       atomic.Int32  // driver FDs currently registered via the provider
 	cooldownFreezes atomic.Int32  // post-switch cooldown timers currently holding the freeze
-	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs
+	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
+	// limitDeferLogged: the Info line of a switch deferred at Config.MaxConns
+	// was written for the episode in progress (one line per episode, not one per
+	// recommendation). Cleared once a switch finds headroom.
+	limitDeferLogged atomic.Bool
 
 	// listenWait counts what performSwitch's wait for the incoming engine's
 	// listener did (celeris#683, listenwait.go).
@@ -343,6 +348,11 @@ func chooseStartEngine(p engine.CapabilityProfile, cfg resource.Config) engine.E
 // CPUUtilization=0 in the snapshot.
 func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) (*Engine, error) {
 	cfg = cfg.WithDefaults()
+	// The one server-wide connection limiter of Config.MaxConns, handed to both
+	// sub-engines (the standby is built later from standbyCfg, a copy of this
+	// cfg), so that a switch can neither reset nor double the count. Nil when
+	// the user set no limit.
+	cfg.ConnLimiter = cfg.ConnLimit()
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
@@ -893,6 +903,23 @@ func (e *Engine) performSwitch() {
 		)
 		e.freezeState.Unlock()
 		return
+	}
+	// At the connection limit (Config.MaxConns) clients wait in the outgoing
+	// engine's accept queue, and the pause that ends its listener cannot take
+	// them past the limit: they would be reset. The switch waits for a slot,
+	// which it finds as soon as the load is under the limit again, and the
+	// controller recommends it again.
+	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 {
+		e.switchRejected.Add(1)
+		if e.limitDeferLogged.CompareAndSwap(false, true) {
+			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot would be reset",
+				"max_conns", lim.Max(),
+			)
+		}
+		e.freezeState.Unlock()
+		return
+	} else if lim != nil {
+		e.limitDeferLogged.Store(false)
 	}
 	// Release freezeState across the (possibly slow) lazy standby build +
 	// Listen + bind-wait below; re-acquired before the active.Store commit.
@@ -1557,6 +1584,9 @@ func (e *Engine) Metrics() engine.EngineMetrics {
 		TransplantResidualPinned:    pm.TransplantResidualPinned + sm.TransplantResidualPinned,
 		TransplantResidualUnstarted: pm.TransplantResidualUnstarted + sm.TransplantResidualUnstarted,
 		TransplantResidualBusy:      pm.TransplantResidualBusy + sm.TransplantResidualBusy,
+		// The connection limit's residue: an event on the one sub-engine
+		// whose accept completed (io_uring only), so the sum counts it once.
+		ConnLimitRejected: pm.ConnLimitRejected + sm.ConnLimitRejected,
 
 		// The celeris#607 recv-stall and linked-recv ledger. io_uring-only,
 		// so the epoll half contributes zero and a switch simply moves which
@@ -1675,7 +1705,8 @@ func (e *Engine) DriverFDCount() int {
 }
 
 // SwitchRejectedCount reports how many engine-switch attempts were blocked
-// by outstanding driver FDs since the engine started. Monotonic; useful for
+// by outstanding driver FDs, or deferred at the connection limit, since the
+// engine started. Monotonic; useful for
 // tests asserting that a switch actually happened (or did not).
 func (e *Engine) SwitchRejectedCount() uint64 {
 	return e.switchRejected.Load()
@@ -1691,6 +1722,10 @@ func (e *Engine) SetFreezeCooldown(d time.Duration) {
 func (e *Engine) ActiveEngine() engine.Engine {
 	return *e.active.Load()
 }
+
+// ConnLimiter returns the server-wide connection limiter of Config.MaxConns
+// that both sub-engines share, nil when the user set none.
+func (e *Engine) ConnLimiter() *limit.Limiter { return e.cfg.ConnLimiter }
 
 // ForceSwitch triggers an immediate engine switch (for testing).
 func (e *Engine) ForceSwitch() {

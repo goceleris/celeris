@@ -130,7 +130,7 @@ type Config struct {
 	// returns a config validation error, "workers must be >= 2 if set, got 1",
 	// on every engine), while Workers unset starts 2 loops on a host with one
 	// CPU. What follows the loop count follows the loops started:
-	// Metrics.Workers, the server-wide limit of MaxConns, and a driver pool
+	// Metrics.Workers and a driver pool
 	// sized from the engine's NumWorkers (a PostgreSQL pool opened with
 	// WithEngine, whose default is 4*NumWorkers). A pool sized from
 	// GOMAXPROCS or the standalone driver loop (Redis commands, Memcached with
@@ -150,8 +150,8 @@ type Config struct {
 	// RLIMIT_MEMLOCK. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and
-	// why. [Config.MaxConns] is per loop, so the server-wide limit follows the
-	// count. Measured on one big.LITTLE host (arm64, 8 big and 4 little CPUs,
+	// why. [Config.MaxConns] is server-wide and does not follow the count.
+	// Measured on one big.LITTLE host (arm64, 8 big and 4 little CPUs,
 	// the NIC interrupt pinned to a big CPU; two dispatches, 35 s windows with
 	// 5 repetitions per cell, 90 s windows with 4 at io_uring with 512
 	// connections), against celeris v1.5.11 (all 12 loops pinned, 4 of them on
@@ -758,8 +758,37 @@ type Config struct {
 	// for your own traffic and NIC, and keep the NIC's interrupt vectors off the
 	// CPUs that run loops when you do.
 	SocketBusyPoll time.Duration
-	// MaxConns is the max simultaneous connections per worker (0 = unlimited);
-	// the server-wide limit is MaxConns times the loops started, see [Config.Workers].
+	// MaxConns is the largest number of connections the server keeps open at
+	// once, across all of its loops and, on the adaptive engine, across both of
+	// its engines. 0, the default, is no limit, and so is a negative value.
+	// Config.MaxConns now limits open connections server-wide; in v1.5.x it was
+	// accepted and ignored.
+	//
+	// What a client sees at the limit: the connection waits in the kernel's
+	// accept queue until a slot frees, and when that queue is full the kernel
+	// drops the handshake and the client retries its SYN. Nothing is accepted
+	// and closed, and no error response is sent. On io_uring, while the limit is
+	// far above the connections open (more than 4096 per loop), a burst of
+	// arrivals can complete accepts the limit then refuses: those connections are
+	// closed at once and counted in [observe.EngineMetrics].ConnLimitRejected,
+	// which stays 0 once the open connections are near the limit.
+	//
+	// An HTTP/1 or HTTP/2 connection counts once, however many requests or
+	// streams it carries. A WebSocket or SSE connection counts for its whole
+	// life, a detached connection until it closes, and a hijacked connection
+	// until the net.Conn that [Context.Hijack] returned is closed. With a limit
+	// set that net.Conn is a wrapper around the *net.TCPConn: it forwards
+	// CloseWrite, CloseRead, SetKeepAlive, SetKeepAlivePeriod, SetLinger,
+	// SetNoDelay, SyscallConn and ReadFrom, but a type assertion to *net.TCPConn
+	// fails. A connection the adaptive engine hands from one of its engines to
+	// the other keeps its slot. Connections made by the driver packages
+	// (PostgreSQL, Redis, Memcached) are outgoing and are not counted.
+	//
+	// [Server.PauseAccept] at the limit closes the listeners as it does below
+	// it: connections still waiting in the accept queue are reset, as the pause
+	// cannot take them past the limit. For the same reason the adaptive engine
+	// does not switch engines while the limit is reached; it switches once a slot
+	// is free.
 	MaxConns int
 
 	// MemoryLimitBytes is an OPTIONAL soft heap ceiling applied via
