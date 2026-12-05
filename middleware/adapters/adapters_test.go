@@ -557,8 +557,8 @@ func TestReverseProxyErrorHandler(t *testing.T) {
 func TestWrapMiddlewareRequestFields1545(t *testing.T) {
 	const peer = "192.0.2.7:51234"
 	type seen struct {
-		remote, uri, proto string
-		bodyNil            bool
+		remote, proto string
+		bodyNil       bool
 	}
 	for _, proto := range []string{"1.1", "2"} {
 		for _, trusted := range []bool{false, true} {
@@ -572,7 +572,7 @@ func TestWrapMiddlewareRequestFields1545(t *testing.T) {
 				var got seen
 				mw := func(next http.Handler) http.Handler {
 					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						got = seen{r.RemoteAddr, r.RequestURI, r.Proto, r.Body == nil}
+						got = seen{r.RemoteAddr, r.Proto, r.Body == nil}
 						next.ServeHTTP(w, r)
 					})
 				}
@@ -588,9 +588,6 @@ func TestWrapMiddlewareRequestFields1545(t *testing.T) {
 				}
 				if trusted && clientIP != "203.0.113.9" {
 					t.Errorf("ClientIP = %q, want the forwarded client: the test needs a trusted proxy", clientIP)
-				}
-				if got.uri != "/a/b?q=1" {
-					t.Errorf("RequestURI = %q, want %q", got.uri, "/a/b?q=1")
 				}
 				wantProto := "HTTP/1.1"
 				if proto == "2" {

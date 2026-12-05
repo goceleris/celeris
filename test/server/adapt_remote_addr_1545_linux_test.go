@@ -45,7 +45,7 @@ func bridgedHandler1545(w http.ResponseWriter, r *http.Request) {
 		_ = r.Body.Close()
 		body = string(b)
 	}
-	_, _ = fmt.Fprintf(w, wantBridged1545, r.RemoteAddr, r.RequestURI, r.Proto, r.Host, body, r.ContentLength)
+	_, _ = fmt.Fprintf(w, wantBridged1545, r.RemoteAddr, r.URL.RequestURI(), r.Proto, r.Host, body, r.ContentLength)
 }
 
 // h1Req1545 sends one HTTP/1.1 request (Connection: close) and returns the

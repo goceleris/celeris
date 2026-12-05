@@ -24,9 +24,8 @@ import (
 // the connection has no peer address.
 //
 // Proto, ProtoMajor and ProtoMinor follow the connection's protocol (HTTP/1.1
-// or HTTP/2.0), RequestURI is the request target as it arrived, and Body is
-// never nil (http.NoBody when the request has none). TLS is nil: the bridge
-// does not see the connection's TLS state.
+// or HTTP/2.0) and Body is never nil (http.NoBody when the request has none).
+// TLS is nil: the bridge does not see the connection's TLS state.
 func Adapt(h http.Handler) HandlerFunc {
 	return func(c *Context) error {
 		rw := &bridgeResponseWriter{}
@@ -134,15 +133,13 @@ func buildHTTPRequest(c *Context) (*http.Request, error) {
 	}
 
 	method := next(len(c.method))
-	target := next(urlLen)
-	req, err := http.NewRequestWithContext(c.Context(), method, target, body)
+	req, err := http.NewRequestWithContext(c.Context(), method, next(urlLen), body)
 	if err != nil {
 		return nil, err
 	}
 	// What net/http sets on every server request and NewRequest leaves unset:
-	// the request target, the connection's peer address (the TCP peer, not the
-	// client ClientIP resolves behind Config.TrustedProxies) and a non-nil Body.
-	req.RequestURI = target
+	// the connection's peer address (the TCP peer, not the client ClientIP
+	// resolves behind Config.TrustedProxies) and a non-nil Body.
 	req.RemoteAddr = c.RemoteAddr()
 	if body == nil {
 		req.Body = http.NoBody

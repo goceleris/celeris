@@ -177,15 +177,15 @@ func TestBridgeResponseOverflow(t *testing.T) {
 func TestAdaptRequestFields1545(t *testing.T) {
 	const peer = "192.0.2.7:51234"
 	type seen struct {
-		remote, uri, proto, rawQuery string
-		major, minor                 int
-		bodyNil, tlsNil              bool
-		length                       int64
+		remote, proto, rawQuery string
+		major, minor            int
+		bodyNil, tlsNil         bool
+		length                  int64
 	}
 	var got seen
 	record := func(_ http.ResponseWriter, r *http.Request) {
 		got = seen{
-			remote: r.RemoteAddr, uri: r.RequestURI, proto: r.Proto, rawQuery: r.URL.RawQuery,
+			remote: r.RemoteAddr, proto: r.Proto, rawQuery: r.URL.RawQuery,
 			major: r.ProtoMajor, minor: r.ProtoMinor,
 			bodyNil: r.Body == nil, tlsNil: r.TLS == nil, length: r.ContentLength,
 		}
@@ -220,8 +220,8 @@ func TestAdaptRequestFields1545(t *testing.T) {
 				if c.ClientIP() != "203.0.113.9" {
 					t.Fatalf("ClientIP = %q, the test needs the override in place", c.ClientIP())
 				}
-				if got.uri != "/items/7?a=1" || got.rawQuery != "a=1" {
-					t.Errorf("RequestURI = %q, RawQuery = %q", got.uri, got.rawQuery)
+				if got.rawQuery != "a=1" {
+					t.Errorf("RawQuery = %q, want a=1", got.rawQuery)
 				}
 				wantProto, wantMajor := "HTTP/1.1", 1
 				wantMinor := 1

@@ -27,8 +27,8 @@ var errCaptureResponseTooLarge = errors.New("adapters: response body exceeds 100
 // is the address of the TCP peer, the value [celeris.Context.RemoteAddr]
 // returns, and not the client behind a proxy: Config.TrustedProxies, the proxy
 // middleware and [celeris.Context.SetClientIP] change what
-// [celeris.Context.ClientIP] returns and leave RemoteAddr alone. Its
-// RequestURI is the request target as it arrived and its Body is never nil.
+// [celeris.Context.ClientIP] returns and leave RemoteAddr alone. Its Body is
+// never nil.
 //
 // When the stdlib middleware calls the inner handler (next.ServeHTTP), the
 // celeris handler chain continues via c.Next(). Any headers the stdlib
@@ -166,7 +166,6 @@ func buildRequest(c *celeris.Context) *http.Request {
 	target := next(urlLen)
 	host = next(len(host))
 	req, _ := http.NewRequestWithContext(c.Context(), method, target, body)
-	req.RequestURI = target
 	if body == nil {
 		req.Body = http.NoBody
 	}
