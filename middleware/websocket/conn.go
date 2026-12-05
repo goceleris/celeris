@@ -87,6 +87,7 @@ type Conn struct {
 	// Close state.
 	closeMu   sync.Mutex
 	closeSent atomic.Bool
+	closeErr  error // result of the first close frame write; guarded by the write lock
 	closeRecv bool
 	closed    atomic.Bool
 
@@ -749,10 +750,12 @@ func (c *Conn) WritePing(data []byte) error {
 // messageType must be a control opcode ([OpClose], [OpPing], [OpPong]).
 // data must be <= 125 bytes.
 //
-// A connection sends one close frame (RFC 6455 section 5.5.1: nothing
-// follows a close frame). A WriteControl with [OpClose] when a close frame
-// has already gone out (an earlier call, [Conn.GracefulClose], or the echo of
-// the peer's close) sends nothing and returns nil.
+// A connection sends at most one close frame. A WriteControl with [OpClose]
+// when a close frame has already been written (an earlier call,
+// [Conn.GracefulClose], or the echo of the peer's close) sends nothing and
+// returns what that first write returned: nil, or its error, so a close that
+// failed to go out is not reported as sent. Data frames written after a close
+// frame are not refused.
 func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) error {
 	op := Opcode(messageType)
 	if !op.IsControl() {
@@ -787,13 +790,16 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 	}
 
 	if op == OpClose && c.closeSent.Swap(true) {
-		return nil // a close frame already went out: send no second one
+		return c.closeErr // a close frame was already tried: no second one, same result
 	}
 	err := writeFrame(c.bw, true, op, data, c.writeHdr[:])
-	if err != nil {
-		return err
+	if err == nil {
+		err = c.bw.Flush()
 	}
-	return c.bw.Flush()
+	if op == OpClose {
+		c.closeErr = err
+	}
+	return err
 }
 
 func (c *Conn) writePong(data []byte) error {
@@ -817,13 +823,14 @@ func (c *Conn) writeCloseFrame(code int, text string) error {
 	c.getWriter()
 	defer c.putWriter()
 	if c.closeSent.Swap(true) {
-		return nil // a close frame already went out: send no second one
+		return c.closeErr // a close frame was already tried: no second one, same result
 	}
 	err := writeCloseFrame(c.bw, code, text, c.writeHdr[:])
-	if err != nil {
-		return err
+	if err == nil {
+		err = c.bw.Flush()
 	}
-	return c.bw.Flush()
+	c.closeErr = err
+	return err
 }
 
 func (c *Conn) writeCloseProtocol(code int, text string) {

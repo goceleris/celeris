@@ -74,3 +74,41 @@ func TestCloseEchoRacingUserCloseSendsOne(t *testing.T) {
 		t.Errorf("close frames on the wire = %d, want 1", n)
 	}
 }
+
+// A close that failed to be written is reported to every later close: no
+// close frame went out, and none is retried.
+func TestFailedCloseIsReportedToLaterCloses(t *testing.T) {
+	type result struct {
+		errs     [3]error
+		graceful time.Duration
+		gErr     error
+	}
+	ch := make(chan result, 1)
+	addr, shutdown := startServer(t, Config{Handler: func(c *Conn) {
+		var r result
+		_ = c.NetConn().Close() // the write path fails from here on
+		r.errs[0] = c.WriteControl(int(OpClose), []byte{0x03, 0xe8}, time.Now().Add(time.Second))
+		r.errs[1] = c.WriteControl(int(OpClose), []byte{0x03, 0xe8}, time.Now().Add(time.Second))
+		r.errs[2] = c.writeCloseFrame(CloseNormalClosure, "")
+		start := time.Now()
+		r.gErr = c.GracefulClose(CloseNormalClosure, "")
+		r.graceful = time.Since(start)
+		ch <- r
+	}})
+	defer shutdown()
+	cl := dialRaw(t, addr)
+	defer cl.close()
+	cl.upgrade(t, "/ws")
+	r := <-ch
+	if r.errs[0] == nil {
+		t.Fatal("the first close on a closed socket returned nil")
+	}
+	for i, err := range r.errs {
+		if err == nil {
+			t.Errorf("close %d returned nil although the first close failed with %v and no close frame went out", i, r.errs[0])
+		}
+	}
+	if r.graceful > time.Second {
+		t.Errorf("GracefulClose after a failed close took %v, want it to close at once", r.graceful)
+	}
+}
