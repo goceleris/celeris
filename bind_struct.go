@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -221,18 +222,24 @@ func (c *Context) BindAll(v any) error {
 	if err != nil {
 		return err
 	}
+	p := planFor(rv.Type())
 	// Defaults go in first and the sources overwrite them, so a default
 	// applies exactly when no source supplied the field. (Each source applying
 	// the default for its own missing key would overwrite what an earlier
 	// source set.)
-	if _, err := visitFields(rv, 0, defaultsOnly); err != nil {
+	if err := applyDefaults(rv, p); err != nil {
 		return err
 	}
 	if err := bindStruct(rv, "param", c.paramLookup, modeNoDefault); err != nil {
 		return err
 	}
-	if err := c.queryError(); err != nil {
-		return err
+	// A malformed source is reported only when the struct binds from it: junk in
+	// a query string the struct never reads (a tracking parameter) does not fail
+	// the request.
+	if p.hasKey[sourceIndex("query")] {
+		if err := c.queryError(); err != nil {
+			return err
+		}
 	}
 	if err := bindStruct(rv, "query", c.queryLookup, modeNoDefault); err != nil {
 		return err
@@ -243,10 +250,13 @@ func (c *Context) BindAll(v any) error {
 
 	switch {
 	case isFormType(mediaType(c.Header("content-type"))):
+		if !p.hasKey[sourceIndex("form")] {
+			return nil
+		}
 		if err := c.bindForm(rv, modeNoDefault); err != nil {
 			return err
 		}
-	case len(c.Body()) > 0:
+	case len(c.Body()) > 0 && p.hasBody:
 		// Body-shaped payload (JSON/XML): reuse the existing content-type
 		// dispatch rather than duplicating it.
 		if err := c.Bind(v); err != nil && !errors.Is(err, ErrEmptyBody) {
@@ -328,88 +338,11 @@ func bindTarget(v any, fn string) (reflect.Value, error) {
 	return rv, nil
 }
 
-// maxEmbedDepth stops the walk of a struct that embeds a pointer to itself.
-const maxEmbedDepth = 16
-
-// setKind says how a field was set: not at all, from its `default` tag, or
-// from a request value.
-type setKind uint8
-
-const (
-	setNone setKind = iota
-	setDefault
-	setValue
-)
-
-// visitFields calls fn for every field of rv that is not an embedded struct,
-// and descends into embedded structs the way encoding/json does: the
-// promoted fields of an unexported embedded struct are visited (reflect lets
-// the exported ones be set), and a nil embedded struct pointer is allocated
-// only if a field inside it is set. A nil pointer to an unexported struct type
-// cannot be set: a request value for a field inside it is an error, as in
-// encoding/json, while a default alone leaves the pointer nil. fn reports how
-// it set the field; visitFields reports the strongest kind set.
-func visitFields(rv reflect.Value, depth int, fn func(reflect.StructField, reflect.Value) (setKind, error)) (setKind, error) {
-	if depth > maxEmbedDepth {
-		return setNone, nil
-	}
-	rt := rv.Type()
-	touched := setNone
-	for i := range rt.NumField() {
-		field := rt.Field(i)
-		fv := rv.Field(i)
-
-		if field.Anonymous {
-			switch {
-			case field.Type.Kind() == reflect.Struct:
-				set, err := visitFields(fv, depth+1, fn)
-				if err != nil {
-					return touched, err
-				}
-				touched = max(touched, set)
-				continue
-			case field.Type.Kind() == reflect.Pointer && field.Type.Elem().Kind() == reflect.Struct:
-				var set setKind
-				var err error
-				if !fv.IsNil() {
-					set, err = visitFields(fv.Elem(), depth+1, fn)
-				} else {
-					fresh := reflect.New(field.Type.Elem())
-					set, err = visitFields(fresh.Elem(), depth+1, fn)
-					switch {
-					case err != nil || set == setNone:
-					case fv.CanSet():
-						fv.Set(fresh)
-					case set == setValue:
-						return touched, fmt.Errorf("celeris: cannot bind into the embedded pointer to unexported struct type %s: embed it by value or export the type", field.Type.Elem())
-					default:
-						set = setNone
-					}
-				}
-				if err != nil {
-					return touched, err
-				}
-				touched = max(touched, set)
-				continue
-			}
-		}
-		if !fv.CanSet() {
-			continue
-		}
-		set, err := fn(field, fv)
-		if err != nil {
-			return touched, err
-		}
-		touched = max(touched, set)
-	}
-	return touched, nil
-}
-
 // tagKey returns the wire name of a source tag: the part before the first
 // comma, as encoding/json reads a tag, so `query:"id,omitempty"` binds "id".
 // Options after the comma are ignored. An empty name, or "-", means the field is
-// not bound by that source ("" is also what a name made only of options
-// leaves). The `default` tag is not split: it is the value as written.
+// not bound by that source. The `default` tag is not split: it is the value as
+// written.
 func tagKey(tag reflect.StructTag, name string) (string, bool) {
 	v, ok := tag.Lookup(name)
 	if !ok {
@@ -422,81 +355,300 @@ func tagKey(tag reflect.StructTag, name string) (string, bool) {
 	return key, true
 }
 
-// sourceTags are the tags BindAll reads, which a `default` tag goes with.
+// sourceTags are the tags the binders read, in the order BindAll applies them.
 var sourceTags = [...]string{"param", "query", "header", "form"}
 
-// defaultsOnly applies the `default` tag of every field that one of the
-// sources can fill.
-func defaultsOnly(field reflect.StructField, fv reflect.Value) (setKind, error) {
-	def, ok := field.Tag.Lookup("default")
-	if !ok {
-		return setNone, nil
-	}
-	for _, tag := range sourceTags {
-		if key, ok := tagKey(field.Tag, tag); ok {
-			return applyDefault(field, fv, tag, key, def)
+func sourceIndex(tagName string) int {
+	for i, t := range sourceTags {
+		if t == tagName {
+			return i
 		}
 	}
-	return setNone, nil
+	return -1
 }
 
-func applyDefault(field reflect.StructField, fv reflect.Value, tagName, key, def string) (setKind, error) {
-	vals := dropEmpty(fv.Type(), []string{def})
-	if len(vals) == 0 {
-		return setNone, nil
+// fieldPlan is one bindable field of a struct type, with the path to it
+// through embedded structs and the wire key it has for each source.
+type fieldPlan struct {
+	index  []int
+	name   string
+	typ    reflect.Type
+	keys   [len(sourceTags)]string // "" when the source does not bind the field
+	def    string
+	hasDef bool
+}
+
+// structPlan is the list of fields of a struct type that the binders fill.
+type structPlan struct {
+	fields []fieldPlan
+	// hasKey[i] is whether any field has a key for sourceTags[i]; a binder for
+	// a source no field uses has nothing to do.
+	hasKey [len(sourceTags)]bool
+	// hasBody is whether the JSON or XML decoder can set a field: some exported
+	// field is not excluded from both with `json:"-"` and `xml:"-"`.
+	hasBody bool
+}
+
+// plans caches the structPlan of every struct type bound so far, so the
+// per-request work is a lookup and a walk over the fields: the type is
+// examined once.
+var plans sync.Map // reflect.Type -> *structPlan
+
+func planFor(t reflect.Type) *structPlan {
+	if p, ok := plans.Load(t); ok {
+		return p.(*structPlan)
 	}
-	if err := setFieldValue(fv, vals); err != nil {
+	p, _ := plans.LoadOrStore(t, buildPlan(t))
+	return p.(*structPlan)
+}
+
+// buildPlan finds the fields of t the way encoding/json does. It explores the
+// embedded structs breadth first and a type is explored once, at the shallowest
+// depth it is reached, so a pointer cycle (a struct that embeds a pointer to
+// itself, or two that embed each other) ends and a type reached by two
+// paths at one depth is bound through the first. The promoted fields of an
+// unexported embedded struct are included (only exported fields are bound).
+// Where a wire key is given by fields at different depths, the shallowest wins
+// and the deeper ones are hidden for that source, as in Go's promotion rules and
+// in encoding/json. Unlike encoding/json, fields at the same depth with the same
+// key all bind: nothing is dropped as ambiguous.
+func buildPlan(t reflect.Type) *structPlan {
+	type leaf struct {
+		index []int
+		sf    reflect.StructField
+		depth int
+	}
+	type embedded struct {
+		index []int
+		typ   reflect.Type
+	}
+	var leaves []leaf
+	visited := map[reflect.Type]bool{}
+	current := []embedded{{nil, t}}
+	for depth := 0; len(current) > 0; depth++ {
+		var next []embedded
+		for _, e := range current {
+			if visited[e.typ] {
+				continue
+			}
+			visited[e.typ] = true
+			for i := range e.typ.NumField() {
+				sf := e.typ.Field(i)
+				index := append(append(make([]int, 0, len(e.index)+1), e.index...), i)
+				if sf.Anonymous {
+					ft := sf.Type
+					if ft.Kind() == reflect.Pointer {
+						ft = ft.Elem()
+					}
+					if ft.Kind() == reflect.Struct {
+						next = append(next, embedded{index, ft})
+						continue
+					}
+				}
+				if !sf.IsExported() {
+					continue
+				}
+				leaves = append(leaves, leaf{index, sf, depth})
+			}
+		}
+		current = next
+	}
+
+	// The shallowest depth that gives each key, per source.
+	minDepth := [len(sourceTags)]map[string]int{}
+	for i := range minDepth {
+		minDepth[i] = map[string]int{}
+	}
+	for _, l := range leaves {
+		for i, tag := range sourceTags {
+			if key, ok := tagKey(l.sf.Tag, tag); ok {
+				if d, seen := minDepth[i][key]; !seen || l.depth < d {
+					minDepth[i][key] = l.depth
+				}
+			}
+		}
+	}
+	p := &structPlan{}
+	for _, l := range leaves {
+		if l.sf.Tag.Get("json") != "-" || l.sf.Tag.Get("xml") != "-" {
+			p.hasBody = true
+		}
+		fp := fieldPlan{index: l.index, name: l.sf.Name, typ: l.sf.Type}
+		bound := false
+		for i, tag := range sourceTags {
+			if key, ok := tagKey(l.sf.Tag, tag); ok && minDepth[i][key] == l.depth {
+				fp.keys[i] = key
+				p.hasKey[i] = true
+				bound = true
+			}
+		}
+		if !bound {
+			continue
+		}
+		fp.def, fp.hasDef = l.sf.Tag.Lookup("default")
+		p.fields = append(p.fields, fp)
+	}
+	return p
+}
+
+// field returns the field's value in rv. When the path crosses an embedded
+// pointer that is nil it returns the invalid Value: nothing is allocated until
+// a value is to be stored.
+func (f *fieldPlan) field(rv reflect.Value) reflect.Value {
+	v := rv
+	for _, i := range f.index {
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return reflect.Value{}
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+	return v
+}
+
+// embedPtrError is a request value for a field behind a nil embedded pointer
+// to an unexported struct type, which cannot be allocated. It is a mistake in
+// the server's struct, so it is not answered 400.
+type embedPtrError struct{ typ reflect.Type }
+
+func (e *embedPtrError) Error() string {
+	return "celeris: cannot bind into the embedded pointer to unexported struct type " + e.typ.String() + ": embed it by value or export the type"
+}
+
+// allocField is field, allocating the nil embedded pointers on the way. A nil
+// pointer to an unexported struct type cannot be set, which is an error as it is
+// in encoding/json.
+func (f *fieldPlan) allocField(rv reflect.Value) (reflect.Value, error) {
+	v := rv
+	for _, i := range f.index {
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return reflect.Value{}, &embedPtrError{typ: v.Type().Elem()}
+				}
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+	return v, nil
+}
+
+// store converts vals into the field. A field behind a nil embedded pointer is
+// converted aside and the pointers are allocated only once the conversion has
+// succeeded, so a request that stores nothing allocates nothing.
+// fromDefault tells a default from a request value: a default alone never
+// reports a nil pointer to an unexported struct type, it leaves the field.
+func (f *fieldPlan) store(rv reflect.Value, vals []string, fromDefault bool) error {
+	if fv := f.field(rv); fv.IsValid() {
+		return setFieldValue(fv, vals)
+	}
+	scratch := reflect.New(f.typ).Elem()
+	if err := setFieldValue(scratch, vals); err != nil {
+		return err
+	}
+	fv, err := f.allocField(rv)
+	if err != nil {
+		if fromDefault {
+			return nil
+		}
+		return err
+	}
+	fv.Set(scratch)
+	return nil
+}
+
+// applyDefaults applies the `default` tag of every field that one of the
+// sources can fill. BindAll does it before the sources.
+func applyDefaults(rv reflect.Value, p *structPlan) error {
+	for k := range p.fields {
+		f := &p.fields[k]
+		if !f.hasDef {
+			continue
+		}
+		for i, key := range f.keys {
+			if key != "" {
+				if err := applyDefault(rv, f, sourceTags[i], key); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func applyDefault(rv reflect.Value, f *fieldPlan, tagName, key string) error {
+	vals := dropEmpty(f.typ, []string{f.def})
+	if len(vals) == 0 {
+		return nil
+	}
+	if err := f.store(rv, vals, true); err != nil {
 		// A bad default is a mistake in the struct, not in the request: a
 		// bare BindError, answered 500.
-		return setNone, &BindError{Field: field.Name, Source: tagName, Key: key, Value: def, Err: err}
+		return &BindError{Field: f.name, Source: tagName, Key: key, Value: f.def, Err: err}
 	}
-	return setDefault, nil
+	return nil
 }
 
 // bindStruct fills rv's fields tagged tagName from lookup.
 func bindStruct(rv reflect.Value, tagName string, lookup lookupFunc, mode defaultMode) error {
-	_, err := visitFields(rv, 0, func(field reflect.StructField, fv reflect.Value) (setKind, error) {
-		key, ok := tagKey(field.Tag, tagName)
-		if !ok {
-			return setNone, nil
+	p := planFor(rv.Type())
+	src := sourceIndex(tagName)
+	if !p.hasKey[src] {
+		return nil
+	}
+	for k := range p.fields {
+		f := &p.fields[k]
+		key := f.keys[src]
+		if key == "" {
+			continue
 		}
 
 		vals, present := lookup(key)
 		if present {
-			vals = dropEmpty(fv.Type(), vals)
+			vals = dropEmpty(f.typ, vals)
 			present = len(vals) > 0
 		}
 		if !present {
-			def, hasDef := field.Tag.Lookup("default")
-			if !hasDef || mode != modeSource {
-				return setNone, nil
+			if f.hasDef && mode == modeSource {
+				if err := applyDefault(rv, f, tagName, key); err != nil {
+					return err
+				}
 			}
-			return applyDefault(field, fv, tagName, key, def)
+			continue
 		}
 
-		if err := setFieldValue(fv, vals); err != nil {
-			// strings.Join returns a single value as it is: a request
-			// string, a view of the receive buffer on epoll and io_uring.
-			value := strings.Join(vals, ",")
-			if len(vals) == 1 {
-				value = strings.Clone(value)
-			}
-			be := &BindError{
-				Field:  field.Name,
-				Source: tagName,
-				Key:    key,
-				Value:  value,
-				Err:    err,
-			}
-			var unsupported *unsupportedFieldError
-			if errors.As(err, &unsupported) {
-				return setNone, be
-			}
-			return setNone, NewHTTPError(400, "celeris: invalid "+sourceNoun(tagName)+" "+strconv.Quote(key)).WithError(be)
+		if err := f.store(rv, vals, false); err != nil {
+			return bindFailure(f, tagName, key, vals, err)
 		}
-		return setValue, nil
-	})
-	return err
+	}
+	return nil
+}
+
+// bindFailure is the error for a value that could not be stored: a client error
+// (HTTPError 400 wrapping the BindError) when the value does not convert, a plain
+// one when the struct is at fault.
+func bindFailure(f *fieldPlan, tagName, key string, vals []string, err error) error {
+	var embed *embedPtrError
+	if errors.As(err, &embed) {
+		return err
+	}
+	// strings.Join returns a single value as it is: a request string, a view
+	// of the receive buffer on epoll and io_uring.
+	value := strings.Join(vals, ",")
+	if len(vals) == 1 {
+		value = strings.Clone(value)
+	}
+	be := &BindError{Field: f.name, Source: tagName, Key: key, Value: value, Err: err}
+	var unsupported *unsupportedFieldError
+	if errors.As(err, &unsupported) {
+		return be
+	}
+	return NewHTTPError(400, "celeris: invalid "+sourceNoun(tagName)+" "+strconv.Quote(key)).WithError(be)
 }
 
 func sourceNoun(source string) string {

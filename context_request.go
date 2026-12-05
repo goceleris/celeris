@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -263,16 +262,17 @@ func (c *Context) QueryBool(key string, defaultValue bool) bool {
 
 // parseQuery parses the raw query string once. url.ParseQuery drops a pair it
 // cannot decode and reports the first such failure: the getters ignore it (they
-// are forgiving), and the error is kept for [Context.BindQuery]. The message is
-// copied, as it quotes the request string, which on epoll and io_uring is a
-// view of the receive buffer.
+// are forgiving), and the error is kept for [Context.BindQuery]. A
+// url.EscapeError quotes the request string, which on epoll and io_uring is a
+// view of the receive buffer, so the kept error is a copy of the same type.
 func (c *Context) parseQuery() {
 	c.extended = true
 	var err error
 	c.queryCache, err = url.ParseQuery(c.rawQuery)
-	if err != nil {
-		c.queryErr = errors.New(strings.Clone(err.Error()))
+	if ee, ok := err.(url.EscapeError); ok { //nolint:errorlint // ParseQuery returns the value itself
+		err = url.EscapeError(strings.Clone(string(ee)))
 	}
+	c.queryErr = err
 	c.queryCached = true
 }
 
@@ -365,7 +365,8 @@ func (c *Context) BodyReader() io.Reader {
 //	  form:"name"    form body field          Context.BindForm
 //	  (none)         JSON or XML body         Context.Bind, by the encoding/json and encoding/xml names
 //	  default:"v"    value when no source supplied the field (a string, converted as the field's type;
-//	                 not split at a comma)
+//	                 not split at a comma). Only a field that also has a param, query, header or
+//	                 form tag takes a default: a field only the body can fill (json or xml names) never does.
 //	  "-" or no tag  the field is not bound by that source
 //	  Tag options: the name of a param, query, header or form tag is the part before
 //	  the first comma, as encoding/json reads a tag, and anything after it is ignored:
@@ -388,10 +389,17 @@ func (c *Context) BodyReader() io.Reader {
 //	  field can pass tests that never send it.
 //
 //	Embedded structs
-//	  Fields are bound through an embedded struct, exported or not, and through an
-//	  embedded struct pointer, which is allocated when a field inside it is set.
-//	  This is what encoding/json does. A nil pointer to an unexported struct type
-//	  cannot be set: binding a value into it is an error, as in encoding/json.
+//	  Embedding follows encoding/json. Fields are bound through an embedded struct,
+//	  exported or not, and through an embedded struct pointer, which is allocated
+//	  when a value is stored in a field behind it (and left nil otherwise). A nil
+//	  pointer to an unexported struct type cannot be set: storing a request value
+//	  behind it is an error (a default alone leaves it nil), as in encoding/json.
+//	  A field is hidden by one that has the same key (for that source) at a
+//	  shallower depth. A type is explored once, at the shallowest depth it is
+//	  reached, so a struct that embeds a pointer to itself, or two that embed each
+//	  other, bind only their first appearance. The one difference: where
+//	  encoding/json drops fields at the same depth that have the same name, the
+//	  binders bind every one of them.
 //
 //	Empty values
 //	  A key present with an empty value ("?id=") is absent for every field that is
@@ -421,7 +429,10 @@ func (c *Context) BodyReader() io.Reader {
 //	  when no source supplied the field. A single-source binder applies the
 //	  default when its own source lacks the key, so calling two of them on one
 //	  struct lets the second's default replace the first's value: use BindAll.
-//	  A duplicate key binds its first non-empty value ([]T takes all).
+//	  A duplicate key ("?n=1&n=2"): a slice takes every value (empty ones dropped
+//	  unless its elements are strings or bools), a string or bool field binds the
+//	  first value even when it is empty ("?name=&name=bob" binds "", "?f=&f=false"
+//	  binds true), and any other scalar the first non-empty value.
 //
 //	Errors and status
 //	  Answered 400, as an HTTPError wrapping the cause (errors.As finds the
@@ -430,7 +441,8 @@ func (c *Context) BodyReader() io.Reader {
 //	    a bad time), in any source;
 //	    a query string with a pair that does not decode (a bad %-escape, a ';'):
 //	    Context.BindQuery and Context.BindAll report it, while Context.Query and
-//	    Context.QueryValues stay lenient and drop the pair;
+//	    Context.QueryValues stay lenient and drop the pair; the wrapped error is the
+//	    one url.ParseQuery returned (a url.EscapeError for a bad escape);
 //	    a form body that does not parse (Context.FormValue and the other getters stay
 //	    lenient);
 //	    a body that does not decode (Bind, BindJSON, BindXML);
@@ -439,6 +451,13 @@ func (c *Context) BodyReader() io.Reader {
 //	  Answered 500, as plain errors: an unsupported field type, an invalid `default`
 //	  tag, and a v that is not a non-nil struct pointer. They are mistakes in the
 //	  server's code, not in the request.
+//	  A malformed source is reported only if the struct binds from it. Context.BindQuery
+//	  and Context.BindForm, called directly, always report it: the caller asked for that
+//	  source. Context.BindAll reports a malformed query string only when some field has a
+//	  query tag, a malformed form body only when some field has a form tag, and a body
+//	  that does not decode only when the JSON or XML decoder can set a field (not every
+//	  exported field is tagged json:"-" and xml:"-"). Junk in a query string the struct
+//	  never reads (a tracking parameter) does not fail the request.
 //	  A binder returns the first error and leaves the fields it has already set.
 //	  The net/http bridge (ToHandler) answers returned errors the same way.
 //

@@ -716,6 +716,13 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// would not.
 		return
 	}
+	writeErrorResponse(c, s, err)
+}
+
+// writeErrorResponse answers err as the default error handling does: the
+// headers the handler set before returning it, text/plain, no-store, and the
+// status and body of errorAnswer. ToHandler uses it too.
+func writeErrorResponse(c *Context, s *stream.Stream, err error) {
 	hdrs := make([][2]string, 0, len(c.respHeaders)+2)
 	hdrs = append(hdrs, c.respHeaders...)
 	hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
