@@ -2109,13 +2109,14 @@ func (sw *StreamWriter) Unsent() int {
 // goroutine (HTTP/1.1).
 //
 // A wait is ended by the connection and by ctx, nothing else. The server's
-// WriteTimeout closes a detached connection whose peer takes nothing for that
-// long, which ends the wait; with WriteTimeout 0 or -1 that check is off, and
-// a peer that stays connected and never reads holds the goroutine until the
-// connection ends (the peer closes it, or the server shuts down) or ctx is
-// done. Pass a ctx with a deadline, or keep a WriteTimeout, for any wait on a
-// client you do not control. A sleeping wait holds no lock of the connection:
-// the engine keeps sending and the handler's other writes proceed.
+// WriteTimeout (60 s unless set) closes a detached connection whose peer takes
+// nothing for that long, which ends the wait. With WriteTimeout -1 that check
+// is off, and a peer that stays connected and never reads holds the goroutine
+// until the connection ends (the peer closes it, or the server shuts down) or
+// ctx is done. Pass a ctx with a deadline, or keep a WriteTimeout, for any wait
+// on a client you do not control. A sleeping wait holds no lock of the
+// connection: the engine keeps sending to the client and other connections are
+// not affected.
 //
 // A wait costs nothing on a connection that never calls it. The state it
 // needs is made by the first WaitDrain of a connection. Calls on one

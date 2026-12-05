@@ -77,9 +77,10 @@ var ErrStreamRefused = conn.ErrWriteRefused
 
 // ErrWaitOnLoop is what [StreamWriter.WaitDrain] returns, at once and without
 // waiting, when it is called where waiting would stall an event loop: on the
-// thread of an epoll or io_uring event loop (a handler the engine runs inline,
-// which is every handler of a route that is not marked Async), or, on HTTP/2,
-// from a handler that is not on the worker pool. Wait from a goroutine
+// thread of an epoll or io_uring event loop (a handler the engine runs inline:
+// a route that is not marked Async, unless [Config.AsyncHandlers] or the
+// adaptive promotion has moved it to a goroutine), or, on HTTP/2, from a
+// handler that is not on the worker pool. Wait from a goroutine
 // ([Context.Detach] on HTTP/1.1) or mark the route [Route.Async]. It is a
 // programming error to be found in a test, not a condition to retry.
 var ErrWaitOnLoop = conn.ErrWaitOnLoop
