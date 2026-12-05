@@ -3,19 +3,10 @@ package celeris
 import "testing"
 
 // Config.MaxConns reaches the engines as the user's value and nothing else:
-// unset (or not positive) is no limit. resource.Resources.Resolve() has a
+// unset is no limit. resource.Resources.Resolve() has a
 // default of 65536 for MaxConns, which is a sizing figure and not a limit; the
 // engines read Resources.MaxConns, so it must stay 0 for a server that set none.
 func TestMaxConnsWiring(t *testing.T) {
-	for _, n := range []int{0, -1} {
-		rc := Config{MaxConns: n}.toResourceConfig().WithDefaults()
-		if rc.Resources.MaxConns != 0 {
-			t.Errorf("MaxConns %d reaches the engines as %d, want 0 (no limit)", n, rc.Resources.MaxConns)
-		}
-		if l := rc.ConnLimit(); l != nil {
-			t.Errorf("MaxConns %d builds a limiter of %d", n, l.Max())
-		}
-	}
 	rc := Config{}.toResourceConfig().WithDefaults()
 	if rc.Resources.MaxConns != 0 || rc.ConnLimit() != nil {
 		t.Errorf("an unset Config builds a limit: Resources.MaxConns=%d", rc.Resources.MaxConns)

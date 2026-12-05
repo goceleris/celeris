@@ -185,6 +185,11 @@ type Config struct {
 // It reads Resources.MaxConns, which holds the value the user set and nothing
 // else. It must never read Resources.Resolve().MaxConns: Resolve fills in a
 // default of 65536, and an engine that took it would limit every server.
+//
+// A value that is not positive is no limit, whatever reaches here: Start refuses
+// a negative MaxConns (celeris#1530), and a caller that builds a Config without
+// going through Start still gets no limiter, never a limit of -1 that would
+// refuse every connection.
 func (c Config) ConnLimit() *limit.Limiter {
 	if c.ConnLimiter != nil {
 		return c.ConnLimiter

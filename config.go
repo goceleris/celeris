@@ -768,7 +768,8 @@ type Config struct {
 	SocketBusyPoll time.Duration
 	// MaxConns is the largest number of connections the server keeps open at
 	// once, across all of its loops and, on the adaptive engine, across both of
-	// its engines. 0, the default, is no limit, and so is a negative value.
+	// its engines. 0, the default, is no limit; a negative value is a
+	// configuration error refused when the server starts (celeris#1530).
 	// Config.MaxConns now limits open connections server-wide; in v1.5.x it was
 	// accepted and ignored.
 	//
