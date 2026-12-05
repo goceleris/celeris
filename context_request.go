@@ -399,7 +399,8 @@ func (c *Context) BodyReader() io.Reader {
 //	  reached, so a struct that embeds a pointer to itself, or two that embed each
 //	  other, bind only their first appearance. The one difference: where
 //	  encoding/json drops fields at the same depth that have the same name, the
-//	  binders bind every one of them.
+//	  binders bind them (a type reached by two embedding paths at one depth is
+//	  bound through the first path only).
 //
 //	Empty values
 //	  A key present with an empty value ("?id=") is absent for every field that is
@@ -455,8 +456,10 @@ func (c *Context) BodyReader() io.Reader {
 //	  and Context.BindForm, called directly, always report it: the caller asked for that
 //	  source. Context.BindAll reports a malformed query string only when some field has a
 //	  query tag, a malformed form body only when some field has a form tag, and a body
-//	  that does not decode only when the JSON or XML decoder can set a field (not every
-//	  exported field is tagged json:"-" and xml:"-"). Junk in a query string the struct
+//	  that does not decode unless the body decoders have nothing to set: every exported
+//	  field is tagged json:"-" and xml:"-", and the type does not decode itself (does not
+//	  implement json.Unmarshaler, xml.Unmarshaler or encoding.TextUnmarshaler, itself or
+//	  by an embedded struct). Junk in a query string the struct
 //	  never reads (a tracking parameter) does not fail the request.
 //	  A binder returns the first error and leaves the fields it has already set.
 //	  The net/http bridge (ToHandler) answers returned errors the same way.

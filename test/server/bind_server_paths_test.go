@@ -11,7 +11,7 @@ import (
 )
 
 // What a logger middleware records for a handler returning a BindQuery error.
-func TestProbe3LoggerStatusForBindError(t *testing.T) {
+func TestLoggerStatusForBindError(t *testing.T) {
 	got := make(chan int, 1)
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.Use(logger.New(logger.Config{Done: func(_ *celeris.Context, _ time.Duration, st int) { got <- st }}))
@@ -27,7 +27,7 @@ func TestProbe3LoggerStatusForBindError(t *testing.T) {
 }
 
 // T4: ToHandler keeps headers set before the error, as the server path does.
-func TestProbe3ToHandlerKeepsHeadersOnError(t *testing.T) {
+func TestToHandlerKeepsHeadersOnError(t *testing.T) {
 	h := func(c *celeris.Context) error { c.SetHeader("x-a", "1"); return celeris.NewHTTPError(409, "c") }
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) { s.GET("/h", h) })
 	res, err := http.Get("http://" + addr + "/h")
@@ -43,7 +43,7 @@ func TestProbe3ToHandlerKeepsHeadersOnError(t *testing.T) {
 
 // A default applies only to a field that has a param, query, header or form
 // tag: a field only the body can fill never gets it.
-func TestProbe3DefaultNeedsASourceTag(t *testing.T) {
+func TestDefaultNeedsASourceTag(t *testing.T) {
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.POST("/d", func(c *celeris.Context) error {
 			var v struct {
@@ -63,7 +63,7 @@ func TestProbe3DefaultNeedsASourceTag(t *testing.T) {
 }
 
 // HEAD with a JSON body through BindAll.
-func TestProbe3HeadWithBody(t *testing.T) {
+func TestBindAllOnAHeadRequestWithABody(t *testing.T) {
 	seen := make(chan int, 1)
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.HEAD("/u/:id", func(c *celeris.Context) error {

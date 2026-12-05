@@ -29,7 +29,7 @@ type rvNode struct {
 
 // encoding/json binds only the shallowest X and leaves the embedded
 // self-pointer nil.
-func TestProbeSelfEmbeddedPointerIsNotChained(t *testing.T) {
+func TestSelfEmbeddedPointerIsNotChained(t *testing.T) {
 	var j rvNode
 	_ = json.Unmarshal([]byte(`{"X":5}`), &j)
 	t.Logf("encoding/json: X=%d nested=%v", j.X, j.rvNode != nil)
@@ -57,7 +57,7 @@ type rvOuter struct {
 }
 
 // Go's promotion rule (and encoding/json): the shallower ID dominates.
-func TestProbeShadowedPromotedFieldIsNotBound(t *testing.T) {
+func TestShadowedPromotedFieldIsNotBound(t *testing.T) {
 	var j rvOuter
 	_ = json.Unmarshal([]byte(`{"id":5}`), &j)
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x", celeristest.WithQuery("id", "5"))
@@ -90,7 +90,7 @@ type rvC struct { //nolint:unused // bound by reflection
 // A struct graph with cycles through embedded pointers: the walk is bounded by
 // depth 16 only, so it is exponential in the branching factor, on every bind,
 // with or without request values.
-func TestProbeEmbeddedPointerCycleCost(t *testing.T) {
+func TestEmbeddedPointerCycleCost(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x")
 	var v rvA
 	start := time.Now()
@@ -120,7 +120,7 @@ type RvL1 struct {
 	X int `query:"x"`
 }
 
-func TestProbeEmbeddedThreeDeep(t *testing.T) {
+func TestEmbeddedThreeDeep(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x",
 		celeristest.WithQuery("x", "1"), celeristest.WithQuery("y", "2"), celeristest.WithQuery("z", "3"))
 	var v struct{ RvL1 }
@@ -136,7 +136,7 @@ type rvHidden struct {
 	H int `query:"h"`
 }
 
-func TestProbeUnexportedEmbeddedNilPointerErrorsOnlyWithAValue(t *testing.T) {
+func TestUnexportedEmbeddedNilPointerErrorsOnlyWithAValue(t *testing.T) {
 	type S struct {
 		*rvHidden
 		A int `query:"a"`
@@ -158,7 +158,7 @@ func TestProbeUnexportedEmbeddedNilPointerErrorsOnlyWithAValue(t *testing.T) {
 
 // A duplicate key: a string or bool field binds the first value, even an empty
 // one; any other scalar binds the first non-empty value.
-func TestProbeDuplicateKeyFirstValueRules(t *testing.T) {
+func TestDuplicateKeyFirstValueRules(t *testing.T) {
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.GET("/q", func(c *celeris.Context) error {
 			var v struct {
@@ -178,7 +178,7 @@ func TestProbeDuplicateKeyFirstValueRules(t *testing.T) {
 	}
 }
 
-func TestProbePointersSlicesTimeDefaults(t *testing.T) {
+func TestPointersSlicesTimeDefaults(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x",
 		celeristest.WithQuery("t", ""), celeristest.WithQuery("p", ""),
 		celeristest.WithQuery("s", ""), celeristest.WithQuery("s", "2"))
@@ -215,7 +215,7 @@ func TestProbePointersSlicesTimeDefaults(t *testing.T) {
 	}
 }
 
-func TestProbeBoolForms(t *testing.T) {
+func TestBoolForms(t *testing.T) {
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.POST("/f", func(c *celeris.Context) error {
 			var v struct {
@@ -236,7 +236,7 @@ func TestProbeBoolForms(t *testing.T) {
 	}
 }
 
-func TestProbeRepeatedFormKeys(t *testing.T) {
+func TestRepeatedFormKeys(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "POST", "/x", formOpts("a=1&a=2&b=&b=3&c=x&c=")...)
 	var v struct {
 		A  int    `form:"a"`
@@ -254,7 +254,7 @@ func TestProbeRepeatedFormKeys(t *testing.T) {
 
 // --- multipart -----------------------------------------------------------
 
-func TestProbeMultipart(t *testing.T) {
+func TestMultipartBinding(t *testing.T) {
 	addr := startStd(t, celeris.Config{MaxFormSize: 1024, MaxRequestBodySize: 1 << 20}, func(s *celeris.Server) {
 		s.POST("/m", func(c *celeris.Context) error {
 			var v struct {
@@ -304,7 +304,7 @@ func TestProbeMultipart(t *testing.T) {
 
 // --- 413 through every variant ---------------------------------------------
 
-func TestProbe413ThroughEveryBinder(t *testing.T) {
+func Test413ThroughEveryBinder(t *testing.T) {
 	type V struct {
 		A string `json:"A" xml:"A" form:"a" query:"q"`
 	}
@@ -333,7 +333,7 @@ func TestProbe413ThroughEveryBinder(t *testing.T) {
 
 // --- content types, GET with a body, param vs body ----------------------------
 
-func TestProbeContentTypes(t *testing.T) {
+func TestBindContentTypeMatrix(t *testing.T) {
 	type V struct {
 		A string `json:"a" xml:"a" form:"a"`
 	}
@@ -369,7 +369,7 @@ func TestProbeContentTypes(t *testing.T) {
 	}
 }
 
-func TestProbeJSONBodyIntoParamField(t *testing.T) {
+func TestJSONBodyCanOverwriteAParamField(t *testing.T) {
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		h := func(c *celeris.Context) error {
 			var v struct {
@@ -402,7 +402,7 @@ func TestProbeJSONBodyIntoParamField(t *testing.T) {
 
 // --- malformed query string -----------------------------------------------
 
-func TestProbeMalformedQuery(t *testing.T) {
+func TestMalformedQueryAfterGetters(t *testing.T) {
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.GET("/q", func(c *celeris.Context) error {
 			var v struct {
@@ -443,7 +443,7 @@ func TestProbeMalformedQuery(t *testing.T) {
 
 // --- error answers: server path and ToHandler ---------------------------------
 
-func TestProbeErrorAnswers(t *testing.T) {
+func TestErrorShapesAnsweredByServerAndToHandler(t *testing.T) {
 	bindErr := func(c *celeris.Context) error {
 		var v struct {
 			N int `query:"n"`
@@ -498,7 +498,7 @@ func TestProbeErrorAnswers(t *testing.T) {
 }
 
 // A custom error handler still gets the error the handler returned, untouched.
-func TestProbeCustomErrorHandlerUnchanged(t *testing.T) {
+func TestCustomErrorHandlerStillSeesTheOriginalError(t *testing.T) {
 	got := make(chan error, 4)
 	addr := startStd(t, celeris.Config{}, func(s *celeris.Server) {
 		s.OnError(func(c *celeris.Context, err error) {
@@ -520,7 +520,7 @@ func TestProbeCustomErrorHandlerUnchanged(t *testing.T) {
 
 // --- tag options --------------------------------------------------------------
 
-func TestProbeTagOptions(t *testing.T) {
+func TestTagOptionsOfEverySource(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x",
 		celeristest.WithQuery("id", "x"), celeristest.WithQuery("", "1"), celeristest.WithHeader("x-n", "4"))
 	var v struct {

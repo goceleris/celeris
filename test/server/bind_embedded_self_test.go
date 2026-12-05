@@ -17,7 +17,7 @@ type RvSelf struct {
 
 // Exported self-embedding: encoding/json sets the top X only and leaves the
 // pointer nil.
-func TestProbe2ExportedSelfPointerChain(t *testing.T) {
+func TestExportedSelfPointerChain(t *testing.T) {
 	var j RvSelf
 	_ = json.Unmarshal([]byte(`{"X":5}`), &j)
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x?x=5")
@@ -41,7 +41,7 @@ type rvSelfLower struct {
 
 // Unexported self-embedding: ?x=5 must bind the top X (it is reachable and
 // dominant) without error, as encoding/json does.
-func TestProbe2UnexportedSelfPointerValueErrors(t *testing.T) {
+func TestUnexportedSelfPointerValueErrors(t *testing.T) {
 	var j rvSelfLower
 	jerr := json.Unmarshal([]byte(`{"X":5}`), &j)
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x?x=5")
@@ -59,7 +59,7 @@ type RvShadowOut struct {
 	ID int `query:"id"`
 }
 
-func TestProbe2ExportedShadowing(t *testing.T) {
+func TestExportedShadowing(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x?id=5")
 	var o RvShadowOut
 	if err := ctx.BindQuery(&o); err != nil {
@@ -80,7 +80,7 @@ type RvQ struct {
 	*RvQ
 }
 
-func TestProbe2TwoWayCycleCost(t *testing.T) {
+func TestTwoWayCycleCost(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x")
 	var v RvP
 	start := time.Now()
@@ -97,7 +97,7 @@ func TestProbe2TwoWayCycleCost(t *testing.T) {
 
 // The godoc: "errors.As finds the *BindError, the decoder error and the parse
 // error". For a bad query string the parse error is a *url.EscapeError.
-func TestProbe2QueryParseErrorType(t *testing.T) {
+func TestQueryParseErrorType(t *testing.T) {
 	ctx, _ := celeristest.NewContextT(t, "GET", "/x?id=%zz")
 	var v struct {
 		ID int `query:"id"`

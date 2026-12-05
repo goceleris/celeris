@@ -2,6 +2,8 @@ package celeris
 
 import (
 	"encoding"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"reflect"
@@ -384,8 +386,9 @@ type structPlan struct {
 	// hasKey[i] is whether any field has a key for sourceTags[i]; a binder for
 	// a source no field uses has nothing to do.
 	hasKey [len(sourceTags)]bool
-	// hasBody is whether the JSON or XML decoder can set a field: some exported
-	// field is not excluded from both with `json:"-"` and `xml:"-"`.
+	// hasBody is whether the JSON or XML decoder can set something: some exported
+	// field is not excluded from both with `json:"-"` and `xml:"-"`, or the type
+	// decodes itself (an Unmarshaler).
 	hasBody bool
 }
 
@@ -411,7 +414,8 @@ func planFor(t reflect.Type) *structPlan {
 // Where a wire key is given by fields at different depths, the shallowest wins
 // and the deeper ones are hidden for that source, as in Go's promotion rules and
 // in encoding/json. Unlike encoding/json, fields at the same depth with the same
-// key all bind: nothing is dropped as ambiguous.
+// key all bind, nothing is dropped as ambiguous (a type reached by two embedding
+// paths at one depth is bound through the first path only).
 func buildPlan(t reflect.Type) *structPlan {
 	type leaf struct {
 		index []int
@@ -468,7 +472,7 @@ func buildPlan(t reflect.Type) *structPlan {
 			}
 		}
 	}
-	p := &structPlan{}
+	p := &structPlan{hasBody: decodesItself(t)}
 	for _, l := range leaves {
 		if l.sf.Tag.Get("json") != "-" || l.sf.Tag.Get("xml") != "-" {
 			p.hasBody = true
@@ -489,6 +493,21 @@ func buildPlan(t reflect.Type) *structPlan {
 		p.fields = append(p.fields, fp)
 	}
 	return p
+}
+
+var (
+	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+	xmlUnmarshalerType  = reflect.TypeFor[xml.Unmarshaler]()
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
+
+// decodesItself reports whether the body decoders hand the body to t: a type
+// whose pointer implements json.Unmarshaler, xml.Unmarshaler or
+// encoding.TextUnmarshaler, itself or by promotion from an embedded struct,
+// reads the body whatever its fields are.
+func decodesItself(t reflect.Type) bool {
+	pt := reflect.PointerTo(t)
+	return pt.Implements(jsonUnmarshalerType) || pt.Implements(xmlUnmarshalerType) || pt.Implements(textUnmarshalerType)
 }
 
 // field returns the field's value in rv. When the path crosses an embedded
