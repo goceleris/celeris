@@ -65,3 +65,34 @@ func TestDecodeIntervalBinary(t *testing.T) {
 		}
 	}
 }
+
+// Before PostgreSQL 17 the all-maximum and all-minimum patterns are finite
+// intervals (the server prints them as such); from 17 on they are infinity and
+// -infinity. The pre-17 codec prints the finite value for both signs.
+func TestIntervalExtremePatternsByServerVersion(t *testing.T) {
+	maxPat := intervalBin(math.MaxInt64, math.MaxInt32, math.MaxInt32)
+	minPat := intervalBin(math.MinInt64, math.MinInt32, math.MinInt32)
+	for _, c := range []struct {
+		name        string
+		wire        []byte
+		inf, finite string
+	}{
+		{"max", maxPat, "infinity", "178956970 years 7 mons 2147483647 days 2562047788:00:54.775807"},
+		{"min", minPat, "-infinity", "-178956970 years -8 mons -2147483648 days -2562047788:00:54.775808"},
+	} {
+		if v, err := LookupOID(OIDInterval).DecodeBinary(c.wire); err != nil || v != c.inf {
+			t.Errorf("%s, 17 and later: %v err %v, want %q", c.name, v, err, c.inf)
+		}
+		if v, err := IntervalPre17Codec.DecodeBinary(c.wire); err != nil || v != c.finite {
+			t.Errorf("%s, before 17: %v err %v, want %q", c.name, v, err, c.finite)
+		}
+	}
+	// Every other value is the same on both.
+	for _, w := range [][]byte{intervalBin(0, 0, 0), intervalBin(1000000, 1, 13), intervalBin(-5, -1, -2)} {
+		a, _ := LookupOID(OIDInterval).DecodeBinary(w)
+		b, _ := IntervalPre17Codec.DecodeBinary(w)
+		if a != b {
+			t.Errorf("%x: %v and %v differ", w, a, b)
+		}
+	}
+}

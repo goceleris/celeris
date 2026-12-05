@@ -103,11 +103,12 @@ func TestBinaryTextCodecsUnderSessionSettings(t *testing.T) {
 
 // Interval infinity. PostgreSQL 17 and later have infinity and -infinity, whose
 // binary form is the maximum (minimum) in all three fields: the driver decodes
-// them to the server's text. Before 17 the literal is a syntax error. The same
-// bit pattern with a finite meaning, months, days and microseconds all at their
-// largest value, is a valid interval on PostgreSQL 15 and 16, which print it as a
-// finite interval; the binary form cannot tell the two apart, so the driver prints
-// infinity (named in doc_limits.go). Every server version asserts what it does.
+// them to the server's text. Before 17 the literal is a syntax error, and the
+// same bit pattern (months, days and microseconds all at their largest value) is
+// an ordinary interval on PostgreSQL 15 and 16, which print it as a finite
+// interval: the driver learns the server's version at startup and prints the
+// finite value there. Every server version asserts what it does, and that the
+// driver's text equals the server's.
 func TestBinaryTextCodecsIntervalInfinity(t *testing.T) {
 	pool := openSettingsPool(t, dsnFromEnv(t))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -147,13 +148,10 @@ func TestBinaryTextCodecsIntervalInfinity(t *testing.T) {
 		if !errors.As(err, &pe) {
 			t.Errorf("interval %q: %v, want a value or a server error", max, err)
 		}
-	case num >= 150000 && num < 170000:
-		const finite = "178956970 years 7 mons 2147483647 days 2562047788:00:54.775807"
-		if simple != finite || got != "infinity" {
-			t.Errorf("PostgreSQL %d: simple %q, extended %q, want %q and the documented %q", num, simple, got, finite, "infinity")
-		}
 	case got != simple:
 		t.Errorf("PostgreSQL %d, interval %q: extended %q, simple %q", num, max, got, simple)
+	case num >= 150000 && num < 170000 && simple == "infinity":
+		t.Errorf("PostgreSQL %d prints the all-maximum interval as a finite value, got %q", num, simple)
 	}
 }
 

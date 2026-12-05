@@ -45,13 +45,16 @@
 // ::text for the value, under the default settings, with two named exceptions:
 // inet follows the type's output function, which leaves /32 and /128 off (the
 // text(inet) cast keeps them, and so does cidr's), and interval is always in the
-// IntervalStyle postgres form (1 year 2 mons -3 days +04:05:06.789), whatever the
-// session's IntervalStyle, because the binary form carries no style; the simple
-// protocol returns the server's text in the session's style. The one interval
-// whose months, days and microseconds are all at their largest value is the bit
-// pattern PostgreSQL 17 calls infinity, and it is read as that on every server
-// version, where PostgreSQL 15 and 16 print it as a finite interval (178956970
-// years 7 mons 2147483647 days 2562047788:00:54.775807). None of the eight
+// IntervalStyle postgres form, whatever the session's IntervalStyle, because the
+// binary form carries no style. For example, under IntervalStyle=iso_8601 the
+// server prints P1Y2M-3DT4H5M6.789S for the interval '1 year 2 mons -3 days
+// 04:05:06.789'; a query with arguments returns 1 year 2 mons -3 days
+// +04:05:06.789 on every path, and the simple protocol returns the server's text
+// in the session's style. The interval with months, days and microseconds all at
+// their largest (smallest) value is infinity (-infinity) on PostgreSQL 17 and
+// later and an ordinary finite interval before: the driver reads the server's
+// version from ParameterStatus once per connection and prints what that server
+// prints. None of the eight
 // depends on DateStyle or TimeZone. The simple protocol is unchanged: a
 // statement without arguments returns the server's text, and an *any there is
 // that text as a []byte. An interval, time or timetz is not decoded to a Go time
