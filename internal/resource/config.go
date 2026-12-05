@@ -232,14 +232,26 @@ func (c Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("gcPercent must be >= 0 (0 = unset), got %d", c.Resources.GCPercent))
 	}
 
+	// -1 is the "no timeout" sentinel and 0 the default; anything below -1 is
+	// a mistake (-1 * time.Second, say, is a duration of its own) and is
+	// refused. WithDefaults leaves such a value alone so that it reaches this
+	// check; it used to turn every negative into "no timeout".
 	if c.ReadTimeout < -1 {
 		errs = append(errs, fmt.Errorf("readTimeout must be >= -1, got %v", c.ReadTimeout))
+	}
+	if c.ReadHeaderTimeout < -1 {
+		errs = append(errs, fmt.Errorf("readHeaderTimeout must be >= -1, got %v", c.ReadHeaderTimeout))
 	}
 	if c.WriteTimeout < -1 {
 		errs = append(errs, fmt.Errorf("writeTimeout must be >= -1, got %v", c.WriteTimeout))
 	}
 	if c.IdleTimeout < -1 {
 		errs = append(errs, fmt.Errorf("idleTimeout must be >= -1, got %v", c.IdleTimeout))
+	}
+
+	// -1 is "unlimited" and 0 the default, as for the timeouts.
+	if c.MaxRequestBodySize < -1 {
+		errs = append(errs, fmt.Errorf("maxRequestBodySize must be >= -1, got %d", c.MaxRequestBodySize))
 	}
 
 	if runtime.GOOS != "linux" {
@@ -352,6 +364,8 @@ func (c Config) WithDefaults() Config {
 		c.MaxHeaderBytes = 16 << 20
 	}
 	switch {
+	case c.MaxRequestBodySize < -1:
+		// Left as it is, for Validate to refuse.
 	case c.MaxRequestBodySize < 0:
 		c.MaxRequestBodySize = 0 // -1 → unlimited; 0 internally means unlimited
 	case c.MaxRequestBodySize == 0 && !c.defaulted:
@@ -388,8 +402,10 @@ func (c Config) WithDefaults() Config {
 
 // resolveTimeout applies one timeout field's sentinel rules exactly once.
 //
-// A negative value is the documented "no timeout" sentinel and becomes 0,
-// the internal "disabled" encoding every consumer already tests with `> 0`.
+// The value -1 is the documented "no timeout" sentinel and becomes 0, the
+// internal "disabled" encoding every consumer already tests with `> 0`. A value
+// below -1 is not a sentinel: it is returned unchanged, so that Validate sees
+// it and refuses it.
 // A zero means "unset" only on the first pass: once normalised is true, 0 is
 // a disabled timeout this function must leave alone, otherwise the second
 // WithDefaults (in the engine constructor) reinstates the default over an
@@ -399,6 +415,8 @@ func (c Config) WithDefaults() Config {
 // clamped to it, so N stays N for every N below that.
 func resolveTimeout(v, def time.Duration, normalised bool) time.Duration {
 	switch {
+	case v < -1:
+		return v // not a sentinel: left for Validate to refuse
 	case v < 0:
 		return 0 // -1 → no timeout
 	case v == 0 && !normalised:
