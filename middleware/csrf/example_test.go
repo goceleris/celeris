@@ -61,9 +61,10 @@ func ExampleNew_wildcardTrustedOrigins() {
 }
 
 func ExampleNew_sessionCookie() {
-	// Browser-session-scoped cookie (MaxAge 0).
+	// Browser-session-scoped cookie: a negative CookieMaxAge sends no
+	// Max-Age attribute. Zero would keep the default of 86400 seconds.
 	_ = csrf.New(csrf.Config{
-		CookieMaxAge: 0,
+		CookieMaxAge: -1,
 	})
 }
 
