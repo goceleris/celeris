@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/goceleris/celeris/internal/ctxkit"
+	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
 // The before-send function (ctxkit.BeforeSend) runs once, before the first byte
@@ -378,5 +379,104 @@ func TestBeforeSendStreamWriterRefusalIsSticky(t *testing.T) {
 func TestStreamWriterSize(t *testing.T) {
 	if n := unsafe.Sizeof(StreamWriter{}); n > 80 {
 		t.Fatalf("StreamWriter is %d bytes, want at most 80", n)
+	}
+}
+
+// useStreamer is an HTTP/2 style writer: its calls present the stream's use
+// token.
+type useStreamer struct{ recordingStreamer835 }
+
+func (u *useStreamer) WriteHeaderUse(s *stream.Stream, _ uint64, status int, h [][2]string) error {
+	return u.WriteHeader(s, status, h)
+}
+
+func (u *useStreamer) WriteUse(s *stream.Stream, _ uint64, data []byte) error {
+	return u.Write(s, data)
+}
+
+func (u *useStreamer) CloseUse(s *stream.Stream, _ uint64) error { return u.Close(s) }
+
+var _ stream.UseStreamer = (*useStreamer)(nil)
+
+// A first call on a StreamWriter made after its HTTP/2 stream's use ended, and
+// after its Context went back to the pool, is refused before it touches the
+// Context: it must not mark the pooled Context's writer as used, which the next
+// request that gets the Context would read as "already sent" and skip its
+// before-send functions. The check comes first, with no function pending too.
+func TestLateFirstStreamWriterCallLeavesPooledContextClean(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no function pending", true: "function pending on the next request"}[pending], func(t *testing.T) {
+			s, _ := newTestStream("GET", "/")
+			defer s.Release()
+			s.ResponseWriter = &useStreamer{}
+			c := acquireContext(s)
+			sw := c.StreamWriter()
+			if sw == nil || sw.use == nil {
+				t.Fatal("want a writer that presents the stream's use")
+			}
+			releaseContext(c) // the handler returned: the Context is pooled, its flag reset
+			s.EndUse()        // and the stream's use is over
+
+			// The Context is now whatever request takes it next; here it is
+			// ours to look at.
+			var p *beforeSendProbe
+			if pending {
+				p = registerProbe(c)
+			}
+			if err := sw.WriteHeader(200, nil); !errors.Is(err, stream.ErrStreamEnded) {
+				t.Fatalf("late first call: %v, want ErrStreamEnded", err)
+			}
+			if _, err := sw.Write([]byte("x")); err == nil {
+				t.Fatal("late Write succeeded")
+			}
+			if c.streamUsed.Load() {
+				t.Fatal("a late call marked the pooled Context's writer as used")
+			}
+			if p != nil && p.calls != 0 {
+				t.Fatalf("a late call ran the next request's before-send function %d times", p.calls)
+			}
+		})
+	}
+}
+
+// Once a StreamWriter's first use was refused, asking the Context for a writer
+// again hands back the same refused one: a second writer cannot send what the
+// first was refused.
+func TestBeforeSendRefusedStreamWriterIsHandedBack(t *testing.T) {
+	boom := errors.New("store down")
+	s, _ := newTestStream("GET", "/")
+	defer s.Release()
+	rec := &recordingStreamer835{}
+	s.ResponseWriter = rec
+	c := acquireContext(s)
+	defer releaseContext(c)
+	p := registerProbe(c)
+	p.fail = boom
+
+	first := c.StreamWriter()
+	if err := first.WriteHeader(200, nil); !errors.Is(err, boom) {
+		t.Fatalf("first: %v", err)
+	}
+	p.fail = nil
+	second := c.StreamWriter()
+	if second != first {
+		t.Fatal("a second StreamWriter after the refusal is not the refused one")
+	}
+	if err := second.WriteHeader(200, nil); !errors.Is(err, boom) {
+		t.Fatalf("second writer: %v, want the same refusal", err)
+	}
+	if len(rec.streamed) != 0 {
+		t.Fatalf("sent %v", rec.streamed)
+	}
+	// Given back, the response can be taken again.
+	if !c.reclaimUnusedStreamWriter() {
+		t.Fatal("reclaim")
+	}
+	third := c.StreamWriter()
+	if third == first {
+		t.Fatal("a writer taken after the response was given back is still the refused one")
+	}
+	if err := third.WriteHeader(200, nil); err != nil {
+		t.Fatalf("third writer: %v", err)
 	}
 }

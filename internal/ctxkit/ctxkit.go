@@ -45,8 +45,14 @@ var ReclaimUnusedStreamWriter func(c any) bool
 // are not run for that send. The refused function and those after it are asked
 // again by the next send on the Context (the ones before it are not). A
 // StreamWriter whose first use is refused stays refused: every later call on
-// that writer returns the same error, so a retry cannot send what the
-// function refused. Registering when none is pending, as the only
+// that writer returns the same error, and Context.StreamWriter hands the same
+// refused writer back, so a retry cannot send what the function refused (until
+// the response is given back, as the session middleware does so that the error
+// handler can answer). A function that panics ends the send with that panic:
+// the functions after it are not run, and an answer the recovery middleware
+// then writes goes out without them having run. A function registered from
+// inside a running one waits for the next send, and is lost if the send in
+// progress is refused and the response then answered by other means. Registering when none is pending, as the only
 // middleware does, takes no allocation; a second registration on the same
 // request allocates the chain. The registrations are dropped when the Context
 // is released. Use of a StreamWriter after its request has ended (without

@@ -2004,16 +2004,18 @@ type StreamWriter struct {
 func (sw *StreamWriter) markUsed() error {
 	c := sw.ctx
 	if !c.streamUsed.Load() {
-		if c.beforeSend.Load() != nil {
-			// On HTTP/2 a first call that arrives after the handler returned
-			// is refused before it can reach what the pooled objects serve
-			// next (celeris#904). A call after the request ended without
-			// Detach is invalid on every engine.
-			if sw.use != nil {
-				if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
-					return stream.ErrStreamEnded
-				}
+		// On HTTP/2 a first call that arrives after the handler returned is
+		// refused before it touches anything the pooled Context serves next:
+		// this check comes first, whether or not a function is pending, or the
+		// store of the used flag below would mark the next request's writer as
+		// used and skip its before-send functions (celeris#904). A call after
+		// the request ended without Detach is invalid on every engine.
+		if sw.use != nil {
+			if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
+				return stream.ErrStreamEnded
 			}
+		}
+		if c.beforeSend.Load() != nil {
 			if err := c.runBeforeSend(); err != nil {
 				sw.refused = err
 				return err
@@ -2214,6 +2216,12 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// but streamed bytes go directly to the wire and cannot be recalled.
 	if c.bufferDepth > 0 {
 		return nil
+	}
+	// A writer whose first use was refused (ctxkit.BeforeSend) is still the
+	// response's writer, and stays refused: asking again hands it back, so
+	// a second writer cannot send what the first was refused.
+	if sw := c.streamWriter; sw != nil && sw.refused != nil {
+		return sw
 	}
 	if c.stream == nil {
 		// A Context used after it was released (done() was called, or a

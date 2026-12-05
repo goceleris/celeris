@@ -232,8 +232,9 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 }
 
 // A handler that captured the response headers (the cookie among them) before
-// a refused StreamWriter send, ignores the refusal and tries again, sends
-// nothing: the writer stays refused, and the error handler answers.
+// a refused StreamWriter send, ignores the refusal and tries again, on the
+// same writer or on a second one taken from the Context, sends nothing: the
+// writer stays refused, and the error handler answers.
 func TestSessionRefusedStreamWriterStaysRefused(t *testing.T) {
 	engines := matrixEngines()
 	if testing.Short() {
@@ -262,6 +263,11 @@ func TestSessionRefusedStreamWriterStaysRefused(t *testing.T) {
 						_ = sw.WriteHeader(200, hdrs) // refused: the save failed
 						err := sw.WriteHeader(200, hdrs)
 						_, _ = sw.Write([]byte("x"))
+						// A second writer is the refused one: it sends nothing either.
+						if sw2 := c.StreamWriter(); sw2 != nil {
+							_ = sw2.WriteHeader(200, hdrs)
+							_, _ = sw2.Write([]byte("y"))
+						}
 						return err
 					})
 				})
