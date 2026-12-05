@@ -23,6 +23,36 @@ var ReleaseContext func(c any)
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
 
+// BeforeSend is registered by the celeris package at init time: it is
+// Context.setBeforeSend for the middleware whose work must be complete before
+// the response can reach the client (middleware/session: the store holds the
+// session before the response that carries its cookie leaves; a rate limiter
+// that refunds a token could register one too). c is the *celeris.Context.
+// fn points at a function the caller keeps alive until the Context is released
+// (a field of a pooled per-request value, so registering allocates nothing).
+//
+// Each registered function runs once, on the goroutine that writes the
+// response, before the first byte of the response can leave: from c.Blob (and
+// so String, JSON, HTML, XML, Respond, StreamReader), c.NoContent and
+// c.Redirect, from the file-serving methods, from the first WriteHeader, Write,
+// Flush or Close of a StreamWriter, and from Hijack and UpgradeWebSocket. A
+// response a middleware outside the registering one holds back with
+// BufferResponse does not count: it leaves when that middleware flushes it.
+//
+// Registrations compose: the functions run in the order they were registered,
+// each exactly once. The first to return an error refuses the send: nothing is
+// written, the method that called them returns the error, and the later ones
+// are not run for that send. The refused function and those after it are asked
+// again by the next send on the Context (the ones before it are not). A
+// StreamWriter whose first use is refused stays refused: every later call on
+// that writer returns the same error, so a retry cannot send what the
+// function refused. Registering when none is pending, as the only
+// middleware does, takes no allocation; a second registration on the same
+// request allocates the chain. The registrations are dropped when the Context
+// is released. Use of a StreamWriter after its request has ended (without
+// Detach) is invalid, and is not guarded here.
+var BeforeSend func(c any, fn *func() error)
+
 // FileFromDir is registered by the celeris package at init time: it is
 // Context.FileFromDir for the static middleware, which must set the validators
 // of the file it serves from the descriptor that is then served, not from a
