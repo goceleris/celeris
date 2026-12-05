@@ -164,7 +164,12 @@ type Stream struct {
 	IsHEAD                 bool
 	h1Mode                 bool  // single-threaded H1 stream; skip mutex in GetHeaders
 	protoMajor             uint8 // 0=infer from h1Mode, 1=HTTP/1.1, 2=HTTP/2
-	flags                  atomic.Uint32
+	// trailerAt is the index in Headers of the first request trailer field, or
+	// 0 when the request has no trailers (a request's own fields start with its
+	// pseudo-headers, so a real boundary is never 0). A uint16 fits the padding
+	// before flags: a request's header list is bounded by MaxHeaderListSize.
+	trailerAt uint16
+	flags     atomic.Uint32
 	// seedSince is how many bytes a StreamWriter has sent since the stream's last
 	// write-deadline record ended, plus one, saturating at MaxInt32; zero for a stream
 	// that has had no record (write_deadline.go, celeris#1170 review r2 F2): a later
@@ -611,6 +616,7 @@ func (s *Stream) resetRequestLocked() {
 	s.rawBody = nil
 	clear(s.hdrBuf[:])
 	s.Headers = s.hdrBuf[:0]
+	s.trailerAt = 0
 	s.Trailers = s.Trailers[:cap(s.Trailers)]
 	clear(s.Trailers)
 	s.Trailers = s.Trailers[:0]
@@ -870,6 +876,7 @@ func ResetH2StreamInline(s *Stream, id uint32) {
 	s.ID = id
 	s.Headers = s.hdrBuf[:0]
 	s.Trailers = s.Trailers[:0]
+	s.trailerAt = 0
 	s.OutboundEndStream = false
 	s.respWritten = 0
 	s.seedSince = 0
@@ -899,6 +906,30 @@ func (s *Stream) AddHeader(name, value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Headers = append(s.Headers, [2]string{name, value})
+}
+
+// MarkTrailers records that the fields appended to Headers from now on are the
+// request's trailers: RequestFields stops here. Call it once, before the
+// AddHeadersBatch of a trailer block. A trailer is the sender's word about a
+// request that is already whole, and a handler that reads a header by name must
+// not be answered by one as if it had arrived in the request's own header block.
+func (s *Stream) MarkTrailers() {
+	s.mu.Lock()
+	if n := len(s.Headers); s.trailerAt == 0 && n > 0 && n <= 1<<16-1 {
+		s.trailerAt = uint16(n)
+	}
+	s.mu.Unlock()
+}
+
+// RequestFields returns the request's own header fields, in order: Headers
+// without the trailers an HTTP/2 client sent after the body (MarkTrailers). It
+// does not materialize the lazy H1 headers; call MaterializeHeaders first. The
+// slice is Headers itself, valid as long as it, and read-only.
+func (s *Stream) RequestFields() [][2]string {
+	if n := int(s.trailerAt); n > 0 && n <= len(s.Headers) {
+		return s.Headers[:n]
+	}
+	return s.Headers
 }
 
 // AddHeadersBatch adds multiple headers under a single lock acquisition.

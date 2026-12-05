@@ -271,3 +271,27 @@ func TestClientIPForwardedForAllocs(t *testing.T) {
 		t.Errorf("two lines: %v allocs per call, want at most 1", n)
 	}
 }
+
+// An HTTP/2 request's trailers are appended to the stream's header list, after
+// the request's own fields. A trailer is not a line of the request's header:
+// the address a trusted proxy wrote in the header block stands.
+func TestClientIPForwardedForTrailerIsNotALine(t *testing.T) {
+	st := stream.NewStream(1)
+	st.Headers = append(st.Headers,
+		[2]string{":method", "GET"}, [2]string{":path", "/ip"},
+		xffLine("1.2.3.4"))
+	st.RemoteAddr = "10.0.0.2:5000"
+	st.ResponseWriter = &mockResponseWriter{}
+	t.Cleanup(st.Release)
+	st.MarkTrailers()
+	st.AddHeadersBatch([][2]string{xffLine("6.6.6.6"), {"x-real-ip", "9.9.9.9"}})
+	c := acquireContext(st)
+	t.Cleanup(func() { releaseContext(c) })
+	setTestTrustedNets(c, mustNets(t, "10.0.0.0/8"))
+	if got := c.ClientIP(); got != "1.2.3.4" {
+		t.Fatalf("ClientIP() = %q, want 1.2.3.4", got)
+	}
+	if got := c.joinedHeader("x-forwarded-for"); got != "1.2.3.4" {
+		t.Fatalf("joinedHeader = %q, want 1.2.3.4", got)
+	}
+}

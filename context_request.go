@@ -477,11 +477,14 @@ func (c *Context) ClientIP() string {
 //
 // Every engine delivers the lines of a name as separate entries of the
 // stream's header list, in order (only Cookie is joined before the handler
-// runs), so this walks that list. A request with one non-empty line gets it
-// back unchanged and allocates nothing; only two or more lines are joined.
+// runs), so this walks that list, without the trailers an HTTP/2 client sent
+// after the body (the list holds them too, after the request's own fields; a
+// trailer is not a line of the request's header). A request with one
+// non-empty line gets it back unchanged and allocates nothing; only two or more
+// lines are joined.
 func (c *Context) joinedHeader(key string) string {
 	c.stream.MaterializeHeaders()
-	return joinHeaderLines(c.stream.Headers, key)
+	return joinHeaderLines(c.stream.RequestFields(), key)
 }
 
 // joinHeaderLines is joinedHeader over a header list.

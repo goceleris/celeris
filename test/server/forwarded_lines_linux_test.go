@@ -3,9 +3,15 @@
 package celeris_test
 
 import (
+	"bytes"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/middleware/proxy"
@@ -79,6 +85,11 @@ func TestForwardedForLinesOnEveryEngine(t *testing.T) {
 						if err != nil {
 							t.Fatalf("%s: %v", mode, err)
 						}
+						// linesReq889 returns the body of stream 1 after an upgrade and
+						// the whole HTTP/1.1 answer when the server did not upgrade.
+						if mode == "h2c-upgrade" && strings.HasPrefix(out, "HTTP/1.") {
+							t.Fatalf("h2c-upgrade: the server answered over HTTP/1.1 (no upgrade): %q", out[:min(len(out), 200)])
+						}
 						if !strings.Contains(out, want) {
 							t.Errorf("%s: the handler answered %q, want it to contain %q", mode, out[:min(len(out), 300)], want)
 						}
@@ -89,6 +100,73 @@ func TestForwardedForLinesOnEveryEngine(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// h2GetTrailers sends one GET on a fresh h2c connection (prior knowledge) whose
+// header block carries fields and whose trailer block, sent after the headers
+// without END_STREAM, carries trailers, and returns the response's status and
+// body.
+func h2GetTrailers(t *testing.T, addr, path string, fields, trailers [][2]string) (status, body string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := conn.Write([]byte(http2.ClientPreface)); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	encode := func(fs [][2]string) []byte {
+		var hb bytes.Buffer
+		enc := hpack.NewEncoder(&hb)
+		for _, f := range fs {
+			if err := enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return hb.Bytes()
+	}
+	head := append([][2]string{{":method", "POST"}, {":scheme", "http"}, {":authority", addr}, {":path", path}}, fields...)
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: encode(head), EndHeaders: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fr.WriteData(1, false, []byte("body")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: encode(trailers), EndStream: true, EndHeaders: true}); err != nil {
+		t.Fatal(err)
+	}
+	return readH2Response944(t, fr)
+}
+
+// An HTTP/2 client's request trailers are appended to the header list the
+// handler reads on the native engines (the std engine keeps them apart). A
+// trailer is not a line of the request's header: with a trusted peer, the
+// address the proxy wrote in the header block stands.
+func TestForwardedForTrailerIsNotALineOnEveryEngine(t *testing.T) {
+	loopback := []string{"127.0.0.0/8", "::1/128"}
+	probe := func(c *celeris.Context) error { return c.String(200, "IP<%s>", c.ClientIP()) }
+	for _, e := range engines761 {
+		for _, path := range []string{"/ip", "/proxy"} {
+			t.Run(e.name+path, func(t *testing.T) {
+				addr := startServerConfig421(t, celeris.Config{Engine: e.eng, TrustedProxies: loopback}, func(s *celeris.Server) {
+					s.POST("/ip", probe)
+					s.POST("/proxy", proxy.New(proxy.Config{TrustedProxies: loopback}), probe)
+				})
+				status, body := h2GetTrailers(t, addr, path,
+					[][2]string{{"x-forwarded-for", "1.2.3.4"}, {"te", "trailers"}},
+					[][2]string{{"x-forwarded-for", "6.6.6.6"}})
+				if status != "200" || body != "IP<1.2.3.4>" {
+					t.Errorf("status %q body %q, want 200 \"IP<1.2.3.4>\"", status, body)
+				}
+			})
 		}
 	}
 }
