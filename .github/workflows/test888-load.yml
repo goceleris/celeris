@@ -1,0 +1,55 @@
+name: test888-load
+
+# TEMPORARY. Lives only on the throwaway branches ab/test888-20261205-loadmain
+# and ab/test888-20261205-loadreplay; never merged. A push to either branch runs it.
+on:
+  push:
+    branches:
+      - ab/test888-20261205-loadmain
+      - ab/test888-20261205-loadreplay
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The test on ONE CPU shared with spinning processes: a stand-in for the
+  # laptop's loaded Docker VM, so that the limits that end a stream show up.
+  load:
+    name: one CPU, ${{ matrix.hogs }} spinning processes
+    runs-on: ubuntu-latest
+    timeout-minutes: 175
+    strategy:
+      fail-fast: false
+      matrix:
+        hogs: [3, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Runner
+        run: |
+          git log --oneline -3
+          uname -a
+          nproc
+      - name: Build the test binary
+        run: go test -race -c -o t888.test ./middleware/sse/
+      - name: TestSlowReadingClientKeepsStream888 -race -count 30, one loaded CPU
+        working-directory: middleware/sse
+        run: |
+          set -o pipefail
+          for i in $(seq 1 ${{ matrix.hogs }}); do taskset -c 0 sh -c 'while :; do :; done' & done
+          taskset -c 0 "$GITHUB_WORKSPACE/t888.test" -test.count 30 -test.v -test.timeout 165m -test.run '^TestSlowReadingClientKeepsStream888$' 2>&1 | tee "$GITHUB_WORKSPACE/t888-load.log"
+      - name: Tally
+        if: always()
+        run: |
+          echo "--- per cell RUN:"; grep -o '^=== RUN   TestSlowReadingClientKeepsStream888/[^ ]*' t888-load.log | sort | uniq -c || true
+          echo "--- per cell FAIL:"; grep -o -- '--- FAIL: TestSlowReadingClientKeepsStream888/[^ ]*' t888-load.log | sort | uniq -c || true
+          echo "--- per cell SKIP:"; grep -o -- '--- SKIP: TestSlowReadingClientKeepsStream888/[^ ]*' t888-load.log | sort | uniq -c || true
+          echo "--- T888-END lines:"; grep 'T888-END' t888-load.log || true
