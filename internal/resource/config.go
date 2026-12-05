@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/limit"
 )
 
 // defaultEngine returns Adaptive on Linux and Std on other platforms.
@@ -169,6 +170,27 @@ type Config struct {
 	// a caller builds as a literal always starts un-normalised and gets
 	// the full default pass; it travels with the value on copy.
 	defaulted bool
+}
+
+// ConnLimit returns a new connection limiter for Resources.MaxConns, or nil
+// when that is 0 (no limit).
+//
+// The limiter is not a field of Config. Config is embedded by value in the hot
+// per-loop structs (epoll.Loop, iouring.Worker), and a field here moves every
+// field after it in them. Each engine holds the limiter it built (or, on the
+// adaptive engine, the one both sub-engines share) and hands it to its loops
+// and workers as an argument.
+//
+// It reads Resources.MaxConns, which holds the value the user set and nothing
+// else. It must never read Resources.Resolve().MaxConns: Resolve fills in a
+// default of 65536, and an engine that took it would limit every server.
+//
+// A value that is not positive is no limit, whatever reaches here: Start refuses
+// a negative MaxConns (celeris#1530), and a caller that builds a Config without
+// going through Start still gets no limiter, never a limit of -1 that would
+// refuse every connection.
+func (c Config) ConnLimit() *limit.Limiter {
+	return limit.New(c.Resources.MaxConns)
 }
 
 // maxSocketBusyPoll is the largest SO_BUSY_POLL budget the kernel takes: its
