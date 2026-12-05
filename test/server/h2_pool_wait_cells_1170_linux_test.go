@@ -506,7 +506,7 @@ func TestH2PoolWaiterLoopBlockedThreshold1170(t *testing.T) {
 func TestH2PoolWaiterAfterTheLoopsParked1170(t *testing.T) {
 	for _, e := range nativeEngines889() {
 		if e.name == "adaptive" {
-			continue // it has no PauseAccept of its own; its standby side runs the park code of these two
+			continue // its pause is these two engines' pauses, one on each sub-engine; its standby side runs their park code
 		}
 		wt := time.Second
 		if e.name == "io_uring" {

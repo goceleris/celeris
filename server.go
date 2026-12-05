@@ -1026,7 +1026,8 @@ func (s *Server) EngineInfo() *EngineInfo {
 
 // PauseAccept stops accepting new connections. Returns
 // [ErrAcceptControlNotSupported] if the engine does not support accept
-// control — the std and adaptive engines do not implement it.
+// control: the std engine does not implement it. The epoll, io_uring and
+// adaptive engines do.
 //
 // Connections that were already accepted continue to be served, and
 // connections still waiting in the listen socket's accept queue are drained
@@ -1046,6 +1047,14 @@ func (s *Server) EngineInfo() *EngineInfo {
 // retransmitted SYN-ACK is lost or goes unanswered on a lossy path. Set
 // [Config.DisableDeferAccept] for a pause that closes the listen sockets at
 // once; its documentation says what the option saves.
+//
+// On the Adaptive engine the pause covers both of its sub-engines, which
+// pause in parallel, so the call takes the same 1.5 s. It stays in force when
+// the engine switches between epoll and io_uring: the engine that becomes
+// active does not accept either. While it is in force the engine does not
+// build the standby sub-engine it has not built yet, which would listen
+// before it could be paused, so a switch that needs it waits for
+// [Server.ResumeAccept]. A second PauseAccept returns at once.
 func (s *Server) PauseAccept() error {
 	eng := s.loadEngine()
 	if eng == nil {
@@ -1060,7 +1069,7 @@ func (s *Server) PauseAccept() error {
 
 // ResumeAccept resumes accepting new connections after PauseAccept.
 // Returns [ErrAcceptControlNotSupported] if the engine does not support
-// accept control.
+// accept control (the std engine).
 //
 // It wakes the engine's workers and returns; each worker binds its listen
 // socket again on its own thread, after the call. A worker that cannot (the
@@ -1071,9 +1080,14 @@ func (s *Server) PauseAccept() error {
 // returned nil by then, and the server keeps running without that listener. A
 // non-zero ErrorListenerRecreate means lost accept capacity, not a transient.
 // A port 0 address on epoll or io_uring is held by the engine, so no socket without
-// SO_REUSEPORT can take it in between. The Adaptive engine does not implement
-// accept control, so on it PauseAccept and ResumeAccept return
-// [ErrAcceptControlNotSupported]; see [Config.Addr] for what it holds.
+// SO_REUSEPORT can take it in between. The Adaptive engine holds the port of
+// any address, a pause included; see [Config.Addr].
+//
+// On the Adaptive engine ResumeAccept restores the active sub-engine and
+// leaves the standby paused, as it is between switches, so the two do not
+// split new connections. Without a PauseAccept in force it does nothing. It
+// does not run while a PauseAccept is still waiting out its 1.5 s, and
+// returns after it; on the epoll and io_uring engines it ends that wait.
 func (s *Server) ResumeAccept() error {
 	eng := s.loadEngine()
 	if eng == nil {

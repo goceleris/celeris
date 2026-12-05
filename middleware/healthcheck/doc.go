@@ -12,8 +12,12 @@
 // cannot block (runs inline, no goroutine overhead). Panicking checkers are
 // recovered and return 503.
 //
-// Setting a probe path to "" disables that probe. Invalid paths (missing
-// leading '/') or overlapping enabled paths cause a panic at initialization.
+// A probe path left empty in a [Config] keeps its default, so a Config that
+// sets only a checker still answers on all three paths. Set
+// [Config].DisableLive, [Config].DisableReady or [Config].DisableStart to
+// turn a probe off; its path then passes through to the next handler.
+// Invalid paths (missing leading '/') or overlapping enabled paths cause a
+// panic at initialization.
 //
 // Response format: 200 {"status":"ok"} / 503 {"status":"unavailable"}.
 // HEAD requests return the status code with no body.

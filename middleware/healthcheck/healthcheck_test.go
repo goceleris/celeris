@@ -108,18 +108,36 @@ func TestCustomPaths(t *testing.T) {
 	testutil.AssertBodyContains(t, rec, "ok")
 }
 
-func TestApplyDefaultsLeavesEmptyPaths(t *testing.T) {
+func TestApplyDefaultsFillsEmptyPaths(t *testing.T) {
 	t.Parallel()
-	cfg := applyDefaults(Config{})
-	if cfg.LivePath != "" {
-		t.Fatalf("applyDefaults LivePath: got %q, want empty", cfg.LivePath)
+	for name, cfg := range map[string]Config{
+		"zero":           {},
+		"unrelated only": {CheckerTimeout: time.Second, SkipPaths: []string{"/x"}},
+	} {
+		got := applyDefaults(cfg)
+		if got.LivePath != DefaultLivePath {
+			t.Fatalf("%s: applyDefaults LivePath: got %q, want %q", name, got.LivePath, DefaultLivePath)
+		}
+		if got.ReadyPath != DefaultReadyPath {
+			t.Fatalf("%s: applyDefaults ReadyPath: got %q, want %q", name, got.ReadyPath, DefaultReadyPath)
+		}
+		if got.StartPath != DefaultStartPath {
+			t.Fatalf("%s: applyDefaults StartPath: got %q, want %q", name, got.StartPath, DefaultStartPath)
+		}
 	}
-	if cfg.ReadyPath != "" {
-		t.Fatalf("applyDefaults ReadyPath: got %q, want empty", cfg.ReadyPath)
+}
+
+func TestApplyDefaultsDisabledProbeHasNoPath(t *testing.T) {
+	t.Parallel()
+	got := applyDefaults(Config{
+		DisableLive: true, LivePath: "/custom-live",
+		DisableReady: true,
+		DisableStart: true, StartPath: "no-slash",
+	})
+	if got.LivePath != "" || got.ReadyPath != "" || got.StartPath != "" {
+		t.Fatalf("disabled probes kept a path: %q %q %q", got.LivePath, got.ReadyPath, got.StartPath)
 	}
-	if cfg.StartPath != "" {
-		t.Fatalf("applyDefaults StartPath: got %q, want empty", cfg.StartPath)
-	}
+	got.validate() // a disabled probe's path is not validated
 }
 
 func TestApplyDefaultsFillsCheckers(t *testing.T) {
@@ -577,9 +595,9 @@ func TestGETStillReturnsBody(t *testing.T) {
 func TestDisabledStartupProbePassesThrough(t *testing.T) {
 	t.Parallel()
 	mw := New(Config{
-		LivePath:  "/livez",
-		ReadyPath: "/readyz",
-		StartPath: "", // disabled
+		LivePath:     "/livez",
+		ReadyPath:    "/readyz",
+		DisableStart: true,
 	})
 
 	// Enabled probes still work.
@@ -602,9 +620,9 @@ func TestDisabledStartupProbePassesThrough(t *testing.T) {
 func TestDisabledLiveProbePassesThrough(t *testing.T) {
 	t.Parallel()
 	mw := New(Config{
-		LivePath:  "", // disabled
-		ReadyPath: "/readyz",
-		StartPath: "/startupz",
+		DisableLive: true,
+		ReadyPath:   "/readyz",
+		StartPath:   "/startupz",
 	})
 
 	chain := []celeris.HandlerFunc{mw, okHandler}
@@ -622,9 +640,9 @@ func TestDisabledLiveProbePassesThrough(t *testing.T) {
 func TestDisabledAllProbesPassesThrough(t *testing.T) {
 	t.Parallel()
 	mw := New(Config{
-		LivePath:  "",
-		ReadyPath: "",
-		StartPath: "",
+		DisableLive:  true,
+		DisableReady: true,
+		DisableStart: true,
 	})
 
 	chain := []celeris.HandlerFunc{mw, okHandler}
@@ -720,4 +738,124 @@ func TestConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// --- Empty paths keep the defaults; Disable* turns a probe off ---
+
+// TestConfigWithOnlyChecker is the Config a service passes to supply its
+// readiness check and nothing else: all three probes must answer on the
+// default paths, none may fall through (404 from the router).
+func TestConfigWithOnlyChecker(t *testing.T) {
+	t.Parallel()
+	mw := New(Config{
+		ReadyChecker: func(_ *celeris.Context) bool { return false },
+	})
+	chain := []celeris.HandlerFunc{mw, func(c *celeris.Context) error { return c.NoContent(404) }}
+	for path, want := range map[string]int{"/livez": 200, "/readyz": 503, "/startupz": 200} {
+		rec, err := testutil.RunChain(t, chain, "GET", path)
+		testutil.AssertNoError(t, err)
+		testutil.AssertStatus(t, rec, want)
+	}
+	rec, err := testutil.RunChain(t, chain, "GET", "/other")
+	testutil.AssertNoError(t, err)
+	testutil.AssertStatus(t, rec, 404)
+}
+
+func TestEmptyConfigAnswersAllProbes(t *testing.T) {
+	t.Parallel()
+	for name, mw := range map[string]celeris.HandlerFunc{
+		"Config{}":       New(Config{}),
+		"unrelated only": New(Config{CheckerTimeout: FastPathTimeout, SkipPaths: []string{"/skipped"}}),
+	} {
+		chain := []celeris.HandlerFunc{mw, func(c *celeris.Context) error { return c.NoContent(404) }}
+		for _, path := range []string{DefaultLivePath, DefaultReadyPath, DefaultStartPath} {
+			rec, err := testutil.RunChain(t, chain, "GET", path)
+			testutil.AssertNoError(t, err)
+			if rec.StatusCode != 200 {
+				t.Fatalf("%s: %s: status %d, want 200", name, path, rec.StatusCode)
+			}
+		}
+	}
+}
+
+func TestOnePathSetOthersKeepDefaults(t *testing.T) {
+	t.Parallel()
+	mw := New(Config{LivePath: "/health/live"})
+	chain := []celeris.HandlerFunc{mw, func(c *celeris.Context) error { return c.NoContent(404) }}
+	for path, want := range map[string]int{
+		"/health/live": 200,
+		"/livez":       404, // replaced by the custom path
+		"/readyz":      200,
+		"/startupz":    200,
+	} {
+		rec, err := testutil.RunChain(t, chain, "GET", path)
+		testutil.AssertNoError(t, err)
+		testutil.AssertStatus(t, rec, want)
+	}
+}
+
+// TestDisableEachProbe checks each Disable* alone: its path passes through,
+// the other two probes still answer.
+func TestDisableEachProbe(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		cfg  Config
+		off  string
+	}{
+		{"DisableLive", Config{DisableLive: true}, DefaultLivePath},
+		{"DisableReady", Config{DisableReady: true}, DefaultReadyPath},
+		{"DisableStart", Config{DisableStart: true}, DefaultStartPath},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			mw := New(tt.cfg)
+			chain := []celeris.HandlerFunc{mw, func(c *celeris.Context) error { return c.String(200, "next") }}
+			for _, path := range []string{DefaultLivePath, DefaultReadyPath, DefaultStartPath} {
+				rec, err := testutil.RunChain(t, chain, "GET", path)
+				testutil.AssertNoError(t, err)
+				testutil.AssertStatus(t, rec, 200)
+				isNext := string(rec.Body) == "next"
+				if isNext != (path == tt.off) {
+					t.Fatalf("%s: path %s: handled by next handler = %v", tt.name, path, isNext)
+				}
+			}
+		})
+	}
+}
+
+// TestDisableIgnoresPath: a disabled probe's path is neither validated nor
+// compared with the others, so a custom path of an enabled probe may equal
+// the default path of a disabled one.
+func TestDisableIgnoresPath(t *testing.T) {
+	t.Parallel()
+	mw := New(Config{ReadyPath: DefaultStartPath, DisableStart: true})
+	rec, err := testutil.RunMiddlewareWithMethod(t, mw, "GET", DefaultStartPath)
+	testutil.AssertNoError(t, err)
+	testutil.AssertStatus(t, rec, 200)
+	testutil.AssertBodyContains(t, rec, "ok")
+
+	// A disabled probe's invalid path is ignored as well.
+	_ = New(Config{DisableLive: true, LivePath: "no-slash"})
+}
+
+// TestDefaultPathsStillValidated: the overlap rule applies to the paths the
+// defaults fill in.
+func TestDefaultPathsStillValidated(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]Config{
+		"ready takes the live default":  {ReadyPath: DefaultLivePath},
+		"live takes the start default":  {LivePath: DefaultStartPath},
+		"start takes the ready default": {StartPath: DefaultReadyPath},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s: expected panic for overlapping paths", name)
+				}
+			}()
+			New(cfg)
+		}()
+	}
 }

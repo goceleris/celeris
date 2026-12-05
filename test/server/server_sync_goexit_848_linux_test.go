@@ -448,9 +448,9 @@ func TestNormalPathsDoNotReportALoopExit848(t *testing.T) {
 				}
 				noExit848(t, r, "a context cancel with keep-alive conns open")
 			})
-			// The adaptive engine has no accept control (PauseAccept returns
-			// ErrAcceptControlNotSupported); its switches, which stop and start
-			// loops, are TestAdaptiveSwitchIsNotALoopExit848 in internal/engine/iouring.
+			// The adaptive engine's pause is covered in internal/adaptive; its
+			// switches, which stop and start loops, are
+			// TestAdaptiveSwitchIsNotALoopExit848 in internal/engine/iouring.
 			if a.eng != celeris.Adaptive {
 				t.Run("pause-resume", func(t *testing.T) {
 					need848(t, a.eng)
