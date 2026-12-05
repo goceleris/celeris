@@ -27,6 +27,9 @@ func init() {
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
 	}
+	ctxkit.BeforeSend = func(c any, fn func() error) {
+		c.(*Context).setBeforeSend(fn)
+	}
 }
 
 // The functions below give the module's test infrastructure (celeristest,
@@ -233,6 +236,10 @@ type Context struct {
 
 	onRelease    []func()
 	onReleaseBuf [4]func()
+
+	// beforeSend, when set (ctxkit.BeforeSend), runs before the first byte of
+	// the response can leave; see [Context.runBeforeSend].
+	beforeSend func() error
 }
 
 var contextPool = sync.Pool{New: func() any {
@@ -748,8 +755,39 @@ func (c *Context) reset() {
 			c.onRelease[i] = nil
 		}
 		c.onRelease = c.onReleaseBuf[:0]
+		c.beforeSend = nil
 		c.extended = false
 	}
+}
+
+// setBeforeSend registers fn to run before the first byte of the response can
+// leave (ctxkit.BeforeSend). A later call replaces it.
+func (c *Context) setBeforeSend(fn func() error) {
+	c.extended = true
+	c.beforeSend = fn
+	if sw := c.streamWriter; sw != nil {
+		sw.pre = fn
+	}
+}
+
+// runBeforeSend runs the registered before-send function, once, at the point
+// where a response method is about to hand bytes to the engine and the response
+// headers have not been read yet, so the function can still add or take back a
+// header. The hot callers (Blob, NoContent) test c.beforeSend themselves, so a
+// request that registered none pays one nil test and no call. A
+// function that returns an error stays registered and its error is returned, so
+// the method that called it writes nothing and a later write asks again.
+func (c *Context) runBeforeSend() error {
+	fn := c.beforeSend
+	if fn == nil {
+		return nil
+	}
+	c.beforeSend = nil
+	if err := fn(); err != nil {
+		c.beforeSend = fn
+		return err
+	}
+	return nil
 }
 
 // detachSnapshot captures the response status and request elapsed time

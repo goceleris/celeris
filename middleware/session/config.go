@@ -123,9 +123,12 @@ type Config struct {
 	// is returned up the middleware chain.
 	ErrorHandler func(c *celeris.Context, err error) error
 
-	// WriteBehind moves the post-handler session store write OFF the response
-	// critical path. Default: false (the store write completes before the
-	// response is sent, exactly as it does today).
+	// WriteBehind moves the session store write OFF the response critical path.
+	// Default: false (the store write completes before the response is sent:
+	// the store holds the session before any byte of the response that carries
+	// its cookie can reach the client, on every engine and protocol. What a
+	// handler changes after its response has left is saved after the handler
+	// chain returns).
 	//
 	// When true, the encoded session body is snapshotted and handed to a
 	// single bounded background worker, so the store.Set overlaps the next

@@ -23,6 +23,21 @@ var ReleaseContext func(c any)
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
 
+// BeforeSend is registered by the celeris package at init time: it is
+// Context.setBeforeSend for the middleware whose work must be complete before
+// the response can reach the client (middleware/session: the store holds the
+// session before the response that carries its cookie leaves). c is the
+// *celeris.Context. fn runs once, on the goroutine that writes the response,
+// before the first byte of the response can leave: from c.Blob (and so String,
+// JSON, HTML, XML, Respond, StreamReader), c.NoContent and c.Redirect, from the
+// file-serving methods, from the first WriteHeader, Write, Flush or Close of a
+// StreamWriter, and from Hijack and UpgradeWebSocket. A response a middleware
+// outside the registering one holds back with BufferResponse does not count: it
+// leaves when that middleware flushes it. fn returns an error to refuse the
+// send: nothing is written, the method that called it returns the error, and fn
+// stays registered. It is cleared when the Context is released.
+var BeforeSend func(c any, fn func() error)
+
 // FileFromDir is registered by the celeris package at init time: it is
 // Context.FileFromDir for the static middleware, which must set the validators
 // of the file it serves from the descriptor that is then served, not from a

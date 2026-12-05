@@ -559,6 +559,11 @@ func (c *Context) Blob(code int, contentType string, data []byte) error {
 		c.buffered = true
 		return nil
 	}
+	if c.beforeSend != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
+	}
 	c.statusCode = code
 	c.written = true
 	c.bytesWritten = len(data)
@@ -634,6 +639,11 @@ func (c *Context) NoContent(code int) error {
 		c.statusCode = code
 		c.buffered = true
 		return nil
+	}
+	if c.beforeSend != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
 	}
 	c.statusCode = code
 	c.written = true
@@ -838,6 +848,13 @@ func (c *Context) DeleteCookie(name, path string) {
 func (c *Context) Redirect(code int, url string) error {
 	if code < 300 || code > 308 {
 		return fmt.Errorf("%w: %d", ErrInvalidRedirectCode, code)
+	}
+	// Before the header is set: a refused send leaves no Location behind for
+	// the answer that replaces this one.
+	if c.beforeSend != nil && !c.written && !c.detached && c.bufferDepth == 0 {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
 	}
 	c.SetHeader("location", url)
 	return c.NoContent(code)
@@ -1107,6 +1124,9 @@ func (c *Context) trySendFile(f *os.File, status int, contentType string, offset
 	// Build the header slice: content-type first, then the user headers
 	// already accumulated on the Context. content-length is injected by
 	// the responder. Mirrors c.Blob's header ordering minus content-length.
+	if err := c.runBeforeSend(); err != nil {
+		return true, err
+	}
 	headers := make([][2]string, 0, len(c.respHeaders)+1)
 	headers = append(headers, [2]string{"content-type", contentType})
 	headers = append(headers, c.respHeaders...)
@@ -1526,6 +1546,9 @@ func (c *Context) Hijack() (net.Conn, error) {
 	if !ok {
 		return nil, ErrHijackNotSupported
 	}
+	if err := c.runBeforeSend(); err != nil {
+		return nil, err
+	}
 	// Before the engine lets go of the connection, and so of its receive
 	// buffer (celeris#733).
 	c.cloneRequestValues()
@@ -1558,6 +1581,12 @@ func (c *Context) Hijack() (net.Conn, error) {
 //  5. WSReadPauser() — returns engine pause/resume callbacks (after Detach)
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	if c.stream.OnWSUpgrade == nil {
+		return false
+	}
+	// The upgrade answer is written by the caller, past this Context's response
+	// methods. A refused send reads as "not supported": the caller falls back
+	// to Hijack, which asks again and returns the error.
+	if err := c.runBeforeSend(); err != nil {
 		return false
 	}
 	c.stream.OnWSUpgrade(delivery)
@@ -1952,14 +1981,28 @@ type StreamWriter struct {
 	// taken on the request. Set by the first WriteHeader, Write, Flush or
 	// Close: from then on the response may be on the wire (celeris#835).
 	used *atomic.Bool
+	// pre is the before-send function its first use runs (ctxkit.BeforeSend),
+	// copied from the Context when the writer is taken, or when one is
+	// registered later (Context.setBeforeSend). The writer holds its own copy
+	// and reads nothing of the Context, so a call that arrives after the request
+	// ended stays race-free (celeris#904).
+	pre func() error
 }
 
 // markUsed records that this request's response may have reached the wire.
 // A load first, so a stream of writes does not store on every chunk.
-func (sw *StreamWriter) markUsed() {
+func (sw *StreamWriter) markUsed() error {
 	if !sw.used.Load() {
+		// Before the response counts as begun: a refused send leaves a writer
+		// that has sent nothing, and the error is still answered (celeris#835).
+		if sw.pre != nil {
+			if err := sw.pre(); err != nil {
+				return err
+			}
+		}
 		sw.used.Store(true)
 	}
+	return nil
 }
 
 // WriteHeader sends the status line and headers. Must be called once before Write.
@@ -1967,7 +2010,9 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	if sw.use != nil {
 		return sw.use.WriteHeaderUse(sw.stream, sw.gen, status, headers)
 	}
@@ -2005,7 +2050,9 @@ func (sw *StreamWriter) Write(data []byte) (int, error) {
 	if sw.refused != nil {
 		return 0, sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return 0, err
+	}
 	var err error
 	if sw.use != nil {
 		err = sw.use.WriteUse(sw.stream, sw.gen, data)
@@ -2061,7 +2108,9 @@ func (sw *StreamWriter) Flush() error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	return sw.streamer.Flush(sw.stream)
 }
 
@@ -2071,7 +2120,9 @@ func (sw *StreamWriter) Close() error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	if sw.use != nil {
 		return sw.use.CloseUse(sw.stream, sw.gen)
 	}
@@ -2183,7 +2234,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// as its own (BytesWritten).
 	c.extended = true
 	c.written = true
-	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed}
+	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed, pre: c.beforeSend}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
 	}

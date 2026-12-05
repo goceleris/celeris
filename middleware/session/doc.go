@@ -16,7 +16,8 @@
 //	s.Set("user", "admin")
 //	name, ok := s.Get("user")
 //
-// Modified sessions are saved automatically after the handler chain returns.
+// Modified sessions are saved automatically, before the response that carries
+// the session cookie can reach the client (see "When the session is saved").
 // Call [Session.Destroy] to invalidate a session, [Session.Regenerate] to
 // issue a new session ID (required after any authentication state change to
 // prevent session fixation), or [Session.SetIdleTimeout] to override the
@@ -50,15 +51,39 @@
 // is not counted: the client already holds that id and the data is saved
 // under it; only the cookie's Max-Age refresh is lost.
 //
-// When the post-handler save fails (store.Set or JSON encoding), the error
-// goes to [Config.ErrorHandler] and any session cookie emitted earlier in the
-// request for an id the store never received — a fresh session's, or the
-// new id after [Session.Regenerate] — is taken back off the response, so
-// the failed response carries no session cookie, exactly as it did when the
-// cookie was emitted after the save. A loaded session's own id stays on the
-// response: it is still valid server-side. With [Config.WriteBehind] the
-// save cannot fail synchronously (the store error reaches ErrorHandler
-// later, with a nil Context) and the cookie stays.
+// # When the session is saved
+//
+// With [Config.WriteBehind] false (the default) the store holds the session
+// before any byte of the response that carries its cookie can reach the
+// client, on every engine and protocol. The first mutation registers the save
+// with the response: it runs when the handler (or a middleware below this one)
+// first sends the response, that is at c.JSON, c.String, c.Blob, c.NoContent,
+// c.Redirect, a file method, the first write of a StreamWriter, Hijack or
+// the upgrade of a WebSocket, just before the engine is given the first byte.
+// A client that holds the cookie therefore finds the session on its next
+// request, whatever the store's latency, and a response a middleware outside
+// the session holds back with BufferResponse (compress, etag, cache) is saved
+// when it is flushed. A session that was changed but whose handler wrote no
+// response, and a fresh session under [Config.SaveUnmodified], are saved after
+// the handler chain returns.
+//
+// What a handler changes after its response has left (a mutation after
+// c.JSON, say) is saved after the chain returns: the client's response
+// carries the session as it was when the response was sent, and the store
+// holds the later change shortly after. A handler that detaches and answers
+// from its own goroutine has the session saved when that goroutine sends the
+// response, or when the handler returns, whichever comes first.
+//
+// When the save fails (store.Set or JSON encoding), the send is refused: the
+// response method returns the error and writes nothing, the session cookie
+// emitted earlier in the request for an id the store never received (a fresh
+// session's, or the new id after [Session.Regenerate]) is taken back off the
+// response, and the error goes to [Config.ErrorHandler], which answers as for
+// any other error. A loaded session's own id stays on the response: it is still
+// valid server-side. A handler that drops the error from its response method
+// gets the same answer. With [Config.WriteBehind] the save cannot fail
+// synchronously (the store error reaches ErrorHandler later, with a nil
+// Context) and the cookie stays.
 //
 // [CookieExtractor], [HeaderExtractor], [QueryExtractor], and
 // [ChainExtractor] control where the session ID is read from. For
