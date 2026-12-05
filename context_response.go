@@ -2004,12 +2004,14 @@ type StreamWriter struct {
 func (sw *StreamWriter) markUsed() error {
 	c := sw.ctx
 	if !c.streamUsed.Load() {
-		// On HTTP/2 a first call that arrives after the handler returned is
-		// refused before it touches anything the pooled Context serves next:
-		// this check comes first, whether or not a function is pending, or the
-		// store of the used flag below would mark the next request's writer as
-		// used and skip its before-send functions (celeris#904). A call after
-		// the request ended without Detach is invalid on every engine.
+		// On HTTP/2 a first call that arrives once the stream has ended is
+		// refused: this check comes first, whether or not a function is
+		// pending, or the store of the used flag below would mark the next
+		// request's writer as used and skip its before-send functions
+		// (celeris#904). A call that lands after the Context is reused but
+		// before the stream has ended is not refused; it is the invalid shape
+		// of a call after the request ended without Detach, which is invalid
+		// on every engine.
 		if sw.use != nil {
 			if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
 				return stream.ErrStreamEnded

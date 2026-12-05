@@ -105,7 +105,13 @@
 // response, and the error goes to [Config.ErrorHandler], which answers as for
 // any other error. A loaded session's own id stays on the response: it is still
 // valid server-side. A handler that drops the error from its response method
-// gets the same answer. With [Config.WriteBehind] the save cannot fail
+// gets the same answer. The exception is a detached handler: the response has
+// already gone back, so the ErrorHandler cannot answer it. Over HTTP/1.1 the
+// goroutine can still send with headers captured before the save and get a 200
+// with a cookie for an id the store never received; on the std and HTTP/2
+// engines it gets an empty 200 and no cookie. Before this change the cookie
+// went out on every such response, so this is better than main.
+// With [Config.WriteBehind] the save cannot fail
 // synchronously (the store error reaches ErrorHandler later, with a nil
 // Context) and the cookie stays.
 //
