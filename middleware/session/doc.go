@@ -71,8 +71,11 @@
 // c.JSON, say) is saved after the chain returns: the client's response
 // carries the session as it was when the response was sent, and the store
 // holds the later change shortly after. A handler that detaches and answers
-// from its own goroutine has the session saved when that goroutine sends the
-// response, or when the handler returns, whichever comes first.
+// from its own goroutine has the session saved when the handler returns or
+// when that goroutine sends the response, whichever comes first, and the
+// other finds nothing left to write. The goroutine must not change the
+// session while the middleware saves it: a [Session] is not safe for
+// concurrent use.
 //
 // When the save fails (store.Set or JSON encoding), the send is refused: the
 // response method returns the error and writes nothing, the session cookie

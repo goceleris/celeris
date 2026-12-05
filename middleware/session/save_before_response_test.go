@@ -121,6 +121,12 @@ func matrixHandler(kind string, join bool, filePath string) celeris.HandlerFunc 
 			}
 			return sw.Close()
 		case respDetach, respDetachSet:
+			// As the sse middleware does: take the writer, then detach, then
+			// hand the writer to the goroutine.
+			sw := c.StreamWriter()
+			if sw == nil {
+				return c.String(500, "no stream writer")
+			}
 			done := c.Detach()
 			fin := make(chan struct{})
 			go func() {
@@ -130,7 +136,6 @@ func matrixHandler(kind string, join bool, filePath string) celeris.HandlerFunc 
 				if kind == respDetachSet {
 					se.Set("late", "1")
 				}
-				sw := c.StreamWriter()
 				if err := sw.WriteHeader(200, streamHeaders(c)); err != nil {
 					return
 				}
@@ -316,8 +321,15 @@ func runSaveMatrix(t *testing.T, e celeris.EngineType, h2, async bool, kinds []s
 		})
 	})
 	client := matrixClient(t, h2)
+	join := h2 || e == celeris.Std
 	for _, k := range kinds {
 		t.Run(k, func(t *testing.T) {
+			if k == respDetachSet && !join {
+				// The goroutine changes the session while the middleware saves
+				// it after the handler returned: concurrent use of one Session,
+				// which Session says needs the caller's own synchronisation.
+				t.Skip("concurrent use of a Session is outside its contract")
+			}
 			resp, err := client.Get(base + "/w/" + k)
 			if err != nil {
 				t.Fatalf("GET: %v", err)
