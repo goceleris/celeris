@@ -36,7 +36,8 @@
 //
 // The driver has no codec for time, timetz, interval, inet, cidr, macaddr,
 // macaddr8, oid, money, bit, the geometric types, tsvector, tsquery, ranges, and
-// the arrays of types without an array codec. For a statement the driver
+// the arrays of types without an array codec (the list, generated from the
+// code, is testdata/text_result_types.json). For a statement the driver
 // prepares (the cached path, the default for a statement with arguments, and a
 // Prepare), the server is asked for these columns in text, and for every other
 // column in binary: the server's own text is the value, in a *string, a
@@ -64,7 +65,12 @@
 // statement, so the call after it prepares the query again. A statement from
 // Prepare keeps the server's copy and the error: prepare it again.
 //
-// A type the driver does not know at all (an enum, a composite, an extension
-// type) is left as it was on every path: in binary, where an enum's form is its
-// text. Typed codecs are tracked in goceleris/celeris#1352.
+// Extension and user-defined types (PostGIS geometry and geography, hstore,
+// ltree, composite types, range types you define, enum arrays, pgvector's vector) are left
+// as they were in v1.5.11, on every path: they come back in the server's binary
+// form. Read them with a library that decodes that form (the PostGIS readers
+// do), or cast to text in the query (SELECT col::text). A reader that wants the
+// text form, pgvector's Vector.Scan for one, needs the cast. An enum's binary
+// form is its text, so an enum needs neither. Typed codecs are tracked in
+// goceleris/celeris#1352.
 package postgres

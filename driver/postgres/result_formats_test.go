@@ -29,6 +29,9 @@ func manyCols(n int, inetAt ...int) []fakeCol {
 	return cols
 }
 
+// cols1 is a one-column description of type oid.
+func cols1(oid uint32) []protocol.ColumnDesc { return []protocol.ColumnDesc{{TypeOID: oid}} }
+
 func TestResultFormatsFor(t *testing.T) {
 	col := func(oid uint32) protocol.ColumnDesc { return protocol.ColumnDesc{TypeOID: oid} }
 	many := make([]protocol.ColumnDesc, 120)
@@ -84,10 +87,17 @@ func TestResultFormatsFor(t *testing.T) {
 // binary; one with only a text decoder is asked for in text.
 func TestResultFormatsForRegisteredCodec(t *testing.T) {
 	const oid = 4601 // pg_brin_minmax_multi_summary: listed, no codec, no other test reads it
-	if _, listed := binaryOnlyTypes[oid]; !listed || protocol.LookupOID(oid) != nil {
-		t.Fatalf("OID %d is not a listed type without a codec", oid)
+	if c := protocol.LookupOID(oid); !needsTextResult(oid) || (c != nil && c.DecodeBinary != nil) {
+		t.Fatalf("OID %d is not a listed type without a binary decoder", oid)
+	}
+	if _, listed := binaryOnlyTypes[oid]; !listed {
+		t.Fatalf("OID %d is not listed", oid)
 	}
 	cols := []protocol.ColumnDesc{{TypeOID: oid}}
+	// The registry has no unregister: a codec with no decoder at all puts the OID
+	// back to "asked for in text", which is what the list of types read as text
+	// (TestTextResultTypesList) assumes.
+	t.Cleanup(func() { protocol.RegisterType(&protocol.TypeCodec{OID: oid, Name: "brin"}) })
 	if got := resultFormatsFor(cols); !slices.Equal(got, []int16{protocol.FormatText}) {
 		t.Fatalf("no codec: got %v, want text", got)
 	}
