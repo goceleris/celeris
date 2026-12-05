@@ -56,13 +56,18 @@ func FuzzRouterFind(f *testing.F) {
 
 // The differential test compares the radix tree with a naive matcher over
 // random route sets and random requests. The reference reads the patterns as
-// text and never builds a tree: a pattern matches a request when its literal
-// bytes equal the request's, each :name takes the whole next segment (at least
-// one byte) and a *name takes the rest; of the patterns that match, the one
-// that has a literal byte where the other has a parameter, and a parameter
-// where the other has a catch-all, wins at their first difference (a pattern
-// that ends there beats one that goes on). That is the precedence the router
-// documents, whatever the order the routes were registered in.
+// text and never builds a tree: it collapses repeated slashes (and keeps a
+// trailing slash), then a pattern matches a request when its literal bytes
+// equal the request's, each :name takes the whole next segment (at least one
+// byte) and a *name takes the rest of the path with its leading slash ("/" when
+// the request ends at the prefix); of the patterns that match, the one that has
+// a literal byte where the other has a parameter, and a parameter where the
+// other has a catch-all, wins at their first difference (a pattern that ends
+// there beats one that goes on). That is the precedence the router documents,
+// whatever the order the routes were registered in. A route whose parameter
+// has another name than a parameter of an earlier route of the same method at
+// the same place is refused (refConflict), so every set that registers has one
+// name at each place.
 
 var diffLiterals = []string{"s", "se", "sea", "set", "search", "settings", "a", "ab", "abc", "users", "files"}
 
@@ -75,16 +80,29 @@ type diffRoute struct {
 	async   bool
 }
 
-// diffPattern builds a random pattern from literal segments, parameters named
-// by their position (so siblings never differ only by name), and sometimes a
-// trailing catch-all or trailing slash.
+// diffParamName names the parameter that follows prefix in a random pattern.
+// The name depends on the text before it only, so two patterns that share that
+// text share the name, and sets built from it never conflict.
+func diffParamName(prefix string, depth int) string {
+	h := 0
+	for i := 0; i < len(prefix); i++ {
+		h = h*31 + int(prefix[i])
+	}
+	if h%3 == 0 {
+		return fmt.Sprintf("q%d", depth)
+	}
+	return fmt.Sprintf("p%d", depth)
+}
+
+// diffPattern builds a random pattern from literal segments, parameters (named
+// by diffParamName), and sometimes a trailing catch-all or trailing slash.
 func diffPattern(rng *rand.Rand) string {
 	depth := rng.IntN(4)
 	var b strings.Builder
 	for i := range depth {
 		b.WriteByte('/')
 		if rng.IntN(3) == 0 {
-			fmt.Fprintf(&b, ":p%d", i)
+			fmt.Fprintf(&b, ":%s", diffParamName(b.String(), i))
 		} else {
 			b.WriteString(diffLiterals[rng.IntN(len(diffLiterals))])
 		}
@@ -101,7 +119,35 @@ func diffPattern(rng *rand.Rand) string {
 	return b.String()
 }
 
-func diffRouteSet(rng *rand.Rand) []diffRoute {
+// diffNamedPattern is diffPattern with the parameter names drawn at random,
+// parameters that start inside a segment ("/ab:x") and catch-alls that do too
+// ("/ab*c"), so two patterns can put different names at one place.
+func diffNamedPattern(rng *rand.Rand) string {
+	names := []string{"id", "name", "x"}
+	var b strings.Builder
+	for range 1 + rng.IntN(3) {
+		b.WriteByte('/')
+		switch rng.IntN(5) {
+		case 0, 1:
+			b.WriteString(":" + names[rng.IntN(len(names))])
+		case 2:
+			b.WriteString(diffLiterals[rng.IntN(len(diffLiterals))] + ":" + names[rng.IntN(len(names))])
+		default:
+			b.WriteString(diffLiterals[rng.IntN(len(diffLiterals))])
+		}
+	}
+	switch rng.IntN(8) {
+	case 0:
+		b.WriteString("/*c")
+	case 1:
+		b.WriteByte('/')
+	case 2:
+		b.WriteString("*c")
+	}
+	return b.String()
+}
+
+func diffRouteSet(rng *rand.Rand, pattern func(*rand.Rand) string) []diffRoute {
 	seen := map[string]bool{}
 	var routes []diffRoute
 	for range 4 + rng.IntN(10) {
@@ -112,7 +158,7 @@ func diffRouteSet(rng *rand.Rand) []diffRoute {
 		case 1, 2:
 			method = "POST"
 		}
-		p := diffPattern(rng)
+		p := pattern(rng)
 		if seen[method+" "+p] {
 			continue
 		}
@@ -144,6 +190,8 @@ func diffRequests(rng *rand.Rand, routes []diffRoute) []string {
 			p += "/"
 		case 1:
 			p = strings.Replace(p, "/", "//", 1+rng.IntN(2))
+		case 2:
+			p += "//"
 		}
 		return p
 	}
@@ -155,10 +203,12 @@ func diffRequests(rng *rand.Rand, routes []diffRoute) []string {
 				switch {
 				case strings.HasPrefix(s, ":"):
 					segs = append(segs, seg())
-				case s == "*c":
+				case strings.HasPrefix(s, "*"):
 					for range rng.IntN(3) {
 						segs = append(segs, seg())
 					}
+				case strings.ContainsAny(s, ":*"):
+					segs = append(segs, s[:strings.IndexAny(s, ":*")]+seg())
 				case s == "":
 				default:
 					switch rng.IntN(5) {
@@ -182,6 +232,20 @@ func diffRequests(rng *rand.Rand, routes []diffRoute) []string {
 		out = append(out, finish(segs))
 	}
 	return out
+}
+
+// refClean collapses runs of slashes to one and nothing else: the trailing
+// slash stays. It is written out here so the reference does not borrow the
+// router's own cleanPath.
+func refClean(path string) string {
+	var b []byte
+	for i := 0; i < len(path); i++ {
+		if path[i] == '/' && i > 0 && path[i-1] == '/' {
+			continue
+		}
+		b = append(b, path[i])
+	}
+	return string(b)
 }
 
 // refMatch reports whether pattern matches the cleaned request (both without
@@ -243,10 +307,34 @@ func refBetter(a, b string) bool {
 	return false
 }
 
+// refConflict reports whether two patterns of one method put a parameter at
+// the same place under different names: they have the same bytes up to a ':'
+// in both, and the name that follows differs. ("/u/:id/:x" and "/u/:name/b",
+// "/a:x" and "/a:y"; not "/ab:x" and "/a:y", whose parameters follow
+// different text, nor "/u/:id" and "/u/:id/a", which share a name.)
+func refConflict(a, b string) bool {
+	name := func(s string, k int) string {
+		end := strings.IndexByte(s[k:], '/')
+		if end < 0 {
+			return s[k:]
+		}
+		return s[k : k+end]
+	}
+	for k := 0; k < len(a) && k < len(b) && a[k] == b[k]; k++ {
+		if a[k] == '*' {
+			return false
+		}
+		if a[k] == ':' && name(a, k) != name(b, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // refFind returns the best route of method for the request path, as the router
 // would take it from the wire.
 func refFind(routes []diffRoute, method, path string) (diffRoute, []Param, bool) {
-	clean := cleanPath(path)
+	clean := refClean(path)
 	var best diffRoute
 	var bestParams []Param
 	found := false
@@ -268,26 +356,59 @@ func refFind(routes []diffRoute, method, path string) (diffRoute, []Param, bool)
 	return best, bestParams, found
 }
 
-func diffCheck(t *testing.T, seed uint64, routes []diffRoute, requests []string) {
+// diffRegister registers routes in order, as a program would. A route that the
+// reference says conflicts with an earlier one of its method must panic with a
+// message that names both routes, and then leaves the router as it was; any
+// other route must register. It returns the router and the routes it took.
+func diffRegister(t *testing.T, label string, order []diffRoute) (*router, []diffRoute) {
 	t.Helper()
-	build := func(order []diffRoute) *router {
-		r := newRouter()
-		for _, rt := range order {
-			as := asyncOff
-			if rt.async {
-				as = asyncOn
+	r := newRouter()
+	var taken []diffRoute
+	for _, rt := range order {
+		var with []string
+		for _, e := range taken {
+			if e.method == rt.method && refConflict(e.pattern, rt.pattern) {
+				with = append(with, e.pattern)
 			}
-			r.addRouteWithAsync(rt.method, rt.pattern, []HandlerFunc{noopHandler}, as)
 		}
-		return r
+		as := asyncOff
+		if rt.async {
+			as = asyncOn
+		}
+		msg := func() (msg string) {
+			defer func() {
+				if v := recover(); v != nil {
+					msg = fmt.Sprint(v)
+				}
+			}()
+			r.addRouteWithAsync(rt.method, rt.pattern, []HandlerFunc{noopHandler}, as)
+			return ""
+		}()
+		switch {
+		case len(with) == 0 && msg != "":
+			t.Fatalf("%s: %s %s was refused: %s", label, rt.method, rt.pattern, msg)
+		case len(with) > 0 && msg == "":
+			t.Fatalf("%s: %s %s registered beside %v, which the reference refuses", label, rt.method, rt.pattern, with)
+		case len(with) > 0:
+			named := false
+			for _, e := range with {
+				named = named || strings.Contains(msg, rt.method+" "+e)
+			}
+			if !strings.Contains(msg, rt.method+" "+rt.pattern) || !named {
+				t.Fatalf("%s: the panic for %s %s does not name both routes (%v): %s", label, rt.method, rt.pattern, with, msg)
+			}
+		default:
+			taken = append(taken, rt)
+		}
 	}
-	rng := rand.New(rand.NewPCG(seed, 7))
-	routers := []*router{build(routes)}
-	for range 3 {
-		shuffled := slices.Clone(routes)
-		rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
-		routers = append(routers, build(shuffled))
-	}
+	return r, taken
+}
+
+// diffCompare checks router r, which holds exactly routes, against the
+// reference for every request and method: the route, its parameters, its
+// dispatch mode, and the Allow list.
+func diffCompare(t *testing.T, label string, r *router, routes []diffRoute, requests []string) {
+	t.Helper()
 	describe := func() string {
 		var sb strings.Builder
 		for _, rt := range routes {
@@ -303,25 +424,22 @@ func diffCheck(t *testing.T, seed uint64, routes []diffRoute, requests []string)
 				want, wantParams, wantOK = refFind(routes, "GET", path)
 				wantAsync = wantOK && want.async
 			}
-			for i, r := range routers {
-				var params Params
-				handlers, fp, _ := r.find(method, path, &params)
-				if handlers == nil && method == "HEAD" {
-					params = params[:0]
-					handlers, fp, _ = r.findHEADAsGET(path, &params, 0)
-				}
-				if (handlers != nil) != wantOK || (wantOK && fp != want.pattern) {
-					t.Fatalf("seed %d order %d: %s %q reached %q (found=%v), reference %q (found=%v); routes:%s",
-						seed, i, method, path, fp, handlers != nil, want.pattern, wantOK, describe())
-				}
-				if wantOK && !slices.Equal([]Param(params), wantParams) {
-					t.Fatalf("seed %d order %d: %s %q params %v, reference %v; routes:%s",
-						seed, i, method, path, params, wantParams, describe())
-				}
-				if got := r.routeAsync(method, path); got != wantAsync {
-					t.Fatalf("seed %d order %d: routeAsync(%s %q) = %v, reference %v (%q); routes:%s",
-						seed, i, method, path, got, wantAsync, want.pattern, describe())
-				}
+			var params Params
+			handlers, fp, _ := r.find(method, path, &params)
+			if handlers == nil && method == "HEAD" {
+				params = params[:0]
+				handlers, fp, _ = r.findHEADAsGET(path, &params, 0)
+			}
+			if (handlers != nil) != wantOK || (wantOK && fp != want.pattern) {
+				t.Fatalf("%s: %s %q reached %q (found=%v), reference %q (found=%v); routes:%s",
+					label, method, path, fp, handlers != nil, want.pattern, wantOK, describe())
+			}
+			if wantOK && !slices.Equal([]Param(params), wantParams) {
+				t.Fatalf("%s: %s %q params %v, reference %v; routes:%s", label, method, path, params, wantParams, describe())
+			}
+			if got := r.routeAsync(method, path); got != wantAsync {
+				t.Fatalf("%s: routeAsync(%s %q) = %v, reference %v (%q); routes:%s",
+					label, method, path, got, wantAsync, want.pattern, describe())
 			}
 		}
 		// The Allow list: every method with a route, HEAD for a GET route,
@@ -342,19 +460,34 @@ func diffCheck(t *testing.T, seed uint64, routes []diffRoute, requests []string)
 		if get || post || head {
 			wantAllow = append(wantAllow, "OPTIONS")
 		}
-		for i, r := range routers {
-			if got := r.allowedMethods(path, ""); !slices.Equal(got, wantAllow) {
-				t.Fatalf("seed %d order %d: allowedMethods(%q) = %v, reference %v; routes:%s",
-					seed, i, path, got, wantAllow, describe())
-			}
+		if got := r.allowedMethods(path, ""); !slices.Equal(got, wantAllow) {
+			t.Fatalf("%s: allowedMethods(%q) = %v, reference %v; routes:%s", label, path, got, wantAllow, describe())
 		}
+	}
+}
+
+// diffCheck registers routes in the given order and in three shuffles, and
+// compares each router with the reference. diffRegister accounts for refused
+// registrations, so a set with conflicting names is compared as far as each
+// order took it.
+func diffCheck(t *testing.T, seed uint64, routes []diffRoute, requests []string) {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(seed, 7))
+	order := slices.Clone(routes)
+	for i := range 4 {
+		if i > 0 {
+			rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+		}
+		label := fmt.Sprintf("seed %d order %d", seed, i)
+		r, taken := diffRegister(t, label, order)
+		diffCompare(t, label, r, taken, requests)
 	}
 }
 
 func diffRun(t *testing.T, seed uint64) {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(seed, 1))
-	routes := diffRouteSet(rng)
+	routes := diffRouteSet(rng, diffPattern)
 	diffCheck(t, seed, routes, diffRequests(rng, routes))
 }
 
@@ -367,6 +500,95 @@ func TestRouterDifferential(t *testing.T) {
 	}
 	for seed := range n {
 		diffRun(t, seed)
+	}
+}
+
+// TestRouterDifferentialParamNames draws the parameter names at random, with
+// parameters and catch-alls inside a segment, so that sets with two names at one
+// place come up often: the reference says which registrations are refused, and
+// the router must refuse those, in every order tried, and answer like the
+// reference with the rest.
+func TestRouterDifferentialParamNames(t *testing.T) {
+	n := uint64(2000)
+	if testing.Short() {
+		n = 500
+	}
+	refused := 0
+	for seed := range n {
+		rng := rand.New(rand.NewPCG(seed, 3))
+		routes := diffRouteSet(rng, diffNamedPattern)
+		requests := diffRequests(rng, routes)
+		for i := range 4 {
+			order := slices.Clone(routes)
+			if i > 0 {
+				rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+			}
+			label := fmt.Sprintf("names seed %d order %d", seed, i)
+			r, taken := diffRegister(t, label, order)
+			refused += len(order) - len(taken)
+			diffCompare(t, label, r, taken, requests)
+		}
+	}
+	if refused == 0 {
+		t.Fatal("no registration was refused: the generator no longer produces conflicting names")
+	}
+}
+
+// TestRouterDifferentialAllOrders registers small sets in every order (all 120
+// orders of five routes, all 720 of six) and compares each router with the
+// reference, so the answer for a set cannot depend on the order it was built
+// in. A set with a name conflict is refused at the same pair of routes
+// whichever of the two comes second.
+func TestRouterDifferentialAllOrders(t *testing.T) {
+	sets := [][]string{
+		{"/users/settings", "/users/search", "/users/:p1", "/users/se", "/users/*c", "/:p0/:p1"},
+		{"/a", "/ab", "/abc/:x", "/a/:b", "/*all", "/ab*rest"},
+		{"/files/*rest", "/files/", "/files/a/", "/files/:n", "/files/:n/", "/"},
+		{"/u/:id/:x", "/u/:name/static", "/u/:id/static", "/u/:id", "/u/a"},
+		{"/a:x", "/a:y", "/ab:x", "/a", "/ab"},
+	}
+	seeds := uint64(60)
+	if testing.Short() {
+		seeds = 15
+	}
+	for seed := range seeds {
+		rng := rand.New(rand.NewPCG(seed, 5))
+		var routes []diffRoute
+		for _, p := range diffRouteSet(rng, diffPattern) {
+			if p.method == "GET" && len(routes) < 5 {
+				routes = append(routes, p)
+			}
+		}
+		sets = append(sets, nil)
+		for _, rt := range routes {
+			sets[len(sets)-1] = append(sets[len(sets)-1], rt.pattern)
+		}
+	}
+	for si, set := range sets {
+		var routes []diffRoute
+		for i, p := range set {
+			routes = append(routes, diffRoute{method: "GET", pattern: p, async: i%2 == 0})
+		}
+		rng := rand.New(rand.NewPCG(uint64(si), 9))
+		requests := diffRequests(rng, routes)[:24]
+		perm := slices.Clone(routes)
+		var each func(k int)
+		count := 0
+		each = func(k int) {
+			if k == len(perm) {
+				count++
+				label := fmt.Sprintf("set %d order %d", si, count)
+				r, taken := diffRegister(t, label, perm)
+				diffCompare(t, label, r, taken, requests)
+				return
+			}
+			for i := k; i < len(perm); i++ {
+				perm[k], perm[i] = perm[i], perm[k]
+				each(k + 1)
+				perm[k], perm[i] = perm[i], perm[k]
+			}
+		}
+		each(0)
 	}
 }
 
