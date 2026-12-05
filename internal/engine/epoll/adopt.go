@@ -139,6 +139,11 @@ func (l *Loop) refuseAdopt(fd int, carry engine.Carryover) {
 	if l.closeCount != nil {
 		l.closeCount.Add(1)
 	}
+	if l.limiter != nil {
+		// The connection ends here, and the slot of Config.MaxConns it
+		// carried from the other engine (or loop) with it.
+		l.releaseConn()
+	}
 	if l.cfg.OnDisconnect != nil {
 		l.cfg.OnDisconnect(carry.RemoteAddr)
 	}
@@ -189,6 +194,11 @@ func (l *Loop) attachFD(ctx context.Context, fd int, carry engine.Carryover, now
 		l.errs.TransplantAdopt.Add(1)
 		if l.transplantSlotOccupied != nil {
 			l.transplantSlotOccupied.Add(1)
+		}
+		if l.limiter != nil {
+			// The connection is lost to the engine, so is its slot: left held
+			// it would shrink the limit for good.
+			l.releaseConn()
 		}
 		return
 	}

@@ -114,6 +114,10 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
 
+	// The server-wide limit of Config.MaxConns: the adaptive engine hands in
+	// the one limiter both its sub-engines share, a standalone engine builds
+	// its own, and with no MaxConns set there is none (nil).
+	cfg.ConnLimiter = cfg.ConnLimit()
 	e := &Engine{
 		cfg:     cfg,
 		handler: handler,
