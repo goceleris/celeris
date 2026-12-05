@@ -908,8 +908,9 @@ func (e *Engine) performSwitch() {
 	// engine's accept queue, and the pause that ends its listener cannot take
 	// them past the limit: they would be reset. The switch waits for a slot,
 	// which it finds as soon as the load is under the limit again, and the
-	// controller recommends it again.
-	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 {
+	// controller recommends it again. Not under a user's PauseAccept: the
+	// listeners are closed then and nobody waits in a queue.
+	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 && !e.userPaused {
 		e.switchRejected.Add(1)
 		if e.limitDeferLogged.CompareAndSwap(false, true) {
 			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot would be reset",

@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -46,7 +47,9 @@ func newLimitedListener(t *testing.T, n int) (*limitListener, *limit.Limiter) {
 }
 
 // Accept does not call the listener's Accept at the limit, so the connection
-// that arrives waits in the kernel's queue; it is taken when a slot frees.
+// that arrives waits in the kernel's queue; it is taken when a slot frees. The
+// connection it returns is the listener's own (a *net.TCPConn here), not a
+// wrapper; the engine's ConnState hook gives the slot back (see the hook test).
 func TestLimitListenerAcceptWaitsForASlot(t *testing.T) {
 	l, lim := newLimitedListener(t, 1)
 	dial := func() net.Conn {
@@ -78,8 +81,11 @@ func TestLimitListenerAcceptWaitsForASlot(t *testing.T) {
 	if n := lim.Count(); n != 1 {
 		t.Fatalf("count %d at the limit, want 1", n)
 	}
+	if _, ok := first.(*net.TCPConn); !ok {
+		t.Fatalf("Accept returned %T, want the listener's own *net.TCPConn", first)
+	}
 	_ = first.Close()
-	_ = first.Close()
+	lim.Release() // what the ConnState hook does when net/http reports the close
 	var second net.Conn
 	select {
 	case second = <-got:
@@ -87,6 +93,7 @@ func TestLimitListenerAcceptWaitsForASlot(t *testing.T) {
 		t.Fatal("Accept did not return after the slot was freed")
 	}
 	_ = second.Close()
+	lim.Release()
 	if n := lim.Count(); n != 0 {
 		t.Fatalf("count %d after both closed, want 0", n)
 	}
@@ -123,5 +130,58 @@ func TestLimitListenerAcceptErrorReleases(t *testing.T) {
 	}
 	if n := lim.Count(); n != 0 {
 		t.Fatalf("count %d after a failed Accept, want 0", n)
+	}
+}
+
+// The engine's ConnState hook gives the slot back when net/http reports a
+// connection closed, once, and not when it reports one hijacked: that slot
+// stays held until the wrapper the hijack site puts on the connection closes.
+func TestConnStateHookReleasesOnCloseNotOnHijack(t *testing.T) {
+	cfg := resource.Config{Addr: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	cfg.Resources.MaxConns = 3
+	e, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := e.ConnLimiter()
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+
+	lim.TryAcquire()
+	e.connStateHook(a, http.StateNew)
+	e.connStateHook(a, http.StateActive)
+	e.connStateHook(a, http.StateClosed)
+	if n := lim.Count(); n != 0 {
+		t.Fatalf("StateClosed left the count at %d, want 0", n)
+	}
+
+	lim.TryAcquire()
+	e.connStateHook(a, http.StateNew)
+	e.connStateHook(a, http.StateHijacked)
+	if n := lim.Count(); n != 1 {
+		t.Fatalf("StateHijacked moved the count to %d, want it held (1)", n)
+	}
+	w := e.wrapHijacked(a)
+	_ = w.Close()
+	_ = w.Close()
+	if n := lim.Count(); n != 0 {
+		t.Fatalf("closing the wrapper left the count at %d, want 0", n)
+	}
+}
+
+// With no limit a hijacked connection is handed out as it is.
+func TestWrapHijackedWithoutALimitIsTheIdentity(t *testing.T) {
+	e, err := New(resource.Config{Addr: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	if got := e.wrapHijacked(a); got != a {
+		t.Fatal("wrapHijacked wrapped a connection with no limit set")
+	}
+	var nilEngine *Engine
+	if got := nilEngine.wrapHijacked(a); got != a {
+		t.Fatal("wrapHijacked on a nil engine wrapped")
 	}
 }

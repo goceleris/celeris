@@ -162,6 +162,7 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 			priorKnowledge: cfg.Protocol != engine.HTTP1,
 			upgrade:        cfg.EnableH2Upgrade,
 			maxBody:        cfg.MaxRequestBodySize,
+			wrapHijack:     e.wrapHijacked,
 			bodyRefused: func() {
 				// What Bridge counts for a request whose body it refuses.
 				e.metrics.reqCount.Add(1)
@@ -532,7 +533,24 @@ func (e *Engine) connStateHook(conn net.Conn, state http.ConnState) {
 		if e.cfg.OnDisconnect != nil {
 			e.safeCallback(e.cfg.OnDisconnect, conn.RemoteAddr().String())
 		}
+		// The slot of Config.MaxConns, after the hook: a connection net/http
+		// reports closed is over. A hijacked one is not: its slot stays held
+		// until the user closes the wrapper the hijack site put on it
+		// (wrapHijacked), so it is not released here.
+		if state == http.StateClosed && e.limiter != nil {
+			e.limiter.Release()
+		}
 	}
+}
+
+// wrapHijacked wraps a connection net/http has handed over (Hijack), so that
+// closing it gives its slot of Config.MaxConns back. With no limit it returns
+// conn unchanged. Every Hijack of this package goes through it.
+func (e *Engine) wrapHijacked(conn net.Conn) net.Conn {
+	if e == nil || e.limiter == nil {
+		return conn
+	}
+	return limit.WrapConn(conn, e.limiter)
 }
 
 // connectCallback runs OnConnect on a helper goroutine that the hook waits

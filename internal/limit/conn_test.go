@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -299,5 +300,108 @@ func TestFallbacksWithoutOptionalMethods(t *testing.T) {
 	_ = w2.Close()
 	if s := <-got; s != "world" {
 		t.Fatalf("peer got %q", s)
+	}
+}
+
+// serverEnd returns the accepted end of a loopback connection and keeps no
+// reference to it (the client end is closed at the end of the test), so that
+// dropping it makes it unreachable.
+func serverEnd(t *testing.T) *net.TCPConn {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	ch := make(chan net.Conn, 1)
+	go func() { c, _ := ln.Accept(); ch <- c }()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return (<-ch).(*net.TCPConn)
+}
+
+// gcUntil runs the collector until f reports true, or fails after a while.
+func gcUntil(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(10 * time.Millisecond) {
+		runtime.GC()
+		if f() {
+			return
+		}
+	}
+	t.Fatalf("%s: not true after 10 s of collections", what)
+}
+
+// A wrapper dropped without Close gives its slot back when the connection is
+// collected, once; a Close first and the collection later give it back once in
+// all; and the slot stays held while anything keeps the connection (NetConn).
+func TestDroppedConnGivesItsSlotBack(t *testing.T) {
+	l := New(4)
+
+	// Dropped, never closed: released by the cleanup.
+	func() {
+		srv := serverEnd(t)
+		l.TryAcquire()
+		w := WrapConn(srv, l)
+		_ = w
+	}()
+	gcUntil(t, "the dropped wrapper's slot", func() bool { return l.Count() == 0 })
+
+	// Closed, then dropped: released once (the cleanup is stopped; a second
+	// release would take the count under zero).
+	func() {
+		srv := serverEnd(t)
+		l.TryAcquire()
+		w := WrapConn(srv, l)
+		_ = w.Close()
+	}()
+	for range 5 {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := l.Count(); n != 0 {
+		t.Fatalf("count %d after Close and a collection, want 0 (released once)", n)
+	}
+
+	// The wrapper is dropped but the real connection is kept: the slot stays
+	// held, and goes with the connection.
+	func() {
+		srv := serverEnd(t)
+		l.TryAcquire()
+		inner := WrapConn(srv, l).(interface{ NetConn() net.Conn }).NetConn()
+		for range 5 {
+			runtime.GC()
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := l.Count(); n != 1 {
+			t.Fatalf("count %d while the real connection is kept, want 1", n)
+		}
+		runtime.KeepAlive(inner)
+	}()
+	gcUntil(t, "the slot of a dropped real connection", func() bool { return l.Count() == 0 })
+}
+
+// A connection of a type without a known pointer (the cleanup hangs on the
+// wrapper) is released too, and a double release stays impossible.
+func TestDroppedOtherConnTypeAndSlotOnce(t *testing.T) {
+	l := New(2)
+	func() {
+		a, b := net.Pipe()
+		defer func() { _ = b.Close() }()
+		l.TryAcquire()
+		w := WrapConn(a, l)
+		_ = w
+	}()
+	gcUntil(t, "the slot of a dropped pipe conn", func() bool { return l.Count() == 0 })
+
+	s := &slot{l: l}
+	l.TryAcquire()
+	s.release()
+	s.release()
+	if n := l.Count(); n != 0 {
+		t.Fatalf("two releases of one slot left the count at %d, want 0", n)
 	}
 }

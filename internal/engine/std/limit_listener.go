@@ -11,9 +11,15 @@ import (
 // server-wide limiter is taken before Accept is called, so that at the limit
 // nothing is accepted: the connections wait in the kernel's accept queue (and
 // the handshakes of those that no longer fit in it are dropped by the kernel,
-// which the clients retry) until a connection closes. The connection Accept
-// returns is wrapped so that closing it gives the slot back, which is also what
-// holds the slot of a hijacked one until the user closes it.
+// which the clients retry) until a connection closes.
+//
+// The connection Accept returns is the listener's own, not wrapped: net/http
+// recognises TLS by the concrete *tls.Conn a TLS listener returns, and a wrapper
+// would hide it (Request.TLS nil, scheme http). The slot is given back by the
+// engine's ConnState hook when net/http reports the connection closed
+// (Engine.connStateHook), and for a connection net/http hands over (hijack) by
+// the wrapper the hijack sites put on it (Engine.wrapHijacked), so a hijacked
+// one holds its slot until the user closes it.
 //
 // Accept blocks in the wait for a slot; Close wakes it with net.ErrClosed, so
 // a shutdown that closes the listener ends it (net/http's Serve returns
@@ -43,7 +49,8 @@ func newLimitListener(ln net.Listener, lim *limit.Limiter) *limitListener {
 	return l
 }
 
-// Accept waits for a slot, then for a connection.
+// Accept waits for a slot, then for a connection. The slot is the connection's
+// from here on; see the type's comment for where it is given back.
 func (l *limitListener) Accept() (net.Conn, error) {
 	for {
 		select {
@@ -65,7 +72,7 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		l.lim.Release()
 		return nil, err
 	}
-	return limit.WrapConn(c, l.lim), nil
+	return c, nil
 }
 
 // Close closes the listener, ends a wait for a slot, and takes the listener

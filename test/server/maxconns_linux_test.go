@@ -792,3 +792,41 @@ func TestMaxConnsStdKeepsTheFilePath(t *testing.T) {
 		t.Fatalf("file body: %d bytes (want %d), err %v", len(body), len(payload), err)
 	}
 }
+
+// TestMaxConnsHijackDroppedConnSlot: a handler that hijacks and returns without
+// closing the connection (a bug of the handler) does not take the slot for the
+// life of the server: the collector closes the descriptor of the dropped
+// connection, and the slot goes back with it.
+func TestMaxConnsHijackDroppedConnSlot(t *testing.T) {
+	for _, eng := range mcEngines(t) {
+		t.Run(eng.name, func(t *testing.T) {
+			m := mcStart(t, eng.typ, 1, nil, func(s *celeris.Server) {
+				s.GET("/drop", func(c *celeris.Context) error {
+					conn, err := c.Hijack()
+					if err != nil {
+						return err
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+					return nil // conn dropped, not closed
+				})
+			})
+			c := mcDial(t, m.addr)
+			c.req("/drop")
+			if ok, err := c.answered(5 * time.Second); !ok {
+				t.Fatalf("hijack route not answered: %v", err)
+			}
+			_ = c.Close()
+			var served bool
+			for dl := time.Now().Add(15 * time.Second); !served && time.Now().Before(dl); time.Sleep(50 * time.Millisecond) {
+				runtime.GC()
+				c2 := mcDial(t, m.addr)
+				c2.req("/ping")
+				served, _ = c2.answered(300 * time.Millisecond)
+				_ = c2.Close()
+			}
+			if !served {
+				t.Fatal("after a hijacked connection was dropped and collected, a new connection is still not served: its slot leaked")
+			}
+		})
+	}
+}

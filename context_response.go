@@ -1495,11 +1495,14 @@ func (c *Context) BytesWritten() int {
 // Context after Hijack are copies.
 //
 // With [Config.MaxConns] set the returned net.Conn is a wrapper that holds the
-// connection's slot until it is closed, and a type assertion to *net.TCPConn
-// on it fails; its NetConn method returns the *net.TCPConn
-// (interface{ NetConn() net.Conn }), and CloseWrite, CloseRead, SetKeepAlive,
-// SetKeepAlivePeriod, SetNoDelay, SetLinger, SyscallConn, File, ReadFrom and
-// WriteTo are forwarded. With no limit it is the *net.TCPConn itself.
+// connection's slot until it is closed (or garbage collected, if it is dropped
+// without a Close), and a type assertion to *net.TCPConn on it fails; its
+// NetConn method returns the connection the engine accepted, a *net.TCPConn
+// (on the std engine behind a TLS listener, a *tls.Conn), reached with an
+// assertion to interface{ NetConn() net.Conn }. CloseWrite, CloseRead,
+// SetKeepAlive, SetKeepAlivePeriod, SetNoDelay, SetLinger, SyscallConn, File,
+// ReadFrom and WriteTo are forwarded. With no limit it is the *net.TCPConn
+// itself.
 //
 // On io_uring's multishot receive mode, Hijack can fail when the engine's
 // submission queue is full: the receive still armed on the socket has to be

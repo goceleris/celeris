@@ -29,9 +29,13 @@ type EngineType engine.EngineType
 
 const (
 	// Adaptive dynamically switches between Epoll and IOUring based on load (default on Linux).
-	// With [Config.MaxConns] set, a switch waits while the limit is reached
-	// and happens once a slot is free: the engine it leaves cannot take the
-	// clients waiting in its accept queue past the limit, and would reset them.
+	// With [Config.MaxConns] set, a switch driven by load waits while the limit
+	// is reached and happens once a slot is free: the engine it leaves cannot
+	// take the clients waiting in its accept queue past the limit, and would
+	// reset them. A switch driven by a fault (the fall back from io_uring to
+	// epoll when io_uring is erroring) does not wait and can reset clients queued
+	// for a slot, and a switch that begins below the limit can still reset them
+	// if the limit is reached while the engine it leaves lingers in its pause.
 	Adaptive EngineType = EngineType(engine.Adaptive)
 	// Epoll uses Linux edge-triggered epoll for I/O (Linux only).
 	Epoll EngineType = EngineType(engine.Epoll)
@@ -770,33 +774,57 @@ type Config struct {
 	// What a client sees at the limit: the connection waits in the kernel's
 	// accept queue until a slot frees, and when that queue is full the kernel
 	// drops the handshake and the client retries its SYN. Nothing is accepted
-	// and closed, and no error response is sent. On io_uring, while the limit is
-	// far above the connections open (more than 4096 per loop), a burst of
-	// arrivals can complete accepts the limit then refuses: those connections are
-	// closed at once and counted in [observe.EngineMetrics].ConnLimitRejected,
-	// which stays 0 once the open connections are near the limit.
+	// and closed, and no error response is sent, with the exceptions listed below
+	// (a connection reset by a pause or by an engine switch, and the io_uring
+	// residue).
 	//
 	// An HTTP/1 or HTTP/2 connection counts once, however many requests or
 	// streams it carries. A WebSocket or SSE connection counts for its whole
 	// life, a detached connection until it closes, and a hijacked connection
-	// until the net.Conn that [Context.Hijack] returned is closed. With a limit
-	// set that net.Conn is a wrapper around the *net.TCPConn, and so is every
-	// connection of the std engine: it forwards io.ReaderFrom, io.WriterTo,
-	// SyscallConn, File, CloseWrite, CloseRead, SetKeepAlive,
+	// until the net.Conn that [Context.Hijack] returned is closed (or, if the
+	// handler drops it without closing it, until the garbage collector closes
+	// it). Connections made by the driver packages (PostgreSQL, Redis,
+	// Memcached) are outgoing and are not counted. A connection the adaptive
+	// engine hands from one of its engines to the other keeps its slot.
+	//
+	// With a limit set the net.Conn that Hijack returns is a wrapper around the
+	// connection the engine accepted (a *net.TCPConn; on the std engine behind a
+	// TLS listener, a *tls.Conn). It forwards io.ReaderFrom, io.WriterTo,
+	// SyscallConn, File, CloseRead, CloseWrite, SetKeepAlive,
 	// SetKeepAlivePeriod, SetKeepAliveConfig, SetLinger, SetNoDelay,
 	// SetReadBuffer, SetWriteBuffer and MultipathTCP, but a type assertion to
-	// *net.TCPConn on it fails. Its NetConn method returns the *net.TCPConn
-	// (reach it with an assertion to interface{ NetConn() net.Conn }); closing
-	// that conn does not give the slot back, closing the wrapper does. With no
-	// limit the hijacked connection is the engine's own *net.TCPConn, as before. A connection the adaptive engine hands from one of its engines to
-	// the other keeps its slot. Connections made by the driver packages
-	// (PostgreSQL, Redis, Memcached) are outgoing and are not counted.
+	// *net.TCPConn (or *tls.Conn) on it fails. Its NetConn method returns the
+	// wrapped connection (reach it with an assertion to interface{ NetConn()
+	// net.Conn }); closing that connection does not give the slot back, closing
+	// the wrapper does. With no limit the hijacked connection is the engine's
+	// own *net.TCPConn, as before. On the std engine only hijacked connections
+	// are wrapped: a TLS listener's connections stay *tls.Conn for net/http.
 	//
 	// [Server.PauseAccept] at the limit closes the listeners as it does below
 	// it: connections still waiting in the accept queue are reset, as the pause
-	// cannot take them past the limit. For the same reason the adaptive engine
-	// does not switch engines while the limit is reached: a switch waits and
-	// happens once a slot is free.
+	// cannot take them past the limit. On the adaptive engine a switch between
+	// epoll and io_uring pauses the engine it leaves in the same way. A switch
+	// driven by load waits while the limit is reached and happens once a slot is
+	// free; a switch driven by a fault (the fall back from io_uring to epoll when
+	// io_uring is erroring) does not wait, and can reset the clients queued for a
+	// slot. A switch that begins below the limit can still reset them if the
+	// limit is reached while the engine it leaves lingers in its pause.
+	//
+	// On io_uring a connection is accepted one of two ways, by the headroom: the
+	// limit minus the connections open. While the headroom is more than the
+	// engine's loops times 4096 the multishot accept stays armed and each accept
+	// takes its slot after the accept (one compare and swap). At or below that
+	// headroom, which is every time when MaxConns is at most the loops times
+	// 4096, the engine takes a slot before each accept4 and gives it back when
+	// no connection is waiting; it learns that a connection is waiting from a
+	// readiness poll on its listener, so each batch of arrivals costs a poll and
+	// an accept4 per connection where the multishot accept costs one completion.
+	// Only the multishot path can accept a connection that the limit then
+	// refuses: a loop that has seen no completion yet does not know the other
+	// loops have filled the limit, and a burst larger than the headroom margin
+	// can complete accepts before the loop reacts; those connections are closed
+	// at once and counted in [observe.EngineMetrics].ConnLimitRejected, which
+	// stays 0 on the other path.
 	MaxConns int
 
 	// MemoryLimitBytes is an OPTIONAL soft heap ceiling applied via

@@ -1,22 +1,43 @@
 package limit
 
 import (
+	"crypto/tls"
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-// Conn is a net.Conn that gives its limiter slot back when it is closed, once,
-// however many times Close is called. A hijacked connection and every
-// connection the std engine accepts are wrapped in one, so the slot is held
-// until the user (or net/http) closes the connection.
-type Conn struct {
-	net.Conn
+// slot is a connection's claim on a limiter slot. It is a separate allocation
+// from the wrapper, and holds nothing that reaches it, so that a cleanup that
+// takes it as its argument does not keep the wrapper (or the connection) alive.
+type slot struct {
 	l        *Limiter
 	released atomic.Bool
+}
+
+// release gives the slot back, once however often it is called and from
+// whichever of Close and the cleanup comes first.
+func (s *slot) release() {
+	if s.released.CompareAndSwap(false, true) {
+		s.l.Release()
+	}
+}
+
+// Conn is a net.Conn that gives its limiter slot back when it is closed, once,
+// however many times Close is called. A hijacked connection (and, on std, a
+// connection net/http has handed over) is wrapped in one, so the slot is held
+// until the user closes it. If the connection is dropped without a Close, the
+// slot is given back when the garbage collector finds the connection
+// unreachable, which is also when it closes the descriptor: the limit does not
+// shrink for the life of the server for a connection that no longer exists.
+type Conn struct {
+	net.Conn
+	s       *slot
+	cleanup runtime.Cleanup
 }
 
 // WrapConn returns c wrapped so that closing it releases a slot of l. With a
@@ -26,15 +47,27 @@ func WrapConn(c net.Conn, l *Limiter) net.Conn {
 	if l == nil || c == nil {
 		return c
 	}
-	return &Conn{Conn: c, l: l}
+	w := &Conn{Conn: c, s: &slot{l: l}}
+	// The cleanup hangs on the underlying connection where it has a known
+	// pointer type, so that a caller that keeps only what NetConn returned
+	// keeps the slot held for as long as it keeps the connection; on any other
+	// type it hangs on the wrapper.
+	switch v := c.(type) {
+	case *net.TCPConn:
+		w.cleanup = runtime.AddCleanup(v, (*slot).release, w.s)
+	case *tls.Conn:
+		w.cleanup = runtime.AddCleanup(v, (*slot).release, w.s)
+	default:
+		w.cleanup = runtime.AddCleanup(w, (*slot).release, w.s)
+	}
+	return w
 }
 
 // Close closes the connection and releases its slot, the first time only.
 func (c *Conn) Close() error {
 	err := c.Conn.Close()
-	if c.released.CompareAndSwap(false, true) {
-		c.l.Release()
-	}
+	c.s.release()
+	c.cleanup.Stop()
 	return err
 }
 
