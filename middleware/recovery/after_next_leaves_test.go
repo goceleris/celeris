@@ -76,6 +76,11 @@ func TestRecoveryPanicAfterResponseLeft(t *testing.T) {
 	if code, body := get("/after"); code != 200 || body != "ok" {
 		t.Errorf("panic after the response left: client got %d %q, want 200 \"ok\"", code, body)
 	}
+	// The client has the response before the outer layer sees what recovery
+	// returned: wait for it, with a deadline.
+	for deadline := time.Now().Add(5 * time.Second); committed.Load() < 1 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if n := committed.Load(); n != 1 {
 		t.Errorf("ErrPanicResponseCommitted reached the outer layer %d times, want 1", n)
 	}
