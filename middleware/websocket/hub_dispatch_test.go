@@ -563,3 +563,84 @@ func TestHubBroadcast10kConns(t *testing.T) {
 		}
 	}
 }
+
+// TestHubDispatchGoexit checks that runtime.Goexit in a Conn's write or in
+// OnSlowConn (t.FailNow or t.Fatal called from a fake Conn or a callback)
+// costs only the Conn it came from, in both dispatch forms: Broadcast
+// returns to its caller, every other Conn is written, and the policies other
+// Conns' failures returned are applied. With MaxConcurrency 1 the sole worker
+// is the one that exits, so the Conns after the bad one are written only if
+// the broadcast carries on after it.
+func TestHubDispatchGoexit(t *testing.T) {
+	for _, where := range []string{"OnSlowConn", "write"} {
+		for _, n := range []int{100, 300} {
+			for _, maxConc := range []int{1, 0} {
+				t.Run(fmt.Sprintf("%s/n=%d/max=%d", where, n, maxConc), func(t *testing.T) {
+					var fast atomic.Int64
+					var removeMe *Conn
+					h := NewHub(HubConfig{
+						MaxConcurrency: maxConc,
+						OnSlowConn: func(c *Conn, _ error) HubPolicy {
+							if c == removeMe {
+								return HubPolicyRemove
+							}
+							runtime.Goexit()
+							return HubPolicyDrop
+						},
+					})
+					defer h.Close()
+					// Every 50th Conn is bad: Goexit in its write, or a failed
+					// write whose OnSlowConn calls Goexit. Conn 25 fails
+					// plainly and is removed, to check the policies are applied.
+					bad := 0
+					for i := range n {
+						switch {
+						case i%50 == 0:
+							bad++
+							if where == "write" {
+								h.Register(fakeConn(func([]byte) error { runtime.Goexit(); return nil }))
+							} else {
+								h.Register(fakeConn(func([]byte) error { return errBoom }))
+							}
+						case i == 25:
+							removeMe = fakeConn(func([]byte) error { return errBoom })
+							h.Register(removeMe)
+						default:
+							h.Register(fakeConn(func([]byte) error { fast.Add(1); return nil }))
+						}
+					}
+					good := n - bad - 1
+
+					type result struct {
+						returned  bool
+						delivered int
+					}
+					done := make(chan result, 1)
+					go func() {
+						var r result
+						// Runs on a normal return and when Goexit ends this
+						// goroutine inside Broadcast.
+						defer func() { done <- r }()
+						d, _ := h.Broadcast(OpBinary, []byte("x"))
+						r = result{true, d}
+					}()
+					var r result
+					select {
+					case r = <-done:
+					case <-time.After(10 * time.Second):
+						t.Fatal("Broadcast hung")
+					}
+					if !r.returned {
+						t.Fatalf("Broadcast did not return: its caller was ended by Goexit (fast written %d of %d, Len %d)", fast.Load(), good, h.Len())
+					}
+					if r.delivered != good || fast.Load() != int64(good) {
+						t.Errorf("delivered %d, fast written %d, want %d", r.delivered, fast.Load(), good)
+					}
+					if h.Len() != n-1 {
+						t.Errorf("Len = %d, want %d (the removal of the failing Conn applied)", h.Len(), n-1)
+					}
+				})
+			}
+		}
+	}
+}

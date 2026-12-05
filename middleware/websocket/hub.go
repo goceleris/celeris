@@ -46,10 +46,11 @@ type HubConfig struct {
 	//
 	// A write that blocks occupies one of the MaxConcurrency slots and
 	// never delays the writes to the other Conns, while a slot is free.
-	// On a large hub the slots are workers, each taking the next Conn
-	// when it finishes one, and the goroutine that called Broadcast is one
-	// of them; on a small hub each Conn is written by a goroutine of its
-	// own. Either way at most MaxConcurrency writes run at once.
+	// On a large hub the slots are worker goroutines, each taking the next
+	// Conn when it finishes one; on a small hub each Conn is written by a
+	// goroutine of its own. Either way the writes run on goroutines
+	// started by the broadcast, never on the one that called it, and at
+	// most MaxConcurrency of them run at once.
 	MaxConcurrency int
 }
 
@@ -128,11 +129,11 @@ func (h *Hub) Len() int {
 //
 // Broadcast returns when every write has returned, so no write is still
 // in flight and the count is final. The writes run concurrently, on up to
-// [HubConfig.MaxConcurrency] goroutines, and the goroutine that called
-// Broadcast may be one of them: [HubConfig.OnSlowConn] can be called on it
-// as well as on other goroutines, concurrently with itself. The policies it
-// returns are applied after the last write: a Conn to remove or close is
-// unregistered, and closed, then.
+// [HubConfig.MaxConcurrency] goroutines that the broadcast starts, and
+// [HubConfig.OnSlowConn] is called on those goroutines, concurrently with
+// itself. The policies it returns are applied after the last write, on the
+// goroutine that called Broadcast: a Conn to remove or close is unregistered,
+// and closed, then.
 //
 // Ordering: each individual Conn's wire writes are serialised by
 // Conn's own write semaphore, so a single Broadcast's frame arrives
@@ -355,11 +356,16 @@ func (d *hubDispatch) perConn(snap []*Conn, pred func(*Conn) bool, maxConc int) 
 }
 
 // workers writes to every Conn in targets with min(maxConc, len(targets))
-// workers, the calling goroutine being one of them, so a broadcast starts one
-// goroutine fewer than that. Each worker takes the next unwritten Conn from a
-// shared atomic cursor. A Conn whose write blocks holds one worker; the
-// cursor hands the Conns that worker would have taken to the others.
-// maxConc must be positive.
+// worker goroutines. Each takes the next unwritten Conn from a shared atomic
+// cursor. The calling goroutine writes nothing: it only waits, so a write or an
+// OnSlowConn call that leaves its goroutine with runtime.Goexit (t.FailNow in a
+// test's fake Conn) ends a worker and never the caller of Broadcast. A worker
+// that is ended that way is replaced by a new one, so the Conns after the one
+// that did it are still written, as they are when every Conn has a goroutine
+// of its own; the replacement takes over the slot, so the writes in flight
+// stay within maxConc. A Conn whose write blocks holds one worker; the cursor
+// hands the Conns that worker would have taken to the others. maxConc must be
+// positive.
 func (d *hubDispatch) workers(targets []*Conn, maxConc int) (int, error) {
 	n := len(targets)
 	w := min(maxConc, n)
@@ -368,33 +374,34 @@ func (d *hubDispatch) workers(targets []*Conn, maxConc int) (int, error) {
 		delivered atomic.Int64
 		wg        sync.WaitGroup
 	)
-	work := func() {
+	var work func()
+	work = func() {
 		var mine int64
-		defer func() { delivered.Add(mine) }()
+		finished := false
+		defer func() {
+			delivered.Add(mine)
+			if finished {
+				wg.Done()
+			} else {
+				go work() // Goexit in writeOne: hand the slot to a new worker
+			}
+		}()
 		for {
 			i := int(next.Add(1)) - 1
 			if i >= n {
-				return
+				break
 			}
 			if d.writeOne(targets[i]) {
 				mine++
 			}
 		}
+		finished = true
 	}
-	wg.Add(w - 1)
-	for range w - 1 {
-		go func() {
-			defer wg.Done()
-			work()
-		}()
+	wg.Add(w)
+	for range w {
+		go work()
 	}
-	// The deferred Wait keeps the Hub.Close guarantee (no write is in flight
-	// once the broadcast returns) even if work exits the caller's goroutine
-	// with runtime.Goexit, which writeOne cannot recover.
-	func() {
-		defer wg.Wait()
-		work()
-	}()
+	wg.Wait()
 	return d.finish(delivered.Load())
 }
 
