@@ -173,7 +173,11 @@ func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) 
 							return gc.handlers, gc.fullPath, gc.async
 						}
 					}
-					return nil, "", false
+					// This node takes the whole request but holds no route, as the
+					// shared prefix of two longer static routes does ("se" of
+					// "settings" and "search"). The siblings that follow, a
+					// parameter or a catch-all, still get their turn.
+					continue
 				}
 				if handlers, fp, as := search(ch, remaining, params); handlers != nil {
 					return handlers, fp, as

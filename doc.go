@@ -38,6 +38,18 @@
 // for HTTP-status errors. The in-tree middleware/* packages (logger, recovery,
 // cors, compress, …) supply ready-made [HandlerFunc] middleware.
 //
+// # Routing
+//
+// A request takes the most specific route that matches: a static segment
+// before a named parameter, and a named parameter before a catch-all, whatever
+// the order the routes were registered in. (Two parameters at one position
+// under different names, /u/:id and /u/:name, are two routes tried in
+// registration order; give them one name.) A request that a more specific route
+// starts to match and does not complete falls back to the next one, so with
+// /users/settings, /users/search and /users/:id registered, /users/se is
+// answered by /users/:id with id "se". Repeated slashes inside a request path
+// are collapsed before the lookup.
+//
 // By default handlers run inline on the I/O worker; mark I/O-bound routes with
 // [Route.Async] (or flip the default via [Config.AsyncHandlers]) to dispatch
 // them on a per-connection goroutine. An inline handler must not call
