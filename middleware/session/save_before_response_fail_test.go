@@ -162,3 +162,71 @@ func TestSessionChangeAfterResponseSavedAfterChain(t *testing.T) {
 		})
 	}
 }
+
+// On HTTP/2 a goroutine that uses a StreamWriter for the first time after its
+// handler returned is refused, and the refusal never reaches the session the
+// handler changed, which another request may be using by then (celeris#904).
+// Run with -race.
+func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
+	if testing.Short() {
+		t.Skip("native engine test skipped in -short")
+	}
+	for _, e := range matrixEngines() {
+		if e == celeris.Std {
+			continue
+		}
+		t.Run(engineName(e), func(t *testing.T) {
+			st := newLeakStore(time.Millisecond)
+			errs := make(chan error, 64)
+			base := startServerWith(t, celeris.Config{Engine: e, Workers: 2, Protocol: celeris.H2C}, func(s *celeris.Server) {
+				s.Use(New(Config{Store: st}))
+				s.GET("/late", func(c *celeris.Context) error {
+					FromContext(c).Set("seen", ".")
+					sw := c.StreamWriter()
+					if sw == nil {
+						return c.String(500, "no stream writer")
+					}
+					go func() {
+						time.Sleep(30 * time.Millisecond)
+						errs <- sw.WriteHeader(200, nil)
+					}()
+					return nil
+				})
+				s.GET("/other", func(c *celeris.Context) error {
+					se := FromContext(c)
+					se.Set("n", se.GetString("n")+"x")
+					return c.String(200, "ok")
+				})
+			})
+			client := matrixClient(t, true)
+			const n = 20
+			for i := 0; i < n; i++ {
+				resp, err := client.Get(base + "/late")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				// Requests that take pooled sessions while the late call is pending.
+				for j := 0; j < 5; j++ {
+					r2, err := client.Get(base + "/other")
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = io.Copy(io.Discard, r2.Body)
+					_ = r2.Body.Close()
+				}
+			}
+			for i := 0; i < n; i++ {
+				select {
+				case err := <-errs:
+					if err == nil {
+						t.Errorf("late WriteHeader %d succeeded, want a refusal", i)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("late call %d never returned", i)
+				}
+			}
+		})
+	}
+}

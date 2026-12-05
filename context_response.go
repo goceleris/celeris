@@ -1585,7 +1585,10 @@ func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	}
 	// The upgrade answer is written by the caller, past this Context's response
 	// methods. A refused send reads as "not supported": the caller falls back
-	// to Hijack, which asks again and returns the error.
+	// to Hijack, which asks the function again. What the function answers the
+	// second time is its own business: the session's lets a send through after
+	// it refused one, so that the error handler's answer is not refused too,
+	// and a WebSocket opened behind a failing session store carries no cookie.
 	if err := c.runBeforeSend(); err != nil {
 		return false
 	}
@@ -1996,6 +1999,15 @@ func (sw *StreamWriter) markUsed() error {
 		// Before the response counts as begun: a refused send leaves a writer
 		// that has sent nothing, and the error is still answered (celeris#835).
 		if sw.pre != nil {
+			// The function belongs to the request that took the writer. On
+			// HTTP/2 a first call that arrives after the handler returned is
+			// refused before it can reach what the pooled objects serve next
+			// (celeris#904).
+			if sw.use != nil {
+				if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
+					return stream.ErrStreamEnded
+				}
+			}
 			if err := sw.pre(); err != nil {
 				return err
 			}
