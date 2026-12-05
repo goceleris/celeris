@@ -27,6 +27,10 @@ import (
 // of: OIDs from 16384 up) is left as it was: for text, varchar, bpchar, name,
 // xml and enum the binary form IS the text, and the driver cannot tell an enum
 // from an unknown type by its OID.
+//
+// This is also the list of the columns a cached or prepared statement asks the
+// server for in text (see resultFormatsFor): the binary form above is what the
+// unnamed path still returns, where the columns are not known at Bind.
 var binaryOnlyTypes = map[uint32]string{
 	22: "int2vector", 24: "regproc", 26: "oid", 27: "tid",
 	28: "xid", 29: "cid", 30: "oidvector", 143: "xml[]",
