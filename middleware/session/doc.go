@@ -22,6 +22,20 @@
 // prevent session fixation), or [Session.SetIdleTimeout] to override the
 // per-session idle window ("remember me" flows).
 //
+// # Value types
+//
+// Session data is JSON-encoded when it is saved. Within the request that
+// calls [Session.Set] a value keeps its Go type; in a later request, loaded
+// from the store, [Session.Get] returns float64 for every number, string for
+// a string, a time.Time (RFC 3339) or a []byte (base64), bool for a bool,
+// map[string]any for a map or a struct, and []any for a slice.
+// [Session.GetInt], [Session.GetFloat64], [Session.GetString] and
+// [Session.GetBool] return the same result in both cases, so read values with
+// them rather than by asserting the type of Get's result. GetInt returns 0
+// for a number that is not whole (1.5) or does not fit an int, and for a
+// string. JSON keeps integers exact only up to 2^53; store a larger one, such
+// as a 64-bit ID, as a string.
+//
 // # When the cookie is emitted
 //
 // celeris puts the response headers on the wire the moment a handler calls

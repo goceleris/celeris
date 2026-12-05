@@ -259,40 +259,60 @@ func (s *Session) removeSessionCookie(c *celeris.Context) {
 }
 
 // Get returns the value for key from the session data.
+//
+// The value has the type it was stored with only within the request that
+// called [Session.Set]. A saved session is JSON-encoded, so in a later
+// request the value comes back as float64 for every number (int, int64,
+// uint and float32 included), string for a string, bool for a bool,
+// map[string]any for a map or a struct, []any for a slice, and string for a
+// time.Time (RFC 3339) or a []byte (base64). Use the typed getters, which return the same result
+// before and after the save, instead of asserting the type of Get's result.
 func (s *Session) Get(key string) (any, bool) {
 	v, ok := s.data[key]
 	return v, ok
 }
 
 // GetString returns the value for key as a string. Returns "" if the key
-// is missing or the value is not a string.
+// is missing or the value is not a string. A named string type counts as a
+// string; a number, a json.Number and a bool do not.
 func (s *Session) GetString(key string) string {
-	v := s.data[key]
-	str, _ := v.(string)
+	str, _ := toString(s.data[key])
 	return str
 }
 
-// GetInt returns the value for key as an int. Returns 0 if the key is
-// missing or the value is not an int.
+// GetInt returns the value for key as an int, whether the value is the int
+// stored in this request or the number a saved session gives back (float64
+// with the default JSON encoding). It accepts every signed and unsigned
+// integer type, float32 and float64, json.Number, and named types of those.
+//
+// It returns 0 when the key is missing, when the value is not a number (a
+// string such as "5" is a string and is not converted), when the number is
+// not whole (1.5 gives 0, it is not truncated), and when the number is out
+// of the int range (a float64 of 1e19 gives 0).
+//
+// JSON keeps integers exact only up to 2^53: a value above that, such as an
+// int64 ID, comes back from a saved session already rounded, so store it as
+// a string.
 func (s *Session) GetInt(key string) int {
-	v := s.data[key]
-	i, _ := v.(int)
+	i, _ := toInt(s.data[key])
 	return i
 }
 
 // GetBool returns the value for key as a bool. Returns false if the key
-// is missing or the value is not a bool.
+// is missing or the value is not a bool. A named bool type counts as a bool.
 func (s *Session) GetBool(key string) bool {
-	v := s.data[key]
-	b, _ := v.(bool)
+	b, _ := toBool(s.data[key])
 	return b
 }
 
-// GetFloat64 returns the value for key as a float64. Returns 0 if the key
-// is missing or the value is not a float64.
+// GetFloat64 returns the value for key as a float64, whether the value is
+// the number stored in this request (an int included) or the float64 a saved
+// session gives back. It accepts every integer and float type, json.Number,
+// and named types of those. Returns 0 if the key is missing or the value is
+// not a number; a string such as "3.5" is not converted. An integer above
+// 2^53 loses its low bits, as it does in the JSON encoding.
 func (s *Session) GetFloat64(key string) float64 {
-	v := s.data[key]
-	f, _ := v.(float64)
+	f, _ := toFloat64(s.data[key])
 	return f
 }
 
