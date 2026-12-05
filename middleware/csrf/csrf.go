@@ -142,7 +142,10 @@ func New(config ...Config) celeris.HandlerFunc {
 	cookieName := cfg.CookieName
 	cookiePath := cfg.CookiePath
 	cookieDomain := cfg.CookieDomain
-	cookieMaxAge := cfg.CookieMaxAge
+	// A negative CookieMaxAge asks for a session cookie. Cookie.MaxAge
+	// below zero would send "Max-Age=0" (delete the cookie), and zero
+	// sends no Max-Age attribute, so the negative value maps to zero here.
+	cookieMaxAge := max(cfg.CookieMaxAge, 0)
 	cookieSecure := cfg.CookieSecure
 	cookieHTTPOnly := cfg.CookieHTTPOnly
 	cookieSameSite := cfg.CookieSameSite
