@@ -27,6 +27,9 @@ func init() {
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
 	}
+	ctxkit.JoinedHeader = func(c any, key string) string {
+		return c.(*Context).joinedHeader(key)
+	}
 }
 
 // The functions below give the module's test infrastructure (celeristest,

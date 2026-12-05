@@ -1859,6 +1859,7 @@ func (p *Processor) completeHeaderBlock(stream *Stream, adm admission, id uint32
 		if err := validateTrailerHeaders(headers); err != nil {
 			return p.refuseMalformed(id, true, fmt.Errorf("invalid trailers: %w", err))
 		}
+		stream.MarkTrailers()
 		stream.AddHeadersBatch(headers)
 		if endStream {
 			stream.EndStream = true
