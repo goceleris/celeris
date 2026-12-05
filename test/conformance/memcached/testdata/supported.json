@@ -90,7 +90,7 @@
         {
           "id": "missing-key",
           "label": "A key that is not there",
-          "returns": "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Replace`, `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
+          "returns": "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Replace`, `ReplaceBytes`, `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
           "works": [
             "Get",
             "GetBytes",
@@ -98,6 +98,7 @@
             "Touch",
             "Delete",
             "Replace",
+            "ReplaceBytes",
             "Append",
             "Prepend",
             "CAS",

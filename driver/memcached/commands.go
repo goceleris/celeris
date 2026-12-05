@@ -967,9 +967,10 @@ func translateTextStorage(req *mcRequest) error {
 // binary protocol has no separate not-stored status for it), which is the
 // not-stored answer of Add and so is [ErrNotStored], as on the text protocol.
 // The other storage commands of storeCmd carry no CAS value, so they get no
-// KEY_EXISTS from a server; one that did arrive keeps its CAS meaning. For the
-// same reason KEY_NOT_FOUND, the answer to a REPLACE of a missing key, is
-// [ErrNotStored] for Replace, Append and Prepend.
+// KEY_EXISTS from a server; one that did arrive keeps its CAS meaning. A REPLACE
+// of a key that is missing is answered with KEY_NOT_FOUND, but a missing key
+// is the not-stored answer of Replace, Append and Prepend (the text protocol's
+// NOT_STORED), so for those three it is [ErrNotStored], not [ErrCacheMiss].
 func translateBinaryStorage(req *mcRequest, opcode byte) error {
 	switch req.binStatus {
 	case protocol.StatusOK:
