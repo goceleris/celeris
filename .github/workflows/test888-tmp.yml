@@ -1,0 +1,90 @@
+name: test888-tmp
+
+# TEMPORARY. Lives only on the throwaway branches ab/test888-20261205-main and
+# ab/test888-20261205-replay; never merged. A push to either branch runs it
+# (no other workflow's push trigger names these branches).
+on:
+  push:
+    branches:
+      - ab/test888-20261205-main
+      - ab/test888-20261205-replay
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The two quiet runs: the whole test, -race, -count 100, default GOMAXPROCS,
+  # a runner to itself.
+  quiet:
+    name: quiet -count 100
+    runs-on: ubuntu-latest
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Runner
+        run: |
+          git log --oneline -3
+          uname -a
+          nproc
+          free -m
+          cat /proc/sys/net/ipv4/tcp_wmem
+          go version
+      - name: TestSlowReadingClientKeepsStream888 -race -count 100
+        run: |
+          set -o pipefail
+          go test -race -count 100 -v -timeout 165m -run '^TestSlowReadingClientKeepsStream888$' ./middleware/sse/ 2>&1 | tee t888.log
+      - name: Tally
+        if: always()
+        run: |
+          echo "--- RUN lines:";   grep -c '^=== RUN   TestSlowReadingClientKeepsStream888$' t888.log || true
+          echo "--- per cell RUN:"; grep -o '^=== RUN   TestSlowReadingClientKeepsStream888/[^ ]*' t888.log | sort | uniq -c || true
+          echo "--- per cell FAIL:"; grep -o -- '--- FAIL: TestSlowReadingClientKeepsStream888/[^ ]*' t888.log | sort | uniq -c || true
+          echo "--- per cell SKIP:"; grep -o -- '--- SKIP: TestSlowReadingClientKeepsStream888/[^ ]*' t888.log | sort | uniq -c || true
+          echo "--- io_uring probe:"; grep -m2 'io_uring tier' t888.log || true
+          echo "--- T888-END lines:"; grep 'T888-END' t888.log || true
+          echo "--- T888-OK lines:"; grep -c 'T888-OK' t888.log || true
+
+  # Not asked for, labelled as such: the same test on a runner that is made
+  # busy (two CPUs, three spinning processes on them), -count 40, so that a
+  # quiet runner that never fails still gives causes to tabulate.
+  loaded:
+    name: LOADED (extra) -count 40
+    runs-on: ubuntu-latest
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Runner
+        run: |
+          git log --oneline -3
+          uname -a
+          nproc
+          go version
+      - name: Build the test binary
+        run: go test -race -c -o t888.test ./middleware/sse/
+      - name: TestSlowReadingClientKeepsStream888 -race -count 40, loaded
+        working-directory: middleware/sse
+        run: |
+          set -o pipefail
+          for i in 1 2 3; do taskset -c 0,1 sh -c 'while :; do :; done' & done
+          taskset -c 0,1 "$GITHUB_WORKSPACE/t888.test" -test.count 40 -test.v -test.timeout 165m -test.run '^TestSlowReadingClientKeepsStream888$' 2>&1 | tee "$GITHUB_WORKSPACE/t888-loaded.log"
+      - name: Tally
+        if: always()
+        run: |
+          echo "--- per cell RUN:"; grep -o '^=== RUN   TestSlowReadingClientKeepsStream888/[^ ]*' t888-loaded.log | sort | uniq -c || true
+          echo "--- per cell FAIL:"; grep -o -- '--- FAIL: TestSlowReadingClientKeepsStream888/[^ ]*' t888-loaded.log | sort | uniq -c || true
+          echo "--- per cell SKIP:"; grep -o -- '--- SKIP: TestSlowReadingClientKeepsStream888/[^ ]*' t888-loaded.log | sort | uniq -c || true
+          echo "--- T888-END lines:"; grep 'T888-END' t888-loaded.log || true
