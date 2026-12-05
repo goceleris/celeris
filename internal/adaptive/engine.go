@@ -23,8 +23,9 @@ import (
 )
 
 var (
-	_ engine.Engine        = (*Engine)(nil)
-	_ engine.SwitchFreezer = (*Engine)(nil)
+	_ engine.Engine           = (*Engine)(nil)
+	_ engine.SwitchFreezer    = (*Engine)(nil)
+	_ engine.AcceptController = (*Engine)(nil)
 )
 
 // Engine is an adaptive meta-engine that switches between io_uring and epoll.
@@ -151,6 +152,19 @@ type Engine struct {
 	// EngineMetrics.AdaptiveSwitches.
 	switchesTotal atomic.Uint64
 
+	// userPaused is set by PauseAccept and cleared by ResumeAccept: the caller
+	// has paused accepting on this engine, and a switch must keep it paused
+	// (see accept.go). pauseRefusalLogged limits the refusal a switch that
+	// would need a new standby makes while it is set to one log line per
+	// pause. Both are guarded by mu.
+	userPaused         bool
+	pauseRefusalLogged bool
+
+	// acceptMu serialises PauseAccept and ResumeAccept with each other, and is
+	// held across PauseAccept's wait. Lock order: acceptMu, then mu. A switch
+	// never takes it.
+	acceptMu sync.Mutex
+
 	// portHold keeps cfg.Addr's port bound, to a socket that never listens,
 	// from New until Listen returns (celeris#616, celeris#886 item 19; see
 	// holdPort), or until Shutdown, whichever comes first: the sub-engines bind
@@ -219,12 +233,10 @@ var planLoopCPUs = platform.PlanWorkerCPUsFor
 // `requested` workers (explicit: Config.Resources.Workers was set by the
 // user): the length of the platform's CPU plan. On a big.LITTLE host that is
 // one loop per non-little CPU, fewer than GOMAXPROCS (celeris#1036, #1049); on
-// a host of alike CPUs it is `requested` less the default reserve when the
-// count was not set by the user (celeris#756, #757), `requested` otherwise.
-// The plan is made without the listen address, so the rx-port rule that may
-// leave a few more CPUs out is not applied: the count is the upper bound of
-// what the engines start, and the memlock test below never says "viable" for
-// fewer loops than they start. It
+// a host of alike CPUs it is `requested`. The plan is made without the
+// listen address, so the rx-port rule that may leave a few more CPUs out is
+// not applied: the count is the upper bound of what the engines start, and the
+// memlock test below never says "viable" for fewer loops than they start. It
 // plans on the CPU affinity of the thread that calls New, the sub-engines on
 // the one that calls Listen (sched_getaffinity is per thread): they differ
 // only if an application narrows the mask of one thread.
@@ -908,6 +920,9 @@ func (e *Engine) performSwitch() {
 	if switchingFromPrimary {
 		// primary (active) → secondary (standby).
 		if e.secondary == nil {
+			if e.refuseBuildWhilePausedLocked(engine.IOUring) {
+				return
+			}
 			built, err := e.buildAndStartStandby(engine.IOUring)
 			if err != nil {
 				e.abortStandbyBuild(engine.IOUring, err)
@@ -930,6 +945,9 @@ func (e *Engine) performSwitch() {
 	} else {
 		// secondary (active) → primary (standby).
 		if e.primary == nil {
+			if e.refuseBuildWhilePausedLocked(engine.Epoll) {
+				return
+			}
 			built, err := e.buildAndStartStandby(engine.Epoll)
 			if err != nil {
 				e.abortStandbyBuild(engine.Epoll, err)
@@ -1001,9 +1019,17 @@ func (e *Engine) performSwitch() {
 	}
 	// celeris#683: list the port's listeners before the resume, so that
 	// the wait below can tell the incoming engine's new one from them.
-	watch := e.watchIncomingListener(newActive, newStandby, freshlyBuilt)
-	if ac, ok := newActive.(engine.AcceptController); ok {
-		_ = ac.ResumeAccept()
+	//
+	// While the caller has paused accepting (PauseAccept), the incoming engine
+	// is not resumed, so the pause stays in force on the engine that becomes
+	// active: it was paused as the standby, and no listener exists to wait
+	// for. The outgoing engine is paused below as usual.
+	var watch *listenWatch
+	if !e.userPaused {
+		watch = e.watchIncomingListener(newActive, newStandby, freshlyBuilt)
+		if ac, ok := newActive.(engine.AcceptController); ok {
+			_ = ac.ResumeAccept()
+		}
 	}
 
 	eng := newActive

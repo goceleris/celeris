@@ -909,8 +909,13 @@ func (s *Server) Addr() net.Addr {
 }
 
 // EventLoopProvider returns the engine's event-loop provider, or nil if the
-// engine does not expose one (e.g. the std net/http fallback) or the server
-// has not been started. The returned provider is shared with the HTTP path;
+// engine does not expose one (e.g. the std net/http fallback), the server
+// has not been started, or its engine is still starting: the provider is
+// returned once the engine has bound its address, which every native engine
+// does after its loops are built and ready (the same moment [Server.Addr]
+// becomes non-nil). A driver opened in that window gets the nil answer, the
+// one it gets before Start, and uses its own standalone loop. The returned
+// provider is shared with the HTTP path;
 // drivers register their own file descriptors on it to colocate database or
 // cache I/O on the same worker threads as HTTP requests.
 //
@@ -926,10 +931,19 @@ func (s *Server) EventLoopProvider() engine.EventLoopProvider {
 	if eng == nil {
 		return nil
 	}
-	if p, ok := eng.(engine.EventLoopProvider); ok {
-		return p
+	p, ok := eng.(engine.EventLoopProvider)
+	if !ok {
+		return nil
 	}
-	return nil
+	// publishEngine installs the engine in prepare, before Listen has built its
+	// loops: until then WorkerLoop panics ("called before Listen"), and a loop
+	// that exists but has not created its epoll descriptor yet refuses (and
+	// races with) a driver's registration. Every native engine publishes its
+	// address only after all its loops are ready, so a non-nil Addr is "ready".
+	if eng.Addr() == nil {
+		return nil
+	}
+	return p
 }
 
 // AsyncHandlers reports whether the server dispatches HTTP handlers to
@@ -940,7 +954,9 @@ func (s *Server) EventLoopProvider() engine.EventLoopProvider {
 // caller runs on a LockOSThread'd worker.
 //
 // Only engines that actually implement async dispatch report true — even
-// when Config.AsyncHandlers is set. Currently:
+// when Config.AsyncHandlers is set. An unset Config.Engine counts as the engine
+// Start resolves it to (Adaptive on Linux, Std elsewhere), also before Start.
+// Currently:
 //
 //   - Epoll: async dispatch implemented; returns true when configured.
 //   - IOUring: async dispatch implemented; returns true when configured.
@@ -966,8 +982,10 @@ func (s *Server) AsyncHandlers() bool {
 	if !s.config.AsyncHandlers && !s.router.hasAsyncRoutes() {
 		return false
 	}
-	switch s.config.Engine {
-	case Epoll, IOUring, Adaptive, Std:
+	// An unset Config.Engine is the engine Start resolves it to, as
+	// SocketBusyPoll resolves it (celeris#1376).
+	switch s.config.toResourceConfig().WithDefaults().Engine {
+	case engine.Epoll, engine.IOUring, engine.Adaptive, engine.Std:
 		return true
 	default:
 		return false
@@ -1008,7 +1026,8 @@ func (s *Server) EngineInfo() *EngineInfo {
 
 // PauseAccept stops accepting new connections. Returns
 // [ErrAcceptControlNotSupported] if the engine does not support accept
-// control — the std and adaptive engines do not implement it.
+// control: the std engine does not implement it. The epoll, io_uring and
+// adaptive engines do.
 //
 // Connections that were already accepted continue to be served, and
 // connections still waiting in the listen socket's accept queue are drained
@@ -1028,6 +1047,14 @@ func (s *Server) EngineInfo() *EngineInfo {
 // retransmitted SYN-ACK is lost or goes unanswered on a lossy path. Set
 // [Config.DisableDeferAccept] for a pause that closes the listen sockets at
 // once; its documentation says what the option saves.
+//
+// On the Adaptive engine the pause covers both of its sub-engines, which
+// pause in parallel, so the call takes the same 1.5 s. It stays in force when
+// the engine switches between epoll and io_uring: the engine that becomes
+// active does not accept either. While it is in force the engine does not
+// build the standby sub-engine it has not built yet, which would listen
+// before it could be paused, so a switch that needs it waits for
+// [Server.ResumeAccept]. A second PauseAccept returns at once.
 func (s *Server) PauseAccept() error {
 	eng := s.loadEngine()
 	if eng == nil {
@@ -1042,7 +1069,7 @@ func (s *Server) PauseAccept() error {
 
 // ResumeAccept resumes accepting new connections after PauseAccept.
 // Returns [ErrAcceptControlNotSupported] if the engine does not support
-// accept control.
+// accept control (the std engine).
 //
 // It wakes the engine's workers and returns; each worker binds its listen
 // socket again on its own thread, after the call. A worker that cannot (the
@@ -1053,9 +1080,14 @@ func (s *Server) PauseAccept() error {
 // returned nil by then, and the server keeps running without that listener. A
 // non-zero ErrorListenerRecreate means lost accept capacity, not a transient.
 // A port 0 address on epoll or io_uring is held by the engine, so no socket without
-// SO_REUSEPORT can take it in between. The Adaptive engine does not implement
-// accept control, so on it PauseAccept and ResumeAccept return
-// [ErrAcceptControlNotSupported]; see [Config.Addr] for what it holds.
+// SO_REUSEPORT can take it in between. The Adaptive engine holds the port of
+// any address, a pause included; see [Config.Addr].
+//
+// On the Adaptive engine ResumeAccept restores the active sub-engine and
+// leaves the standby paused, as it is between switches, so the two do not
+// split new connections. Without a PauseAccept in force it does nothing. It
+// does not run while a PauseAccept is still waiting out its 1.5 s, and
+// returns after it; on the epoll and io_uring engines it ends that wait.
 func (s *Server) ResumeAccept() error {
 	eng := s.loadEngine()
 	if eng == nil {

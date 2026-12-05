@@ -187,6 +187,7 @@ type Loop struct {
 	consecutiveEmpty  uint32 // consecutive iterations with no events (for adaptive timeout)
 	cachedNow         int64  // cached mono.Now(), refreshed once per events return
 	lastSweep         int64  // mono.Now() at the start of the last checkTimeouts, any caller; the run loop's gate tests it against sweepFloor (celeris#885 item 29)
+	nextDue           int64  // mono time from which the walk of the live conns is due (sweepDue): set by checkTimeouts, lowered where a clock starts between two walks (celeris#1430)
 
 	// The #383 transplant ledger, engine-wide and shared like the counters
 	// above; all of them are nil-safe so a bare test Loop literal can skip
@@ -351,12 +352,14 @@ type Loop struct {
 	// with, so a turn costs no allocation (celeris#930).
 	driverReadQ, driverReadQNext []*driverConn
 	// ctlMu guards epollFD against the driver goroutines, which issue
-	// epoll_ctl on it from outside the loop thread. shutdown takes it as a
-	// writer before it closes the descriptor (closeEpollFD), so a driver's
-	// epoll_ctl either completes first or is refused — it can never land on
-	// a recycled descriptor number. Same rule as the wakeup eventfd, for the
-	// other descriptor a driver can reach (celeris#655). A LEAF: held only
-	// across the epoll_ctl itself, and taken while holding driverMu or dc.mu.
+	// epoll_ctl on it from outside the loop thread. run's init writes the
+	// field under it, and shutdown, or run's early returns when the init
+	// fails, take it as a writer before they close the descriptor
+	// (closeEpollFD), so a driver's epoll_ctl either completes first or is
+	// refused — it can never land on a recycled descriptor number. Same rule
+	// as the wakeup eventfd, for the other descriptor a driver can reach
+	// (celeris#655). A LEAF: held only across the epoll_ctl itself, and taken
+	// while holding driverMu or dc.mu.
 	ctlMu     sync.RWMutex
 	ctlClosed bool
 
@@ -487,11 +490,14 @@ func (l *Loop) run(ctx context.Context) {
 		l.ready <- fmt.Errorf("loop %d: epoll_create1: %w", l.id, err)
 		return
 	}
+	l.ctlMu.Lock()
 	l.epollFD = epollFD
+	l.ctlMu.Unlock()
 
 	listenFD, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
 	if err != nil {
-		_ = unix.Close(epollFD)
+		// Not a bare Close: l.epollFD must not name a closed number (celeris#1377).
+		l.closeEpollFD()
 		l.ready <- fmt.Errorf("loop %d: listen socket: %w", l.id, err)
 		return
 	}
@@ -503,7 +509,8 @@ func (l *Loop) run(ctx context.Context) {
 		Fd:     int32(listenFD),
 	}); err != nil {
 		_ = unix.Close(listenFD)
-		_ = unix.Close(epollFD)
+		l.listenFD = -1
+		l.closeEpollFD()
 		l.ready <- fmt.Errorf("loop %d: epoll_ctl listen: %w", l.id, err)
 		return
 	}
@@ -527,8 +534,9 @@ func (l *Loop) run(ctx context.Context) {
 		_ = unix.Close(efd)
 	}
 
-	// timerfd: forces checkTimeouts to run on a kernel-enforced 25ms
-	// cadence regardless of socket-event traffic. Without this, idle
+	// timerfd: forces a look at whether checkTimeouts is due (sweepDue,
+	// celeris#1430) on a kernel-enforced 25ms cadence regardless of
+	// socket-event traffic. Without this, idle
 	// or low-traffic workers ran checkTimeouts only every ~800ms in
 	// the worst case (gate × adaptive_wait), eating into the
 	// slowloris walker's 2s slack budget for slow refapps. Mirrors
@@ -739,7 +747,13 @@ func (l *Loop) run(ctx context.Context) {
 			if fd == l.timerFD && l.timerFD >= 0 {
 				var buf [8]byte
 				_, _ = unix.Read(l.timerFD, buf[:])
-				l.checkTimeouts()
+				// The tick still comes every sweepFloor, and what it skips is the
+				// walk: checkTimeouts runs when something is due (sweepDue,
+				// celeris#1430). The wake-up and the read of the timerfd are the
+				// same as before.
+				if l.sweepDue(mono.Now()) {
+					l.checkTimeouts()
+				}
 				timerOnly = n == 1
 				continue
 			}
@@ -944,7 +958,10 @@ func (l *Loop) run(ctx context.Context) {
 		// to sweepFloor plus the iterations of one gate stride after it
 		// expires, not 32 iterations after; the same 25 ms the timerfd gives
 		// a header deadline. A clock that stepped back (d < 0) sweeps, or
-		// the sweep would wait for the clock to catch up. The gate is every
+		// the sweep would wait for the clock to catch up. Since celeris#1430 the
+		// sweep is also made only when it is due (sweepDue): a gate hit that
+		// finds nothing due leaves the walk to the tick or the next gate hit that
+		// does. The gate is every
 		// 32 iterations whatever the timeouts are (celeris#1194; the v1.4.11
 		// slowloris defence tightened it for ReadHeaderTimeout alone, and the
 		// in-process synthetic reproducer,
@@ -956,7 +973,8 @@ func (l *Loop) run(ctx context.Context) {
 		const gate = uint32(0x1F)
 		if l.tickCounter&gate == 0 {
 			// The clock is read at a gate hit only, one iteration in 32.
-			if d := mono.Now() - l.lastSweep; d >= int64(sweepFloor) || d < 0 {
+			gateNow := mono.Now()
+			if d := gateNow - l.lastSweep; d < 0 || (d >= int64(sweepFloor) && l.sweepDue(gateNow)) {
 				l.checkTimeouts()
 			}
 		}
@@ -1548,6 +1566,26 @@ func (l *Loop) growConns(fd int) {
 // goroutine), not per read.
 var testHookAsyncHandoff atomic.Pointer[func(fd int, cs *connState)]
 
+// testHookFeedGate, when set, runs on the loop thread in drainRead between
+// the read of cs.asyncPromoted that sends a read to the dispatch goroutine and
+// the lock that hand-off takes: the window in which the goroutine can revert
+// the conn (celeris#364). A test holds the loop here while the goroutine
+// reverts, to show the bytes just read are served inline and not queued for a
+// goroutine that has gone. One load per read of a promoted conn.
+var testHookFeedGate atomic.Pointer[func(fd int, cs *connState)]
+
+// testHookRevertWindow, when set, runs on the dispatch goroutine in serveAsync
+// after it has decided that its conn may revert to inline and before it takes
+// asyncInMu: the window in which the decision is only a hint (a route
+// promoted again, a close, a detach). One load per request the goroutine
+// serves.
+var testHookRevertWindow atomic.Pointer[func(cs *connState)]
+
+// testHookReverted, when set, runs on the dispatch goroutine inside the
+// revert's critical section, after the conn is inline again and before
+// asyncInMu is released. One load per revert.
+var testHookReverted atomic.Pointer[func(cs *connState)]
+
 // testHookReadPromoted, when set, runs in readPromoted between the hijacked
 // check and the read(2), inside the critical section. It is how a test shows
 // the check and the read are one critical section: a hijack that gets through
@@ -1720,7 +1758,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 		}
 		var n int
 		var err error
-		if cs.asyncPromoted {
+		if cs.asyncPromoted.Load() {
 			// The conn's dispatch goroutine can hijack it, and so close
 			// this descriptor, at any moment: read only while it has not
 			// (celeris#936).
@@ -1899,7 +1937,29 @@ func (l *Loop) drainRead(fd int, now int64) {
 		// HTTP/1; one it has switched is read below, after the lock that
 		// orders those reads. lockAsyncInUnlessSwitched returns with
 		// cs.asyncInMu held when it is HTTP/1, which the block releases.
-		if l.async && cs.asyncPromoted && cs.lockAsyncInUnlessSwitched() {
+		feed := l.async && cs.asyncPromoted.Load()
+		if feed {
+			if h := testHookFeedGate.Load(); h != nil {
+				(*h)(fd, cs)
+			}
+			feed = cs.lockAsyncInUnlessSwitched()
+		}
+		// The dispatch goroutine reverts the conn (clears asyncPromoted, exits)
+		// under asyncInMu, at a park with nothing queued (serveAsync): a read
+		// that took the flag as set above may be here after that. Queueing its
+		// bytes would spawn a goroutine (asyncRun is false) for a conn the flag
+		// says is inline, and the loop's next read would serve the conn inline
+		// while that goroutine serves the queue: two consumers of one parser,
+		// and a promotion no counter saw. The flag is read again under the
+		// lock, which orders it after the goroutine's last write to the conn;
+		// false sends the bytes just read down the inline path below, which
+		// owns the conn again, and a later promotion spawns a new goroutine
+		// there, on the route that promotes it.
+		if feed && !cs.asyncPromoted.Load() {
+			cs.asyncInMu.Unlock()
+			feed = false
+		}
+		if feed {
 			// Backpressure: drop the conn if the dispatch goroutine is
 			// falling behind. A client that pipelines faster than we
 			// can process would otherwise grow asyncInBuf without bound.
@@ -1919,8 +1979,12 @@ func (l *Loop) drainRead(fd int, now int64) {
 			}
 			cs.asyncInMu.Unlock()
 			if starting {
+				// Promoted with no route recorded (a partial request left on
+				// the conn, drainRead's NeedsDispatchGoroutine site), so the
+				// goroutine has no route to revert the conn on.
+				cs.dispatched = true
 				l.asyncWG.Add(1)
-				go l.runAsyncHandler(cs)
+				go l.runAsyncHandler(cs, "", "")
 			} else {
 				// Goroutine is parked in asyncCond.Wait — wake it.
 				cs.asyncCond.Signal()
@@ -1959,7 +2023,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 		// Per-handler async (celeris #300): on an async-mode HTTP1 conn not
 		// yet promoted, run ProcessH1 inline in InlineMode so it bails
 		// (ErrAsyncDispatch) on the first async route.
-		tryInline := l.async && !cs.asyncPromoted && cs.h1State != nil &&
+		tryInline := l.async && !cs.asyncPromoted.Load() && cs.h1State != nil &&
 			cs.protocol == engine.HTTP1
 		switch cs.protocol {
 		case engine.HTTP1:
@@ -1981,7 +2045,15 @@ func (l *Loop) drainRead(fd int, now int64) {
 				// goroutine. Any response already written inline (a
 				// preceding pipelined sync request) stays in cs.writeBuf
 				// and is flushed in order by the dispatch path.
-				cs.asyncPromoted = true
+				//
+				// The route that promoted the conn goes to its goroutine as
+				// spawn arguments, so it can revert the conn when the route's
+				// promotion expires (celeris#364). Cloned: the parsed strings
+				// are views of cs.buf, which the loop reuses for the conn's
+				// next read (celeris#631), and the goroutine outlives it.
+				method, path := cs.h1State.CurrentRoute()
+				method, path = strings.Clone(method), strings.Clone(path)
+				cs.asyncPromoted.Store(true)
 				l.asyncPromoted.Add(1)
 				stashed := cs.h1State.TakeBufferedBytes()
 				cs.asyncInMu.Lock()
@@ -1992,8 +2064,9 @@ func (l *Loop) drainRead(fd int, now int64) {
 				}
 				cs.asyncInMu.Unlock()
 				if starting {
+					cs.dispatched = true
 					l.asyncWG.Add(1)
-					go l.runAsyncHandler(cs)
+					go l.runAsyncHandler(cs, method, path)
 				} else {
 					cs.asyncCond.Signal()
 				}
@@ -2049,7 +2122,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 		// dispatch goroutine — the partial-state parse paths must not run
 		// inline (only the fresh-parse site honors the async check).
 		if tryInline && processErr == nil && cs.h1State.NeedsDispatchGoroutine() {
-			cs.asyncPromoted = true
+			cs.asyncPromoted.Store(true)
 			l.asyncPromoted.Add(1)
 		}
 
@@ -2347,6 +2420,8 @@ func (l *Loop) markClosing(cs *connState, pending int) {
 	cs.closeSince = mono.Now()
 	cs.closePending = pending
 	cs.closeAckedKnown = false // a live conn's window baseline (parkedBelowRate) is not the drain's
+	// The first sample of the drain is owed to the next tick (celeris#1430).
+	l.lowerNextDue(cs.closeSince)
 }
 
 // noteClosingProgress restarts the drain clock of a conn markClosing deferred
@@ -2824,10 +2899,10 @@ func (l *Loop) hijackConn(fd int) (net.Conn, error) {
 		// dirty links but never repairs l.dirtyHead or a predecessor's
 		// dirtyNext, so handing back a still-linked connState leaves the
 		// loop's dirty pass walking into pooled, reissued memory
-		// (celeris#654). This branch is the inline one — sync mode, or an
-		// async conn not yet promoted — so it is on the loop thread and may
-		// touch the list; the deferred branch is unlinked in
-		// drainDetachQueue, which also runs there.
+		// (celeris#654). This branch is the inline one — sync mode, an
+		// async conn not yet promoted, or one reverted to inline — so it is on
+		// the loop thread and may touch the list; the deferred branch is
+		// unlinked in drainDetachQueue, which also runs there.
 		l.removeDirty(cs)
 		l.dropAsk(cs) // celeris#657 P8: never pool a connState an ask still names
 		// The request's strings are views of cs.buf (celeris#733). The
@@ -2839,9 +2914,24 @@ func (l *Loop) hijackConn(fd int) (net.Conn, error) {
 		// Dropping it costs one buffer allocation per hijack, when that
 		// connState is next acquired.
 		cs.buf = nil
-		releaseConnState(cs)
-		if h := testHookHijackReleased.Load(); h != nil {
-			(*h)(l, cs)
+		if cs.dispatched {
+			// A conn that has had a dispatch goroutine and was reverted to
+			// inline (serveAsync, celeris#364): an entry the goroutine made
+			// (a partial flush, a relink hand-back) may still sit in the detach
+			// queue naming cs, and a pooled, reissued connState under it is the
+			// celeris#654 class. Settled here, on the loop thread, as the
+			// drain's hijacked branch settles an off-thread hijack (the live
+			// set, the connection count, the dirty list and the ask are done
+			// above; every later entry finds hijackSettled and does nothing),
+			// and left to the garbage collector as that branch leaves its
+			// conn.
+			cs.hijacked.Store(true)
+			cs.hijackSettled = true
+		} else {
+			releaseConnState(cs)
+			if h := testHookHijackReleased.Load(); h != nil {
+				(*h)(l, cs)
+			}
 		}
 	}
 	return c, err
@@ -2939,7 +3029,7 @@ func (l *Loop) initProtocol(cs *connState) {
 			// the hook used after it had allocated detachMu: in sync mode l.async is false
 			// either way, and in async mode detachMu was allocated at acquireConnState,
 			// so prevMu is not nil.
-			unlockDetachMu := l.async && cs.asyncPromoted && prevMu != nil && !cs.asyncDetachUnlocked
+			unlockDetachMu := l.async && cs.asyncPromoted.Load() && prevMu != nil && !cs.asyncDetachUnlocked
 			if !unlockDetachMu {
 				// A conn that is not on the promoted async path goes on after a panic
 				// out of this hook: Context.Detach has not marked the Context detached,
@@ -3202,14 +3292,16 @@ func (l *Loop) initProtocol(cs *connState) {
 			if !l.async && l.wakeFD.FD() < 0 {
 				efd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 				if err == nil {
-					// celeris#655: Set refuses once shutdown closed the handle,
+					// The descriptor is in the epoll set before the handle holds it
+					// (as in run): a handle that holds a descriptor no epoll set
+					// watches would make every wake a no-op while FD() says there is
+					// one, and the polling fallbacks that test FD() < 0 would not
+					// run. celeris#655: Set refuses once shutdown closed the handle,
 					// and then this descriptor is ours to close.
-					if l.wakeFD.Set(efd) {
-						_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
-							Events: unix.EPOLLIN | unix.EPOLLET,
-							Fd:     int32(efd),
-						})
-					} else {
+					if unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
+						Events: unix.EPOLLIN | unix.EPOLLET,
+						Fd:     int32(efd),
+					}) != nil || !l.wakeFD.Set(efd) {
 						_ = unix.Close(efd)
 					}
 				}
@@ -3507,7 +3599,10 @@ func readFullAt(file *os.File, buf []byte, offset int64) error {
 // ProcessH1, where this goroutine holds cs.detachMu, or from the park loop,
 // where it holds cs.asyncInMu; abortAsyncHandler releases what it still holds
 // and gives the conn the teardown a handler error gets.
-func (l *Loop) runAsyncHandler(cs *connState) {
+//
+// method and path are the route whose promotion sent the conn here, cloned by
+// the loop (see serveAsync), or empty for a conn promoted with no route.
+func (l *Loop) runAsyncHandler(cs *connState, method, path string) {
 	defer l.asyncWG.Done()
 	// holds: the locks this goroutine holds (see dispatchHolds). returned:
 	// serveAsync returned, so neither a panic nor a Goexit is unwinding
@@ -3519,7 +3614,7 @@ func (l *Loop) runAsyncHandler(cs *connState) {
 			l.abortAsyncHandler(cs, recover(), &holds)
 		}
 	}()
-	l.serveAsync(cs, &holds)
+	l.serveAsync(cs, &holds, method, path)
 	returned = true
 }
 
@@ -3676,8 +3771,25 @@ func panicText(r any) (msg string) {
 //
 // holds tracks its Lock and Unlock of cs.detachMu, and of cs.asyncInMu in the
 // park loop, for abortAsyncHandler (see dispatchHolds).
-func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds) {
+//
+// REVERT (celeris#364, as io_uring's serveAsync). method and path are the
+// route whose promotion sent the conn here. When that route has de-promoted
+// (its TTL expired), the goroutine returns the conn to inline dispatch at its
+// first park with nothing queued, and exits: the loop serves the conn's next
+// read itself, as it served a conn that was never promoted, and promotes it
+// again, with a new goroutine, if the route is promoted again. The goroutine
+// does it itself, between two requests, so nothing of its own is in flight:
+// no handler, no write. canRevertToInline decides, before the lock, whether
+// the conn may; the park loop then flips the conn under asyncInMu, where the
+// queue is known to be empty. The flip is the goroutine's last access to cs.
+func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds, method, path string) {
 	for {
+		revert := cs.canRevertToInline(holds, method, path)
+		if revert {
+			if h := testHookRevertWindow.Load(); h != nil {
+				(*h)(cs)
+			}
+		}
 		cs.asyncInMu.Lock()
 		holds.asyncInMu = true
 		if cs.relinkOwed {
@@ -3691,6 +3803,40 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds) {
 		}
 		cs.asyncParked = true
 		for len(cs.asyncInBuf) == 0 && !cs.asyncClosed.Load() && !cs.asyncQuiesce.Load() {
+			if revert {
+				// Nothing is queued, the conn is not closing and no transplant
+				// is quiescing it (this loop's condition, read under the lock):
+				// return the conn to inline dispatch. The loop's feed reads
+				// asyncPromoted and, under this lock, reads it again, so it
+				// either queues bytes before this section, which the condition
+				// above sees, or finds the flag clear after it and serves them
+				// inline. A close that sets asyncClosed after the check runs
+				// after this section too (closeConn takes the lock to wake us,
+				// and finds no running goroutine): it closes the conn inline,
+				// as it closes any conn, with detachMu free.
+				//
+				// The flag is cleared last, after asyncRun, and is the last
+				// write to cs: a loop thread that reads false owns the conn
+				// and every field this goroutine wrote, and spawns a new
+				// goroutine under this lock only after asyncRun is false.
+				// Nothing is owed here in practice (a relink is settled at
+				// the top of this loop, and a close sets asyncClosed first and
+				// is seen by the condition above), but the result is read all
+				// the same, as every other exit does, so a debt added later
+				// is not lost.
+				cs.asyncParked = false
+				owed := cs.endDispatch()
+				cs.asyncPromoted.Store(false)
+				if h := testHookReverted.Load(); h != nil {
+					(*h)(cs)
+				}
+				holds.asyncInMu = false
+				cs.asyncInMu.Unlock()
+				if owed {
+					l.enqueueDetach(cs)
+				}
+				return
+			}
 			// Park until the worker appends more bytes or the conn is
 			// being torn down. Stays alive across keep-alive requests
 			// so we don't pay the ~1.5µs goroutine spawn cost per
@@ -3931,6 +4077,62 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds) {
 	}
 }
 
+// canRevertToInline reports whether cs, a conn promoted by the route
+// (method, path), may go back to inline dispatch: the route has de-promoted
+// (RouteAsync reads false for it), the conn holds no part of a request, and
+// nothing is queued for the peer. Dispatch goroutine, between two requests,
+// holding no lock; it is a hint, and serveAsync's park loop takes the decision
+// under asyncInMu.
+//
+// What it reads, and why that is safe without asyncInMu:
+//
+//   - path empty: a conn promoted with no route (a partial request, an adopted
+//     conn) never reverts.
+//   - asyncDetachUnlocked and Detached: a WebSocket or SSE conn is shuttled by
+//     this goroutine for its whole life and never reverts. Both are written by
+//     this goroutine, inside ProcessH1 (Detached is atomic).
+//   - hijacked and asyncClosed (atomics): a hijack is made on this goroutine,
+//     which then leaves through its error path and never gets here, and a
+//     closing conn is the park loop's exit; read as a belt.
+//   - RouteAsync: the route's router state, safe from any goroutine, and called
+//     with no lock held, as the inline path calls it. A conn whose route is
+//     still promoted (an explicit .Async() route always is) stops here, one
+//     RouteAsync per request and no lock.
+//   - the parser (HasPendingData: buffered partial headers or a body still
+//     arriving, AtRequestBoundary: a chunked body, an h2c upgrade) and the
+//     output (csWritePending: bytes queued for the peer, a partial write the
+//     loop owns now): read under detachMu, with TryLock, because closeConn
+//     writes the parser's fields (CloseH1) and the loop flushes the output,
+//     both under that lock, once this goroutine has released it. A lock that
+//     is held is a close or a flush in progress: no revert now, and the next
+//     park asks again. A request in progress continues in this conn's parser,
+//     whose state the inline path would inherit mid-request; queued output is
+//     the loop's to finish. Nothing produces output while the goroutine is
+//     between requests, so what is read holds until the park.
+//
+// The TryLock window is recorded in holds (celeris#791, #844) and holds plain
+// loads only, so a panic cannot leave the lock held.
+func (cs *connState) canRevertToInline(holds *dispatchHolds, method, path string) bool {
+	h1 := cs.h1State
+	if path == "" || h1 == nil || h1.RouteAsync == nil {
+		return false
+	}
+	if cs.asyncDetachUnlocked || h1.Detached.Load() || cs.hijacked.Load() || cs.asyncClosed.Load() {
+		return false
+	}
+	if h1.RouteAsync(method, path) {
+		return false
+	}
+	if !cs.detachMu.TryLock() {
+		return false
+	}
+	holds.detachMu = true
+	ok := !h1.HasPendingData() && h1.AtRequestBoundary() && !csWritePending(cs)
+	holds.detachMu = false
+	cs.detachMu.Unlock()
+	return ok
+}
+
 // endDispatch marks cs's dispatch goroutine as gone and reports whether a
 // close was left to it (closeOwed, celeris#669). The goroutine calls it on
 // every exit path, holding cs.asyncInMu. A path that enqueues cs on its way
@@ -4100,14 +4302,16 @@ func (l *Loop) drainDetachQueue() {
 			if l.wakeFD.FD() < 0 {
 				efd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 				if err == nil {
-					// celeris#655: Set refuses once shutdown closed the handle,
+					// The descriptor is in the epoll set before the handle holds it
+					// (as in run): a handle that holds a descriptor no epoll set
+					// watches would make every wake a no-op while FD() says there is
+					// one, and the polling fallbacks that test FD() < 0 would not
+					// run. celeris#655: Set refuses once shutdown closed the handle,
 					// and then this descriptor is ours to close.
-					if l.wakeFD.Set(efd) {
-						_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
-							Events: unix.EPOLLIN | unix.EPOLLET,
-							Fd:     int32(efd),
-						})
-					} else {
+					if unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
+						Events: unix.EPOLLIN | unix.EPOLLET,
+						Fd:     int32(efd),
+					}) != nil || !l.wakeFD.Set(efd) {
 						_ = unix.Close(efd)
 					}
 				}
@@ -4292,6 +4496,10 @@ func (l *Loop) armEpollOut(cs *connState) {
 	// flush is the backpressure path, not the common one.
 	if cs.writeSince == 0 {
 		cs.writeSince = mono.Now()
+		// Its first look (the baseline of the write-rate window) is owed to the
+		// next tick, as before the walk was skipped when nothing is due
+		// (celeris#1430).
+		l.lowerNextDue(cs.writeSince)
 	}
 	if cs.epollOut {
 		return
@@ -4433,6 +4641,7 @@ func (l *Loop) handleWritable(cs *connState) {
 				// rather than rely on a later flush reaching armEpollOut
 				// (celeris#885 items 35 and 45). The backpressure path.
 				cs.writeSince = mono.Now()
+				l.lowerNextDue(cs.writeSince) // as in armEpollOut (celeris#1430)
 			}
 		}
 	}
@@ -4654,7 +4863,8 @@ var timerfdCreate = unix.TimerfdCreate
 
 // sweepFloor is the least time between two checkTimeouts sweeps that the run
 // loop's iteration gate asks for, and the period of the timerfd that
-// guarantees one on an idle loop. A busy loop's iterations are well under a
+// guarantees a look at whether one is due (sweepDue, celeris#1430) on an idle
+// loop. A busy loop's iterations are well under a
 // millisecond apart, and a gate that counts them swept thousands of times a
 // second (celeris#885 item 29); this is the bound the timerfd already promises
 // a conn's header deadline.
@@ -4683,6 +4893,14 @@ var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 // sweeps a second in all with no traffic (the timerfd alone gives 80), and
 // 1,800 to 6,200 a second in all with one to sixteen busy clients.
 //
+// Since celeris#1430 the tick and the gate call it only when a walk is due
+// (sweepDue, sweep_due_1430.go): it ends by storing, in nextDue, the earliest
+// time at which a later walk has anything to do, and a loop that holds
+// connections with nothing due walks them about once a second (sweepHorizon)
+// where it walked at every tick. A loop that holds an HTTP/2 connection or a
+// detached one, one with nothing to walk, and one with a dirty list keep the
+// cadence above. The tick itself, and so the wake-up, is unchanged.
+//
 // Iterates the dense liveConns slice (#318) rather than the sparse
 // 0..maxFD range, so the cost is O(active conns) regardless of FD space.
 // Iterating by REVERSE index is load-bearing: closeConn → removeLiveConn
@@ -4695,6 +4913,14 @@ func (l *Loop) checkTimeouts() {
 	if h := testHookCheckTimeouts.Load(); h != nil {
 		(*h)(l)
 	}
+	// The earliest time at which a later walk has anything to do (celeris#1430),
+	// as far as this walk can tell: each connection lowers it by what it holds
+	// (a deadline, or rearm when the walk cannot date what a state will decide
+	// and the next tick must look again), and it starts at the horizon. sweepDue
+	// reads it.
+	due := now + l.sweepHorizon()
+	rearm := now
+	idle := l.idleBound()
 	// The deadlines of the HTTP/2 streams and of the h2 conns' idle clock come
 	// first, before the scan of the conns' own clocks below: a request that has
 	// expired is answered 408 and reset, ONE stream, and the scan then finds the
@@ -4708,7 +4934,9 @@ func (l *Loop) checkTimeouts() {
 			// Handed to the application by an async Hijack, and waiting
 			// for its dispatch goroutine to hand it back (celeris#668):
 			// not this loop's to time out, and its descriptor number may
-			// already be another conn's.
+			// already be another conn's. It may come back with its clock
+			// as old as it was, so the next tick looks again.
+			due = min(due, rearm)
 			continue
 		}
 		fd := cs.fd
@@ -4722,9 +4950,12 @@ func (l *Loop) checkTimeouts() {
 		// established conns then never loads detectDeadline (RULE 74,
 		// BenchmarkCheckTimeouts865).
 		if !cs.detected {
-			if dl := cs.detectDeadline; dl > 0 && now > dl {
-				l.closeConn(fd)
-				continue
+			if dl := cs.detectDeadline; dl > 0 {
+				if now > dl {
+					l.closeConn(fd)
+					continue
+				}
+				due = min(due, dl+1)
 			}
 		}
 		// Detached connections (e.g. WebSocket): honor an explicit deadline
@@ -4736,11 +4967,34 @@ func (l *Loop) checkTimeouts() {
 		// snapshotH1Deadlines. A conn whose lock is held by a bounded holder
 		// is skipped for this sweep and met again on a later one (not
 		// necessarily the next: the skip is probabilistic).
-		snap, ok := snapshotH1Deadlines(cs)
-		if !ok {
-			continue
+		var snap h1DeadlineSnapshot
+		if cs.detachMu == nil {
+			// A conn with no detach lock: the loop is the only writer of its
+			// h1State, and these are, in this order, the loads
+			// snapshotH1Deadlines makes when it has no lock to take. Inlined
+			// because the call is not (cost 262 against a budget of 80) and is
+			// paid once per conn per walk.
+			if h1 := cs.h1State; h1 != nil {
+				if snap.detached = h1.Detached.Load(); snap.detached {
+					snap.idleDL = h1.IdleDeadlineNs.Load()
+					snap.writePending = csWritePending(cs)
+				} else {
+					snap.hdrDL = h1.HeaderDeadlineNs.Load()
+				}
+			}
+		} else {
+			var ok bool
+			if snap, ok = snapshotH1Deadlines(cs); !ok {
+				// Nothing was read: the next tick looks again.
+				due = min(due, rearm)
+				continue
+			}
 		}
 		if snap.detached {
+			// The middleware owns its deadlines and moves them off the loop
+			// (sweepDue keeps a loop that holds one at the floor); here the
+			// next tick looks again.
+			due = min(due, rearm)
 			dl := snap.idleDL
 			if dl <= 0 || now <= dl {
 				// Unset, or pushed back out by the middleware (a WS frame
@@ -4801,6 +5055,9 @@ func (l *Loop) checkTimeouts() {
 		// Keyed on the clock, not peerClosed: a conn that carries
 		// peerClosed without it (a test fixture) takes the scan below.
 		if cs.closeSince != 0 {
+			// Sampled at every tick, as before: its first look was owed from
+			// markClosing (lowerNextDue).
+			due = min(due, rearm)
 			bound := l.closingDrainBound()
 			// A sample is due every quarter of the bound, and once more when
 			// the bound has passed since the last one was taken before it: the
@@ -4828,9 +5085,12 @@ func (l *Loop) checkTimeouts() {
 		// 26429150655 and predecessors), pointing at our extra syscalls
 		// racing with the walker's drip Write rather than at FIN/RST
 		// signaling. Simplest mirrors std.
-		if dl := snap.hdrDL; dl > 0 && now > dl {
-			l.closeConn(fd)
-			continue
+		if dl := snap.hdrDL; dl > 0 {
+			if now > dl {
+				l.closeConn(fd)
+				continue
+			}
+			due = min(due, dl+1)
 		}
 		// A response the kernel has not taken whole has its own clock
 		// (writeSince, celeris#885 items 35 and 45): lastActivity is the last
@@ -4842,6 +5102,10 @@ func (l *Loop) checkTimeouts() {
 		// clock nor a place on the dirty list, and pays one load and test.
 		last := cs.lastActivity
 		if cs.writeSince != 0 || cs.dirty {
+			// A parked or unflushed response is looked at at every tick, as
+			// before (its baseline, its window and its drain are samples of the
+			// sweep's own); its first look was owed from armEpollOut.
+			due = min(due, rearm)
 			var done bool
 			if last, done = l.sweepWriteClock(cs, fd, now, last); done {
 				continue
@@ -4857,10 +5121,12 @@ func (l *Loop) checkTimeouts() {
 			// the last read, does not move while it is exempt).
 			owes, ok := h2ServerOwes(cs)
 			if !ok {
+				due = min(due, rearm)
 				continue
 			}
 			if owes {
 				cs.noteH2Owed(now)
+				due = min(due, rearm)
 				continue
 			}
 			// No stream is owed now, but one was at an earlier sweep: the idle
@@ -4868,11 +5134,17 @@ func (l *Loop) checkTimeouts() {
 			// client's last frame, which is as old as the stream (net/http
 			// starts its idle timer when the last stream closes).
 			if at := cs.h2OwedAt(); at != 0 && !l.timeoutsDue(time.Duration(now-at)) {
+				due = min(due, rearm)
 				continue
 			}
 			l.closeConn(fd)
+		} else {
+			// Within its timeouts: due once last + min(IdleTimeout, ReadTimeout)
+			// has passed, the instant timeoutsDue turns true.
+			due = min(due, last+idle+1)
 		}
 	}
+	l.nextDue = due
 }
 
 // holdsOutput reports whether the conn still has bytes to get to its peer: in
@@ -5003,10 +5275,14 @@ func h2ServerOwes(cs *connState) (open, ok bool) {
 // for WriteTimeout (celeris#888 items 38 and 39, celeris#884 item 69). The
 // middleware owns the stream's lifecycle, so no ReadTimeout, IdleTimeout or
 // absolute WriteTimeout applies to it; but a client that stays connected and
-// reads nothing never fails a write on a native engine (the write only queues),
-// and nothing else ended its stream short of the 64 MiB cap on what the engine
-// holds for it. The close reaches the middleware as any engine close does
-// (OnDetachClose, so an SSE stream's context ends and OnDisconnect runs).
+// reads nothing never fails a write on a native engine (the kernel takes every
+// write until its send buffer for the conn is full, and the engine queues only
+// what the kernel did not take), and nothing else ended its stream short of the
+// 64 MiB cap on what the engine holds for it. So this clock starts once that
+// buffer is full, not when the peer stops reading: until then nothing is queued
+// and nothing here looks at the conn. The close reaches the middleware as any
+// engine close does (OnDetachClose, so an SSE stream's context ends and
+// OnDisconnect runs).
 //
 // The clock is closeSince, the one a conn whose close is deferred behind its
 // response has (a detached conn is never in that state: closeWhenFlushed closes

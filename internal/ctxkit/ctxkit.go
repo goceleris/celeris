@@ -23,6 +23,15 @@ var ReleaseContext func(c any)
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
 
+// JoinedHeader is registered by the celeris package at init time: it is
+// Context.joinedHeader for the proxy middleware. c is the *celeris.Context and
+// key a lowercase header name. It returns every non-empty line of the header,
+// in order, joined with ",": the one line unchanged (no allocation) when the
+// request has one, "" when it has none. A header list built from several lines
+// (X-Forwarded-For) reads as one list, where Context.Header returns the first
+// line only.
+var JoinedHeader func(c any, key string) string
+
 // FileFromDir is registered by the celeris package at init time: it is
 // Context.FileFromDir for the static middleware, which must set the validators
 // of the file it serves from the descriptor that is then served, not from a
@@ -38,6 +47,16 @@ var ReclaimUnusedStreamWriter func(c any) bool
 // true the call returns ErrHidden and writes nothing.
 var FileFromDir func(c any, baseDir, userPath, contentType string,
 	onOpen func(modTime time.Time, size int64), hidden func(rel string) bool) error
+
+// RefuseLoopStream is registered by the celeris package at init time: it is
+// Context.refuseLoopStream for middleware that run a long-lived stream in the
+// handler on HTTP/2 (middleware/sse). c is the *celeris.Context and what names
+// the stream in the message ("SSE stream"). It returns nil when the stream may
+// run: HTTP/1, the std engine, a stream on the h2 worker pool, or an engine
+// with a detach hook. Otherwise the stream would hold the event loop thread that
+// runs it, and it returns the error to answer the request with, after one
+// warning for the route (not one per request).
+var RefuseLoopStream func(c any, what string) error
 
 // workerIDKey is the private context key carrying the event-loop worker ID
 // that accepted / is servicing the current connection. Engines set it at

@@ -413,7 +413,7 @@ func TestChanReaderConcurrentCloseRace(t *testing.T) {
 	for range 4 {
 		<-done
 	}
-	if !r.closed.Load() {
+	if !r.isClosed() {
 		t.Error("reader not closed")
 	}
 }

@@ -647,6 +647,17 @@ type h2InlineResponseAdapter struct {
 	queue *h2ResponseAdapter
 }
 
+// EventLoopLogger implements stream.EventLoopRun: this writer is given only to
+// a handler that the processor runs inline, on the thread that fed it the
+// connection's bytes (an event loop). It is the server's logger, nil when none
+// is set (or in a unit test that built no connection layer).
+func (a *h2InlineResponseAdapter) EventLoopLogger() *slog.Logger {
+	if a.queue == nil {
+		return nil
+	}
+	return a.queue.log
+}
+
 // peerMaxFrame returns the peer's currently-advertised SETTINGS_MAX_FRAME_SIZE.
 // Falls back to the adapter's default (cfg.MaxFrameSize, capped to 16 KiB when
 // the manager is nil, e.g. in unit tests).

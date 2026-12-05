@@ -651,7 +651,7 @@ func (g *wsoRig) srvViewOf(s *wsoSrv) wsoSrvView {
 		r.pausedMu.Lock()
 		v.paused = r.pausedState
 		r.pausedMu.Unlock()
-		v.closed = r.closed.Load()
+		v.closed = r.isClosed()
 	}
 	wrote := s.wroteB.Load()
 	v.ti, v.inq, v.outq, v.sockOK = g.srvSockInfo(s)

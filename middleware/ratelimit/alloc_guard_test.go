@@ -23,7 +23,7 @@ func TestAllowUnderLimitZeroAlloc(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	mw := New(Config{RPS: 1e9, Burst: 100, CleanupInterval: time.Hour, CleanupContext: ctx})
-	opts := []celeristest.Option{celeristest.WithHeader("x-forwarded-for", "1.2.3.4")}
+	opts := []celeristest.Option{celeristest.WithRemoteAddr("1.2.3.4:4000")}
 
 	// Warm the limiter bucket + pooled Context once so the steady-state
 	// per-request cost is what AllocsPerRun measures.

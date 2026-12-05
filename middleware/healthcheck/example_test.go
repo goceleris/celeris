@@ -41,3 +41,14 @@ func ExampleNew_fastPath() {
 		CheckerTimeout: healthcheck.FastPathTimeout,
 	}))
 }
+
+func ExampleNew_disableProbe() {
+	server := celeris.New(celeris.Config{})
+
+	// Serve only the readiness probe; /livez and /startupz pass through
+	// to the next handler. An empty path would keep the default instead.
+	server.Use(healthcheck.New(healthcheck.Config{
+		DisableLive:  true,
+		DisableStart: true,
+	}))
+}

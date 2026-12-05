@@ -30,14 +30,17 @@ type Config struct {
 	// trace and the middleware returns a descriptive error.
 	BrokenPipeHandler func(c *celeris.Context, err any) error
 
-	// StackSize is the max bytes for stack trace capture. Default: 4096.
-	// Set to 0 to disable stack capture (panic value, method, and path
-	// are still logged). Negative values are silently replaced with the default.
+	// StackSize is the max bytes for stack trace capture. Zero and
+	// negative values keep the default.
+	// Default: 4096.
 	StackSize int
 
-	// DisableLogStack disables all panic logging on recovery. When true,
-	// panics are still caught and the error handler is called, but no log
-	// entry is emitted. Default: false (panics are logged with stack traces).
+	// DisableLogStack turns off the "panic recovered" entry, the one that
+	// carries the stack trace. Panics are still caught and the error handler
+	// is called. The other entries are still logged: "panic after context
+	// cancelled", "panic after response committed", "panic in error handler"
+	// and "broken pipe" (turned off by [Config.DisableBrokenPipeLog]).
+	// Default: false.
 	DisableLogStack bool
 
 	// StackAll captures all goroutine stacks, not just the current one.
@@ -51,10 +54,14 @@ type Config struct {
 	// Logger is the slog logger for panic logging. Default: slog.Default().
 	Logger *slog.Logger
 
-	// LogLevel is the slog level used for normal panic log entries.
+	// LogLevel is the slog level used for normal panic log entries. It is
+	// a [slog.Leveler], read each time an entry is logged (as
+	// [slog.HandlerOptions].Level is), so a [*slog.LevelVar] changes the
+	// level of a running middleware. A [slog.Level] is a Leveler too,
+	// [slog.LevelInfo] included. nil keeps the default.
 	// Default: slog.LevelError. Broken pipe panics are always logged
 	// at slog.LevelWarn regardless of this setting.
-	LogLevel slog.Level
+	LogLevel slog.Leveler
 }
 
 // defaultStackSize is the default stack trace capture size in bytes.
@@ -67,8 +74,11 @@ var defaultConfig = Config{
 }
 
 func applyDefaults(cfg Config) Config {
-	if cfg.StackSize < 0 {
+	if cfg.StackSize <= 0 {
 		cfg.StackSize = defaultStackSize
+	}
+	if cfg.LogLevel == nil {
+		cfg.LogLevel = defaultConfig.LogLevel
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()

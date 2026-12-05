@@ -9,14 +9,15 @@
 //
 //	server.Use(recovery.New())
 //
-// [New] accepts an optional [Config] to customise behaviour. Key fields:
-//   - [Config].ErrorHandler — error handler (receives the panic as an error).
-//   - [Config].BrokenPipeHandler — custom handler for broken pipe / ECONNRESET panics.
-//   - [Config].StackSize — max bytes for stack trace capture (default 4096; 0 disables).
-//   - [Config].DisableLogStack — suppress all panic log output when true.
-//   - [Config].LogLevel — slog level for normal panic entries (default [slog.LevelError]).
-//   - [Config].Logger — slog logger (default [slog.Default]).
-//   - [Config].Skip / [Config].SkipPaths — skip recovery for selected requests.
+// [New] accepts an optional [Config] to customise behaviour; a field left at
+// its zero value keeps its default. Key fields:
+//   - [Config].ErrorHandler: error handler (receives the panic as an error).
+//   - [Config].BrokenPipeHandler: custom handler for broken pipe / ECONNRESET panics.
+//   - [Config].StackSize: max bytes for stack trace capture (default 4096; zero or negative keeps the default).
+//   - [Config].DisableLogStack: turn off the "panic recovered" entry (the one with the stack); other panic entries are still logged.
+//   - [Config].LogLevel: a [slog.Leveler] for normal panic entries, read at each log call, so a [slog.LevelVar] works (nil keeps the default [slog.LevelError]; [slog.LevelInfo] is a value).
+//   - [Config].Logger: slog logger (default [slog.Default]).
+//   - [Config].Skip / [Config].SkipPaths: skip recovery for selected requests.
 //
 // Panics with [http.ErrAbortHandler] are re-panicked to preserve standard
 // library abort semantics. Broken pipe and ECONNRESET panics are logged at

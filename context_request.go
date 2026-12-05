@@ -429,34 +429,127 @@ func (c *Context) SetScheme(scheme string) {
 	c.schemeOverride = strings.ToLower(strings.TrimSpace(scheme))
 }
 
-// ClientIP extracts the client IP. If SetClientIP has been called, the
-// override value is returned. When [Config.TrustedProxies] is configured,
-// the X-Forwarded-For chain is walked right-to-left and entries from
-// trusted networks are skipped; the first untrusted IP is returned. When
-// TrustedProxies is empty (default), the leftmost XFF entry is returned
-// (legacy behavior). Falls back to X-Real-Ip, then empty string.
+// ClientIP returns the client's IP address. If SetClientIP has been called,
+// the override value is returned.
+//
+// ClientIP does not trust forwarding headers unless trusted proxies are
+// configured. When [Config.TrustedProxies] is empty (the default), the
+// result is the host part of the connection's peer address and the
+// X-Forwarded-For and X-Real-Ip headers are ignored.
+//
+// When TrustedProxies is configured, the forwarding headers are read only if
+// the immediate peer is itself inside those networks; a request from any other
+// peer yields the peer address. For a trusted peer, the X-Forwarded-For chain
+// is walked right-to-left, entries from trusted networks are skipped and the
+// first untrusted IP is returned. A request may carry several X-Forwarded-For
+// lines (a proxy that adds its own line leaves the one it received in front
+// of it): they are read in order as one list, the last line last, and empty
+// lines are ignored. If the request carries no X-Forwarded-For header,
+// X-Real-Ip is used when it is an IP address; if it carries neither, or
+// X-Real-Ip is not an address, or every X-Forwarded-For entry is trusted, the
+// peer address is returned.
+//
+// Behind a reverse proxy, configure Config.TrustedProxies or install the
+// proxy middleware, which validates the forwarding headers against its own
+// trusted networks and calls [Context.SetClientIP].
+//
+// The result is empty only when the connection has no peer address.
 func (c *Context) ClientIP() string {
 	if c.clientIPOverride != "" {
 		return c.clientIPOverride
 	}
-	if xff := c.Header("x-forwarded-for"); xff != "" {
-		if c.trustedNets != nil {
-			return c.clientIPFromTrustedXFF(xff)
-		}
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+	peer := c.peerHost()
+	if c.trustedNets == nil || !c.trustedIP(net.ParseIP(peer)) {
+		return peer
 	}
-	if xri := c.Header("x-real-ip"); xri != "" {
-		return strings.TrimSpace(xri)
+	if xff := c.joinedHeader("x-forwarded-for"); xff != "" {
+		return c.clientIPFromTrustedXFF(xff)
 	}
-	return ""
+	if xri := strings.TrimSpace(c.Header("x-real-ip")); net.ParseIP(xri) != nil {
+		return xri
+	}
+	return peer
+}
+
+// joinedHeader returns every non-empty line of the named request header, in
+// the order they arrived, joined with ",", which is how a list header sent in
+// several lines reads as one (RFC 9110 section 5.3). key must be lowercase.
+//
+// Every engine delivers the lines of a name as separate entries of the
+// stream's header list, in order (only Cookie is joined before the handler
+// runs), so this walks that list, without the trailers an HTTP/2 client sent
+// after the body (the list holds them too, after the request's own fields; a
+// trailer is not a line of the request's header). A request with one
+// non-empty line gets it back unchanged and allocates nothing; only two or more
+// lines are joined.
+func (c *Context) joinedHeader(key string) string {
+	c.stream.MaterializeHeaders()
+	return joinHeaderLines(c.stream.RequestFields(), key)
+}
+
+// joinHeaderLines is joinedHeader over a header list.
+func joinHeaderLines(hdrs [][2]string, key string) string {
+	first, n, size := "", 0, 0
+	for _, h := range hdrs {
+		if h[0] != key || h[1] == "" {
+			continue
+		}
+		if n == 0 {
+			first = h[1]
+		}
+		n++
+		size += len(h[1])
+	}
+	if n < 2 {
+		return first
+	}
+	var b strings.Builder
+	b.Grow(size + n - 1)
+	for _, h := range hdrs {
+		if h[0] != key || h[1] == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(h[1])
+	}
+	return b.String()
+}
+
+// trustedIP reports whether ip falls within the configured trusted proxy
+// networks. A nil ip (an address that did not parse) is not trusted.
+//
+// IPv4-mapped IPv6 (::ffff:x.x.x.x) and IPv4-compatible IPv6 (::x.x.x.x,
+// deprecated RFC 4291) are also matched as IPv4 so that trusted nets in either
+// form match correctly. Go's IP.To4() handles both forms. net.IPNet.Contains
+// does not cross-match 4-byte and 16-byte representations, so both are checked.
+func (c *Context) trustedIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	for _, n := range c.trustedNets {
+		if n.Contains(ip) || (ip4 != nil && n.Contains(ip4)) {
+			return true
+		}
+	}
+	return false
+}
+
+// peerHost returns the host part of the connection's peer address, or the
+// address unchanged when it has no port.
+func (c *Context) peerHost() string {
+	addr := c.RemoteAddr()
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 // clientIPFromTrustedXFF walks the XFF chain right-to-left, skipping IPs that
 // fall within the configured trusted proxy networks. Returns the first
-// untrusted IP, or falls back to RemoteAddr if all are trusted.
+// untrusted IP, or falls back to the peer address if all are trusted.
 func (c *Context) clientIPFromTrustedXFF(xff string) string {
 	parts := strings.Split(xff, ",")
 	for i := len(parts) - 1; i >= 0; i-- {
@@ -466,37 +559,16 @@ func (c *Context) clientIPFromTrustedXFF(xff string) string {
 		}
 		ip := net.ParseIP(raw)
 		if ip == nil {
-			// Malformed entry — do not skip into attacker-controlled
-			// entries further left. Fall back to RemoteAddr.
-			addr := c.RemoteAddr()
-			if host, _, err := net.SplitHostPort(addr); err == nil {
-				return host
-			}
-			return addr
+			// Malformed entry: do not skip into client-controlled
+			// entries further left. Fall back to the peer address.
+			return c.peerHost()
 		}
-		// Normalize IPv4-mapped IPv6 (::ffff:x.x.x.x) and IPv4-compatible
-		// IPv6 (::x.x.x.x, deprecated RFC 4291) to IPv4 so that trusted
-		// nets in either form match correctly. Go's IP.To4() handles both
-		// forms. net.IPNet.Contains does not cross-match 4-byte and 16-byte
-		// representations, so we check both.
-		ip4 := ip.To4()
-		trusted := false
-		for _, n := range c.trustedNets {
-			if n.Contains(ip) || (ip4 != nil && n.Contains(ip4)) {
-				trusted = true
-				break
-			}
-		}
-		if !trusted {
+		if !c.trustedIP(ip) {
 			return raw
 		}
 	}
 	// All XFF entries are trusted proxies; fall back to remote peer.
-	addr := c.RemoteAddr()
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
-	}
-	return addr
+	return c.peerHost()
 }
 
 // SetClientIP overrides the value returned by ClientIP. This is useful in

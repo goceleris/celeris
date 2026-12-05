@@ -45,9 +45,13 @@ type chanReader struct {
 	// done is closed exactly once, by closeWith, to signal shutdown. We
 	// close done — NEVER ch — so a concurrent Append can never send on a
 	// closed channel. Both Append and Read select on done to observe close.
-	done   chan struct{}
-	closed atomic.Bool  // CAS guard so done is closed exactly once
-	err    atomic.Value // error sent to the next Read after closing
+	done chan struct{}
+	// state is nil while the reader is open. closeWith installs it with one
+	// compare-and-swap, which is both the guard that closes done exactly once
+	// and the publication of the close error: the closed state and its error
+	// are the same word, so no reader can see one without the other
+	// (celeris#1518).
+	state atomic.Pointer[closeState]
 
 	// Backpressure callbacks (set after construction by the WS middleware
 	// once the engine's PauseRecv/ResumeRecv are available). May be nil.
@@ -88,6 +92,25 @@ type chanReader struct {
 	// metrics
 	dropped atomic.Uint64 // chunks dropped because the spill limit was hit
 	spilled atomic.Uint64 // chunks that had to spill past the channel
+}
+
+// closeState is what a closed chanReader reports. It is immutable once
+// installed. err is nil for a close with no error, which reads as io.EOF.
+type closeState struct {
+	err error
+}
+
+// cleanClose is the state of a close with no error. closeWith(nil) installs
+// this one value instead of allocating.
+var cleanClose = &closeState{}
+
+// cause returns the error a Read reports once the reader is closed and
+// drained: the closer's error, or io.EOF when it had none.
+func (s *closeState) cause() error {
+	if s.err != nil {
+		return s.err
+	}
+	return io.EOF
 }
 
 // newChanReader creates a chanReader with the given backpressure capacity
@@ -172,7 +195,7 @@ func (r *chanReader) Append(chunk []byte) bool {
 	// keeps the cheap single-op select. The OLD design closed ch, which made
 	// this check a TOCTOU: the send could then panic with "send on closed
 	// channel" — the v1.5.7 weekend-soak crash.
-	if r.closed.Load() {
+	if r.isClosed() {
 		return false
 	}
 	// Ordering: once anything has spilled, every later chunk must queue
@@ -422,7 +445,11 @@ func (r *chanReader) next() ([]byte, error) {
 		// The window is real: promoteSpill can wait for spillMu while
 		// spillChunk's retry puts a chunk in the channel, and the worker can
 		// finish its batch and close before this goroutine runs again.
-		closed := r.closed.Load()
+		//
+		// The state is loaded once, here, and the close error reported below
+		// comes from that same load: a reader that sees the closed state sees
+		// its error, with no later read that could miss it (celeris#1518).
+		closed := r.state.Load()
 		select {
 		case chunk := <-r.ch:
 			return chunk, nil
@@ -447,8 +474,8 @@ func (r *chanReader) next() ([]byte, error) {
 		// discarded per connection. So the channel and the spill are
 		// drained first, and the close is reported only after, and only
 		// the close read before they were checked (see above).
-		if closed {
-			return nil, r.closeErr()
+		if closed != nil {
+			return nil, closed.cause()
 		}
 		// Block for the next chunk, waking on close via done. r.ch is
 		// never closed, so a closed-channel receive can't be the wake
@@ -496,32 +523,39 @@ func (r *chanReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// closeWith marks the reader as closed and stores err to surface from
-// the next Read call. Idempotent. Safe to call from any goroutine.
+// closeWith marks the reader as closed and records err to surface from Read
+// once the buffered chunks are drained; a nil err surfaces as io.EOF.
+// Idempotent and safe to call from any goroutine.
+//
+// The FIRST closer wins: its error (or its nil, meaning io.EOF) is the one
+// every reader reports, and a later closeWith with a different error is
+// dropped, in either order. In particular closeWith(nil) followed by
+// closeWith(err) reports io.EOF, and closeWith(err) followed by
+// closeWith(nil) reports err.
 func (r *chanReader) closeWith(err error) {
-	if !r.closed.CompareAndSwap(false, true) {
+	st := cleanClose
+	if err != nil {
+		st = &closeState{err: err}
+	}
+	// One compare-and-swap installs the closed state together with its error,
+	// so a reader that observes the state (Append's fast path, next) observes
+	// the error too, whether it is awake or parked. It also makes this the
+	// only closer that goes on to close done below, so done is never closed
+	// twice.
+	if !r.state.CompareAndSwap(nil, st) {
 		return
 	}
-	if err != nil {
-		r.err.Store(err)
-	}
-	// Close done — NOT ch — to wake any blocked Read and to signal any
-	// in-flight Append to drop its chunk. The CAS above guarantees exactly
-	// one closer, so this close is never doubled. We deliberately never
-	// close ch: a concurrent Append may still be selecting on "r.ch <-
-	// chunk", and closing ch under it would panic ("send on closed
-	// channel") — the very race this reader must not have. err is stored
-	// before the close so a Read woken by done observes it (the close is a
-	// happens-before edge).
+	// Close done, NOT ch, to wake any blocked Read and to signal any
+	// in-flight Append to drop its chunk. We deliberately never close ch: a
+	// concurrent Append may still be selecting on "r.ch <- chunk", and
+	// closing ch under it would panic ("send on closed channel"), the very
+	// race this reader must not have.
 	close(r.done)
 }
 
-// closeErr returns the stored close error, or io.EOF if none was set.
-func (r *chanReader) closeErr() error {
-	if e := r.err.Load(); e != nil {
-		return e.(error)
-	}
-	return io.EOF
+// isClosed reports whether closeWith has run. It is a single atomic load.
+func (r *chanReader) isClosed() bool {
+	return r.state.Load() != nil
 }
 
 // hasSpill reports whether any chunk is still queued behind the channel.

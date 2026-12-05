@@ -11,6 +11,9 @@ func New(...Config) github.com/goceleris/celeris.HandlerFunc
 type Checker func(*github.com/goceleris/celeris.Context) bool
 type Config struct
 type Config struct, CheckerTimeout time.Duration
+type Config struct, DisableLive bool
+type Config struct, DisableReady bool
+type Config struct, DisableStart bool
 type Config struct, LiveChecker Checker
 type Config struct, LivePath string
 type Config struct, ReadyChecker Checker
@@ -19,5 +22,5 @@ type Config struct, Skip func(*github.com/goceleris/celeris.Context) bool
 type Config struct, SkipPaths []string
 type Config struct, StartChecker Checker
 type Config struct, StartPath string
-type Config struct, field order Skip, SkipPaths, LivePath, ReadyPath, StartPath, LiveChecker, ReadyChecker, StartChecker, CheckerTimeout
+type Config struct, field order Skip, SkipPaths, LivePath, ReadyPath, StartPath, DisableLive, DisableReady, DisableStart, LiveChecker, ReadyChecker, StartChecker, CheckerTimeout
 type Config struct, not comparable
