@@ -50,6 +50,16 @@ func decodeIntervalBinaryPre17(src []byte) (driver.Value, error) { return decode
 // PostgreSQL 17, where the maximum and minimum bit patterns are finite values.
 // It is not registered: the driver picks it per connection, when it resolves
 // the codecs of a result, so the decoders carry no per-cell check.
+//
+// Which codec a connection gets follows that connection's OWN server_version
+// ParameterStatus (the value ServerParam returns), read once and updated by a
+// later report. Behind a pooler it is what the pooler reports at connect:
+// PgBouncer forwards its backend's ParameterStatus at client login, so the
+// reading is the backend's version, not the pooler's. A backend that changes
+// version while a connection stays open keeps the old reading on that connection
+// until a new ParameterStatus arrives. A version string with no leading number
+// leaves the PostgreSQL 17 reading (infinity). Only the all-maximum and the
+// all-minimum pattern depend on it.
 var IntervalPre17Codec = &TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinaryPre17, ScanType: reflect.TypeOf("")}
 
 func decodeInterval(src []byte, infinity bool) (driver.Value, error) {
