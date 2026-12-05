@@ -59,8 +59,8 @@ func TestTrailingSlashIsNeverStripped(t *testing.T) {
 		{"/both//", "/both/", map[string]string{}},
 		{"//both//", "/both/", map[string]string{}},
 		// The catch-all takes a trailing slash as part of its value.
-		{"/files/", "/files/*rest", map[string]string{"rest": ""}},
-		{"//files//", "/files/*rest", map[string]string{"rest": ""}},
+		{"/files/", "/files/*rest", map[string]string{"rest": "/"}},
+		{"//files//", "/files/*rest", map[string]string{"rest": "/"}},
 		{"/files/a//", "/files/*rest", map[string]string{"rest": "/a/"}},
 		{"/files", "", nil},
 	})

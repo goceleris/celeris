@@ -119,7 +119,7 @@ func TestSearchStaticPrefixFallsBackToCatchAll(t *testing.T) {
 		{"/f/search", "/f/search", map[string]string{}},
 		{"/f/settings/x", "/f/*rest", map[string]string{"rest": "/settings/x"}},
 		{"/f/x", "/f/*rest", map[string]string{"rest": "/x"}},
-		{"/f/", "/f/*rest", map[string]string{"rest": ""}},
+		{"/f/", "/f/*rest", map[string]string{"rest": "/"}},
 	})
 }
 
@@ -137,7 +137,7 @@ func TestSearchStaticPrefixParamBeforeCatchAll(t *testing.T) {
 func TestSearchPrefixNodeWithCatchAllChild(t *testing.T) {
 	checkAllOrders(t, []string{"/a/settings", "/a/search", "/a/se/*rest", "/a/:id"}, []lookupCase{
 		{"/a/se", "/a/:id", map[string]string{"id": "se"}},
-		{"/a/se/", "/a/se/*rest", map[string]string{"rest": ""}},
+		{"/a/se/", "/a/se/*rest", map[string]string{"rest": "/"}},
 		{"/a/se/x", "/a/se/*rest", map[string]string{"rest": "/x"}},
 		{"/a/settings", "/a/settings", map[string]string{}},
 		{"/a/sex", "/a/:id", map[string]string{"id": "sex"}},

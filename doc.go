@@ -47,7 +47,7 @@
 // /users/settings, /users/search and /users/:id registered, /users/se is
 // answered by /users/:id with id "se".
 //
-// Two rules of the path syntax hold in every case:
+// Three rules of the path syntax hold in every case:
 //
 // A parameter whose position already holds a parameter of another name in a
 // route of the same method (/u/:id/:x, then /u/:name/static) panics at
@@ -58,6 +58,9 @@
 // Repeated slashes in a request path are collapsed first and a trailing slash
 // is never removed, so /users/42// is /users/42/, which a route registered as
 // /users/:id does not match.
+//
+// A catch-all value is the rest of the path with its leading slash:
+// /files/*rest answers /files/a/b with "/a/b" and /files/ with "/".
 //
 // Registering a route that already exists (the same method and pattern, or a
 // catch-all at the same position under another name) replaces the earlier

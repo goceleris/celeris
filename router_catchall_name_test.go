@@ -46,8 +46,8 @@ func TestSecondCatchAllTakesTheNewName(t *testing.T) {
 	}
 	// The exact /f/ request reads the new name too.
 	params = params[:0]
-	if handlers, _, _ = r.find("GET", "/f/", &params); handlers == nil || len(params) != 1 || params[0] != (Param{Key: "b", Value: ""}) {
-		t.Errorf("GET /f/ params = %v, want b empty", params)
+	if handlers, _, _ = r.find("GET", "/f/", &params); handlers == nil || len(params) != 1 || params[0] != (Param{Key: "b", Value: "/"}) {
+		t.Errorf("GET /f/ params = %v, want b=/", params)
 	}
 	if routes := r.walk(); len(routes) != 1 || routes[0].Path != "/f/*b" {
 		t.Errorf("walk() = %v, want the one route /f/*b", routes)

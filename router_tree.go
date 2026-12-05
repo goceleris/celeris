@@ -245,7 +245,9 @@ func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) 
 					}
 					for _, gc := range ch.children {
 						if gc.nType == catchAll {
-							*params = append(*params, Param{Key: gc.paramKey, Value: ""})
+							// A request that ends at the prefix gives "/", as
+							// the catch-all below gives "/" and the rest.
+							*params = append(*params, Param{Key: gc.paramKey, Value: "/"})
 							return gc.handlers, gc.fullPath, gc.async
 						}
 					}

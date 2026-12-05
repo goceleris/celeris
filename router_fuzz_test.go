@@ -207,11 +207,7 @@ func refMatch(pattern, req string) ([]Param, bool) {
 			pi += end
 			qi += segEnd
 		case '*':
-			value := ""
-			if qi < len(req) {
-				value = "/" + req[qi:]
-			}
-			return append(params, Param{Key: pattern[pi+1:], Value: value}), true
+			return append(params, Param{Key: pattern[pi+1:], Value: "/" + req[qi:]}), true
 		default:
 			if qi >= len(req) || req[qi] != pattern[pi] {
 				return nil, false
