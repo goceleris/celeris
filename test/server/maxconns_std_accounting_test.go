@@ -34,7 +34,7 @@ func mcStartStd(t *testing.T, limit int, withTLS bool) *mcStd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var serveLn net.Listener = ln
+	serveLn := net.Listener(ln)
 	var cfg *tls.Config
 	if withTLS {
 		cfg = &tls.Config{Certificates: []tls.Certificate{mcTLSCert(t)}, NextProtos: []string{"h2", "http/1.1"}}
@@ -301,4 +301,3 @@ func TestMaxConnsStdConnStateAccounting(t *testing.T) {
 		})
 	}
 }
-
