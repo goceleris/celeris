@@ -11,11 +11,17 @@ const configKey = "protobuf.config"
 // New creates a middleware that stores protobuf [Config] in the request
 // context for later retrieval via [FromContext]. This enables route handlers
 // to use custom marshal/unmarshal options without passing them explicitly.
+//
+// A Config field left at its zero value keeps the default. In particular
+// [Helper.Bind] discards unknown fields in the body unless
+// [Config].KeepUnknownFields is true, whatever
+// [Config].UnmarshalOptions.DiscardUnknown holds.
 func New(config ...Config) celeris.HandlerFunc {
 	cfg := defaultConfig
 	if len(config) > 0 {
 		cfg = config[0]
 	}
+	cfg = applyDefaults(cfg)
 
 	return func(c *celeris.Context) error {
 		c.Set(configKey, &cfg)
@@ -49,8 +55,9 @@ func (h *Helper) Write(code int, v proto.Message) error {
 }
 
 // Bind reads the request body and unmarshals it using the stored
-// [Config.UnmarshalOptions]. Returns [ErrNotProtoBuf] if the content
-// type is not protobuf.
+// [Config.UnmarshalOptions], with DiscardUnknown true unless
+// [Config.KeepUnknownFields] is set. Returns [ErrNotProtoBuf] if the
+// content type is not protobuf.
 func (h *Helper) Bind(v proto.Message) error {
 	ct := h.c.Header("content-type")
 	if !isProtoBufContentType(ct) {

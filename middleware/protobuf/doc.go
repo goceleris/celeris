@@ -13,6 +13,8 @@
 //     Accept header, honoring q=0 exclusions per RFC 7231 §5.3.1.
 //   - [New] / [Config] — optional middleware that stashes marshal/unmarshal
 //     options in the request context for retrieval via [FromContext].
+//     Unknown fields in a request body are discarded unless
+//     [Config].KeepUnknownFields is true.
 //   - [PoolEvictions] — monotonic counter for buffers discarded from the
 //     internal marshal pool; wire into metrics to detect large messages.
 //
