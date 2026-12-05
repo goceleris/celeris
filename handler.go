@@ -716,23 +716,39 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// would not.
 		return
 	}
+	writeErrorResponse(c, s, err)
+}
+
+// writeErrorResponse answers err as the default error handling does: the
+// headers the handler set before returning it, text/plain, no-store, and the
+// status and body of errorAnswer. ToHandler uses it too.
+func writeErrorResponse(c *Context, s *stream.Stream, err error) {
 	hdrs := make([][2]string, 0, len(c.respHeaders)+2)
 	hdrs = append(hdrs, c.respHeaders...)
 	hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
 	hdrs = append(hdrs, [2]string{"cache-control", "no-store"})
+	code, msg := errorAnswer(err)
+	c.statusCode = code
+	if s.ResponseWriter != nil {
+		_ = s.ResponseWriter.WriteResponse(s, code, hdrs, []byte(msg))
+		c.written = true
+	}
+}
+
+// errorAnswer is the status and body the default error handling gives an error
+// a handler returned: an [HTTPError] answers with its code and message, a
+// request that had to carry a body and carried none (ErrEmptyBody) with 400,
+// anything else with 500. A binding or decode error is an HTTPError 400 already.
+// The net/http bridge (ToHandler) answers the same way.
+func errorAnswer(err error) (int, string) {
 	var he *HTTPError
-	if errors.As(err, &he) {
-		c.statusCode = he.Code
-		if s.ResponseWriter != nil {
-			_ = s.ResponseWriter.WriteResponse(s, he.Code, hdrs, []byte(he.Message))
-			c.written = true
-		}
-	} else {
-		c.statusCode = 500
-		if s.ResponseWriter != nil {
-			_ = s.ResponseWriter.WriteResponse(s, 500, hdrs, []byte("Internal Server Error"))
-			c.written = true
-		}
+	switch {
+	case errors.As(err, &he):
+		return he.Code, he.Message
+	case errors.Is(err, ErrEmptyBody):
+		return 400, ErrEmptyBody.Error()
+	default:
+		return 500, "Internal Server Error"
 	}
 }
 
