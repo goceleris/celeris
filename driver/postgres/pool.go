@@ -954,6 +954,13 @@ func scanRaw(dest any, raw []byte, codec *protocol.TypeCodec, col protocol.Colum
 		if raw == nil {
 			return scanner.Scan(nil)
 		}
+		// A sql.NullString or sql.Null[string] is a string: an uncoded binary
+		// type is an error as for a *string. Any other Scanner gets the bytes.
+		if codec == nil {
+			if err := binaryOnlyGuard(dest, codec, col, !textFormat && col.FormatCode != protocol.FormatText); err != nil {
+				return err
+			}
+		}
 		v, err := decodeToValue(raw, codec, col, textFormat)
 		if err != nil {
 			return err
