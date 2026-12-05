@@ -215,6 +215,18 @@ func (c Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("bufferSize must be >= %d if set, got %d", MinBufferSize, c.Resources.BufferSize))
 	}
 
+	// 0 leaves the OS or engine default (and, for MaxConns, no limit); a
+	// negative value has no meaning and is refused, not read as 0.
+	if c.Resources.SocketRecv < 0 {
+		errs = append(errs, fmt.Errorf("socketRecvBuf must be >= 0 (0 = OS default), got %d", c.Resources.SocketRecv))
+	}
+	if c.Resources.SocketSend < 0 {
+		errs = append(errs, fmt.Errorf("socketSendBuf must be >= 0 (0 = OS default), got %d", c.Resources.SocketSend))
+	}
+	if c.Resources.MaxConns < 0 {
+		errs = append(errs, fmt.Errorf("maxConns must be >= 0 (0 = unlimited), got %d", c.Resources.MaxConns))
+	}
+
 	// SO_BUSY_POLL takes whole microseconds in a C int. A negative budget is
 	// no budget, and one under a microsecond would truncate to 0 and leave
 	// busy polling off with no word: both are refused, not rounded.

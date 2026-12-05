@@ -673,13 +673,16 @@ type Config struct {
 	// churn only; keep-alive traffic, where one accept is amortised over
 	// many requests, does not see it.
 	DisableDeferAccept bool
-	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default).
+	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default;
+	// a negative value is refused when the server starts).
 	BufferSize int
-	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default).
+	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default; a
+	// negative value is refused when the server starts).
 	// The std engine ignores it, and so do the native engines in the
 	// unsupported io_uring fixed-files mode.
 	SocketRecvBuf int
-	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default).
+	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default; a
+	// negative value is refused when the server starts).
 	// With a value set, the kernel stops growing the send buffer of the
 	// connection on its own (on Linux it doubles the value, and net.core.wmem_max
 	// caps it); with 0 the buffer grows on its own up to the maximum of
@@ -765,7 +768,8 @@ type Config struct {
 	// for your own traffic and NIC, and keep the NIC's interrupt vectors off the
 	// CPUs that run loops when you do.
 	SocketBusyPoll time.Duration
-	// MaxConns is the max simultaneous connections per worker (0 = unlimited);
+	// MaxConns is the max simultaneous connections per worker (0 = unlimited; a
+	// negative value is refused when the server starts);
 	// the server-wide limit is MaxConns times the loops started, see [Config.Workers].
 	MaxConns int
 
@@ -1092,23 +1096,14 @@ func (c Config) toResourceConfig() resource.Config {
 		Logger:               c.Logger,
 	}
 
-	if c.Workers > 0 {
-		rc.Resources.Workers = c.Workers
-	}
-	if c.BufferSize > 0 {
-		rc.Resources.BufferSize = c.BufferSize
-	}
-	if c.SocketRecvBuf > 0 {
-		rc.Resources.SocketRecv = c.SocketRecvBuf
-	}
-	if c.SocketSendBuf > 0 {
-		rc.Resources.SocketSend = c.SocketSendBuf
-	}
-	// Not behind a "> 0" guard, so that Validate sees a negative budget.
+	// Not behind a "> 0" guard, so that Validate sees a negative value: a
+	// guard dropped it here and the field read as unset (the default).
+	rc.Resources.Workers = c.Workers
+	rc.Resources.BufferSize = c.BufferSize
+	rc.Resources.SocketRecv = c.SocketRecvBuf
+	rc.Resources.SocketSend = c.SocketSendBuf
 	rc.Resources.SocketBusyPoll = c.SocketBusyPoll
-	if c.MaxConns > 0 {
-		rc.Resources.MaxConns = c.MaxConns
-	}
+	rc.Resources.MaxConns = c.MaxConns
 	rc.Resources.MemoryLimitBytes = c.MemoryLimitBytes
 	// Not behind a "> 0" guard, so that Validate sees a negative target.
 	rc.Resources.GCPercent = c.GCPercent
