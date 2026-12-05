@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -56,6 +57,7 @@ func (c *Context) SetRawQuery(q string) {
 		c.extended = true
 		c.queryCache = nil
 		c.queryCached = false
+		c.queryErr = nil
 	}
 }
 
@@ -259,16 +261,31 @@ func (c *Context) QueryBool(key string, defaultValue bool) bool {
 	}
 }
 
+// parseQuery parses the raw query string once. url.ParseQuery drops a pair it
+// cannot decode and reports the first such failure: the getters ignore it (they
+// are forgiving), and the error is kept for [Context.BindQuery]. The message is
+// copied, as it quotes the request string, which on epoll and io_uring is a
+// view of the receive buffer.
+func (c *Context) parseQuery() {
+	c.extended = true
+	var err error
+	c.queryCache, err = url.ParseQuery(c.rawQuery)
+	if err != nil {
+		c.queryErr = errors.New(strings.Clone(err.Error()))
+	}
+	c.queryCached = true
+}
+
 // QueryValues returns all values for the given query parameter key.
-// Returns nil if the key is not present.
+// Returns nil if the key is not present. A query string with a pair that does
+// not decode (a bad %-escape, a ';') is read leniently: that pair is dropped
+// and the others are returned. [Context.BindQuery] reports it as an error.
 func (c *Context) QueryValues(key string) []string {
 	if c.rawQuery == "" {
 		return nil
 	}
 	if !c.queryCached {
-		c.extended = true
-		c.queryCache, _ = url.ParseQuery(c.rawQuery)
-		c.queryCached = true
+		c.parseQuery()
 	}
 	return c.queryCache[key]
 }
@@ -279,9 +296,7 @@ func (c *Context) QueryParams() url.Values {
 		return nil
 	}
 	if !c.queryCached {
-		c.extended = true
-		c.queryCache, _ = url.ParseQuery(c.rawQuery)
-		c.queryCached = true
+		c.parseQuery()
 	}
 	return c.queryCache
 }
@@ -313,7 +328,9 @@ func (c *Context) BodyReader() io.Reader {
 
 // Bind auto-detects the request body format from the Content-Type header
 // and deserializes it into v: application/xml and text/xml are decoded as
-// XML, and every other content type, or none, as JSON. A form body
+// XML, and every other content type, or none, as JSON. The media type is
+// compared without regard to case and without its parameters, so
+// "Application/XML; charset=utf-8" is XML. A form body
 // (application/x-www-form-urlencoded or multipart/form-data) is not decoded
 // as a form here: Bind would read it as JSON and fail, so use [Context.BindForm]
 // for one, or [Context.BindAll], which routes a form body to the form binder.
@@ -347,11 +364,17 @@ func (c *Context) BodyReader() io.Reader {
 //	  header:"Name"  request header           Context.BindHeader, name matched without regard to case
 //	  form:"name"    form body field          Context.BindForm
 //	  (none)         JSON or XML body         Context.Bind, by the encoding/json and encoding/xml names
-//	  default:"v"    value when no source supplied the field (a string, converted as the field's type)
+//	  default:"v"    value when no source supplied the field (a string, converted as the field's type;
+//	                 not split at a comma)
 //	  "-" or no tag  the field is not bound by that source
-//	  A tag name is the whole key: query:"id,omitempty" binds the key "id,omitempty".
-//	  There is no cookie or required tag: read a cookie with Context.Cookie, and put
-//	  required and validation rules in the installed Validator (Context.Validate).
+//	  Tag options: the name of a param, query, header or form tag is the part before
+//	  the first comma, as encoding/json reads a tag, and anything after it is ignored:
+//	  query:"id,omitempty" binds the key "id". A tag with no name (query:",omitempty")
+//	  binds nothing.
+//	  Not a source: cookies. A cookie tag on a field is ignored, silently, by every
+//	  binder including Context.BindAll: read one with Context.Cookie. There is also no
+//	  required tag: put required and validation rules in the installed Validator
+//	  (Context.Validate).
 //
 //	Field types
 //	  string, bool, int*, uint*, float*, time.Duration (as "1s"), any type implementing
@@ -360,7 +383,9 @@ func (c *Context) BodyReader() io.Reader {
 //	  ("?tag=a&tag=b"; "a,b" is one value), and a scalar the first. A pointer is
 //	  allocated when a value arrives and stays nil otherwise. Anything else
 //	  (map, array, []byte, complex, a struct that is not embedded) is an unsupported
-//	  field type.
+//	  field type. It is reported only when a request supplies a value for the field:
+//	  a request that does not name it binds without error, so an unsupported tagged
+//	  field can pass tests that never send it.
 //
 //	Embedded structs
 //	  Fields are bound through an embedded struct, exported or not, and through an
@@ -372,10 +397,23 @@ func (c *Context) BodyReader() io.Reader {
 //	  A key present with an empty value ("?id=") is absent for every field that is
 //	  not a string: the default applies, no conversion error arises, a pointer
 //	  stays nil, and an empty element of a slice is dropped. A string field keeps
-//	  the empty string. A bool is the exception: a flag written without a value
-//	  ("?debug", "?debug=", "debug=" in a form) is true. A path parameter and a
-//	  header cannot be told from absent when empty, so an empty one is absent for
-//	  a string too.
+//	  the empty string. A path parameter and a header cannot be told from absent
+//	  when empty, so an empty one is absent for a string too.
+//
+//	Bool
+//	  A bool takes exactly what strconv.ParseBool takes: 1, t, T, TRUE, true, True,
+//	  0, f, F, FALSE, false, False. Anything else ("on", "yes", "maybe") is a
+//	  conversion error. The one addition is the flag written without a value:
+//	  "?debug", "?debug=" and "debug=" in a form are true (url.Values reads them
+//	  alike), the exception to the empty-value rule. An empty header or path value
+//	  is absent for a bool too.
+//
+//	Content types
+//	  Context.BindAll reads a form body when the media type is
+//	  application/x-www-form-urlencoded or multipart/form-data, compared without
+//	  regard to case and without parameters (charset, boundary), and any other
+//	  non-empty body through Context.Bind as above. Context.BindForm on any other
+//	  content type finds no form values, and the fields keep their defaults.
 //
 //	Precedence and defaults
 //	  When two sources supply a field, Context.BindAll lets the later one win:
@@ -385,16 +423,24 @@ func (c *Context) BodyReader() io.Reader {
 //	  struct lets the second's default replace the first's value: use BindAll.
 //	  A duplicate key binds its first non-empty value ([]T takes all).
 //
-//	Errors
-//	  A value that does not convert (int "abc", int8 "300", uint "-1", bool
-//	  "maybe", a bad time; a bool takes what strconv.ParseBool does: 1, t, T, TRUE,
-//	  true, True, 0, f, F, FALSE, false, False, not "on" or "yes") is a *BindError inside an HTTPError with status 400, as is a body
-//	  that does not decode, and a form body that does not parse. A binder
-//	  returns the first error and leaves the fields it has already set. An
-//	  unsupported field type, an invalid `default` tag and a v that is not a
-//	  non-nil struct pointer are mistakes in the server's code, not in the request:
-//	  plain errors, answered 500. Returned from a handler, ErrEmptyBody is
-//	  answered 400 as well.
+//	Errors and status
+//	  Answered 400, as an HTTPError wrapping the cause (errors.As finds the
+//	  *BindError, the decoder error and the parse error):
+//	    a value that does not convert (int "abc", int8 "300", uint "-1", bool "maybe",
+//	    a bad time), in any source;
+//	    a query string with a pair that does not decode (a bad %-escape, a ';'):
+//	    Context.BindQuery and Context.BindAll report it, while Context.Query and
+//	    Context.QueryValues stay lenient and drop the pair;
+//	    a form body that does not parse (Context.FormValue and the other getters stay
+//	    lenient);
+//	    a body that does not decode (Bind, BindJSON, BindXML);
+//	    ErrEmptyBody, returned as itself, when a handler returns it.
+//	  Answered 413: a body over Config.MaxRequestBodySize, before the handler runs.
+//	  Answered 500, as plain errors: an unsupported field type, an invalid `default`
+//	  tag, and a v that is not a non-nil struct pointer. They are mistakes in the
+//	  server's code, not in the request.
+//	  A binder returns the first error and leaves the fields it has already set.
+//	  The net/http bridge (ToHandler) answers returned errors the same way.
 //
 // A string field set by a source is the request string itself, valid until
 // the handler returns (see the package doc); copy it before anything keeps it.
@@ -403,9 +449,8 @@ func (c *Context) Bind(v any) error {
 	if len(body) == 0 {
 		return ErrEmptyBody
 	}
-	ct := c.Header("content-type")
-	switch {
-	case strings.HasPrefix(ct, "application/xml"), strings.HasPrefix(ct, "text/xml"):
+	switch mediaType(c.Header("content-type")) {
+	case "application/xml", "text/xml":
 		return decodeError(v, "XML", xml.Unmarshal(body, v))
 	default:
 		return decodeError(v, "JSON", json.Unmarshal(body, v))
@@ -434,6 +479,23 @@ func (c *Context) BindXML(v any) error {
 		return ErrEmptyBody
 	}
 	return decodeError(v, "XML", xml.Unmarshal(body, v))
+}
+
+// mediaType returns the media type of a Content-Type value, without its
+// parameters (charset, boundary) and lowercased: media types are
+// case-insensitive. It does not allocate when the value is already lowercase.
+func mediaType(ct string) string {
+	mt, _, _ := strings.Cut(ct, ";")
+	return asciiLower(strings.TrimSpace(mt))
+}
+
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
 }
 
 // decodeError turns a failure to decode the request body into a 400: the

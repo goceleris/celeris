@@ -112,6 +112,10 @@ func (e *unsupportedFieldError) Error() string { return "unsupported field type 
 // itself, valid until the handler returns (see the package doc); copy it
 // before anything keeps it.
 //
+// A query string that does not decode (a bad %-escape, a ';') is an error: an
+// [HTTPError] with status 400. [Context.Query] and [Context.QueryValues] stay
+// lenient and drop such a pair.
+//
 // A `default` tag applies when the query lacks the key. Called after another
 // single-source binder on the same struct, it would replace the value that
 // binder set: use [Context.BindAll] to combine sources.
@@ -120,7 +124,27 @@ func (c *Context) BindQuery(v any) error {
 	if err != nil {
 		return err
 	}
+	if err := c.queryError(); err != nil {
+		return err
+	}
 	return bindStruct(rv, "query", c.queryLookup, modeSource)
+}
+
+// queryError is the 400 for a query string with a pair that does not decode: a
+// binder reading it would otherwise bind what is left and apply the defaults
+// for the dropped pair. The getters ([Context.Query], [Context.QueryValues])
+// stay lenient.
+func (c *Context) queryError() error {
+	if c.rawQuery == "" {
+		return nil
+	}
+	if !c.queryCached {
+		c.parseQuery()
+	}
+	if c.queryErr == nil {
+		return nil
+	}
+	return NewHTTPError(400, "celeris: invalid query string").WithError(c.queryErr)
 }
 
 // BindParams fills v from the route's path parameters using `param:"name"`
@@ -207,6 +231,9 @@ func (c *Context) BindAll(v any) error {
 	if err := bindStruct(rv, "param", c.paramLookup, modeNoDefault); err != nil {
 		return err
 	}
+	if err := c.queryError(); err != nil {
+		return err
+	}
 	if err := bindStruct(rv, "query", c.queryLookup, modeNoDefault); err != nil {
 		return err
 	}
@@ -214,10 +241,8 @@ func (c *Context) BindAll(v any) error {
 		return err
 	}
 
-	ct := c.Header("content-type")
 	switch {
-	case strings.HasPrefix(ct, "application/x-www-form-urlencoded"),
-		strings.HasPrefix(ct, "multipart/form-data"):
+	case isFormType(mediaType(c.Header("content-type"))):
 		if err := c.bindForm(rv, modeNoDefault); err != nil {
 			return err
 		}
@@ -229,6 +254,11 @@ func (c *Context) BindAll(v any) error {
 		}
 	}
 	return nil
+}
+
+// isFormType reports whether a media type is one a form body is sent as.
+func isFormType(mt string) bool {
+	return mt == "application/x-www-form-urlencoded" || mt == "multipart/form-data"
 }
 
 // BindAndValidate is the common path: fill v from every source, then run the
@@ -375,6 +405,23 @@ func visitFields(rv reflect.Value, depth int, fn func(reflect.StructField, refle
 	return touched, nil
 }
 
+// tagKey returns the wire name of a source tag: the part before the first
+// comma, as encoding/json reads a tag, so `query:"id,omitempty"` binds "id".
+// Options after the comma are ignored. An empty name, or "-", means the field is
+// not bound by that source ("" is also what a name made only of options
+// leaves). The `default` tag is not split: it is the value as written.
+func tagKey(tag reflect.StructTag, name string) (string, bool) {
+	v, ok := tag.Lookup(name)
+	if !ok {
+		return "", false
+	}
+	key, _, _ := strings.Cut(v, ",")
+	if key == "" || key == "-" {
+		return "", false
+	}
+	return key, true
+}
+
 // sourceTags are the tags BindAll reads, which a `default` tag goes with.
 var sourceTags = [...]string{"param", "query", "header", "form"}
 
@@ -386,7 +433,7 @@ func defaultsOnly(field reflect.StructField, fv reflect.Value) (setKind, error) 
 		return setNone, nil
 	}
 	for _, tag := range sourceTags {
-		if key, ok := field.Tag.Lookup(tag); ok && key != "" && key != "-" {
+		if key, ok := tagKey(field.Tag, tag); ok {
 			return applyDefault(field, fv, tag, key, def)
 		}
 	}
@@ -409,8 +456,8 @@ func applyDefault(field reflect.StructField, fv reflect.Value, tagName, key, def
 // bindStruct fills rv's fields tagged tagName from lookup.
 func bindStruct(rv reflect.Value, tagName string, lookup lookupFunc, mode defaultMode) error {
 	_, err := visitFields(rv, 0, func(field reflect.StructField, fv reflect.Value) (setKind, error) {
-		key, ok := field.Tag.Lookup(tagName)
-		if !ok || key == "-" || key == "" {
+		key, ok := tagKey(field.Tag, tagName)
+		if !ok {
 			return setNone, nil
 		}
 

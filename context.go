@@ -129,6 +129,7 @@ type Context struct {
 
 	queryCache  url.Values
 	queryCached bool
+	queryErr    error // what url.ParseQuery reported for rawQuery, kept for BindQuery
 
 	cookieCache  [][2]string
 	cookieCached bool
@@ -713,6 +714,7 @@ func (c *Context) reset() {
 		}
 		c.queryCache = nil
 		c.queryCached = false
+		c.queryErr = nil
 		c.cookieCache = c.cookieCache[:0]
 		c.cookieCached = false
 		if c.multipartForm != nil {
