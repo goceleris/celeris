@@ -12,10 +12,11 @@ var ErrQueueFull = errors.New("celeris/engine: worker write queue full")
 
 // DriverWriteLimit is the largest number of bytes a driver connection may
 // have pending in a worker's outbound queue, and so the largest single
-// [WorkerLoop.Write] that can ever succeed, on every Linux path: the
-// standalone driver loop, the epoll engine and the io_uring engine. A write
-// above it is refused with a [*WriteTooLargeError]; the drivers do not split
-// it (celeris#1357).
+// [WorkerLoop.Write] that can ever succeed, on the Linux paths that use a
+// worker loop: the standalone driver loop, the epoll engine and the io_uring
+// engine. A write above it is refused with a [*WriteTooLargeError]; the drivers
+// do not split it (celeris#1357). A driver connection that writes on a net.Conn
+// does not use a worker loop and has no such limit.
 const DriverWriteLimit = 64 << 20 // 64 MiB
 
 // WriteTooLargeError is returned by [WorkerLoop.Write] (and the WriteAndPoll

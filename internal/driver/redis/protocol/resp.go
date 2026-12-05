@@ -591,8 +591,21 @@ func (w *Writer) Grow(n int) {
 	w.buf = buf
 }
 
-// Reset empties the internal buffer without freeing it.
-func (w *Writer) Reset() { w.buf = w.buf[:0] }
+// MaxRetainedBuf is the largest buffer capacity a Writer keeps across a
+// [Writer.Reset]. A buffer that grew past it for one big command (a SET of a
+// 60 MiB value encodes to a 60 MiB frame) is dropped instead, so an idle
+// connection does not hold that memory for the rest of its life.
+const MaxRetainedBuf = 4 << 20
+
+// Reset empties the internal buffer. The buffer is kept for the next command
+// unless its capacity is above [MaxRetainedBuf], in which case it is released.
+func (w *Writer) Reset() {
+	if cap(w.buf) > MaxRetainedBuf {
+		w.buf = nil
+		return
+	}
+	w.buf = w.buf[:0]
+}
 
 // Bytes returns the serialized bytes.
 func (w *Writer) Bytes() []byte { return w.buf }

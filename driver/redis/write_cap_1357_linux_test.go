@@ -5,8 +5,8 @@ package redis
 // celeris#1357: a Redis SET of 4 MiB or more failed on Linux with "worker
 // write queue full" when the client ran on the standalone driver loop (no
 // WithEngine), whose per-conn cap was 4 MiB. The engine-hosted paths take
-// 64 MiB. Above 64 MiB the write fails on every path, and the error names
-// the limit.
+// 64 MiB. Above 64 MiB the write fails on the paths that use the driver loop, and
+// the error names the limit; the paths that write on a net.Conn have no limit.
 
 import (
 	"context"
@@ -56,7 +56,7 @@ func TestSetAbove64MiBNamesTheLimit1357(t *testing.T) {
 	defer cancel()
 	err = c.Set(ctx, "huge", val, 0)
 	if err == nil {
-		t.Fatal("SET of a 65 MiB value succeeded; the limit is 64 MiB on every Linux path")
+		t.Fatal("SET of a 65 MiB value succeeded; the limit is 64 MiB on the standalone driver loop")
 	}
 	if !errors.Is(err, ErrQueueFull) || !errors.Is(err, engine.ErrQueueFull) {
 		t.Fatalf("SET of 65 MiB: err = %v, want a match for ErrQueueFull", err)

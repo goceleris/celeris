@@ -311,6 +311,16 @@ func (c *redisConn) pollBeforeRearm() {
 	}
 }
 
+// unlockWriter ends a use of c.state.writer's buffer and releases writerMu.
+// The buffer is no longer needed once the write has returned (the engine
+// loops copy it, the direct path wrote it synchronously), so a buffer that a
+// big command grew past protocol.MaxRetainedBuf is dropped here, not kept by
+// an idle conn for its whole life. It costs one capacity compare per command.
+func (c *redisConn) unlockWriter() {
+	c.state.writer.Reset()
+	c.writerMu.Unlock()
+}
+
 // writeCommand encodes and sends one command. The writer's internal buffer
 // is passed directly to loop.Write — all current engine implementations
 // either copy the bytes (iouring / epoll / linux eventloop drivers append
@@ -321,7 +331,7 @@ func (c *redisConn) pollBeforeRearm() {
 //nolint:unparam // returned buffer retained for async callers that reuse it
 func (c *redisConn) writeCommand(args ...string) ([]byte, error) {
 	c.writerMu.Lock()
-	defer c.writerMu.Unlock()
+	defer c.unlockWriter()
 	// A closed conn's number may name another socket by now (celeris#929):
 	// refuse instead of writing to it. This is an early refusal, not a
 	// guard against a Close that lands after the check; a caller that can
@@ -374,7 +384,7 @@ func (c *redisConn) execDirect(ctx context.Context, req *redisRequest, args ...s
 // whole write+read round trip so concurrent writes can't clobber the buffer).
 // Shared by execDirect / exec2 / exec3.
 func (c *redisConn) execDirectBuf(ctx context.Context, req *redisRequest, buf []byte, watch bool) (*redisRequest, error) {
-	defer c.writerMu.Unlock()
+	defer c.unlockWriter()
 	if c.syncBuf == nil {
 		c.syncBuf = make([]byte, 16<<10)
 	}
@@ -570,7 +580,7 @@ func (c *redisConn) exec2(ctx context.Context, a0, a1 string) (*redisRequest, er
 	c.writerMu.Lock()
 	buf := c.state.writer.WriteCommand2(a0, a1)
 	err := c.loop.Write(c.fd, buf)
-	c.writerMu.Unlock()
+	c.unlockWriter()
 	if err != nil {
 		_ = c.closeWithErr(err)
 		return nil, err
@@ -600,7 +610,7 @@ func (c *redisConn) exec3(ctx context.Context, a0, a1, a2 string) (*redisRequest
 	c.writerMu.Lock()
 	buf := c.state.writer.WriteCommand3(a0, a1, a2)
 	err := c.loop.Write(c.fd, buf)
-	c.writerMu.Unlock()
+	c.unlockWriter()
 	if err != nil {
 		_ = c.closeWithErr(err)
 		return nil, err
@@ -662,7 +672,7 @@ func (c *redisConn) pollSync(buf []byte) (bool, error) {
 // endPoll is the deferred half of pollSync and pollSyncMulti: it releases
 // writerMu and, when the poll did not return, closes the conn.
 func (c *redisConn) endPoll(returned *bool) {
-	c.writerMu.Unlock()
+	c.unlockWriter()
 	if !*returned {
 		_ = c.closeWithErr(errSyncAborted)
 	}
