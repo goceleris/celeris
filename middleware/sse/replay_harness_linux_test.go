@@ -17,14 +17,18 @@ type replayCell struct {
 }
 
 // replayCells is every cell the SSE tests of this package run on: std, epoll
-// and io_uring (where it works) over HTTP/1.1 and h2c.
+// and io_uring (where it works) and Adaptive, over HTTP/1.1 and h2c.
 func replayCells(t *testing.T) []replayCell {
 	t.Helper()
 	var cells []replayCell
 	for _, c := range sseDisconnectCells(t) {
 		cells = append(cells, replayCell(c))
 	}
-	return append(cells, replayCell{"std/h2c", celeris.Std, true, true})
+	return append(cells,
+		replayCell{"std/h2c", celeris.Std, true, true},
+		replayCell{"adaptive/async", celeris.Adaptive, true, false},
+		replayCell{"adaptive/h2c", celeris.Adaptive, true, true},
+	)
 }
 
 func startReplayServer(t *testing.T, c replayCell, h celeris.HandlerFunc) (string, func()) {
