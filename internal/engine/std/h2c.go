@@ -197,6 +197,10 @@ func h2cPriorKnowledge(w http.ResponseWriter, wrap func(net.Conn) net.Conn) (net
 	buf := make([]byte, len(expectedBody))
 	n, err := io.ReadFull(rw, buf)
 	if err != nil {
+		// The connection is ours since the hijack: close it, which also gives its
+		// slot of Config.MaxConns back (left open, it would hold the slot until
+		// the garbage collector found it).
+		_ = conn.Close()
 		return nil, fmt.Errorf("h2c: error reading client preface: %w", err)
 	}
 	if string(buf[:n]) == expectedBody {

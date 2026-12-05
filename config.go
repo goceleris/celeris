@@ -30,7 +30,8 @@ type EngineType engine.EngineType
 const (
 	// Adaptive dynamically switches between Epoll and IOUring based on load (default on Linux).
 	// With [Config.MaxConns] set, a switch driven by load waits while the limit
-	// is reached and happens once a slot is free: the engine it leaves cannot
+	// is reached (including when idle connections have reached it and no client
+	// is waiting) and happens once a slot is free: the engine it leaves cannot
 	// take the clients waiting in its accept queue past the limit, and would
 	// reset them. A switch driven by a fault (the fall back from io_uring to
 	// epoll when io_uring is erroring) does not wait and can reset clients queued
@@ -804,8 +805,9 @@ type Config struct {
 	// it: connections still waiting in the accept queue are reset, as the pause
 	// cannot take them past the limit. On the adaptive engine a switch between
 	// epoll and io_uring pauses the engine it leaves in the same way. A switch
-	// driven by load waits while the limit is reached and happens once a slot is
-	// free; a switch driven by a fault (the fall back from io_uring to epoll when
+	// driven by load waits while the limit is reached, including when the limit
+	// is reached by idle connections and no client is waiting, and happens once
+	// a slot is free; a switch driven by a fault (the fall back from io_uring to epoll when
 	// io_uring is erroring) does not wait, and can reset the clients queued for a
 	// slot. A switch that begins below the limit can still reset them if the
 	// limit is reached while the engine it leaves lingers in its pause.

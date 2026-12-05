@@ -931,7 +931,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 && !e.userPaused && !fault {
 		e.switchRejected.Add(1)
 		if e.limitDeferLogged.CompareAndSwap(false, true) {
-			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot would be reset",
+			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot could be reset",
 				"max_conns", lim.Max(),
 			)
 		}
