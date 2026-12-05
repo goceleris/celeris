@@ -976,6 +976,37 @@ type pgConn struct {
 
 	serverParamsMu sync.RWMutex
 	serverParams   map[string]string
+
+	// pre17 is set once, when the server reports a server_version older than
+	// PostgreSQL 17: those servers have no interval infinity, so the codecs of a
+	// result on this conn get the interval decoder that prints the maximum and
+	// minimum bit patterns as the finite values they are there (see
+	// pinPre17Codecs). It is read once per result, never per cell.
+	pre17 atomic.Bool
+}
+
+// noteServerVersion records what the reported server_version means for the
+// interval decoder. A missing or unparsable version leaves the default (the
+// PostgreSQL 17 reading).
+func (c *pgConn) noteServerVersion(v string) {
+	if v == "" {
+		return
+	}
+	major := 0
+	for i := 0; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ {
+		major = major*10 + int(v[i]-'0')
+	}
+	c.pre17.Store(major > 0 && major < 17)
+}
+
+// pinPre17Codecs swaps the interval codec of the columns of a result on a
+// server older than PostgreSQL 17.
+func pinPre17Codecs(codecs []*protocol.TypeCodec, cols []protocol.ColumnDesc) {
+	for i := range cols {
+		if cols[i].TypeOID == protocol.OIDInterval {
+			codecs[i] = protocol.IntervalPre17Codec
+		}
+	}
 }
 
 // closeFDOnce closes c.fd exactly once, releasing its number. Only Close
@@ -1527,6 +1558,7 @@ func (c *pgConn) doStartup(ctx context.Context) error {
 	c.serverParamsMu.Lock()
 	c.serverParams = st.ServerParams
 	c.serverParamsMu.Unlock()
+	c.noteServerVersion(st.ServerParams["server_version"])
 	return nil
 }
 
@@ -1787,6 +1819,9 @@ func (c *pgConn) dispatch(msgType byte, payload []byte) error {
 			}
 			c.serverParams[k] = v
 			c.serverParamsMu.Unlock()
+			if k == "server_version" {
+				c.noteServerVersion(v)
+			}
 		}
 		return nil
 	case protocol.BackendNoticeResponse, protocol.BackendNotification:
@@ -2927,6 +2962,9 @@ func (c *pgConn) waitForQueryRows(ctx context.Context, req *pgRequest, textForma
 		sr.codecs = make([]*protocol.TypeCodec, len(req.columns))
 		for i, col := range req.columns {
 			sr.codecs[i] = protocol.LookupOID(col.TypeOID)
+		}
+		if c.pre17.Load() {
+			pinPre17Codecs(sr.codecs, req.columns)
 		}
 		return sr, nil
 	case <-req.doneCh:

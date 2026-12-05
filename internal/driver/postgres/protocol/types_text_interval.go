@@ -39,7 +39,20 @@ func appendIntervalPart(dst []byte, v int64, unit string, isZero, isBefore *bool
 	return dst
 }
 
-func decodeIntervalBinary(src []byte) (driver.Value, error) {
+func decodeIntervalBinary(src []byte) (driver.Value, error) { return decodeInterval(src, true) }
+
+// decodeIntervalBinaryPre17 is the decoder for a connection to a server older
+// than PostgreSQL 17: those servers have no interval infinity, and the largest
+// (smallest) value in all three fields is an ordinary finite interval there.
+func decodeIntervalBinaryPre17(src []byte) (driver.Value, error) { return decodeInterval(src, false) }
+
+// IntervalPre17Codec is the interval codec of a connection to a server older than
+// PostgreSQL 17, where the maximum and minimum bit patterns are finite values.
+// It is not registered: the driver picks it per connection, when it resolves
+// the codecs of a result, so the decoders carry no per-cell check.
+var IntervalPre17Codec = &TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinaryPre17, ScanType: reflect.TypeOf("")}
+
+func decodeInterval(src []byte, infinity bool) (driver.Value, error) {
 	if len(src) != 16 {
 		return nil, fmt.Errorf("postgres/protocol: interval length = %d", len(src))
 	}
@@ -48,11 +61,13 @@ func decodeIntervalBinary(src []byte) (driver.Value, error) {
 	mon := int64(int32(binary.BigEndian.Uint32(src[12:16])))
 	// PostgreSQL 17 and later: infinity is the maximum in all three fields,
 	// -infinity the minimum.
-	switch {
-	case tm == math.MaxInt64 && day == math.MaxInt32 && mon == math.MaxInt32:
-		return "infinity", nil
-	case tm == math.MinInt64 && day == math.MinInt32 && mon == math.MinInt32:
-		return "-infinity", nil
+	if infinity {
+		switch {
+		case tm == math.MaxInt64 && day == math.MaxInt32 && mon == math.MaxInt32:
+			return "infinity", nil
+		case tm == math.MinInt64 && day == math.MinInt32 && mon == math.MinInt32:
+			return "-infinity", nil
+		}
 	}
 	year, mon := mon/12, mon%12
 	// Every time field takes the sign of the whole time (truncating division).

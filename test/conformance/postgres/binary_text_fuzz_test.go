@@ -413,14 +413,10 @@ func intervalEdges(pgVersionNum int) []string {
 	}
 	if pgVersionNum >= 150000 {
 		e = append(e, "2562047788:00:54.775807", "-2562047788:00:54.775808", "9223372036854775807 microseconds", "-9223372036854775807 microseconds")
-		// All three fields at their largest value is the bit pattern PostgreSQL 17
-		// calls infinity. PostgreSQL 15 and 16 print it as a finite interval and the
-		// binary form cannot tell the two apart, so the driver prints infinity
-		// (measured by TestBinaryTextCodecsIntervalInfinity, named in
-		// doc_limits.go); PostgreSQL 18 rejects the literal.
-		if pgVersionNum >= 170000 {
-			e = append(e, "2147483647 months 2147483647 days 2562047788:00:54.775807", "-2147483648 months -2147483648 days -2562047788:00:54.775808")
-		}
+		// All three fields at their largest value: a finite interval on PostgreSQL
+		// 15 and 16 (the driver reads the server's version and prints it as the
+		// server does), infinity on 17 (the literal is rejected on 18).
+		e = append(e, "2147483647 months 2147483647 days 2562047788:00:54.775807", "-2147483648 months -2147483648 days -2562047788:00:54.775808")
 	}
 	if pgVersionNum >= 170000 {
 		e = append(e, "infinity", "-infinity")
