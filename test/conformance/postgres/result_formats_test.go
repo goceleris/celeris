@@ -15,9 +15,9 @@ import (
 
 // A prepared statement's result formats follow the description its server-side
 // statement has. The column of the table is an int4 when the statement is
-// prepared and an inet after ALTER TABLE ... TYPE; DEALLOCATE ALL then drops the
+// prepared and a point after ALTER TABLE ... TYPE; DEALLOCATE ALL then drops the
 // server's copy, the driver prepares the statement again, and the new
-// description (inet, no binary decoder) is asked for in text, on that call and
+// description (point, no binary decoder) is asked for in text, on that call and
 // on the next.
 //
 // Without the DEALLOCATE the server answers every later call of the old
@@ -54,7 +54,7 @@ func TestResultFormatsFollowTheReprepare(t *testing.T) {
 	}
 
 	for _, q := range []string{
-		"ALTER TABLE " + table + " ALTER COLUMN c TYPE inet USING '10.0.0.1'::inet",
+		"ALTER TABLE " + table + " ALTER COLUMN c TYPE point USING '(10,1)'::point",
 		"DEALLOCATE ALL",
 	} {
 		if _, err := conn.ExecContext(ctx, q); err != nil {
@@ -64,19 +64,19 @@ func TestResultFormatsFollowTheReprepare(t *testing.T) {
 	for i := range 2 {
 		var s string
 		var b []byte
-		if err := st.QueryRowContext(ctx, 1).Scan(&s); err != nil || s != "10.0.0.1" {
-			t.Fatalf("call %d after the change: *string %q err %v, want the text of the inet", i+1, s, err)
+		if err := st.QueryRowContext(ctx, 1).Scan(&s); err != nil || s != "(10,1)" {
+			t.Fatalf("call %d after the change: *string %q err %v, want the text of the point", i+1, s, err)
 		}
-		if err := st.QueryRowContext(ctx, 1).Scan(&b); err != nil || string(b) != "10.0.0.1" {
-			t.Fatalf("call %d after the change: *[]byte %q err %v, want the text of the inet", i+1, b, err)
+		if err := st.QueryRowContext(ctx, 1).Scan(&b); err != nil || string(b) != "(10,1)" {
+			t.Fatalf("call %d after the change: *[]byte %q err %v, want the text of the point", i+1, b, err)
 		}
 	}
 }
 
-// A cached query (the default path) whose column changes from int4 to inet gets
+// A cached query (the default path) whose column changes from int4 to point gets
 // the server's SQLSTATE 0A000 (cached plan must not change result type) on the
 // first call after the change, as before. The driver then drops the statement,
-// so the next call prepares it again and reads the inet in text. On main every
+// so the next call prepares it again and reads the point in text. On main every
 // later call returned the same error. A call inside a transaction is not
 // retried: the error aborts the transaction, and the call after the rollback
 // works.
@@ -106,7 +106,7 @@ func TestResultFormatsAfterSchemaChangeOnTheCachedPath(t *testing.T) {
 			t.Fatalf("before the change: %d err %v, want 7", n, err)
 		}
 	}
-	if _, err := conn.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE inet USING '10.0.0.1'::inet"); err != nil {
+	if _, err := conn.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE point USING '(10,1)'::point"); err != nil {
 		t.Fatal(err)
 	}
 	var s string
@@ -115,8 +115,8 @@ func TestResultFormatsAfterSchemaChangeOnTheCachedPath(t *testing.T) {
 		t.Fatalf("first call after the change: %q err %v, want SQLSTATE 0A000", s, err)
 	}
 	for i := range 2 {
-		if err := conn.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "10.0.0.1" {
-			t.Fatalf("call %d after the error: %q err %v, want the text of the inet", i+2, s, err)
+		if err := conn.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "(10,1)" {
+			t.Fatalf("call %d after the error: %q err %v, want the text of the point", i+2, s, err)
 		}
 	}
 
@@ -134,15 +134,15 @@ func TestResultFormatsAfterSchemaChangeOnTheCachedPath(t *testing.T) {
 		t.Fatalf("in a transaction: %q err %v, want SQLSTATE 0A000", s, err)
 	}
 	_ = tx.Rollback()
-	if err := conn.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "10.0.0.1/32" {
-		t.Fatalf("after the rollback: %q err %v, want 10.0.0.1/32 (the column is text now)", s, err)
+	if err := conn.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "(10,1)" {
+		t.Fatalf("after the rollback: %q err %v, want (10,1) (the column is text now)", s, err)
 	}
 }
 
 // Many callers on cached statements while ALTER TABLE ... TYPE runs. Each caller
 // has its own connection and so its own cached copy of the statement: it reads
 // the int4 until the change, sees SQLSTATE 0A000 at most once, and then reads the
-// inet in text for good. Any other error, a value out of that order, or a second
+// point in text for good. Any other error, a value out of that order, or a second
 // 0A000 fails the test. When every caller is done, each connection has exactly
 // one server statement for the query: the old one was closed once (a leak would
 // show as two, a missing one as zero).
@@ -202,7 +202,7 @@ func TestResultFormatsSchemaChangeWithManyCallers(t *testing.T) {
 					return
 				case s == "7" && !sawErr && !doneBefore:
 					before.Add(1)
-				case s == "10.0.0.1" && (sawErr || altered.Load()):
+				case s == "(10,1)" && (sawErr || altered.Load()):
 					after++
 				default:
 					errs <- fmt.Errorf("caller %d call %d: read %q (error seen: %v)", i, calls, s, sawErr)
@@ -219,7 +219,7 @@ func TestResultFormatsSchemaChangeWithManyCallers(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	altered.Store(true)
-	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE inet USING '10.0.0.1'::inet"); err != nil {
+	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE point USING '(10,1)'::point"); err != nil {
 		t.Fatal(err)
 	}
 	alterDone.Store(true)
@@ -286,7 +286,7 @@ func TestResultFormatsSchemaChangeOnASharedPool(t *testing.T) {
 				case err != nil:
 					bad <- fmt.Errorf("caller %d: %v", i, err)
 					return
-				case s != "7" && s != "10.0.0.1":
+				case s != "7" && s != "(10,1)":
 					bad <- fmt.Errorf("caller %d: read %q", i, s)
 					return
 				case s == "7" && doneBefore:
@@ -299,7 +299,7 @@ func TestResultFormatsSchemaChangeOnASharedPool(t *testing.T) {
 	for calls.Load() < 200 {
 		time.Sleep(2 * time.Millisecond)
 	}
-	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE inet USING '10.0.0.1'::inet"); err != nil {
+	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE point USING '(10,1)'::point"); err != nil {
 		t.Fatal(err)
 	}
 	alterDone.Store(true)
@@ -313,7 +313,7 @@ func TestResultFormatsSchemaChangeOnASharedPool(t *testing.T) {
 	}
 	var s string
 	for range conns * 2 {
-		if err := db.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "10.0.0.1" {
+		if err := db.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "(10,1)" {
 			t.Errorf("after the storm: %q err %v", s, err)
 		}
 	}

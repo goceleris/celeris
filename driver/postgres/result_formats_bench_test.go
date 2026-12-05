@@ -8,7 +8,7 @@ import (
 )
 
 // The per-execute cost of a cached or prepared query, native and through
-// database/sql, with columns that all have a codec (binary) and with an inet
+// database/sql, with columns that all have a codec (binary) and with a point
 // column that has none (text since the result formats are chosen per column).
 // The result formats are computed when the statement is prepared, so the two
 // shapes must allocate the same as before. The file uses only API that exists
@@ -19,7 +19,7 @@ import (
 func fmtBenchCols(uncoded bool) []fakeCol {
 	cols := []fakeCol{cellInt4(), cellText(), cellInt4(), cellInt4()}
 	if uncoded {
-		cols[2] = cellInet()
+		cols[2] = cellPoint()
 	}
 	return cols
 }

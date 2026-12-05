@@ -324,43 +324,21 @@
         {
           "id": "time",
           "label": "time",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -368,43 +346,21 @@
         {
           "id": "timetz",
           "label": "timetz",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -448,43 +404,21 @@
         {
           "id": "interval",
           "label": "interval",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -983,43 +917,21 @@
         {
           "id": "inet",
           "label": "inet",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -1027,43 +939,21 @@
         {
           "id": "cidr",
           "label": "cidr",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -1071,43 +961,43 @@
         {
           "id": "macaddr",
           "label": "macaddr",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
+              "dest": "*[]byte",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
+            }
+          ]
+        },
+        {
+          "id": "macaddr8",
+          "label": "macaddr8",
+          "returns": "`string` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
+          "null": [
+            "*sql.NullString"
+          ],
+          "fails": [
             {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -1115,43 +1005,21 @@
         {
           "id": "oid",
           "label": "oid",
-          "returns": "`[]byte` (text form)",
-          "works": [],
+          "returns": "`int64` (the text as []byte on a query without arguments)",
+          "works": [
+            "any",
+            "*string"
+          ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
             {
-              "dest": "any",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "*string",
-              "gap": "B3",
-              "scope": [
-                "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
+                "pool/nocache"
               ]
             }
           ]
@@ -1843,7 +1711,7 @@
     {
       "id": "B1",
       "release": "v1.6.0",
-      "summary": "With the native `Pool`, scanning an integer, numeric or uuid column into a `string` or a `[]byte` on a query with arguments gave the raw binary wire bytes instead of the text.",
+      "summary": "With the native `Pool`, scanning an integer, numeric or uuid column into a `string` or a `[]byte` on a query with arguments gave the raw binary wire bytes instead of the text. A `[]byte` still gets the wire bytes, by design, for a time, timetz, interval, inet, cidr, macaddr, macaddr8 or oid column, whose `string` and `any` are the text.",
       "fix": "#1333",
       "issue": "#1334"
     },
@@ -1867,7 +1735,7 @@
     {
       "id": "B3",
       "release": "v1.6.0",
-      "summary": "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) came back as raw binary bytes. The same query without arguments returned the text."
+      "summary": "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (money, bit, the geometric types, ranges, and arrays of numeric, date, timestamptz or enum) came back as raw binary bytes. The same query without arguments returned the text."
     },
     {
       "id": "B4",
