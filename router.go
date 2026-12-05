@@ -159,6 +159,13 @@ type router struct {
 
 // Route is an opaque handle to a registered route. Use the Name method to
 // assign a name for reverse lookup via [Server.URL].
+//
+// A Route stays valid for the life of the server: routes registered later,
+// including ones that share a path prefix with this one, do not change what
+// [Route.Use], [Route.Async], [Route.Sync] and [Route.Name] act on. The one
+// registration that does is a repeat of the same method and pattern (or a
+// catch-all of the same position under another name), which replaces the
+// handler of the route, so a Route kept from before acts on the new handler.
 type Route struct {
 	method string
 	path   string
@@ -200,8 +207,11 @@ func (r *Route) TryName(name string) error {
 	return nil
 }
 
-// Use prepends middleware to this specific route's handler chain.
-// Must be called before [Server.Start]. Panics if the route has no handlers.
+// Use adds middleware to this specific route's handler chain, directly before
+// the route's own handler. The chain keeps the server and group middleware the
+// route was registered with first, then the middleware of earlier Use calls on
+// this route, then the middleware passed here, then the handler. Must be called
+// before [Server.Start]. Panics if the route has no handlers.
 func (r *Route) Use(middleware ...HandlerFunc) *Route {
 	if r.node == nil || len(r.node.handlers) == 0 {
 		panic("celeris: Use called on route with no handlers")
