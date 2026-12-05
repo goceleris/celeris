@@ -47,13 +47,17 @@
 // /users/settings, /users/search and /users/:id registered, /users/se is
 // answered by /users/:id with id "se".
 //
-// One rule of the path syntax holds in every case:
+// Two rules of the path syntax hold in every case:
 //
 // A parameter whose position already holds a parameter of another name in a
 // route of the same method (/u/:id/:x, then /u/:name/static) panics at
 // registration with a message that names both routes, so a static segment wins
 // over a parameter whatever the order of registration; routes that use one
 // name (/u/:id and /u/:id/a) are fine.
+//
+// Repeated slashes in a request path are collapsed first and a trailing slash
+// is never removed, so /users/42// is /users/42/, which a route registered as
+// /users/:id does not match.
 //
 // Registering a route that already exists (the same method and pattern, or a
 // catch-all at the same position under another name) replaces the earlier
