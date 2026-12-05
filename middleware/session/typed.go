@@ -40,10 +40,10 @@ func intFromUint64(n uint64) (int, bool) {
 	return int(n), true
 }
 
-// toInt reports v as an int, and 0 with false when it is not one. It accepts every integer type, float32 and
-// float64 holding a whole number in range, json.Number, and named types whose
-// underlying type is one of those. Anything else, including a string and a
-// value out of range, reports false.
+// toInt reports v as an int, and 0 with false when it is not one. It accepts
+// every integer type, float32 and float64 holding a whole number in range,
+// json.Number, and named types whose underlying type is one of those.
+// Anything else, including a string and a value out of range, reports false.
 func toInt(v any) (int, bool) {
 	switch n := v.(type) {
 	case int:
@@ -93,9 +93,10 @@ func toInt(v any) (int, bool) {
 	return 0, false
 }
 
-// toFloat64 reports v as a float64, and 0 with false when it is not one. It accepts every integer and float type,
-// json.Number, and named types whose underlying type is one of those. Anything
-// else, including a string, reports false.
+// toFloat64 reports v as a float64, and 0 with false when it is not one. It
+// accepts every integer and float type, json.Number, and named types whose
+// underlying type is one of those. Anything else, including a string, reports
+// false.
 func toFloat64(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:

@@ -32,16 +32,18 @@
 // base64 string, and any value with a MarshalJSON or MarshalText method as
 // what that method wrote.
 //
-// For numbers, strings and bools, [Session.GetInt], [Session.GetFloat64],
-// [Session.GetString] and [Session.GetBool] return the same result in the
-// request that stored the value and in a later one, so read those with them
-// rather than by asserting the type of Get's result. They do not convert
-// between kinds: GetString on a time.Time, a []byte or a number returns ""
-// in the request that stored it, and the string form after a reload. GetInt
-// returns 0 for a number that is not whole (1.5) or does not fit an int, and
-// for a string. A float32 is widened to float64 when stored, so it keeps its
-// float32 digits (0.1 reads 0.10000000149). JSON keeps integers exact only
-// up to 2^53; store a larger one, such as a 64-bit ID, as a string.
+// For integers, float64 values, strings and bools, [Session.GetInt],
+// [Session.GetFloat64], [Session.GetString] and [Session.GetBool] return the
+// same result in the request that stored the value and in a later one, so
+// read those with them rather than by asserting the type of Get's result.
+// They do not convert between kinds: GetString on a time.Time or a []byte
+// returns "" in the request that stored it and the string form after a
+// reload, and on a number it returns "" in both. GetInt returns 0 for a
+// number that is not whole (1.5) or does not fit an int, and for a string.
+// A float32 is the exception among numbers: GetFloat64 reads its float32
+// digits in the request that stored it (0.1 reads 0.10000000149) and the
+// shortest decimal after a reload (0.1). JSON keeps integers exact only up to
+// 2^53; store a larger one, such as a 64-bit ID, as a string.
 //
 // # When the cookie is emitted
 //

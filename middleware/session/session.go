@@ -265,11 +265,12 @@ func (s *Session) removeSessionCookie(c *celeris.Context) {
 // request the value comes back as float64 for every number (int, int64,
 // uint and float32 included), string for a string, bool for a bool,
 // map[string]any for a map or a struct, []any for a slice, and string for a
-// time.Time (RFC 3339) or a []byte (base64). For numbers, strings and bools,
-// the typed getters return the same result before and after the save, so use
-// them instead of asserting the type of Get's result. They do not turn a
-// time.Time or a []byte into a string: GetString returns "" for one in the
-// request that stored it.
+// time.Time (RFC 3339) or a []byte (base64). For integers, float64 values,
+// strings and bools, the typed getters return the same result before and
+// after the save, so use them instead of asserting the type of Get's result.
+// They do not turn a time.Time or a []byte into a string: GetString returns
+// "" for one in the request that stored it. A float32 reads its float32
+// digits in the request that stored it and the shortest decimal after.
 func (s *Session) Get(key string) (any, bool) {
 	v, ok := s.data[key]
 	return v, ok
