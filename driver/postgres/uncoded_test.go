@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,22 +14,22 @@ import (
 // type that is not listed (an enum's binary form is its text) is left alone,
 // and the simple protocol's text is the value.
 func TestScanRawBinaryOnlyTypeIntoString(t *testing.T) {
-	interval := make([]byte, 16)
+	raw := make([]byte, 16)
 	binaryCol := func(oid uint32) protocol.ColumnDesc {
 		return protocol.ColumnDesc{TypeOID: oid, FormatCode: protocol.FormatBinary}
 	}
-	for _, oid := range []uint32{1186, 1083, 869, 650, 829, 26, 1231, 1182} {
+	for _, oid := range []uint32{600, 790, 1560, 3904, 3614, 1231, 1182, 1041, 1187, 1183, 1028, 651, 775, 1040, 1270} {
 		var s string
-		err := scanRaw(&s, interval, nil, binaryCol(oid), false)
+		err := scanRaw(&s, raw, nil, binaryCol(oid), false)
 		if err == nil || !strings.Contains(err.Error(), binaryOnlyTypes[oid]) || !strings.Contains(err.Error(), "::text") || s != "" {
 			t.Errorf("oid %d into *string: got %q err %v, want an error naming %q and ::text", oid, s, err, binaryOnlyTypes[oid])
 		}
 		var b []byte
-		if err := scanRaw(&b, interval, nil, binaryCol(oid), false); err != nil || len(b) != 16 {
+		if err := scanRaw(&b, raw, nil, binaryCol(oid), false); err != nil || len(b) != 16 {
 			t.Errorf("oid %d into *[]byte: got %q err %v, want the wire bytes (as v1.5.11)", oid, b, err)
 		}
 		var a any
-		if err := scanRaw(&a, interval, nil, binaryCol(oid), false); err != nil {
+		if err := scanRaw(&a, raw, nil, binaryCol(oid), false); err != nil {
 			t.Errorf("oid %d into *any: %v", oid, err)
 		} else if got, ok := a.([]byte); !ok || len(got) != 16 {
 			t.Errorf("oid %d into *any: got %#v, want the raw bytes as in v1.5.11", oid, a)
@@ -40,12 +41,12 @@ func TestScanRawBinaryOnlyTypeIntoString(t *testing.T) {
 		t.Errorf("unlisted OID: got %q err %v, want happy", s, err)
 	}
 	// The simple protocol reads text: the text is the value.
-	if err := scanRaw(&s, []byte("1 day 02:03:04"), nil, protocol.ColumnDesc{TypeOID: 1186}, true); err != nil || s != "1 day 02:03:04" {
+	if err := scanRaw(&s, []byte("(1,2)"), nil, protocol.ColumnDesc{TypeOID: 600}, true); err != nil || s != "(1,2)" {
 		t.Errorf("text format: got %q err %v", s, err)
 	}
 	// A NULL is a NULL.
 	s = "STALE"
-	if err := scanRaw(&s, nil, nil, binaryCol(1186), false); err != nil || s != "" {
+	if err := scanRaw(&s, nil, nil, binaryCol(600), false); err != nil || s != "" {
 		t.Errorf("NULL: got %q err %v", s, err)
 	}
 }
@@ -59,7 +60,7 @@ func TestStreamedRowBinaryOnlyTypeIntoString(t *testing.T) {
 	close(doneCh)
 	var errVal atomic.Pointer[error]
 	sr := &streamRows{
-		columns: []protocol.ColumnDesc{{Name: "i", TypeOID: 1186, FormatCode: protocol.FormatBinary}},
+		columns: []protocol.ColumnDesc{{Name: "i", TypeOID: 600, FormatCode: protocol.FormatBinary}},
 		codecs:  []*protocol.TypeCodec{nil},
 		rowCh:   rowCh,
 		doneCh:  doneCh,
@@ -70,11 +71,141 @@ func TestStreamedRowBinaryOnlyTypeIntoString(t *testing.T) {
 		t.Fatal("no row")
 	}
 	var s string
-	if err := rows.Scan(&s); err == nil || !strings.Contains(err.Error(), "interval") || !strings.Contains(err.Error(), "::text") {
-		t.Errorf("got %q err %v, want an error naming interval and ::text", s, err)
+	if err := rows.Scan(&s); err == nil || !strings.Contains(err.Error(), "point") || !strings.Contains(err.Error(), "::text") {
+		t.Errorf("got %q err %v, want an error naming point and ::text", s, err)
 	}
 	var a any
 	if err := rows.Scan(&a); err != nil {
 		t.Errorf("*any: %v", err)
+	}
+}
+
+// The eight types with a binary-to-text codec (time, timetz, interval, inet,
+// cidr, macaddr, macaddr8, oid) are asked for in binary on every path and are
+// not in the binary-only list: a *string gets the text the codec decodes, an
+// *any the same text as a string (oid: an int64), and a *[]byte the wire bytes
+// as in v1.5.11. Their arrays have no codec and stay listed.
+func TestScanRawDecodedTypes(t *testing.T) {
+	for _, c := range []struct {
+		oid  uint32
+		name string
+		wire []byte
+		text string
+		any  any
+	}{
+		{protocol.OIDOid, "oid", []byte{0xff, 0xff, 0xff, 0xff}, "4294967295", int64(4294967295)},
+		{protocol.OIDTime, "time", []byte{0, 0, 0, 0x0a, 0x8b, 0xe6, 0x26, 0x08}, "12:34:56.789", "12:34:56.789"},
+		{protocol.OIDInet, "inet", []byte{2, 24, 0, 4, 192, 168, 1, 5}, "192.168.1.5/24", "192.168.1.5/24"},
+		{protocol.OIDInet, "inet /32", []byte{2, 32, 0, 4, 10, 0, 0, 1}, "10.0.0.1", "10.0.0.1"},
+		{protocol.OIDCidr, "cidr", []byte{2, 8, 1, 4, 10, 0, 0, 0}, "10.0.0.0/8", "10.0.0.0/8"},
+		{protocol.OIDMacaddr, "macaddr", []byte{8, 0, 0x2b, 1, 2, 3}, "08:00:2b:01:02:03", "08:00:2b:01:02:03"},
+		{protocol.OIDMacaddr8, "macaddr8", []byte{8, 0, 0x2b, 1, 2, 3, 4, 5}, "08:00:2b:01:02:03:04:05", "08:00:2b:01:02:03:04:05"},
+	} {
+		codec := protocol.LookupOID(c.oid)
+		if codec == nil || codec.DecodeBinary == nil {
+			t.Fatalf("%s: no binary decoder registered", c.name)
+		}
+		if _, listed := binaryOnlyTypes[c.oid]; listed || needsTextResult(c.oid) {
+			t.Errorf("%s (oid %d) is listed as read in text, but it has a decoder", c.name, c.oid)
+		}
+		if f := resultFormatsFor([]protocol.ColumnDesc{{TypeOID: c.oid}}); len(f) != 1 || f[0] != protocol.FormatBinary {
+			t.Errorf("%s: result formats %v, want binary", c.name, f)
+		}
+		col := protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatBinary}
+		var s string
+		if err := scanRaw(&s, c.wire, codec, col, false); err != nil || s != c.text {
+			t.Errorf("%s into *string: %q err %v, want %q", c.name, s, err, c.text)
+		}
+		var b []byte
+		if err := scanRaw(&b, c.wire, codec, col, false); err != nil || !slices.Equal(b, c.wire) {
+			t.Errorf("%s into *[]byte: %x err %v, want the wire bytes %x (as v1.5.11)", c.name, b, err, c.wire)
+		}
+		var a any
+		if err := scanRaw(&a, c.wire, codec, col, false); err != nil || a != c.any {
+			t.Errorf("%s into *any: %#v err %v, want %#v", c.name, a, err, c.any)
+		}
+	}
+	// timetz and interval wire forms are 12 and 16 bytes.
+	for _, c := range []struct {
+		oid  uint32
+		wire []byte
+		text string
+	}{
+		{protocol.OIDTimetz, []byte{0, 0, 0, 0x0a, 0x8b, 0xe6, 0x26, 0x08, 0xff, 0xff, 0xb2, 0xa8}, "12:34:56.789+05:30"},
+		{protocol.OIDInterval, []byte{0x00, 0x00, 0x00, 0x01, 0xb8, 0x1e, 0xe6, 0x00, 0, 0, 0, 1, 0, 0, 0, 0}, "1 day 02:03:04"},
+	} {
+		codec := protocol.LookupOID(c.oid)
+		col := protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatBinary}
+		var b []byte
+		if err := scanRaw(&b, c.wire, codec, col, false); err != nil || !slices.Equal(b, c.wire) {
+			t.Errorf("oid %d into *[]byte: %x err %v, want the wire bytes", c.oid, b, err)
+		}
+		var s string
+		if err := scanRaw(&s, c.wire, codec, col, false); err != nil || s != c.text {
+			t.Errorf("oid %d into *string: %q err %v, want %q", c.oid, s, err, c.text)
+		}
+	}
+}
+
+// An oid is a number: it scans into the float and bool destinations as an
+// integer column does (v1.5.11 held its wire bytes, which neither accepted).
+func TestScanRawOidIntoNumberDestinations(t *testing.T) {
+	codec := protocol.LookupOID(protocol.OIDOid)
+	col := protocol.ColumnDesc{TypeOID: protocol.OIDOid, FormatCode: protocol.FormatBinary}
+	wire := []byte{0, 0, 0, 1}
+	var f float64
+	if err := scanRaw(&f, wire, codec, col, false); err != nil || f != 1 {
+		t.Errorf("oid into *float64: %v err %v", f, err)
+	}
+	var b bool
+	if err := scanRaw(&b, wire, codec, col, false); err != nil || !b {
+		t.Errorf("oid into *bool: %v err %v", b, err)
+	}
+	var n int64
+	if err := scanRaw(&n, []byte{0xff, 0xff, 0xff, 0xff}, codec, col, false); err != nil || n != 4294967295 {
+		t.Errorf("oid into *int64: %d err %v", n, err)
+	}
+}
+
+// A streamed row (the event loop's asynchronous path past 64 rows) holds the
+// decoded value; a native *[]byte of the eight decoded types still gets the
+// wire bytes, as on the buffered path (decision 1), and *string the text.
+func TestStreamedRowBytesOfTheEightAreWireBytes(t *testing.T) {
+	for _, c := range []struct {
+		oid  uint32
+		wire []byte
+		text string
+	}{
+		{protocol.OIDInet, []byte{2, 32, 0, 4, 10, 0, 0, 1}, "10.0.0.1"},
+		{protocol.OIDMacaddr, []byte{8, 0, 0x2b, 1, 2, 3}, "08:00:2b:01:02:03"},
+		{protocol.OIDOid, []byte{0xff, 0xff, 0xff, 0xff}, "4294967295"},
+		{protocol.OIDTime, []byte{0, 0, 0, 10, 0x8b, 0xe6, 0x26, 0x08}, "12:34:56.789"},
+	} {
+		rowCh := make(chan [][]byte, 1)
+		rowCh <- [][]byte{c.wire}
+		close(rowCh)
+		doneCh := make(chan struct{})
+		close(doneCh)
+		var errVal atomic.Pointer[error]
+		sr := &streamRows{
+			columns: []protocol.ColumnDesc{{Name: "v", TypeOID: c.oid, FormatCode: protocol.FormatBinary}},
+			codecs:  []*protocol.TypeCodec{protocol.LookupOID(c.oid)},
+			rowCh:   rowCh,
+			doneCh:  doneCh,
+			errVal:  &errVal,
+		}
+		rows := acquireRows(sr, nil, nil)
+		if !rows.Next() {
+			t.Fatalf("oid %d: no row", c.oid)
+		}
+		var b []byte
+		if err := rows.Scan(&b); err != nil || !slices.Equal(b, c.wire) {
+			t.Errorf("oid %d streamed into *[]byte: %q err %v, want the wire bytes %q", c.oid, b, err, c.wire)
+		}
+		var s string
+		if err := rows.Scan(&s); err != nil || s != c.text {
+			t.Errorf("oid %d streamed into *string: %q err %v, want %q", c.oid, s, err, c.text)
+		}
+		_ = rows.Close()
 	}
 }

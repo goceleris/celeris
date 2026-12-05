@@ -58,10 +58,7 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = cel.ExecContext(context.Background(), "DROP TYPE IF EXISTS "+enum) })
 
-	const (
-		bNoCodec = "B3 no codec: celeris returns binary wire bytes on the extended protocol"
-		bBC      = "B5 celeris cannot parse a BC date in a text result"
-	)
+	const bBC = "B5 celeris cannot parse a BC date in a text result"
 	type refCase struct {
 		name string
 		expr string // SELECT expression
@@ -95,13 +92,13 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 		{name: "uuid", expr: "'550e8400-e29b-41d4-a716-446655440000'::uuid", kind: "text"},
 		{name: "date", expr: "'2025-01-15'::date", kind: "date"},
 		{name: "date_bc", expr: "'0044-03-15 BC'::date", kind: "date", bugS: bBC},
-		{name: "time", expr: "'12:34:56.789'::time", kind: "tod", bugX: bNoCodec},
+		{name: "time", expr: "'12:34:56.789'::time", kind: "tod"},
 		{name: "timestamp", expr: "'2025-01-15 12:34:56.789123'::timestamp", kind: "wall"},
 		{name: "timestamptz", expr: "'2025-01-15 12:34:56.789123+00'::timestamptz", kind: "instant"},
 		{name: "timestamptz_offset", expr: "'2025-01-15 12:34:56+05:30'::timestamptz", kind: "instant"},
-		{name: "interval", expr: "'1 year 2 mons 3 days 04:05:06.789'::interval", kind: "text", bugX: bNoCodec},
-		{name: "inet", expr: "'192.168.1.5/24'::inet", kind: "text", bugX: bNoCodec},
-		{name: "cidr", expr: "'10.0.0.0/8'::cidr", kind: "text", bugX: bNoCodec},
+		{name: "interval", expr: "'1 year 2 mons 3 days 04:05:06.789'::interval", kind: "text"},
+		{name: "inet", expr: "'192.168.1.5/24'::inet", kind: "text"},
+		{name: "cidr", expr: "'10.0.0.0/8'::cidr", kind: "text"},
 		{name: "enum", expr: "'happy'::" + enum, kind: "text"},
 		{name: "null_int4", expr: "NULL::int4", kind: "null"},
 		{name: "null_text", expr: "NULL::text", kind: "null"},

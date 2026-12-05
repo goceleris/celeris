@@ -976,6 +976,45 @@ type pgConn struct {
 
 	serverParamsMu sync.RWMutex
 	serverParams   map[string]string
+
+	// pre17 is set once, when the server reports a server_version older than
+	// PostgreSQL 17: those servers have no interval infinity, so the codecs of a
+	// result on this conn get the interval decoder that prints the maximum and
+	// minimum bit patterns as the finite values they are there (see
+	// pinPre17Codecs). It is read once per result, never per cell.
+	pre17 atomic.Bool
+}
+
+// noteServerVersion records what the reported server_version means for the
+// interval decoder. Only a version that starts with a number updates the
+// reading: a report with no leading number (a pooler's own string such as
+// "PgBouncer 1.24", an empty value) leaves the reading as it was, and a conn
+// that has not yet had a parsable report has the PostgreSQL 17 reading. It is
+// called wherever the conn stores a server_version ParameterStatus, so the flag
+// and ServerParam read one value: the connection's own report. Behind PgBouncer
+// that is the backend's version, which the pooler forwards at client login, not
+// the pooler's; a backend that changes version mid-connection keeps the old
+// reading until a new parsable ParameterStatus arrives (see
+// [protocol.IntervalPre17Codec]).
+func (c *pgConn) noteServerVersion(v string) {
+	major := 0
+	for i := 0; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ {
+		major = major*10 + int(v[i]-'0')
+	}
+	if major == 0 {
+		return
+	}
+	c.pre17.Store(major < 17)
+}
+
+// pinPre17Codecs swaps the interval codec of the columns of a result on a
+// server older than PostgreSQL 17.
+func pinPre17Codecs(codecs []*protocol.TypeCodec, cols []protocol.ColumnDesc) {
+	for i := range cols {
+		if cols[i].TypeOID == protocol.OIDInterval {
+			codecs[i] = protocol.IntervalPre17Codec
+		}
+	}
 }
 
 // closeFDOnce closes c.fd exactly once, releasing its number. Only Close
@@ -1524,8 +1563,23 @@ func (c *pgConn) doStartup(ctx context.Context) error {
 	}
 	c.pid = st.PID
 	c.secret = st.Secret
+	// dispatch stores every ParameterStatus the server sends, the startup's own
+	// included (it consumes them before the startup state sees them), so the
+	// conn's map already holds the startup values: keep them. The startup state's
+	// copy only fills what dispatch did not see. Replacing the map, as v1.5.11
+	// did, dropped every value ParameterStatus had stored (ServerParam returned "").
 	c.serverParamsMu.Lock()
-	c.serverParams = st.ServerParams
+	if c.serverParams == nil {
+		c.serverParams = map[string]string{}
+	}
+	for k, v := range st.ServerParams {
+		if _, ok := c.serverParams[k]; !ok {
+			c.serverParams[k] = v
+			if k == "server_version" {
+				c.noteServerVersion(v)
+			}
+		}
+	}
 	c.serverParamsMu.Unlock()
 	return nil
 }
@@ -1787,6 +1841,9 @@ func (c *pgConn) dispatch(msgType byte, payload []byte) error {
 			}
 			c.serverParams[k] = v
 			c.serverParamsMu.Unlock()
+			if k == "server_version" {
+				c.noteServerVersion(v)
+			}
 		}
 		return nil
 	case protocol.BackendNoticeResponse, protocol.BackendNotification:
@@ -2927,6 +2984,9 @@ func (c *pgConn) waitForQueryRows(ctx context.Context, req *pgRequest, textForma
 		sr.codecs = make([]*protocol.TypeCodec, len(req.columns))
 		for i, col := range req.columns {
 			sr.codecs[i] = protocol.LookupOID(col.TypeOID)
+		}
+		if c.pre17.Load() {
+			pinPre17Codecs(sr.codecs, req.columns)
 		}
 		return sr, nil
 	case <-req.doneCh:

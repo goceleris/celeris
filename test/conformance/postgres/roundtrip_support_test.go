@@ -103,9 +103,13 @@ var rtReturns = map[string]string{
 	"bytea": "[]byte", "json": "[]byte", "uuid": "string",
 	"date": "time.Time", "date (BC, a year before 1)": "time.Time", "timestamp": "time.Time", "timestamptz": "time.Time",
 	"enum (a type you create)": "[]byte",
+	// A binary-to-text decoder: the server's text as a string on a query with
+	// arguments, and the text as []byte on a query without (oid: an int64, then
+	// the text as []byte).
+	"time": "string (the text as []byte on a query without arguments)", "timetz": "string (the text as []byte on a query without arguments)", "interval": "string (the text as []byte on a query without arguments)",
+	"inet": "string (the text as []byte on a query without arguments)", "cidr": "string (the text as []byte on a query without arguments)", "macaddr": "string (the text as []byte on a query without arguments)", "macaddr8": "string (the text as []byte on a query without arguments)",
+	"oid": "int64 (the text as []byte on a query without arguments)",
 	// No codec: the PostgreSQL text form as []byte.
-	"time": "[]byte (text form)", "timetz": "[]byte (text form)", "interval": "[]byte (text form)",
-	"inet": "[]byte (text form)", "cidr": "[]byte (text form)", "macaddr": "[]byte (text form)", "oid": "[]byte (text form)",
 	"numeric[]": "[]byte (text form)", "date[]": "[]byte (text form)", "timestamptz[]": "[]byte (text form)", "enum[]": "[]byte (text form)",
 	// Arrays with a codec: a Go slice on binary results, the literal on text results.
 	"int2[]": "[]driver.Value", "int4[]": "[]driver.Value", "int8[]": "[]driver.Value", "text[]": "[]driver.Value",
@@ -258,11 +262,11 @@ func rtUniqueIDs(t *testing.T, rows []supporttable.Row) {
 // leaves rtKnownBug (TestSupportTable fails for a stale entry).
 var rtGaps = []supporttable.Gap{
 	{ID: "B1", Release: supporttable.V160, Fix: "#1333", Issue: "#1334",
-		Summary: "With the native `Pool`, scanning an integer, numeric or uuid column into a `string` or a `[]byte` on a query with arguments gave the raw binary wire bytes instead of the text."},
+		Summary: "With the native `Pool`, scanning an integer, numeric or uuid column into a `string` or a `[]byte` on a query with arguments gave the raw binary wire bytes instead of the text. A `[]byte` still gets the wire bytes, by design, for a time, timetz, interval, inet, cidr, macaddr, macaddr8 or oid column, whose `string` and `any` are the text."},
 	{ID: "B2", Release: supporttable.V160, Fix: "#1333",
 		Summary: "With the native `Pool` and a query without arguments, scanning a bytea column into a `[]byte` gave the text form (`\\x00ff...`) instead of the bytes."},
 	{ID: "B3", Release: supporttable.V160,
-		Summary: "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) came back as raw binary bytes. The same query without arguments returned the text."},
+		Summary: "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (money, bit, the geometric types, ranges, and arrays of numeric, date, timestamptz or enum) came back as raw binary bytes. The same query without arguments returned the text."},
 	{ID: "B4", Release: supporttable.V161,
 		Summary: "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool` you get the raw binary bytes today and an error as well from v1.6.0 on. Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
 		Error:   "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string"},
