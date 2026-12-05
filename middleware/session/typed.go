@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"reflect"
 	"strconv"
@@ -22,7 +23,7 @@ import (
 func intFromFloat(f float64, bits int) (int, bool) {
 	// f != Trunc(f) is also true for NaN. The bounds are exact powers of two:
 	// float64(math.MaxInt64) rounds up to 2^63 and would let 2^63 through.
-	lim := math.Ldexp(1, bits-1)
+	lim := float64(uint64(1) << (bits - 1)) // exact: a power of two
 	if f != math.Trunc(f) || f < -lim || f >= lim {
 		return 0, false
 	}
@@ -84,8 +85,14 @@ func toIntBits(v any, bits int) (int, bool) {
 	case float32:
 		return intFromFloat(float64(n), bits)
 	case json.Number:
-		if i, err := n.Int64(); err == nil {
+		i, err := n.Int64()
+		if err == nil {
 			return intFromInt64(i, bits)
+		}
+		if errors.Is(err, strconv.ErrRange) {
+			// An integer literal outside int64: Float64 would round it to
+			// +-2^63 and the lower bound would then be accepted.
+			return 0, false
 		}
 		if f, err := n.Float64(); err == nil {
 			return intFromFloat(f, bits)
