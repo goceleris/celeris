@@ -61,6 +61,11 @@ func TestKeptRecordSurvivesNextRequest(t *testing.T) {
 			var recs []slog.Record
 			addr, stop := startKeptServer(t, func() *celeris.Server {
 				srv := celeris.New(celeris.Config{Engine: a.engine, AsyncHandlers: a.async})
+				// What proxy middleware stores from a forwarding header.
+				srv.Use(func(c *celeris.Context) error {
+					c.SetClientIP(c.Header("x-forwarded-for"))
+					return c.Next()
+				})
 				srv.Use(logger.New(logger.Config{
 					Output:             slog.New(keepHandler{mu: &mu, recs: &recs}),
 					LogHost:            true,

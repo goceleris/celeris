@@ -60,13 +60,12 @@ type Config struct {
 	RateFunc func(c *celeris.Context) (rate string, err error)
 
 	// KeyFunc extracts the rate limit key from the request. Default:
-	// c.ClientIP() — which means the proxy middleware MUST be installed
-	// (Server.Pre(proxy.New(...))) when running behind a reverse proxy.
-	// Without proxy, ClientIP() returns the immediate peer (the load
-	// balancer's address), so all real clients share one bucket and a
-	// single noisy client triggers a global DoS for everyone behind the
-	// same hop. With a misconfigured TrustedProxies range, attackers can
-	// spoof X-Forwarded-For and escape their bucket. Verify the chain
+	// c.ClientIP(). Without [celeris.Config].TrustedProxies, ClientIP()
+	// is the connection's peer address and ignores X-Forwarded-For and
+	// X-Real-Ip, so behind a reverse proxy every client shares the proxy's
+	// bucket. To key on the real client, configure TrustedProxies or install
+	// the proxy middleware (Server.Pre(proxy.New(...))) so ClientIP() reads
+	// the forwarding headers only from trusted hops, and verify the chain
 	// before relying on the default.
 	KeyFunc func(c *celeris.Context) string
 
@@ -145,10 +144,7 @@ func applyDefaults(cfg Config) Config {
 	}
 	if cfg.KeyFunc == nil {
 		cfg.KeyFunc = func(c *celeris.Context) string {
-			if ip := c.ClientIP(); ip != "" {
-				return ip
-			}
-			return c.RemoteAddr()
+			return c.ClientIP()
 		}
 	}
 	if cfg.Shards <= 0 {

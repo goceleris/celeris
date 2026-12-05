@@ -110,7 +110,7 @@ func TestSpanAttributes(t *testing.T) {
 	mw := New(Config{TracerProvider: tp, CollectClientIP: true})
 	handler := func(c *celeris.Context) error { return c.String(200, "ok") }
 	err := runChain(t, []celeris.HandlerFunc{mw, handler}, "GET", "/attrs",
-		celeristest.WithHeader("x-forwarded-for", "10.0.0.1"),
+		celeristest.WithRemoteAddr("10.0.0.1:4000"),
 		celeristest.WithHeader("user-agent", "TestAgent/1.0"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -650,7 +650,7 @@ func TestCollectClientIPDefault(t *testing.T) {
 	mw := New(Config{TracerProvider: tp})
 	handler := func(c *celeris.Context) error { return c.String(200, "ok") }
 	err := runChain(t, []celeris.HandlerFunc{mw, handler}, "GET", "/ip-test",
-		celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+		celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -673,7 +673,7 @@ func TestCollectClientIPTrue(t *testing.T) {
 	mw := New(Config{TracerProvider: tp, CollectClientIP: true})
 	handler := func(c *celeris.Context) error { return c.String(200, "ok") }
 	err := runChain(t, []celeris.HandlerFunc{mw, handler}, "GET", "/ip-test",
-		celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+		celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -814,7 +814,7 @@ func TestSemconvAttributeKeys(t *testing.T) {
 	mw := New(Config{TracerProvider: tp, CollectClientIP: true})
 	handler := func(c *celeris.Context) error { return c.String(200, "ok") }
 	err := runChain(t, []celeris.HandlerFunc{mw, handler}, "GET", "/semconv-test",
-		celeristest.WithHeader("x-forwarded-for", "10.0.0.1"),
+		celeristest.WithRemoteAddr("10.0.0.1:4000"),
 		celeristest.WithHeader("user-agent", "TestAgent/1.0"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
