@@ -166,16 +166,19 @@ type H1State struct {
 	// (AtRequestBoundary) uses it to refuse a conn whose buffer holds a
 	// half-received chunked body.
 	chunkedInProgress bool
-	chunkHeadLen      int
+	// chunkAliased: chunkBuf is a view of state.buffer's array (scanChunked),
+	// so the buffer must be given up before it is written again. Declared beside
+	// chunkedInProgress so the two flags share one word: apart they left seven
+	// bytes of padding each, which put H1State over the Go size class it is
+	// allocated in (see TestH1StateStaysInItsSizeClass).
+	chunkAliased bool
+	chunkHeadLen int
 	// chunkExcess is the non-data framing of the chunked request in flight
 	// beyond what its data pays for, as net/http counts it (celeris#889): each
 	// chunk adds its size line and the CRLF after its data, takes off 16 plus
 	// twice its data, and the sum is floored at 0. Past maxChunkExcess the
 	// request is refused. Carried across ProcessH1 calls with the body.
 	chunkExcess int64
-	// chunkAliased: chunkBuf is a view of state.buffer's array (scanChunked),
-	// so the buffer must be given up before it is written again.
-	chunkAliased bool
 	// chunkBuf is the decoded chunked body of the request in flight. It is
 	// handed to the handler and dropped, never reused: a handler may keep
 	// c.Body() until it returns, and an async or detached one longer. A large

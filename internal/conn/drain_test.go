@@ -118,17 +118,20 @@ func TestH1StateDrainIsLazy(t *testing.T) {
 	}
 }
 
-// H1State is allocated one per connection, and 704 bytes is the Go size class
-// that its pointer to the drain state fits in exactly (696 before it was added):
-// one more field makes it 768, 9 percent more memory for every connection of
-// the server, whether or not it ever waits. Put a new field into a hole, or
-// raise this bound on purpose.
+// H1State is allocated one per connection. It holds pointers and is over 512
+// bytes, so the allocator adds an 8-byte header and the object is
+// size+8 bytes: 696+8 is exactly the 704-byte Go size class, and one more
+// word makes it 712, the 768 class, 64 bytes more for every connection of the
+// server, whether or not it ever waits (measured: +65 B/op in
+// BenchmarkDetachAllocs). The field that points to the drain state is paid for by
+// packing the two chunk flags together. Put a new field into a hole, or raise
+// this bound on purpose, with a measurement.
 func TestH1StateStaysInItsSizeClass(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("size classes below are the 64-bit ones")
 	}
 	const class = 704
-	if sz := unsafe.Sizeof(H1State{}); sz > class {
-		t.Fatalf("H1State is %d bytes, over its %d-byte size class", sz, class)
+	if sz := unsafe.Sizeof(H1State{}) + 8; sz > class { // the allocator's header
+		t.Fatalf("H1State is %d bytes with its malloc header, over its %d-byte size class", sz, class)
 	}
 }

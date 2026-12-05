@@ -3,12 +3,15 @@ package celeris
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
@@ -106,6 +109,44 @@ func TestWaitDrainStdRow(t *testing.T) {
 		if p.unsent != 0 || p.err != nil || p.elapsed > 100*time.Millisecond {
 			t.Errorf("std probe %d: Unsent=%d WaitDrain=%v after %v, want 0, nil, at once", i, p.unsent, p.err, p.elapsed)
 		}
+	}
+}
+
+// The std row over HTTP/2 (h2c, prior knowledge): the same answers, the writer
+// being net/http's.
+func TestWaitDrainStdHTTP2Row(t *testing.T) {
+	res := make(chan wdProbe, 1)
+	addr, _ := wdStart(t, Config{Engine: Std}, func(s *Server) {
+		s.GET("/x", func(c *Context) error {
+			sw := c.StreamWriter()
+			if err := sw.WriteHeader(200, nil); err != nil {
+				return err
+			}
+			if _, err := sw.Write(bytes.Repeat([]byte("x"), 256<<10)); err != nil {
+				return err
+			}
+			res <- wdProbeOf(context.Background(), sw)
+			return sw.Close()
+		})
+	})
+	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}}
+	resp, err := cl.Get("http://" + addr + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.ProtoMajor != 2 || n != 256<<10 {
+		t.Fatalf("proto %d, body %d bytes, want HTTP/2 and %d", resp.ProtoMajor, n, 256<<10)
+	}
+	if p := <-res; p.unsent != 0 || p.err != nil || p.elapsed > 100*time.Millisecond {
+		t.Errorf("std h2: Unsent=%d WaitDrain=%v after %v, want 0, nil, at once", p.unsent, p.err, p.elapsed)
 	}
 }
 
