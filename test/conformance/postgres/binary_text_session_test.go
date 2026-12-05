@@ -101,32 +101,14 @@ func TestBinaryTextCodecsUnderSessionSettings(t *testing.T) {
 	}
 }
 
-// infinity and -infinity as an interval (PostgreSQL 17 and later) decode to the
-// server's text; before 17 the server rejects the literal and the test skips.
+// Interval infinity. PostgreSQL 17 and later have infinity and -infinity, whose
+// binary form is the maximum (minimum) in all three fields: the driver decodes
+// them to the server's text. Before 17 the literal is a syntax error. The same
+// bit pattern with a finite meaning, months, days and microseconds all at their
+// largest value, is a valid interval on PostgreSQL 15 and 16, which print it as a
+// finite interval; the binary form cannot tell the two apart, so the driver prints
+// infinity (named in doc_limits.go). Every server version asserts what it does.
 func TestBinaryTextCodecsIntervalInfinity(t *testing.T) {
-	pool := openSettingsPool(t, dsnFromEnv(t))
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	for _, lit := range []string{"infinity", "-infinity"} {
-		var simple string
-		if err := pool.QueryRow(ctx, "SELECT '"+lit+"'::interval").Scan(&simple); err != nil {
-			t.Skipf("this server has no interval infinity: %v", err)
-		}
-		var got string
-		if err := pool.QueryRow(ctx, "SELECT '"+lit+"'::interval WHERE $1::int = 1", 1).Scan(&got); err != nil || got != simple {
-			t.Errorf("interval %s: got %q err %v, want the server's text %q", lit, got, err, simple)
-		}
-	}
-}
-
-// PostgreSQL 15 and 16 print the interval whose months, days and microseconds
-// are all at their largest value as a finite interval, and PostgreSQL 17 calls
-// that bit pattern infinity (the smallest pattern, -infinity, cannot be made by
-// input on 15 and 16). The
-// binary form cannot tell them apart, so the driver prints infinity on every
-// version: this is the one value where the decoded text differs from the
-// server's (named in doc_limits.go). The test measures that claim on 15 and 16.
-func TestIntervalInfinityPatternBeforePostgres17(t *testing.T) {
 	pool := openSettingsPool(t, dsnFromEnv(t))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -134,19 +116,44 @@ func TestIntervalInfinityPatternBeforePostgres17(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SHOW server_version_num").Scan(&ver); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := strconv.Atoi(ver); n < 150000 || n >= 170000 {
-		t.Skipf("PostgreSQL %s: the collision exists on 15 and 16 only", ver)
+	num, _ := strconv.Atoi(ver)
+	read := func(lit string) (simple, got string, simpleErr error) {
+		simpleErr = pool.QueryRow(ctx, "SELECT '"+lit+"'::interval").Scan(&simple)
+		if simpleErr != nil {
+			return
+		}
+		if err := pool.QueryRow(ctx, "SELECT '"+lit+"'::interval WHERE $1::int = 1", 1).Scan(&got); err != nil {
+			t.Errorf("interval %q, extended protocol: %v", lit, err)
+		}
+		return
 	}
-	for _, c := range []struct{ lit, server, driver string }{
-		{"2147483647 months 2147483647 days 2562047788:00:54.775807", "178956970 years 7 mons 2147483647 days 2562047788:00:54.775807", "infinity"},
-	} {
-		var simple, got string
-		if err := pool.QueryRow(ctx, "SELECT '"+c.lit+"'::interval").Scan(&simple); err != nil || simple != c.server {
-			t.Fatalf("simple protocol: %q err %v, want the server's finite text %q", simple, err, c.server)
+	for _, lit := range []string{"infinity", "-infinity"} {
+		simple, got, err := read(lit)
+		switch {
+		case num < 170000:
+			var pe *postgres.PGError
+			if !errors.As(err, &pe) {
+				t.Errorf("PostgreSQL %d, interval %q: got %q err %v, want a server error (no interval infinity before 17)", num, lit, simple, err)
+			}
+		case err != nil || got != simple || got != lit:
+			t.Errorf("interval %q: extended %q, simple %q err %v, want %q on both", lit, got, simple, err, lit)
 		}
-		if err := pool.QueryRow(ctx, "SELECT '"+c.lit+"'::interval WHERE $1::int = 1", 1).Scan(&got); err != nil || got != c.driver {
-			t.Errorf("extended protocol: %q err %v, want %q (the documented collision)", got, err, c.driver)
+	}
+	const max = "2147483647 months 2147483647 days 2562047788:00:54.775807"
+	simple, got, err := read(max)
+	switch {
+	case err != nil:
+		var pe *postgres.PGError
+		if !errors.As(err, &pe) {
+			t.Errorf("interval %q: %v, want a value or a server error", max, err)
 		}
+	case num >= 150000 && num < 170000:
+		const finite = "178956970 years 7 mons 2147483647 days 2562047788:00:54.775807"
+		if simple != finite || got != "infinity" {
+			t.Errorf("PostgreSQL %d: simple %q, extended %q, want %q and the documented %q", num, simple, got, finite, "infinity")
+		}
+	case got != simple:
+		t.Errorf("PostgreSQL %d, interval %q: extended %q, simple %q", num, max, got, simple)
 	}
 }
 
