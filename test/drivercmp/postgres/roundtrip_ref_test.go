@@ -178,6 +178,15 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 		return "", fmt.Errorf("unexpected %T(%v) for kind %s", v, v, kind)
 	}
 
+	// The classifications were made on the PostgreSQL versions of the Drivers
+	// workflow (see rtClassifiedOn in test/conformance/postgres); on another
+	// server a classified cell that passes is reported, not failed.
+	var version string
+	if err := cel.QueryRowContext(ctx, "SHOW server_version").Scan(&version); err != nil {
+		t.Fatalf("SHOW server_version: %v", err)
+	}
+	known := supporttable.NewKnownBugs(t, strings.Fields(version)[0], []string{"14", "15", "16", "17", "18"}, nil, nil)
+
 	read := func(db *sql.DB, q string, args ...any) (any, error) {
 		var v any
 		err := db.QueryRowContext(ctx, q, args...).Scan(&v)
@@ -199,7 +208,7 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 					for name, db := range map[string]*sql.DB{"celeris": cel, "pgx": pgx, "pq": pq} {
 						v, err := read(db, q, args...)
 						if err != nil {
-							t.Fatalf("%s: %v", name, err)
+							supporttable.Err(t, err, "%s: %v", name, err)
 						}
 						s, err := canon(c.kind, v)
 						if err != nil {
@@ -212,7 +221,7 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 					}
 				}
 				if bug != "" {
-					supporttable.RunKnownBug(t, bug, rtKnownBugs, check)
+					known.Run(t, bug, rtKnownBugs, check)
 					return
 				}
 				check(t)

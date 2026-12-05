@@ -37,10 +37,22 @@ const Version = 1
 // UpdateEnv is the environment variable that makes Verify rewrite the file.
 const UpdateEnv = "CELERIS_UPDATE_SUPPORT_TABLES"
 
-// Release names the release a gap is meant to be closed in.
+// Release names the release a gap is meant to be closed in, or ByDesign for a
+// behaviour that was decided and is not going to change.
 const (
 	V160 = "v1.6.0" // a correctness fix that ships with v1.6.0
 	V161 = "v1.6.1" // a known gap that stays through v1.6.0, tracked for v1.6.1
+	// ByDesign marks a gap entry that records a decision, not a defect: the
+	// cells that refer to it behave as the summary says, and the matrix asserts
+	// that behaviour (it must still hold) instead of the value a caller might
+	// expect. A ByDesign entry has no Fix and no Issue.
+	ByDesign = "by_design"
+)
+
+// The kinds of failure of a classified cell.
+const (
+	KindError = "error"       // the driver or the server returns an error
+	KindWrong = "wrong-value" // the call succeeds and the value is not the expected one
 )
 
 // Table is one driver's table.
@@ -91,16 +103,28 @@ type Failure struct {
 }
 
 // Gap is a known gap: what goes wrong for a user, what fixes it and where it is
-// tracked. Release is V160 when the fix is meant for v1.6.0 and V161 when the
-// behaviour stays through v1.6.0. Fix and Issue are "#N" or empty when none has
+// tracked. Release is V160 when the fix is meant for v1.6.0, V161 when the
+// behaviour stays through v1.6.0, and ByDesign when the behaviour is a decision
+// (the cells that refer to it are in the row's Fails list, as before, and
+// the summary states the decision). Fix and Issue are "#N" or empty when none has
 // been opened yet (the documentation build lists the empty ones).
 type Gap struct {
 	ID      string `json:"id"`
 	Release string `json:"release"`
 	// Summary is one plain sentence for a user of the driver.
 	Summary string `json:"summary"`
+	// Kind is how the cells that refer to the gap fail: KindError (the user gets
+	// Error) or KindWrong (a wrong value without a warning, Error is empty).
+	// Empty for a ByDesign gap, whose cells do not fail. RunKnownBug compares
+	// the way a classified cell fails with it, so a cell that starts to fail
+	// another way is reported where it happens.
+	Kind string `json:"kind,omitempty"`
 	// Error is the text the user sees, or empty when the wrong value is silent.
 	Error string `json:"error,omitempty"`
+	// Match is the text every error of the gap's cells contains (the observed
+	// message carries a prefix, the argument or the type, that Error has not).
+	// It is not in the file.
+	Match string `json:"-"`
 	Fix   string `json:"fix,omitempty"`
 	Issue string `json:"issue,omitempty"`
 }
@@ -174,10 +198,17 @@ func (c *Collector) Row() Row {
 	return r
 }
 
+// Reporter is the part of testing.TB that Finish uses.
+type Reporter interface {
+	Helper()
+	Errorf(format string, args ...any)
+	Fatalf(format string, args ...any)
+}
+
 // Finish fills Gaps with the entries of meta that a row refers to, and fails
 // the test for a reference with no entry and for an entry no row refers to
 // (a stale entry would keep a fixed gap on the page).
-func Finish(t testing.TB, tbl *Table, meta []Gap) {
+func Finish(t Reporter, tbl *Table, meta []Gap) {
 	t.Helper()
 	byID := map[string]Gap{}
 	for _, g := range meta {
@@ -203,8 +234,24 @@ func Finish(t testing.TB, tbl *Table, meta []Gap) {
 			t.Errorf("gap %s is in the gap list but no row refers to it: drop it (its fix landed) or fix the classifier", g.ID)
 			continue
 		}
-		if g.Release != V160 && g.Release != V161 {
-			t.Errorf("gap %s: release %q, want %q or %q", g.ID, g.Release, V160, V161)
+		if g.Release != V160 && g.Release != V161 && g.Release != ByDesign {
+			t.Errorf("gap %s: release %q, want %q, %q or %q", g.ID, g.Release, V160, V161, ByDesign)
+		}
+		switch {
+		case g.Release == ByDesign:
+			if g.Fix != "" || g.Issue != "" || g.Kind != "" || g.Error != "" {
+				t.Errorf("gap %s is by design: it has no fix, issue, kind or error, got fix %q issue %q kind %q error %q", g.ID, g.Fix, g.Issue, g.Kind, g.Error)
+			}
+		case g.Kind == KindError:
+			if g.Error == "" || g.Match == "" {
+				t.Errorf("gap %s fails with an error: it needs the Error text the user sees and the Match every observed message contains", g.ID)
+			}
+		case g.Kind == KindWrong:
+			if g.Error != "" {
+				t.Errorf("gap %s is a wrong value without a warning: its Error must be empty, got %q", g.ID, g.Error)
+			}
+		default:
+			t.Errorf("gap %s: kind %q, want %q or %q", g.ID, g.Kind, KindError, KindWrong)
 		}
 		tbl.Gaps = append(tbl.Gaps, g)
 	}

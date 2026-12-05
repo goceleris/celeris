@@ -418,6 +418,7 @@
       "id": "R3",
       "release": "v1.6.1",
       "summary": "On Linux, a client opened without `WithEngine` cannot write a single value of 4 MiB or more (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument). macOS and Windows do not have this limit. The limit stays through v1.6.0; raising it is planned for v1.6.1.",
+      "kind": "error",
       "error": "celeris/engine: worker write queue full",
       "fix": "#1362",
       "issue": "#1357"

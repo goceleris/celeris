@@ -241,6 +241,45 @@ var rtBulkSizes = []int{1<<20 - 1, 1 << 20, 1<<20 + 1, 3<<20 + 13}
 // regenerated.
 var rtBulkSizesOverLinuxCap = []int{4<<20 + 13, 17 << 20}
 
+// rtServerVersion is the version the server reports: "7.4.8", or "valkey 9.0.3"
+// for a Valkey server, which reports redis_version 7.2.4 for compatibility.
+func rtServerVersion(t *testing.T, c *celredis.Client) string {
+	t.Helper()
+	info, err := c.DoString(ctxWithTimeout(t, 5*time.Second), "INFO", "server")
+	if err != nil {
+		t.Fatalf("INFO server: %v", err)
+	}
+	field := map[string]string{}
+	for _, l := range strings.Split(info, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(l), ":"); ok {
+			field[k] = v
+		}
+	}
+	if field["server_name"] == "valkey" && field["valkey_version"] != "" {
+		return "valkey " + field["valkey_version"]
+	}
+	if field["redis_version"] == "" {
+		t.Fatalf("INFO server has no redis_version: %q", info)
+	}
+	return field["redis_version"]
+}
+
+// rtClassifiedOn lists the server versions the classifications were made on
+// (each run in Docker, the versions of the Drivers workflow and the Driver
+// Conformance job). On any other server, Valkey included, a classified cell that
+// passes is reported, not failed.
+var rtClassifiedOn = []string{"7.2", "7.4", "8.0", "8.2", "8.4", "8.6"}
+
+// rtFlaky lists the classified cells whose outcome varies from run to run, by
+// full test name, with the reason. They are reported, never failed. It is empty
+// when every classified cell gave one outcome in repeated runs (-count 10 -race).
+var rtFlaky = map[string]string{}
+
+func rtKnownBugRunner(t *testing.T, c *celredis.Client) *supporttable.KnownBugs {
+	t.Helper()
+	return supporttable.NewKnownBugs(t, rtServerVersion(t, c), rtClassifiedOn, rtFlaky, rtGaps)
+}
+
 // rtBugR3 is the classification of the sizes over the Linux cap.
 const rtBugR3 = "R3 a single value of 4 MiB or more cannot be written on Linux (the worker write queue is full)"
 
@@ -258,6 +297,7 @@ func TestRESPLargeAndBinaryBulk(t *testing.T) {
 			all[i] = byte(i)
 		}
 		framing := append(append([]byte{}, all...), "\r\n$5\r\nhello\r\n+OK\r\n:1\r\n*1\r\n"...)
+		known := rtKnownBugRunner(t, c)
 		payloads := map[string][]byte{"all_bytes_and_framing": framing}
 		sizes := append([]int{}, rtBulkSizes...)
 		over := map[string]bool{}
@@ -276,11 +316,11 @@ func TestRESPLargeAndBinaryBulk(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				roundTrip := func(t supporttable.T) {
 					if err := c.SetBytes(ctx, k, p, 0); err != nil {
-						t.Fatalf("SetBytes: %v", err)
+						supporttable.Err(t, err, "SetBytes: %v", err)
 					}
 					got, err := c.GetBytes(ctx, k)
 					if err != nil {
-						t.Fatalf("GetBytes: %v", err)
+						supporttable.Err(t, err, "GetBytes: %v", err)
 					}
 					if !bytes.Equal(got, p) {
 						t.Fatalf("GetBytes: %d bytes back, want %d, equal=false", len(got), len(p))
@@ -298,7 +338,7 @@ func TestRESPLargeAndBinaryBulk(t *testing.T) {
 					}
 				}
 				if over[name] {
-					supporttable.RunKnownBug(t, rtBugR3, rtKnownBugs, roundTrip)
+					known.Run(t, rtBugR3, rtKnownBugs, roundTrip)
 					return
 				}
 				roundTrip(t)
@@ -353,6 +393,8 @@ func TestRESPTypedHelpers(t *testing.T) {
 			}
 			return s
 		}
+		outer := t
+		var known *supporttable.KnownBugs // made when the first classified row needs it
 		for _, r := range rows {
 			bug := r.bug3
 			if resp == 2 {
@@ -379,7 +421,10 @@ func TestRESPTypedHelpers(t *testing.T) {
 					}
 				}
 				if bug != "" {
-					supporttable.RunKnownBug(t, bug, rtKnownBugs, check)
+					if known == nil {
+						known = rtKnownBugRunner(outer, c) // its summary is logged when this client's test ends
+					}
+					known.Run(t, bug, rtKnownBugs, check)
 					return
 				}
 				check(t)

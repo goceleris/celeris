@@ -87,6 +87,24 @@ func mcKnownBug(_ celmc.Protocol, _ int) string {
 	return ""
 }
 
+// mcClassifiedOn lists the server versions the classifications were made on (the
+// versions of the Drivers workflow, each run in Docker). On any other server a
+// classified cell that passes is reported, not failed.
+var mcClassifiedOn = []string{"1.6.29", "1.6.36", "1.6.41"}
+
+// mcFlaky lists the classified cells whose outcome varies from run to run, by
+// full test name, with the reason. They are reported, never failed.
+var mcFlaky = map[string]string{}
+
+func mcKnownBugRunner(t *testing.T, c *celmc.Client) *supporttable.KnownBugs {
+	t.Helper()
+	v, err := c.Version(ctxWithTimeout(t, 5*time.Second))
+	if err != nil {
+		t.Fatalf("Version: %v", err)
+	}
+	return supporttable.NewKnownBugs(t, strings.TrimSpace(v), mcClassifiedOn, mcFlaky, mcGaps)
+}
+
 // TestRoundTripValues: byte-exact values, including the ones that look like
 // protocol, and the server's size limit.
 func TestRoundTripValues(t *testing.T) {
@@ -119,17 +137,20 @@ func TestRoundTripValues(t *testing.T) {
 				t.Run(tc.name+"_gets", func(t *testing.T) {
 					gets := func(t supporttable.T) {
 						if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
-							t.Fatalf("SetBytes: %v", err)
+							supporttable.Err(t, err, "SetBytes: %v", err)
 						}
 						it, err := c.Gets(ctx, key)
-						if err != nil || !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
-							t.Fatalf("Gets: %d bytes, cas %d, %v", len(it.Value), it.CAS, err)
+						if err != nil {
+							supporttable.Err(t, err, "Gets: %v", err)
+						}
+						if !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
+							t.Fatalf("Gets: %d bytes, cas %d", len(it.Value), it.CAS)
 						}
 					}
 					if bug := mcKnownBug(proto, len(tc.v)); bug != "" {
 						// A classified cell must still fail: when it passes, the bug is
 						// fixed and the classification is stale.
-						supporttable.RunKnownBug(t, bug, mcKnownBugs, gets)
+						mcKnownBugRunner(t, c).Run(t, bug, mcKnownBugs, gets)
 						return
 					}
 					gets(t)

@@ -133,7 +133,7 @@ func rtSupportTypeRows(t *testing.T) []supporttable.Row {
 		for _, v := range rtVariants {
 			scope := v[0] + "/" + v[1]
 			cell := func(name, dest string) {
-				col.Cell(dest, scope, rtGapID(rtKnownBug(&c, v[0], v[1], name)))
+				col.Cell(dest, scope, rtCellGap(&c, v[0], v[1], name))
 			}
 			cell("any", "any")
 			for i, mk := range c.nat {
@@ -256,31 +256,53 @@ func rtUniqueIDs(t *testing.T, rows []supporttable.Row) {
 }
 
 // rtGaps is the one hand-maintained part of the table: what each classified
-// failure means for a user of the driver, the error they see (empty when the
-// value is silently wrong), and where the fix and the issue are. Release is
-// supporttable.V160 for a fix meant for v1.6.0 and supporttable.V161 for a gap
-// that stays through v1.6.0. A gap must be dropped here when its classification
-// leaves rtKnownBug (TestSupportTable fails for a stale entry).
+// failure means for a user of the driver, how it fails (Kind: an error, whose
+// text the user sees in Error, or a wrong value, with no error), and where the
+// fix and the issue are. Release is supporttable.V160 for a fix meant for
+// v1.6.0, supporttable.V161 for a gap that stays through v1.6.0 and
+// supporttable.ByDesign for a decision (the matrix asserts the decided
+// behaviour, rtDesign). Match is the text every observed error of the gap
+// contains: the run compares how a classified cell fails with Kind and Match,
+// so a cell whose failure changes (a wrong value that becomes an error, another
+// message) fails the run until the classifier and this entry are updated. A gap
+// must be dropped here when its classification leaves rtKnownBug (TestSupportTable
+// fails for a stale entry). Every text below was checked against the messages of
+// a run (the "fails as classified" lines of go test -v).
 var rtGaps = []supporttable.Gap{
-	{ID: "B1", Release: supporttable.V160,
-		Summary: "native `Pool`: `*[]byte` keeps the bytes as the server sent them, as v1.5.11; values come from `*string` or a typed destination. This applies to an integer, numeric or uuid column on a query with arguments, where the server sends the binary form."},
-	{ID: "B3", Release: supporttable.V161, Fix: "#1367",
-		Summary: "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) comes back as raw binary bytes. The same query without arguments returns the text. Planned fix: v1.6.1; a v1.6.0 error guard is being sized."},
-	{ID: "B4", Release: supporttable.V161,
-		Summary: "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool`, a `*string` is an error as well and a `*[]byte` keeps the binary bytes (as in B1). Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
-		Error:   "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string"},
-	{ID: "B6P", Release: supporttable.V161,
+	{ID: "B1", Release: supporttable.ByDesign,
+		Summary: "Native `Pool`: `*[]byte` keeps the bytes as the server sent them, as v1.5.11; values come from `*string` or a typed destination. On a query with arguments the server sends the binary form, so a `*[]byte` holds the binary wire bytes, not the text, for every type (integer, numeric, uuid, array, and the types the driver has no decoder for), and a `*any` of a type the driver has no decoder for is those bytes."},
+	{ID: "B3", Release: supporttable.V161, Kind: supporttable.KindWrong, Fix: "#1367",
+		Summary: "On a query with arguments, a prepared statement or a query the driver caches, `database/sql` returns the raw binary bytes of a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum), in a `string`, a `[]byte` or an `any`, with no error. The native `Pool` does the same for an array of a user-defined enum read into a `string`. The same query without arguments returns the text. Decoders for the scalar types are planned for v1.6.1; a v1.6.0 error guard is being sized."},
+	{ID: "B3P", Release: supporttable.V161, Kind: supporttable.KindError, Fix: "#1367",
+		Summary: "With the native `Pool`, scanning a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date or timestamptz) into a `string` is an error that names the type, since the raw binary bytes it gave before are not a string. Cast it to text in the query (`SELECT col::text`), or scan it into an `any`. Decoders for the scalar types are planned for v1.6.1.",
+		Error:   "celeris-postgres: column 0: celeris-postgres: scan: column of type time (OID 1083) has no decoder in this driver, so a string would be its raw binary wire form; cast it to text in the query (SELECT col::text) or scan into any",
+		Match:   "has no decoder in this driver"},
+	{ID: "B4", Release: supporttable.V161, Kind: supporttable.KindError, Issue: "#1351",
+		Summary: "With `database/sql`, an array column cannot be scanned into a `string` or a `[]byte` on a query with arguments, because the driver returns it as a `[]driver.Value`. Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
+		Error:   "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string",
+		Match:   "unsupported Scan, storing driver.Value type []driver.Value"},
+	{ID: "B4P", Release: supporttable.V161, Kind: supporttable.KindError, Issue: "#1351",
+		Summary: "With the native `Pool`, an array column cannot be scanned into a `string` on a query with arguments. Scan it into an `any`, or cast it to text in the query (`SELECT col::text`). A `*[]byte` keeps the binary bytes, as for every type.",
+		Error:   "celeris-postgres: column 0: celeris-postgres: scan: cannot convert array to string; scan into *any or cast ::text",
+		Match:   "cannot convert array to string"},
+	{ID: "B6P", Release: supporttable.V161, Kind: supporttable.KindError,
 		Summary: "The native `Pool` rejects `sql.Null*`, `driver.Valuer`, defined types, pointers, `json.RawMessage`, `int16`, `uint8`, `uint32` and `uint64` as arguments, because it does not use the conversion `database/sql` applies (`database/sql` converts them since v1.6.0). Pass the plain value instead, or use `database/sql`.",
-		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},
-	{ID: "B8", Release: supporttable.V161,
-		Summary: "Go slices (`[]string`, `[]int64`) are not accepted as array arguments. Pass the PostgreSQL array text, such as `{a,b}`, as a `string`.",
-		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type []string; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},
-	{ID: "B9", Release: supporttable.V161,
-		Summary: "A `time.Time` cannot be passed to a `time` column, and a `time.Time` before year 1 cannot be passed to `timestamptz`. Pass the value as a `string`.",
-		Error:   "ERROR: invalid input syntax for type time: \"2025-01-15T12:34:56.789123Z\" (SQLSTATE 22007)"},
-	{ID: "B11", Release: supporttable.V161,
-		Summary: "A `[16]byte` array is not accepted as a uuid argument. Pass the uuid as a `string`, or the 16 bytes as a `[]byte`.",
-		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type [16]uint8; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},
-	{ID: "B12", Release: supporttable.V161,
-		Summary: "A two-dimensional array is returned flattened, as one list of all its elements. A change that makes it an error is planned for v1.6.0. Read it as text, `SELECT col::text`, until it is supported."},
+		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec",
+		Match:   "unsupported argument type"},
+	{ID: "B8", Release: supporttable.V161, Kind: supporttable.KindError,
+		Summary: "Go slices (`[]string`, `[]int64`) are not accepted as array arguments. Pass the PostgreSQL array text, such as `{a,b}`, as a `string`. The native `Pool` words the error as `celeris-postgres: encode arg 1: ... unsupported argument type []string`.",
+		Error:   "sql: converting argument $1 type: unsupported type []string, a slice of string",
+		Match:   "unsupported"},
+	{ID: "B9", Release: supporttable.V161, Kind: supporttable.KindError,
+		Summary: "A `time.Time` cannot be passed to a `time` column, and a `time.Time` before year 1 cannot be passed to `timestamptz`: the driver sends it as RFC 3339 text and the server rejects it (SQLSTATE 22007 for `time`, 22009 for `timestamptz`). Pass the value as a `string`.",
+		Error:   "ERROR: invalid input syntax for type time: \"2025-01-15T12:34:56.789123Z\" (SQLSTATE 22007)",
+		Match:   "SQLSTATE 220"},
+	{ID: "B11", Release: supporttable.V161, Kind: supporttable.KindError,
+		Summary: "A `[16]byte` array is not accepted as a uuid argument. Pass the uuid as a `string`, or the 16 bytes as a `[]byte`. The native `Pool` words the error as `celeris-postgres: encode arg 1: ... unsupported argument type [16]uint8`.",
+		Error:   "sql: converting argument $1 type: unsupported type [16]uint8, a array",
+		Match:   "unsupported"},
+	{ID: "B12", Release: supporttable.V161, Kind: supporttable.KindError,
+		Summary: "A two-dimensional array cannot be read: the driver returns an error for it, whatever the destination, instead of a list of its elements. Read it as text, `SELECT col::text`, until it is supported. A `*[]byte` of the native Pool keeps the binary bytes, as for every type.",
+		Error:   "postgres/protocol: multi-dimensional array (2 dimensions) is not supported as a column value; cast it to text in the query (col::text) to read its literal",
+		Match:   "multi-dimensional array (2 dimensions) is not supported"},
 }

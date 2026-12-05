@@ -274,10 +274,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -287,19 +293,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -318,10 +336,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -331,19 +355,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -398,10 +434,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -411,19 +453,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -446,19 +500,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -481,19 +547,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -516,19 +594,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -551,19 +641,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -586,19 +688,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -621,19 +735,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -656,19 +782,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -691,19 +829,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -726,19 +876,31 @@
               "dest": "*string",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B4P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B4",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -779,10 +941,16 @@
             },
             {
               "dest": "*[]byte",
-              "gap": "B12",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B12",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -801,10 +969,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -814,19 +988,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -845,10 +1031,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -858,19 +1050,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -889,10 +1093,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -902,19 +1112,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -933,10 +1155,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -946,19 +1174,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -977,10 +1217,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -990,19 +1236,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1021,10 +1279,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1034,19 +1298,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1065,10 +1341,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1078,19 +1360,31 @@
               "dest": "*string",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
               ]
             },
             {
+              "dest": "*string",
+              "gap": "B3P",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B1",
+              "scope": [
+                "pool/ext",
+                "pool/nocache"
+              ]
+            },
+            {
               "dest": "*[]byte",
               "gap": "B3",
               "scope": [
-                "pool/ext",
-                "pool/nocache",
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1122,10 +1416,16 @@
           "fails": [
             {
               "dest": "any",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "any",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1144,10 +1444,16 @@
             },
             {
               "dest": "*[]byte",
-              "gap": "B3",
+              "gap": "B1",
               "scope": [
                 "pool/ext",
-                "pool/nocache",
+                "pool/nocache"
+              ]
+            },
+            {
+              "dest": "*[]byte",
+              "gap": "B3",
+              "scope": [
                 "sql/ext",
                 "sql/nocache",
                 "sql/prep"
@@ -1622,48 +1928,73 @@
   "gaps": [
     {
       "id": "B1",
-      "release": "v1.6.0",
-      "summary": "native `Pool`: `*[]byte` keeps the bytes as the server sent them, as v1.5.11; values come from `*string` or a typed destination. This applies to an integer, numeric or uuid column on a query with arguments, where the server sends the binary form."
+      "release": "by_design",
+      "summary": "Native `Pool`: `*[]byte` keeps the bytes as the server sent them, as v1.5.11; values come from `*string` or a typed destination. On a query with arguments the server sends the binary form, so a `*[]byte` holds the binary wire bytes, not the text, for every type (integer, numeric, uuid, array, and the types the driver has no decoder for), and a `*any` of a type the driver has no decoder for is those bytes."
     },
     {
       "id": "B11",
       "release": "v1.6.1",
-      "summary": "A `[16]byte` array is not accepted as a uuid argument. Pass the uuid as a `string`, or the 16 bytes as a `[]byte`.",
-      "error": "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type [16]uint8; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"
+      "summary": "A `[16]byte` array is not accepted as a uuid argument. Pass the uuid as a `string`, or the 16 bytes as a `[]byte`. The native `Pool` words the error as `celeris-postgres: encode arg 1: ... unsupported argument type [16]uint8`.",
+      "kind": "error",
+      "error": "sql: converting argument $1 type: unsupported type [16]uint8, a array"
     },
     {
       "id": "B12",
       "release": "v1.6.1",
-      "summary": "A two-dimensional array is returned flattened, as one list of all its elements. A change that makes it an error is planned for v1.6.0. Read it as text, `SELECT col::text`, until it is supported."
+      "summary": "A two-dimensional array cannot be read: the driver returns an error for it, whatever the destination, instead of a list of its elements. Read it as text, `SELECT col::text`, until it is supported. A `*[]byte` of the native Pool keeps the binary bytes, as for every type.",
+      "kind": "error",
+      "error": "postgres/protocol: multi-dimensional array (2 dimensions) is not supported as a column value; cast it to text in the query (col::text) to read its literal"
     },
     {
       "id": "B3",
       "release": "v1.6.1",
-      "summary": "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) comes back as raw binary bytes. The same query without arguments returns the text. Planned fix: v1.6.1; a v1.6.0 error guard is being sized.",
+      "summary": "On a query with arguments, a prepared statement or a query the driver caches, `database/sql` returns the raw binary bytes of a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum), in a `string`, a `[]byte` or an `any`, with no error. The native `Pool` does the same for an array of a user-defined enum read into a `string`. The same query without arguments returns the text. Decoders for the scalar types are planned for v1.6.1; a v1.6.0 error guard is being sized.",
+      "kind": "wrong-value",
+      "fix": "#1367"
+    },
+    {
+      "id": "B3P",
+      "release": "v1.6.1",
+      "summary": "With the native `Pool`, scanning a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date or timestamptz) into a `string` is an error that names the type, since the raw binary bytes it gave before are not a string. Cast it to text in the query (`SELECT col::text`), or scan it into an `any`. Decoders for the scalar types are planned for v1.6.1.",
+      "kind": "error",
+      "error": "celeris-postgres: column 0: celeris-postgres: scan: column of type time (OID 1083) has no decoder in this driver, so a string would be its raw binary wire form; cast it to text in the query (SELECT col::text) or scan into any",
       "fix": "#1367"
     },
     {
       "id": "B4",
       "release": "v1.6.1",
-      "summary": "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool`, a `*string` is an error as well and a `*[]byte` keeps the binary bytes (as in B1). Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
-      "error": "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string"
+      "summary": "With `database/sql`, an array column cannot be scanned into a `string` or a `[]byte` on a query with arguments, because the driver returns it as a `[]driver.Value`. Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
+      "kind": "error",
+      "error": "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string",
+      "issue": "#1351"
+    },
+    {
+      "id": "B4P",
+      "release": "v1.6.1",
+      "summary": "With the native `Pool`, an array column cannot be scanned into a `string` on a query with arguments. Scan it into an `any`, or cast it to text in the query (`SELECT col::text`). A `*[]byte` keeps the binary bytes, as for every type.",
+      "kind": "error",
+      "error": "celeris-postgres: column 0: celeris-postgres: scan: cannot convert array to string; scan into *any or cast ::text",
+      "issue": "#1351"
     },
     {
       "id": "B6P",
       "release": "v1.6.1",
       "summary": "The native `Pool` rejects `sql.Null*`, `driver.Valuer`, defined types, pointers, `json.RawMessage`, `int16`, `uint8`, `uint32` and `uint64` as arguments, because it does not use the conversion `database/sql` applies (`database/sql` converts them since v1.6.0). Pass the plain value instead, or use `database/sql`.",
+      "kind": "error",
       "error": "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"
     },
     {
       "id": "B8",
       "release": "v1.6.1",
-      "summary": "Go slices (`[]string`, `[]int64`) are not accepted as array arguments. Pass the PostgreSQL array text, such as `{a,b}`, as a `string`.",
-      "error": "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type []string; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"
+      "summary": "Go slices (`[]string`, `[]int64`) are not accepted as array arguments. Pass the PostgreSQL array text, such as `{a,b}`, as a `string`. The native `Pool` words the error as `celeris-postgres: encode arg 1: ... unsupported argument type []string`.",
+      "kind": "error",
+      "error": "sql: converting argument $1 type: unsupported type []string, a slice of string"
     },
     {
       "id": "B9",
       "release": "v1.6.1",
-      "summary": "A `time.Time` cannot be passed to a `time` column, and a `time.Time` before year 1 cannot be passed to `timestamptz`. Pass the value as a `string`.",
+      "summary": "A `time.Time` cannot be passed to a `time` column, and a `time.Time` before year 1 cannot be passed to `timestamptz`: the driver sends it as RFC 3339 text and the server rejects it (SQLSTATE 22007 for `time`, 22009 for `timestamptz`). Pass the value as a `string`.",
+      "kind": "error",
       "error": "ERROR: invalid input syntax for type time: \"2025-01-15T12:34:56.789123Z\" (SQLSTATE 22007)"
     }
   ]

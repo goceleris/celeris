@@ -151,6 +151,7 @@ func rtArgCases() []rtArgCase {
 func TestRoundTripArgs(t *testing.T) {
 	variants := rtOpenVariants(t)
 	cases := rtArgCases()
+	known := rtKnownBugRunner(t, openDB(t))
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -166,14 +167,14 @@ func TestRoundTripArgs(t *testing.T) {
 					check := func(t supporttable.T) {
 						var got sql.NullString
 						if err := v.query(ctx, q, c.arg).Scan(&got); err != nil {
-							t.Fatalf("%s with %T(%v): %v", q, c.arg, c.arg, err)
+							supporttable.Err(t, err, "%s with %T(%v): %v", q, c.arg, c.arg, err)
 						}
 						if got.Valid == c.null || got.String != c.want {
 							t.Fatalf("%T(%v) as %s: got %q (valid=%v), want %q (NULL=%v)", c.arg, c.arg, c.typ, got.String, got.Valid, c.want, c.null)
 						}
 					}
 					if bug != "" {
-						supporttable.RunKnownBug(t, bug, rtKnownBugs, check)
+						known.Run(t, bug, rtKnownBugs, check)
 						return
 					}
 					check(t)

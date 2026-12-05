@@ -326,38 +326,170 @@ func rtCases() []rtCase {
 }
 
 // rtKnownBug classifies a cell that fails today. The ids are the entries of
-// rtGaps in roundtrip_support_test.go. TestRoundTripTypes runs a classified
-// cell and requires it to fail, so a classification that outlives its fix
-// fails the run. dest is one of any, native, str, bytes, null.
+// rtGaps in roundtrip_support_test.go, which also say how the cells of an id
+// fail (an error or a wrong value, and the message). TestRoundTripTypes runs a
+// classified cell and requires it to fail that way, so a classification that
+// outlives its fix, or its failure mode, fails the run. dest is one of any,
+// native, str, bytes, null.
 func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	bin := proto != "simple"
 	switch c.kind {
 	case "nocodec":
 		// No codec is registered for the type, and the driver asks for binary
 		// result columns on every extended query, so the wire bytes come back.
-		if bin && dest != "null" {
+		if !bin || dest == "null" {
+			break
+		}
+		switch {
+		case api == "pool" && (dest == "bytes" || dest == "any"):
+			// the decision of B1: see rtDesign
+		case api == "pool" && dest == "str" && c.typ != "%ENUM%[]":
+			return "B3P no codec: Pool.Scan into *string is an error naming the type, for " + c.typ
+		default:
 			return "B3 no codec: binary wire bytes returned for " + c.typ
 		}
 	case "array":
-		if bin && (dest == "str" || dest == "bytes") {
-			if api == "pool" {
-				if dest == "str" {
-					return "B4 Pool.Scan into *string is an error for an array on a query with arguments"
-				}
-				return "B4 Pool.Scan into *[]byte returns the binary array bytes (the decision of B1)"
-			}
+		if bin && dest == "str" && api == "pool" {
+			return "B4P Pool.Scan into *string is an error for an array on a query with arguments"
+		}
+		if bin && (dest == "str" || dest == "bytes") && api == "sql" {
 			return "B4 binary arrays decode to []driver.Value, which database/sql cannot scan into string or []byte"
 		}
 	case "arr2d":
-		if bin {
-			return "B12 multi-dimensional arrays are flattened (dimensions lost)"
-		}
-	case "int", "numeric", "uuid", "bool", "float":
-		if api == "pool" && bin && dest == "bytes" {
-			return "B1 native Pool: *[]byte keeps the bytes as the server sent them (the binary wire form) for " + c.typ + ", as v1.5.11"
+		if bin && (api != "pool" || dest != "bytes") {
+			return "B12 multi-dimensional arrays are an error (dimensions cannot be kept)"
 		}
 	}
 	return ""
+}
+
+// rtDesign classifies a cell whose behaviour is a decision, not a defect (B1):
+// on the native Pool, a *[]byte keeps the bytes as the server sent them, which
+// is the binary wire form for a column the driver asked for in binary (every
+// column of a query with arguments), as in v1.5.11; the text comes from a
+// *string or a typed destination. The same holds for a *any of a type the
+// driver has no decoder for. The cell does not expect the text: it asserts the
+// decision (rtWireBytes), on every server version.
+func rtDesign(c *rtCase, api, proto, dest string) string {
+	if api != "pool" || proto == "simple" {
+		return ""
+	}
+	switch {
+	case dest == "bytes" && (c.kind == "int" || c.kind == "numeric" || c.kind == "uuid" || c.kind == "array" || c.kind == "arr2d" || c.kind == "nocodec"):
+		return "B1 native Pool: *[]byte keeps the bytes as the server sent them (the binary wire form) for " + c.typ + ", as v1.5.11"
+	case dest == "any" && c.kind == "nocodec":
+		return "B1 native Pool: *any of a type with no decoder is the bytes as the server sent them (the binary wire form), for " + c.typ
+	}
+	return ""
+}
+
+// rtWireSend is the server's own function that writes the binary wire form of
+// a value of the type, the oracle of a by-design cell: the bytes a *[]byte of
+// the native Pool must hold are the bytes of `SELECT <send>(c)`.
+func rtWireSend(typ string) string {
+	if strings.HasSuffix(typ, "[]") {
+		return "array_send"
+	}
+	switch typ {
+	case "int2":
+		return "int2send"
+	case "int4":
+		return "int4send"
+	case "int8":
+		return "int8send"
+	case "numeric":
+		return "numeric_send"
+	case "uuid":
+		return "uuid_send"
+	case "time":
+		return "time_send"
+	case "timetz":
+		return "timetz_send"
+	case "interval":
+		return "interval_send"
+	case "inet":
+		return "inet_send"
+	case "cidr":
+		return "cidr_send"
+	case "macaddr":
+		return "macaddr_send"
+	case "oid":
+		return "oidsend"
+	}
+	return ""
+}
+
+// rtCellGap is the gap a cell of the support table refers to: its known bug, or
+// the decision that explains it.
+func rtCellGap(c *rtCase, api, proto, dest string) string {
+	if bug := rtKnownBug(c, api, proto, dest); bug != "" {
+		return rtGapID(bug)
+	}
+	return rtGapID(rtDesign(c, api, proto, dest))
+}
+
+// rtServerVersion is the version the server reports ("16.13"): the classified
+// cells are strict on the versions of rtClassifiedOn only.
+func rtServerVersion(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var v string
+	if err := db.QueryRowContext(ctx, "SHOW server_version").Scan(&v); err != nil {
+		t.Fatalf("SHOW server_version: %v", err)
+	}
+	f := strings.Fields(v)
+	if len(f) == 0 {
+		t.Fatalf("SHOW server_version returned %q", v)
+	}
+	return f[0]
+}
+
+// rtClassifiedOn lists the PostgreSQL versions the classifications were made on
+// (each run in Docker with the matrix of the Drivers workflow: 14, 15, 16, 17 and
+// 18). On any other server a classified cell that passes is reported, not failed.
+var rtClassifiedOn = []string{"14", "15", "16", "17", "18"}
+
+// rtFlaky lists the classified cells whose outcome varies from run to run, by
+// full test name, with the reason. They are reported, never failed. It is empty
+// when every classified cell gave one outcome in repeated runs (-count 10 -race).
+var rtFlaky = map[string]string{}
+
+func rtKnownBugRunner(t *testing.T, db *sql.DB) *supporttable.KnownBugs {
+	t.Helper()
+	return supporttable.NewKnownBugs(t, rtServerVersion(t, db), rtClassifiedOn, rtFlaky, rtGaps)
+}
+
+// rtWireBytes asserts the decision of rtDesign: the *[]byte (or *any) of the
+// native Pool holds the bytes of the value's binary wire form, which the server
+// writes with the type's send function.
+func rtWireBytes(ctx context.Context, t *testing.T, db *sql.DB, v rtConn, c *rtCase, dest, tbl string, id int, q string, args []any) {
+	t.Helper()
+	send := rtWireSend(c.typ)
+	if send == "" {
+		t.Fatalf("no send function for %s: add it to rtWireSend", c.typ)
+	}
+	var want []byte
+	if err := db.QueryRowContext(ctx, "SELECT "+send+"(c) FROM "+tbl+" WHERE id = "+strconv.Itoa(id)).Scan(&want); err != nil {
+		t.Fatalf("SELECT %s(c): %v", send, err)
+	}
+	var got []byte
+	if dest == "any" {
+		var a any
+		if err := v.query(ctx, q, args...).Scan(&a); err != nil {
+			t.Fatalf("Scan(any): %v", err)
+		}
+		b, ok := a.([]byte)
+		if !ok {
+			t.Fatalf("Scan(any) of %s: got %T(%v), want the wire bytes", c.typ, a, a)
+		}
+		got = b
+	} else if err := v.query(ctx, q, args...).Scan(&got); err != nil {
+		t.Fatalf("Scan([]byte): %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s: got %q, want the wire bytes %q of %s(c)", dest, rtClip(string(got)), rtClip(string(want)), send)
+	}
 }
 
 // rtRow is anything with Scan(dest...): *sql.Row and *postgres.Row.
@@ -469,6 +601,7 @@ func TestRoundTripTypes(t *testing.T) {
 	pool := openPool(t)
 	variants := rtOpenVariants(t)
 	enum := rtEnumType(t, db)
+	known := rtKnownBugRunner(t, db)
 
 	for _, c := range rtCases() {
 		t.Run(c.name, func(t *testing.T) {
@@ -530,26 +663,32 @@ func TestRoundTripTypes(t *testing.T) {
 						args = []any{id}
 					}
 					cell := func(dest string, run func(t supporttable.T)) {
-						bug := ""
+						bug, design := "", ""
 						if !isNull { // NULL is a length of -1 in either format: never affected
 							bug = rtKnownBug(&c, v.api, v.proto, dest)
+							design = rtDesign(&c, v.api, v.proto, dest)
 						}
 						name := fmt.Sprintf("%s/%s/row%d/%s", v.api, v.proto, id, dest)
 						t.Run(name, func(t *testing.T) {
-							if bug != "" {
+							switch {
+							case bug != "":
 								// A classified cell must still fail: when it passes, the
 								// bug is fixed and the classification is stale.
-								supporttable.RunKnownBug(t, bug, rtKnownBugs, run)
-								return
+								known.Run(t, bug, rtKnownBugs, run)
+							case design != "":
+								// A decided behaviour must still hold: the cell asserts
+								// the decision, not the value a caller might expect.
+								rtWireBytes(ctx, t, db, v, &c, dest, tbl, id, q, args)
+							default:
+								run(t)
 							}
-							run(t)
 						})
 					}
 
 					cell("any", func(t supporttable.T) {
 						var got any
 						if err := v.query(ctx, q, args...).Scan(&got); err != nil {
-							t.Fatalf("Scan(any): %v", err)
+							supporttable.Err(t, err, "Scan(any): %v", err)
 						}
 						if isNull {
 							if got != nil {
@@ -566,7 +705,7 @@ func TestRoundTripTypes(t *testing.T) {
 							cell("null", func(t supporttable.T) {
 								dest, valid := c.null()
 								if err := v.query(ctx, q, args...).Scan(dest); err != nil {
-									t.Fatalf("Scan(sql.Null*): %v", err)
+									supporttable.Err(t, err, "Scan(sql.Null*): %v", err)
 								}
 								if valid() {
 									t.Fatalf("NULL scanned as valid")
@@ -582,7 +721,7 @@ func TestRoundTripTypes(t *testing.T) {
 						cell(fmt.Sprintf("native%d", i), func(t supporttable.T) {
 							dest, get := mk()
 							if err := v.query(ctx, q, args...).Scan(dest); err != nil {
-								t.Fatalf("Scan(%T): %v", dest, err)
+								supporttable.Err(t, err, "Scan(%T): %v", dest, err)
 							}
 							if err := c.want(get()); err != nil {
 								t.Fatalf("Scan(%T): %v", dest, err)
@@ -593,7 +732,7 @@ func TestRoundTripTypes(t *testing.T) {
 						cell("str", func(t supporttable.T) {
 							var got string
 							if err := v.query(ctx, q, args...).Scan(&got); err != nil {
-								t.Fatalf("Scan(string): %v", err)
+								supporttable.Err(t, err, "Scan(string): %v", err)
 							}
 							if got != c.text {
 								t.Fatalf("string: got %q, want %q", rtClip(got), rtClip(c.text))
@@ -604,7 +743,7 @@ func TestRoundTripTypes(t *testing.T) {
 						cell("bytes", func(t supporttable.T) {
 							var got []byte
 							if err := v.query(ctx, q, args...).Scan(&got); err != nil {
-								t.Fatalf("Scan([]byte): %v", err)
+								supporttable.Err(t, err, "Scan([]byte): %v", err)
 							}
 							want := []byte(c.text)
 							if c.raw != nil {
