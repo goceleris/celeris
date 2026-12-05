@@ -3,15 +3,12 @@ package celeris
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
@@ -129,13 +126,9 @@ func TestWaitDrainStdHTTP2Row(t *testing.T) {
 			return sw.Close()
 		})
 	})
-	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, addr)
-		},
-	}}
+	var protos http.Protocols
+	protos.SetUnencryptedHTTP2(true)
+	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Protocols: &protos}}
 	resp, err := cl.Get("http://" + addr + "/x")
 	if err != nil {
 		t.Fatal(err)
