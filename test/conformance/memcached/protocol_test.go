@@ -50,17 +50,17 @@ func TestProtocol_TextBinary(t *testing.T) {
 				t.Fatalf("GetBytes binary mismatch (%d vs %d bytes)", len(got), len(payload))
 			}
 
-			// --- Add then Add again (miss-semantics error) ---
-			// Text returns ErrNotStored; binary returns ErrCASConflict on
-			// StatusKeyExists. Both are acceptable "duplicate-key" signals.
+			// --- Add then Add again ---
+			// Both protocols report ErrNotStored (the binary ADD is answered
+			// with KEY_EXISTS; celeris#1451), and neither is a CAS conflict.
 			addKey := uniqueKey(t, "proto_add")
 			cleanupKeys(t, c, addKey)
 			if err := c.Add(ctx, addKey, "first", 0); err != nil {
 				t.Fatalf("Add first: %v", err)
 			}
 			err = c.Add(ctx, addKey, "second", 0)
-			if !errors.Is(err, celmc.ErrNotStored) && !errors.Is(err, celmc.ErrCASConflict) {
-				t.Fatalf("Add dup = %v, want ErrNotStored or ErrCASConflict", err)
+			if !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCASConflict) {
+				t.Fatalf("Add dup = %v, want ErrNotStored and not ErrCASConflict", err)
 			}
 
 			// --- Delete idempotency ---
@@ -166,12 +166,11 @@ func TestProtocol_Replace_Missing(t *testing.T) {
 			ctx := ctxWithTimeout(t, 5*time.Second)
 			key := uniqueKey(t, "proto_rep_missing")
 
-			// Text: NOT_STORED -> ErrNotStored. Binary: StatusKeyNotFound ->
-			// ErrCacheMiss. Both are semantically equivalent for Replace-on-
-			// missing; accept either.
+			// Text: NOT_STORED. Binary: KEY_NOT_FOUND. Both are ErrNotStored,
+			// as the Replace documentation says, and neither is a cache miss.
 			err := c.Replace(ctx, key, "no", 0)
-			if !errors.Is(err, celmc.ErrNotStored) && !errors.Is(err, celmc.ErrCacheMiss) {
-				t.Fatalf("Replace missing = %v, want ErrNotStored or ErrCacheMiss", err)
+			if !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCacheMiss) {
+				t.Fatalf("Replace missing = %v, want ErrNotStored and not ErrCacheMiss", err)
 			}
 		})
 	}

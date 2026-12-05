@@ -38,6 +38,55 @@
 // for HTTP-status errors. The in-tree middleware/* packages (logger, recovery,
 // cors, compress, …) supply ready-made [HandlerFunc] middleware.
 //
+// # Routing
+//
+// A request takes the most specific route that matches: a static segment
+// before a named parameter, and a named parameter before a catch-all, whatever
+// the order the routes were registered in. A request that a more specific route
+// starts to match and does not complete falls back to the next one, so with
+// /users/settings, /users/search and /users/:id registered, /users/se is
+// answered by /users/:id with id "se". A parameter and a catch-all at one
+// position (/w/:id and /w/*rest) are both kept, whatever their names and the
+// order of registration: the parameter is tried first and the catch-all answers
+// what the parameter's routes do not.
+//
+// Rules of the path syntax that hold in every case:
+//
+// A parameter whose position already holds a parameter of another name in a
+// route of the same method (/u/:id/:x, then /u/:name/static) panics at
+// registration with a message that names both routes, so a static segment wins
+// over a parameter whatever the order of registration; routes that use one
+// name (/u/:id and /u/:id/a) are fine.
+//
+// Repeated slashes in a request path are collapsed first and a trailing slash
+// is never removed, so /users/42// is /users/42/, which a route registered as
+// /users/:id does not match.
+//
+// A catch-all value is the rest of the path with its leading slash:
+// /files/*rest answers /files/a/b with "/a/b" and /files/ with "/", and /*all
+// answers / with "/".
+//
+// A pattern with a repeated slash (/h//x, also as a group prefix joined to a
+// path) is refused at registration with a panic that names it, because
+// repeated slashes in a request are collapsed before the lookup and no request
+// could reach it.
+//
+// A catch-all is a whole last segment (/files/*rest): a pattern with one inside
+// a segment (/m/x*mid) is refused at registration with a panic that names it.
+//
+// Server.Any and RouteGroup.Any check every method before they register the
+// first, so a refused pattern registers nothing.
+//
+// Registering a route that already exists (the same method and pattern, or a
+// catch-all at the same position under another name) replaces the earlier
+// handler and logs a warning; a replaced catch-all takes the new name, so
+// /f/*a followed by /f/*b answers with the parameter "b".
+//
+// A group prefix and the path or sub-group prefix registered under it meet in
+// one slash: with s.Group("/h/"), GET("/x") and GET("x") both register /h/x, as
+// s.Group("/h").GET("/x") does. A path that ends in "/" keeps it, so a
+// group's GET("/") registers /h/.
+//
 // By default handlers run inline on the I/O worker; mark I/O-bound routes with
 // [Route.Async] (or flip the default via [Config.AsyncHandlers]) to dispatch
 // them on a per-connection goroutine. An inline handler must not call

@@ -16,8 +16,20 @@ type RouteGroup struct {
 	async asyncSetting
 }
 
+// joinPath joins a group prefix and a path (or a sub-group prefix) into one
+// path. When the prefix ends in "/" and the path starts with "/", the two
+// slashes become one: Group("/h/").GET("/x") registers /h/x, the same route as
+// Group("/h").GET("/x"). Nothing else is rewritten: a path that ends in "/"
+// keeps it, and an empty path leaves the prefix as it is.
+func joinPath(prefix, path string) string {
+	if len(prefix) > 0 && prefix[len(prefix)-1] == '/' && len(path) > 0 && path[0] == '/' {
+		return prefix + path[1:]
+	}
+	return prefix + path
+}
+
 func (g *RouteGroup) handle(method, path string, handlers ...HandlerFunc) *Route {
-	fullPath := g.prefix + path
+	fullPath := joinPath(g.prefix, path)
 	chain := make([]HandlerFunc, 0, len(g.server.middleware)+len(g.middleware)+len(handlers))
 	chain = append(chain, g.server.middleware...)
 	chain = append(chain, g.middleware...)
@@ -109,8 +121,13 @@ func (g *RouteGroup) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods panics before any
+// method is registered, as in [Server.Any].
 func (g *RouteGroup) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		g.server.router.checkRoute(method, joinPath(g.prefix, path))
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = g.handle(method, path, handlers...)
@@ -118,7 +135,8 @@ func (g *RouteGroup) Any(path string, handlers ...HandlerFunc) []*Route {
 	return routes
 }
 
-// Handle registers a handler for the given HTTP method and path pattern.
+// Handle registers a handler for the given HTTP method and path pattern. It
+// panics as [Server.Handle] does for a pattern that cannot be registered.
 func (g *RouteGroup) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return g.handle(method, path, handlers...)
 }
@@ -137,6 +155,9 @@ func (g *RouteGroup) Handle(method, path string, handlers ...HandlerFunc) *Route
 // not served, and a path to one, or to a symlink that leads to one, is a 404
 // whether or not it exists; the exact segment ".well-known" is served. There is
 // no opt-out here: use middleware/static with Dotfiles: static.DotfilesAllow.
+// A request for a directory (the prefix itself, "/assets/", included) is a 404,
+// whether or not it holds an index.html: Static serves no index file and no
+// listing, which middleware/static does (Config.Index, Config.Browse).
 func (g *RouteGroup) Static(prefix, root string) *Route {
 	p := strings.TrimRight(prefix, "/") + "/*filepath"
 	root = staticRoot(root)
@@ -149,7 +170,7 @@ func (g *RouteGroup) Static(prefix, root string) *Route {
 // middleware from the parent group.
 func (g *RouteGroup) Group(prefix string, middleware ...HandlerFunc) *RouteGroup {
 	return &RouteGroup{
-		prefix:     g.prefix + prefix,
+		prefix:     joinPath(g.prefix, prefix),
 		middleware: append(g.combineMiddleware(), middleware...),
 		server:     g.server,
 		async:      g.async, // inherit parent's dispatch override

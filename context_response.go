@@ -1157,7 +1157,7 @@ func (c *Context) serveStaticFile(root, tail string) error {
 		return NewHTTPError(404, "Not Found")
 	}
 	err := c.fileFromDir(root, tail, "", nil, ctxkit.HiddenPath)
-	if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) ||
+	if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) || errors.Is(err, ctxkit.ErrIsDir) ||
 		errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		// a path to a hidden file is a 404 whether or not it exists, and so is a
 		// file that is not there (the raw lstat error was a 500)
@@ -1207,7 +1207,7 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 		return err
 	}
 	if info.IsDir() {
-		return NewHTTPError(400, "invalid file path")
+		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrIsDir)
 	}
 	if !info.Mode().IsRegular() {
 		return errNotRegular()
@@ -1493,6 +1493,16 @@ func (c *Context) BytesWritten() int {
 // also copies the request values the Context holds, as [Context.Detach]
 // does, so the path, params, headers, query, cookies and body read from the
 // Context after Hijack are copies.
+//
+// With [Config.MaxConns] set the returned net.Conn is a wrapper that holds the
+// connection's slot until it is closed (or garbage collected, if it is dropped
+// without a Close), and a type assertion to *net.TCPConn on it fails; its
+// NetConn method returns the connection the engine accepted, a *net.TCPConn
+// (on the std engine behind a TLS listener, a *tls.Conn), reached with an
+// assertion to interface{ NetConn() net.Conn }. CloseWrite, CloseRead,
+// SetKeepAlive, SetKeepAlivePeriod, SetNoDelay, SetLinger, SyscallConn, File,
+// ReadFrom and WriteTo are forwarded. With no limit it is the *net.TCPConn
+// itself.
 //
 // On io_uring's multishot receive mode, Hijack can fail when the engine's
 // submission queue is full: the receive still armed on the socket has to be

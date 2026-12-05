@@ -159,6 +159,13 @@ type router struct {
 
 // Route is an opaque handle to a registered route. Use the Name method to
 // assign a name for reverse lookup via [Server.URL].
+//
+// A Route stays valid for the life of the server: routes registered later,
+// including ones that share a path prefix with this one, do not change what
+// [Route.Use], [Route.Async], [Route.Sync] and [Route.Name] act on. The one
+// registration that does is a repeat of the same method and pattern (or a
+// catch-all of the same position under another name), which replaces the
+// handler of the route, so a Route kept from before acts on the new handler.
 type Route struct {
 	method string
 	path   string
@@ -200,8 +207,11 @@ func (r *Route) TryName(name string) error {
 	return nil
 }
 
-// Use prepends middleware to this specific route's handler chain.
-// Must be called before [Server.Start]. Panics if the route has no handlers.
+// Use adds middleware to this specific route's handler chain, directly before
+// the route's own handler. The chain keeps the server and group middleware the
+// route was registered with first, then the middleware of earlier Use calls on
+// this route, then the middleware passed here, then the handler. Must be called
+// before [Server.Start]. Panics if the route has no handlers.
 func (r *Route) Use(middleware ...HandlerFunc) *Route {
 	if r.node == nil || len(r.node.handlers) == 0 {
 		panic("celeris: Use called on route with no handlers")
@@ -581,11 +591,30 @@ func (r *router) addRoute(method, path string, handlers []HandlerFunc) *Route {
 	return r.addRouteWithAsync(method, path, handlers, asyncDefault)
 }
 
-func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, as asyncSetting) *Route {
+// checkRoute panics when the route method+path cannot be registered, and
+// changes nothing: the pattern must be well formed (validatePath) and must not
+// put a parameter under another name where a route of the same method has one
+// (paramConflict). It returns the segments of the pattern. Server.Any and
+// RouteGroup.Any call it for every method before they register the first.
+func (r *router) checkRoute(method, path string) []segment {
 	if path == "" || path[0] != '/' {
 		panic("path must begin with '/'")
 	}
 	validatePath(path)
+	segments := splitPath(path)
+	// Refuse a second parameter name at a position before anything is
+	// registered: the tree is left as it was (see paramConflict).
+	if root := r.getTree(method); root != nil {
+		if other, name := paramConflict(root, segments); other != nil {
+			panic(fmt.Sprintf("celeris: route %s %s conflicts with route %s %s: parameters :%s and :%s at the same position, give them one name",
+				method, path, method, anyRoute(other), name, other.paramKey))
+		}
+	}
+	return segments
+}
+
+func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, as asyncSetting) *Route {
+	segments := r.checkRoute(method, path)
 
 	async := r.resolveAsync(as)
 	// celeris#356: a route that inherits the server-level AsyncHandlers=true
@@ -621,8 +650,6 @@ func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, 
 		return route
 	}
 
-	// Split path into segments for insertion.
-	segments := splitPath(path)
 	current := root
 	for _, seg := range segments {
 		current = insertChild(current, seg)
@@ -782,7 +809,18 @@ func (r *router) find(method, path string, params *Params) ([]HandlerFunc, strin
 	path = cleanPath(path)
 
 	if path == "/" {
-		return root.handlers, root.fullPath, root.async
+		if root.handlers != nil {
+			return root.handlers, root.fullPath, root.async
+		}
+		// No route "/": a catch-all registered at the root (/*all) answers it, with
+		// the value "/", as /files/*rest answers /files/.
+		for _, gc := range root.children {
+			if gc.nType == catchAll {
+				*params = append(*params, Param{Key: gc.paramKey, Value: "/"})
+				return gc.handlers, gc.fullPath, gc.async
+			}
+		}
+		return nil, "", false
 	}
 	if len(path) > 1 && path[0] == '/' {
 		path = path[1:]

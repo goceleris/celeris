@@ -27,6 +27,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/protocol/detect"
@@ -1010,6 +1011,22 @@ type Worker struct {
 	ringWaitRunStart int64
 	ringWaitRunLast  int64
 	ringWaitRunTick  uint32
+
+	// The server-wide connection limit (celeris.Config.MaxConns), see
+	// conn_limit.go. limiter is nil when the user set none; every limit path
+	// tests it and does nothing else. connLimitRejected is engine-wide, shared
+	// and nil-safe.
+	limiter           *limit.Limiter
+	limWaiter         *limit.Waiter
+	connLimitRejected *atomic.Uint64
+	// acceptGated: the drain found no slot and armed nothing; a release that
+	// frees one wakes the worker (limWaiter). acceptPoll: the op armed on the
+	// listener is the readiness poll of the limited accept, not an accept.
+	// acceptLimitCancel: a cancel of the multishot accept is in flight and its
+	// terminal completion is owed. Worker-thread-only.
+	acceptGated       bool
+	acceptPoll        bool
+	acceptLimitCancel bool
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1356,7 +1373,7 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 	// worker's NUMA node. This eliminates cross-socket access for accept
 	// queue operations on multi-socket systems.
 
-	return &Worker{
+	w := &Worker{
 		id:            id,
 		cpuID:         cpuID,
 		listenFD:      -1,
@@ -1402,7 +1419,14 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 			RecvBuf:    resolved.SocketRecv,
 			SendBuf:    resolved.SocketSend,
 		},
-	}, nil
+		limiter: cfg.ConnLimiter,
+	}
+	if w.limiter != nil {
+		// The wake is the worker's eventfd, whose POLL_ADD the loop keeps
+		// armed: a release that frees a slot ends the ring wait.
+		w.limWaiter = w.limiter.NewWaiter(w.wakeFD.Signal)
+	}
+	return w, nil
 }
 
 func (w *Worker) run(ctx context.Context) {
@@ -1756,6 +1780,9 @@ func (w *Worker) run(ctx context.Context) {
 		// A previous accept re-arm that hit a full SQ ring is retried here,
 		// before this iteration's submit, so it rides the same syscall.
 		w.rearmAcceptIfPending()
+		if w.acceptGated && !w.limWaiter.Gated() {
+			w.wakeFromConnLimit(ctx)
+		}
 		w.rearmH2PollIfPending()
 		// celeris#657 P10 (A2w): keep the wake eventfd's POLL_ADD armed in
 		// EVERY mode, not only for H2/h2c/driver/Detach work. Without it
@@ -2651,6 +2678,11 @@ func (w *Worker) adaptiveTimeout() time.Duration {
 	if (w.draining || w.h2DrainStart != 0) && d > h2PoolDrainPoll {
 		d = h2PoolDrainPoll
 	}
+	if w.acceptGated && w.wakeFD.FD() < 0 && d > gatedPoll {
+		// Gated by the connection limit with no wake eventfd: a release
+		// cannot end this wait, so look again soon.
+		d = gatedPoll
+	}
 	if w.lingerUntil != 0 {
 		return capToDeadline(d, w.lingerUntil)
 	}
@@ -2713,6 +2745,9 @@ func (w *Worker) baseTimeout() time.Duration {
 }
 
 func (w *Worker) handleAccept(ctx context.Context, c *completionEntry, _ int, now int64) {
+	if w.limiter != nil && w.handleAcceptLimited(ctx, c, now) {
+		return
+	}
 	if c.Res < 0 {
 		// EINVAL with fixed files: ACCEPT_DIRECT not supported on this kernel.
 		// Disable fixed files and retry with regular multishot accept.
@@ -2775,6 +2810,9 @@ func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixed
 	if newFD < 0 || newFD >= len(w.conns) {
 		if !isFixedFile {
 			closeFD(newFD)
+		}
+		if w.limiter != nil {
+			w.releaseConn() // the slot the caller took for this connection
 		}
 		w.errs.ConnTableCap.Add(1)
 		return
@@ -3187,8 +3225,16 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 	now := mono.Now()
 	for range len(w.conns) {
+		// At the connection limit nothing is taken: what is queued is reset by
+		// the close, as the drain of a pause does not go past Config.MaxConns.
+		if w.limiter != nil && !w.limiter.TryAcquire() {
+			return
+		}
 		newFD, _, err := unix.Accept4(listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 		if err != nil {
+			if w.limiter != nil {
+				w.releaseConn()
+			}
 			if err == unix.EAGAIN {
 				return
 			}
@@ -3425,6 +3471,16 @@ func (w *Worker) hijackConn(fd int) (net.Conn, error) {
 	f := os.NewFile(uintptr(fd), "tcp")
 	c, err := net.FileConn(f)
 	_ = f.Close()
+	if w.limiter != nil {
+		// The slot of Config.MaxConns stays held while the hijacker has the
+		// connection: the net.Conn gives it back when it is closed. When the
+		// descriptor could not be turned into one the connection is gone.
+		if err != nil {
+			w.releaseConn()
+		} else {
+			c = limit.WrapConn(c, w.limiter)
+		}
+	}
 	return c, err
 }
 
@@ -3662,7 +3718,18 @@ func (w *Worker) initProtocol(cs *connState) {
 					// (celeris#761). Close it, through the detach queue as a
 					// handler error does; the stream's next Write reports it
 					// (detachedStreamErr, celeris#884 item 45, #885 item 30).
-					cs.asyncClosed.Store(true)
+					//
+					// A hook has no error return, and a handler that writes in a
+					// loop finishes its writes (the refused ones cost a few
+					// instructions) before the worker thread has run the close, so
+					// the refusal is also reported to the middleware through
+					// OnError, here under detachMu: WebSocket records it, and its
+					// next write returns it, where it used to return nil until the
+					// close was done. Once: a later refused write finds
+					// asyncClosed set.
+					if !cs.asyncClosed.Swap(true) && cs.h1State != nil && cs.h1State.OnError != nil {
+						cs.h1State.OnError(conn.ErrWriteRefused)
+					}
 				} else if !cs.fixedFile && !ringSendOutstanding(cs) && len(cs.writeBuf) > 0 {
 					if n, werr := unix.Write(cs.fd, cs.writeBuf); werr == nil {
 						w.bytesWritten.Add(uint64(n))
@@ -5789,6 +5856,9 @@ func (w *Worker) finishClose(fd int) {
 	w.connCount--
 	w.activeConns.Add(-1)
 	w.closeCount.Add(1)
+	if w.limiter != nil {
+		w.releaseConn() // the connection's slot of Config.MaxConns
+	}
 
 	if w.cfg.OnDisconnect != nil && cs != nil {
 		w.cfg.OnDisconnect(cs.remoteAddr)
@@ -5931,6 +6001,9 @@ func (w *Worker) finishCloseDetached(fd int, cs *connState) {
 	w.connCount--
 	w.activeConns.Add(-1)
 	w.closeCount.Add(1)
+	if w.limiter != nil {
+		w.releaseConn() // the connection's slot of Config.MaxConns
+	}
 
 	if w.cfg.OnDisconnect != nil {
 		w.cfg.OnDisconnect(cs.remoteAddr)
@@ -6927,6 +7000,11 @@ func (w *Worker) handleH2Wakeup() {
 
 // prepareAccept submits an accept SQE using the best available mode.
 func (w *Worker) prepareAccept() {
+	if w.limiter != nil && w.acceptViaPoll() {
+		w.preparePollAccept()
+		return
+	}
+	w.acceptPoll = false
 	sqe := w.ring.GetSQE()
 	if sqe == nil {
 		// SQ ring full: remember, the loop retries next iteration once
@@ -8783,6 +8861,11 @@ func (w *Worker) shutdown() {
 		if !cs.fixedFile {
 			closeFD(fd)
 		}
+		if w.limiter != nil {
+			// The slot of Config.MaxConns. At the end of the engine this is
+			// moot; for a worker that stops alone the limiter outlives it.
+			w.releaseConn()
+		}
 		// Do NOT releaseConnState here, detached or not. Conns being torn
 		// down by shutdown almost always have a recv SQE armed on cs.buf,
 		// and the ring is only closed AFTER this loop — recycling cs into
@@ -8814,6 +8897,9 @@ func (w *Worker) shutdown() {
 	// (celeris#662).
 	w.listenFDClosed.Store(true)
 	w.pause.Notify()
+	if w.limWaiter != nil {
+		w.limWaiter.Close()
+	}
 	// celeris#655: Close waits for the signals already in flight and turns
 	// every later one into a no-op, so no producer — including the dispatch
 	// goroutines this function only joins below — can write this descriptor

@@ -222,7 +222,10 @@ func (s *Server) Pre(middleware ...HandlerFunc) *Server {
 
 // Handle registers a handler for the given HTTP method and path pattern.
 // Use this for non-standard methods (e.g., WebDAV PROPFIND) or when the
-// method is determined at runtime.
+// method is determined at runtime. It panics when the pattern has a repeated
+// slash or a catch-all that is not a whole last segment, or a parameter at a
+// position where a route of the same method has one under another name; see the
+// Routing section of the package documentation.
 func (s *Server) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return s.handle(method, path, handlers...)
 }
@@ -279,8 +282,13 @@ func (s *Server) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods (see
+// [Server.Handle]) panics before any method is registered.
 func (s *Server) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		s.router.checkRoute(method, path)
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = s.handle(method, path, handlers...)
@@ -352,6 +360,9 @@ func (s *Server) OnShutdown(fn func(ctx context.Context)) *Server {
 // not served, and a path to one, or to a symlink that leads to one, is a 404
 // whether or not it exists; the exact segment ".well-known" is served. There is
 // no opt-out here: use middleware/static with Dotfiles: static.DotfilesAllow.
+// A request for a directory (the prefix itself, "/assets/", included) is a 404,
+// whether or not it holds an index.html: Static serves no index file and no
+// listing, which middleware/static does (Config.Index, Config.Browse).
 //
 //	s.Static("/assets", "./public")
 func (s *Server) Static(prefix, root string) *Route {
@@ -1042,6 +1053,10 @@ func (s *Server) EngineInfo() *EngineInfo {
 // serving, for about 1.5 s, and only then closes it. PauseAccept blocks
 // for that long, and the server keeps admitting new connections meanwhile.
 //
+// At the connection limit ([Config.MaxConns]) the pause cannot take what is
+// waiting in the accept queue, since that would open connections past the
+// limit: those clients are reset when the listen sockets close.
+//
 // What a pause can still reset: a handshake still in flight when a listen
 // socket closes, which is inherent to closing one, and a client whose
 // retransmitted SYN-ACK is lost or goes unanswered on a lossy path. Set
@@ -1141,7 +1156,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 		if configureFn != nil {
 			configureFn(&cfg)
 		}
-		if errs := cfg.Validate(); len(errs) > 0 {
+		errs := append(cfg.Validate(), s.config.validateOwnFields()...)
+		if len(errs) > 0 {
 			s.startErr = fmt.Errorf("config validation: %w", errors.Join(errs...))
 			return
 		}
