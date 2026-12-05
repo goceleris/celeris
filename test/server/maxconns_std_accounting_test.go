@@ -34,9 +34,11 @@ func mcStartStd(t *testing.T, limit int, withTLS bool) *mcStd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serveLn := net.Listener(ln)
+	var serveLn net.Listener
 	var cfg *tls.Config
-	if withTLS {
+	if !withTLS {
+		serveLn = ln
+	} else {
 		cfg = &tls.Config{Certificates: []tls.Certificate{mcTLSCert(t)}, NextProtos: []string{"h2", "http/1.1"}}
 		serveLn = tls.NewListener(ln, cfg)
 	}
