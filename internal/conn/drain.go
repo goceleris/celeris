@@ -98,15 +98,8 @@ func PollDrain(ctx context.Context, maxUnsent int, mu *sync.Mutex, host DrainHos
 		now := time.Now()
 		if !needRate {
 			start, first, needRate = now, unsent, true
-		} else if gone := first - unsent; gone > 0 {
-			// bytes per nanosecond since the wait began, and the time the rest
-			// above the mark takes at that rate
-			if el := now.Sub(start); el > 0 {
-				need := time.Duration(float64(unsent-maxUnsent) * float64(el) / float64(gone))
-				delay = min(max(need, drainPollFloor), drainPollCeiling)
-			}
 		} else {
-			delay = min(delay*2, drainPollCeiling)
+			delay = nextDelay(delay, unsent-maxUnsent, first-unsent, now.Sub(start))
 		}
 		if timer == nil {
 			timer = time.NewTimer(delay)
@@ -120,4 +113,39 @@ func PollDrain(ctx context.Context, maxUnsent int, mu *sync.Mutex, host DrainHos
 			return ctx.Err()
 		}
 	}
+}
+
+// nextDelay is the sleep after a look that found over bytes above the mark, gone
+// bytes taken since the wait began, elapsed ago, and prev the last sleep. With
+// progress it is the time the rest needs at the rate seen so far; without it
+// (nothing taken yet, or nothing measurable) the last sleep doubled. Always in
+// [drainPollFloor, drainPollCeiling].
+//
+// The estimate is a float64 and is clamped as one, before it becomes a
+// time.Duration: converting a float64 past the int64 range is not defined, and
+// on amd64 gives the most negative int64, which would put a stalled peer's wait
+// at the floor (20,000 looks a second) instead of at the ceiling.
+func nextDelay(prev time.Duration, over, gone int, elapsed time.Duration) time.Duration {
+	if gone <= 0 || elapsed <= 0 || over <= 0 {
+		if prev >= drainPollCeiling/2 {
+			return drainPollCeiling
+		}
+		return max(prev*2, drainPollFloor)
+	}
+	return clampDelay(float64(over) * float64(elapsed) / float64(gone))
+}
+
+// clampDelay converts a sleep in nanoseconds to a Duration in [drainPollFloor,
+// drainPollCeiling]: NaN and anything past the ceiling (+Inf included) is the
+// ceiling, anything below the floor (negative and -Inf included) the floor. The
+// comparisons are on the float64, so the conversion only ever sees a value in
+// range.
+func clampDelay(ns float64) time.Duration {
+	switch {
+	case ns != ns || ns >= float64(drainPollCeiling):
+		return drainPollCeiling
+	case ns <= float64(drainPollFloor):
+		return drainPollFloor
+	}
+	return time.Duration(ns)
 }

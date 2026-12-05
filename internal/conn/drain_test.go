@@ -3,6 +3,7 @@ package conn
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -164,5 +165,76 @@ func TestH1StateStaysInItsSizeClass(t *testing.T) {
 	const class = 704
 	if sz := unsafe.Sizeof(H1State{}) + 8; sz > class { // the allocator's header
 		t.Fatalf("H1State is %d bytes with its malloc header, over its %d-byte size class", sz, class)
+	}
+}
+
+// clampDelay never hands a value out of the int64 range to the conversion: NaN,
+// the infinities, 1e300 and everything else extreme land on the floor or the
+// ceiling, never on the other end (on amd64 an unclamped float64 past the range
+// converts to the most negative int64, which is the floor).
+func TestClampDelayAtExtremes(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   float64
+		want time.Duration
+	}{
+		{"NaN", math.NaN(), drainPollCeiling},
+		{"+Inf", math.Inf(1), drainPollCeiling},
+		{"-Inf", math.Inf(-1), drainPollFloor},
+		{"1e300", 1e300, drainPollCeiling},
+		{"past int64", 9.3e18, drainPollCeiling},
+		{"max int64 as float", float64(math.MaxInt64), drainPollCeiling},
+		{"2^63", 1 << 63, drainPollCeiling},
+		{"-1", -1, drainPollFloor},
+		{"-1e300", -1e300, drainPollFloor},
+		{"0", 0, drainPollFloor},
+		{"1e-300", 1e-300, drainPollFloor},
+		{"the floor", float64(drainPollFloor), drainPollFloor},
+		{"just over the floor", float64(drainPollFloor) + 1, drainPollFloor + 1},
+		{"1 ms", 1e6, time.Millisecond},
+		{"just under the ceiling", float64(drainPollCeiling) - 1000, drainPollCeiling - 1000},
+		{"the ceiling", float64(drainPollCeiling), drainPollCeiling},
+	} {
+		if got := clampDelay(c.in); got != c.want {
+			t.Errorf("clampDelay(%s = %v) = %v, want %v", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// nextDelay at ordinary and extreme inputs: always in [floor, ceiling]; the
+// estimate when there is progress; the doubling when there is none.
+func TestNextDelay(t *testing.T) {
+	ms := time.Millisecond
+	for _, c := range []struct {
+		name               string
+		prev               time.Duration
+		over, gone         int
+		elapsed, want, tol time.Duration
+	}{
+		{"steady drain: 1000 over, 1000 gone in 10 ms", drainPollFloor, 1000, 1000, 10 * ms, 10 * ms, 0},
+		{"half the way: 500 over, 500 gone in 10 ms", drainPollFloor, 500, 500, 10 * ms, 10 * ms, 0},
+		{"fast: 10 over, 1e6 gone in 1 ms", drainPollFloor, 10, 1_000_000, ms, drainPollFloor, 0},
+		{"slow: 1e6 over, 1 gone in 1 s", drainPollFloor, 1_000_000, 1, time.Second, drainPollCeiling, 0},
+		{"1 byte per 2.3 minutes, 7 MiB to go", drainPollFloor, 7 << 20, 1, 140 * time.Second, drainPollCeiling, 0},
+		{"max int over, 1 gone, max elapsed", drainPollFloor, math.MaxInt, 1, time.Duration(math.MaxInt64), drainPollCeiling, 0},
+		{"1 over, max int gone, 1 ns", drainPollFloor, 1, math.MaxInt, 1, drainPollFloor, 0},
+		{"no progress doubles", 100 * time.Microsecond, 1000, 0, 10 * ms, 200 * time.Microsecond, 0},
+		{"no progress from the floor", drainPollFloor, 1000, -5, 10 * ms, 2 * drainPollFloor, 0},
+		{"no progress at the ceiling stays", drainPollCeiling, 1000, 0, 10 * ms, drainPollCeiling, 0},
+		{"no progress past half the ceiling", 40 * ms, 1000, 0, 10 * ms, drainPollCeiling, 0},
+		{"no elapsed time", 100 * time.Microsecond, 1000, 10, 0, 200 * time.Microsecond, 0},
+		{"nothing over the mark", 100 * time.Microsecond, 0, 10, 10 * ms, 200 * time.Microsecond, 0},
+		{"negative over", 100 * time.Microsecond, -7, 10, 10 * ms, 200 * time.Microsecond, 0},
+		{"zero prev", 0, 1000, 0, 10 * ms, drainPollFloor, 0},
+		{"negative prev", -time.Second, 1000, 0, 10 * ms, drainPollFloor, 0},
+		{"huge prev", time.Duration(math.MaxInt64), 1000, 0, 10 * ms, drainPollCeiling, 0},
+	} {
+		got := nextDelay(c.prev, c.over, c.gone, c.elapsed)
+		if got < drainPollFloor || got > drainPollCeiling {
+			t.Errorf("%s: nextDelay = %v, outside [%v, %v]", c.name, got, drainPollFloor, drainPollCeiling)
+		}
+		if d := got - c.want; d < -c.tol || d > c.tol {
+			t.Errorf("%s: nextDelay = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

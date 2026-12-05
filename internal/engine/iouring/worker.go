@@ -1405,7 +1405,18 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 	}, nil
 }
 
+// run is the worker loop: runLoop, with its thread registered as an event
+// loop's. A handler that runs inline on this thread must not wait for the conn
+// it serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain). The
+// registration is here and not a defer of runLoop, so that its own defers stay
+// as they were.
 func (w *Worker) run(ctx context.Context) {
+	runtime.LockOSThread() // runLoop never unlocks it; the registration is of this thread
+	defer conn.RegisterLoopThread()()
+	w.runLoop(ctx)
+}
+
+func (w *Worker) runLoop(ctx context.Context) {
 	// celeris#905: the worker changes state that belongs to its OS thread,
 	// the CPU affinity and the NUMA memory policy below and the ring's task
 	// context, so it never unlocks the thread. A goroutine that exits locked
@@ -1415,9 +1426,6 @@ func (w *Worker) run(ctx context.Context) {
 	// a worker often runs on it, so the affinity and the policy are also put
 	// back on the way out.
 	runtime.LockOSThread()
-	// A handler that runs inline on this thread must not wait for the conn it
-	// serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain).
-	defer conn.RegisterLoopThread()()
 	w.runCtx = ctx
 
 	// The save reads the whole mask, however many CPUs the kernel has
