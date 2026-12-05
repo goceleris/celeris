@@ -23,10 +23,13 @@ func intFromFloat(f float64) (int, bool) {
 }
 
 // intFromInt64 converts n to an int, failing where int is 32 bits wide and n
-// does not fit.
+// does not fit. The value is 0 whenever the result is false.
 func intFromInt64(n int64) (int, bool) {
 	i := int(n)
-	return i, int64(i) == n
+	if int64(i) != n {
+		return 0, false
+	}
+	return i, true
 }
 
 // intFromUint64 converts n to an int when n does not exceed math.MaxInt.
@@ -37,7 +40,7 @@ func intFromUint64(n uint64) (int, bool) {
 	return int(n), true
 }
 
-// toInt reports v as an int. It accepts every integer type, float32 and
+// toInt reports v as an int, and 0 with false when it is not one. It accepts every integer type, float32 and
 // float64 holding a whole number in range, json.Number, and named types whose
 // underlying type is one of those. Anything else, including a string and a
 // value out of range, reports false.
@@ -90,7 +93,7 @@ func toInt(v any) (int, bool) {
 	return 0, false
 }
 
-// toFloat64 reports v as a float64. It accepts every integer and float type,
+// toFloat64 reports v as a float64, and 0 with false when it is not one. It accepts every integer and float type,
 // json.Number, and named types whose underlying type is one of those. Anything
 // else, including a string, reports false.
 func toFloat64(v any) (float64, bool) {
@@ -120,8 +123,13 @@ func toFloat64(v any) (float64, bool) {
 	case uint64:
 		return float64(n), true
 	case json.Number:
+		// A number out of the float64 range parses to +Inf with an error, and
+		// "NaN" and "Inf" parse without one: none of them is a number to use.
 		f, err := n.Float64()
-		return f, err == nil
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
 	case nil, string, bool:
 		return 0, false
 	}

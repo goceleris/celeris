@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"testing"
 )
 
@@ -33,7 +34,6 @@ func TestGetIntConversions(t *testing.T) {
 		{"float64", float64(5), 5},
 		{"float64 negative", float64(-5), -5},
 		{"float64 negative zero", math.Copysign(0, -1), 0},
-		{"float64 exact 2^53", float64(1 << 53), 1 << 53},
 		{"json.Number int", json.Number("5"), 5},
 		{"json.Number exponent", json.Number("1e3"), 1000},
 		{"json.Number whole float", json.Number("5.0"), 5},
@@ -67,13 +67,28 @@ func TestGetIntConversions(t *testing.T) {
 			t.Errorf("%s: GetInt = %d, want %d", c.name, got, c.want)
 		}
 	}
+	if strconv.IntSize == 64 {
+		s := &Session{data: map[string]any{"k": float64(1 << 53), "u": uint64(1) << 40, "i": int64(1) << 40}}
+		for _, k := range []string{"k", "u", "i"} {
+			want := int64(1) << 40
+			if k == "k" {
+				want = int64(1) << 53
+			}
+			if got := int64(s.GetInt(k)); got != want {
+				t.Errorf("GetInt(%s) = %d, want %d", k, got, want)
+			}
+		}
+	}
 	// The largest and smallest values that fit.
-	s := &Session{data: map[string]any{"max": math.MaxInt, "min": math.MinInt, "minf": -0x1p63}}
+	s := &Session{data: map[string]any{"max": math.MaxInt, "min": math.MinInt}}
 	if s.GetInt("max") != math.MaxInt || s.GetInt("min") != math.MinInt {
 		t.Error("GetInt of math.MaxInt and math.MinInt")
 	}
-	if got := s.GetInt("minf"); got != math.MinInt {
-		t.Errorf("GetInt(-2^63 as float64) = %d, want math.MinInt", got)
+	if strconv.IntSize == 64 {
+		s := &Session{data: map[string]any{"k": -0x1p63}}
+		if got := s.GetInt("k"); got != math.MinInt {
+			t.Errorf("GetInt(-2^63 as float64) = %d, want math.MinInt", got)
+		}
 	}
 }
 
@@ -149,4 +164,30 @@ func TestTypedGettersDoNotAllocate(t *testing.T) {
 		t.Errorf("typed getters allocate %v times per run", allocs)
 	}
 	_ = sink
+}
+
+// A value that does not fit an int gives 0 on every platform. On a 32-bit int
+// the values below do not fit; on a 64-bit int they do, so the test only
+// checks the 32-bit case there (CI has no 32-bit target; see the PR text).
+func TestGetIntOutOfRange32(t *testing.T) {
+	if strconv.IntSize != 32 {
+		t.Skip("int is 64 bits wide")
+	}
+	for _, v := range []any{int64(1<<32 + 5), float64(3e9), json.Number("4294967301"), uint64(1<<32 + 7), namedInt64(1<<32 + 5)} {
+		s := &Session{data: map[string]any{"k": v}}
+		if got := s.GetInt("k"); got != 0 {
+			t.Errorf("GetInt(%T %v) = %d, want 0", v, v, got)
+		}
+	}
+}
+
+type namedInt64 int64
+
+func TestGetFloat64JSONNumberOutOfRange(t *testing.T) {
+	for _, n := range []json.Number{"1e400", "-1e400", "NaN", "Inf", "+Inf", "x"} {
+		s := &Session{data: map[string]any{"k": n}}
+		if got := s.GetFloat64("k"); got != 0 {
+			t.Errorf("GetFloat64(json.Number(%q)) = %v, want 0", n, got)
+		}
+	}
 }

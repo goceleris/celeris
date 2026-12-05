@@ -265,8 +265,11 @@ func (s *Session) removeSessionCookie(c *celeris.Context) {
 // request the value comes back as float64 for every number (int, int64,
 // uint and float32 included), string for a string, bool for a bool,
 // map[string]any for a map or a struct, []any for a slice, and string for a
-// time.Time (RFC 3339) or a []byte (base64). Use the typed getters, which return the same result
-// before and after the save, instead of asserting the type of Get's result.
+// time.Time (RFC 3339) or a []byte (base64). For numbers, strings and bools,
+// the typed getters return the same result before and after the save, so use
+// them instead of asserting the type of Get's result. They do not turn a
+// time.Time or a []byte into a string: GetString returns "" for one in the
+// request that stored it.
 func (s *Session) Get(key string) (any, bool) {
 	v, ok := s.data[key]
 	return v, ok
@@ -276,8 +279,10 @@ func (s *Session) Get(key string) (any, bool) {
 // is missing or the value is not a string. A named string type counts as a
 // string; a number, a json.Number and a bool do not.
 func (s *Session) GetString(key string) string {
-	str, _ := toString(s.data[key])
-	return str
+	if str, ok := toString(s.data[key]); ok {
+		return str
+	}
+	return ""
 }
 
 // GetInt returns the value for key as an int, whether the value is the int
@@ -294,15 +299,19 @@ func (s *Session) GetString(key string) string {
 // int64 ID, comes back from a saved session already rounded, so store it as
 // a string.
 func (s *Session) GetInt(key string) int {
-	i, _ := toInt(s.data[key])
-	return i
+	if i, ok := toInt(s.data[key]); ok {
+		return i
+	}
+	return 0
 }
 
 // GetBool returns the value for key as a bool. Returns false if the key
 // is missing or the value is not a bool. A named bool type counts as a bool.
 func (s *Session) GetBool(key string) bool {
-	b, _ := toBool(s.data[key])
-	return b
+	if b, ok := toBool(s.data[key]); ok {
+		return b
+	}
+	return false
 }
 
 // GetFloat64 returns the value for key as a float64, whether the value is
@@ -312,8 +321,10 @@ func (s *Session) GetBool(key string) bool {
 // not a number; a string such as "3.5" is not converted. An integer above
 // 2^53 loses its low bits, as it does in the JSON encoding.
 func (s *Session) GetFloat64(key string) float64 {
-	f, _ := toFloat64(s.data[key])
-	return f
+	if f, ok := toFloat64(s.data[key]); ok {
+		return f
+	}
+	return 0
 }
 
 // Set stores a key-value pair in the session and marks it as modified.

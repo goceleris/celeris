@@ -27,14 +27,21 @@
 // Session data is JSON-encoded when it is saved. Within the request that
 // calls [Session.Set] a value keeps its Go type; in a later request, loaded
 // from the store, [Session.Get] returns float64 for every number, string for
-// a string, a time.Time (RFC 3339) or a []byte (base64), bool for a bool,
-// map[string]any for a map or a struct, and []any for a slice.
-// [Session.GetInt], [Session.GetFloat64], [Session.GetString] and
-// [Session.GetBool] return the same result in both cases, so read values with
-// them rather than by asserting the type of Get's result. GetInt returns 0
-// for a number that is not whole (1.5) or does not fit an int, and for a
-// string. JSON keeps integers exact only up to 2^53; store a larger one, such
-// as a 64-bit ID, as a string.
+// a string, bool for a bool, map[string]any for a map or a struct, and []any
+// for a slice. A time.Time comes back as an RFC 3339 string, a []byte as a
+// base64 string, and any value with a MarshalJSON or MarshalText method as
+// what that method wrote.
+//
+// For numbers, strings and bools, [Session.GetInt], [Session.GetFloat64],
+// [Session.GetString] and [Session.GetBool] return the same result in the
+// request that stored the value and in a later one, so read those with them
+// rather than by asserting the type of Get's result. They do not convert
+// between kinds: GetString on a time.Time, a []byte or a number returns ""
+// in the request that stored it, and the string form after a reload. GetInt
+// returns 0 for a number that is not whole (1.5) or does not fit an int, and
+// for a string. A float32 is widened to float64 when stored, so it keeps its
+// float32 digits (0.1 reads 0.10000000149). JSON keeps integers exact only
+// up to 2^53; store a larger one, such as a 64-bit ID, as a string.
 //
 // # When the cookie is emitted
 //
