@@ -5,7 +5,10 @@ package postgres_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -133,5 +136,185 @@ func TestResultFormatsAfterSchemaChangeOnTheCachedPath(t *testing.T) {
 	_ = tx.Rollback()
 	if err := conn.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "10.0.0.1/32" {
 		t.Fatalf("after the rollback: %q err %v, want 10.0.0.1/32 (the column is text now)", s, err)
+	}
+}
+
+// Many callers on cached statements while ALTER TABLE ... TYPE runs. Each caller
+// has its own connection and so its own cached copy of the statement: it reads
+// the int4 until the change, sees SQLSTATE 0A000 at most once, and then reads the
+// inet in text for good. Any other error, a value out of that order, or a second
+// 0A000 fails the test. When every caller is done, each connection has exactly
+// one server statement for the query: the old one was closed once (a leak would
+// show as two, a missing one as zero).
+func TestResultFormatsSchemaChangeWithManyCallers(t *testing.T) {
+	const callers = 16
+	dsn := dsnFromEnv(t)
+	db, err := openSQLEngine(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(callers + 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	table := uniqueTableName(t, "many")
+	for _, q := range []string{
+		"CREATE TABLE " + table + " (id int primary key, c int4)",
+		"INSERT INTO " + table + " VALUES (1, 7)",
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _, _ = db.Exec("DROP TABLE IF EXISTS " + table) })
+	q := "SELECT c FROM " + table + " WHERE id = $1"
+
+	var altered, alterDone atomic.Bool
+	var before atomic.Int64 // calls answered with the int4, over all callers
+	errs := make(chan error, callers)
+	conns := make([]*sql.Conn, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = conn
+		t.Cleanup(func() { _ = conn.Close() })
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sawErr, after := false, 0
+			for calls := 0; after < 100; calls++ {
+				if ctx.Err() != nil {
+					errs <- fmt.Errorf("caller %d: timed out after %d calls", i, calls)
+					return
+				}
+				var s string
+				doneBefore := alterDone.Load() // the ALTER had committed before this call began
+				err := conn.QueryRowContext(ctx, q, 1).Scan(&s)
+				switch {
+				case err != nil && strings.Contains(err.Error(), "0A000") && !sawErr:
+					sawErr = true
+				case err != nil:
+					errs <- fmt.Errorf("caller %d call %d: unexpected error (second 0A000 or another): %v", i, calls, err)
+					return
+				case s == "7" && !sawErr && !doneBefore:
+					before.Add(1)
+				case s == "10.0.0.1" && (sawErr || altered.Load()):
+					after++
+				default:
+					errs <- fmt.Errorf("caller %d call %d: read %q (error seen: %v)", i, calls, s, sawErr)
+					return
+				}
+			}
+		}()
+	}
+	// Let every caller cache the statement and read a while, then change the type.
+	for before.Load() < callers*20 {
+		if ctx.Err() != nil {
+			t.Fatal("callers did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	altered.Store(true)
+	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE inet USING '10.0.0.1'::inet"); err != nil {
+		t.Fatal(err)
+	}
+	alterDone.Store(true)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	// One server statement for the query on every connection.
+	for i, conn := range conns {
+		var n int
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE $1", "SELECT c FROM "+table+" %").Scan(&n); err != nil || n != 1 {
+			t.Errorf("connection %d holds %d server statements for the query (err %v), want 1", i, n, err)
+		}
+	}
+}
+
+// The same on a shared pool: callers share connections, so a caller can meet the
+// old statement once on each connection it lands on; every error is the 0A000 and
+// there is at most one per connection, and every call after the storm reads the
+// text.
+func TestResultFormatsSchemaChangeOnASharedPool(t *testing.T) {
+	const conns, callers = 4, 24
+	db, err := openSQLEngine(dsnFromEnv(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(conns)
+	db.SetMaxIdleConns(conns)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	table := uniqueTableName(t, "pool")
+	for _, q := range []string{
+		"CREATE TABLE " + table + " (id int primary key, c int4)",
+		"INSERT INTO " + table + " VALUES (1, 7)",
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _, _ = db.Exec("DROP TABLE IF EXISTS " + table) })
+	q := "SELECT c FROM " + table + " WHERE id = $1"
+
+	var alterDone atomic.Bool
+	var failures, calls atomic.Int64
+	var wg sync.WaitGroup
+	bad := make(chan error, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 300; n++ {
+				var s string
+				doneBefore := alterDone.Load() // the ALTER had committed before this call began
+				err := db.QueryRowContext(ctx, q, 1).Scan(&s)
+				calls.Add(1)
+				switch {
+				case err != nil && strings.Contains(err.Error(), "0A000"):
+					failures.Add(1)
+				case err != nil:
+					bad <- fmt.Errorf("caller %d: %v", i, err)
+					return
+				case s != "7" && s != "10.0.0.1":
+					bad <- fmt.Errorf("caller %d: read %q", i, s)
+					return
+				case s == "7" && doneBefore:
+					bad <- fmt.Errorf("caller %d: reads the old type at call %d, begun after the ALTER committed", i, n)
+					return
+				}
+			}
+		}()
+	}
+	for calls.Load() < 200 {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ALTER COLUMN c TYPE inet USING '10.0.0.1'::inet"); err != nil {
+		t.Fatal(err)
+	}
+	alterDone.Store(true)
+	wg.Wait()
+	close(bad)
+	for err := range bad {
+		t.Error(err)
+	}
+	if f := failures.Load(); f > conns {
+		t.Errorf("%d calls failed with 0A000 on %d connections, want at most one per connection", f, conns)
+	}
+	var s string
+	for range conns * 2 {
+		if err := db.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != "10.0.0.1" {
+			t.Errorf("after the storm: %q err %v", s, err)
+		}
 	}
 }
