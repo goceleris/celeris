@@ -216,3 +216,23 @@ func TestScanRawDecodedTypes(t *testing.T) {
 		}
 	}
 }
+
+// An oid is a number: it scans into the float and bool destinations as an
+// integer column does (v1.5.11 held its wire bytes, which neither accepted).
+func TestScanRawOidIntoNumberDestinations(t *testing.T) {
+	codec := protocol.LookupOID(protocol.OIDOid)
+	col := protocol.ColumnDesc{TypeOID: protocol.OIDOid, FormatCode: protocol.FormatBinary}
+	wire := []byte{0, 0, 0, 1}
+	var f float64
+	if err := scanRaw(&f, wire, codec, col, false); err != nil || f != 1 {
+		t.Errorf("oid into *float64: %v err %v", f, err)
+	}
+	var b bool
+	if err := scanRaw(&b, wire, codec, col, false); err != nil || !b {
+		t.Errorf("oid into *bool: %v err %v", b, err)
+	}
+	var n int64
+	if err := scanRaw(&n, []byte{0xff, 0xff, 0xff, 0xff}, codec, col, false); err != nil || n != 4294967295 {
+		t.Errorf("oid into *int64: %d err %v", n, err)
+	}
+}
