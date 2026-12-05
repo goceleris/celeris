@@ -290,7 +290,6 @@ func TestBrokerReplayNClientsOneFeedLogsEachEventOnce(t *testing.T) {
 	again := join(t, b, "0")
 	got := again.waitData(t, events)
 	time.Sleep(20 * time.Millisecond) // a duplicate would arrive by now
-	got = again.waitData(t, events)
 	if all := again.finish(); len(wireEvents(all)) != events {
 		t.Fatalf("a reconnect from 0 got %d events, want %d once each: %q", len(wireEvents(all)), events, all)
 	}
@@ -806,8 +805,8 @@ func TestBrokerReplaySlowAppendSerialisesPublishers(t *testing.T) {
 	elapsed := time.Since(start)
 	n := publishers * each
 	t.Logf("SLOWSTORE %d publishers x %d events, Append %v: %v total, %.0f events/s (ceiling %.0f/s)", publishers, each, delay, elapsed.Round(time.Millisecond), float64(n)/elapsed.Seconds(), 1/delay.Seconds())
-	if min := time.Duration(n) * delay; elapsed < min {
-		t.Fatalf("%d publishes of a %v Append took %v, less than the %v that serialising them needs", n, delay, elapsed, min)
+	if need := time.Duration(n) * delay; elapsed < need {
+		t.Fatalf("%d publishes of a %v Append took %v, less than the %v that serialising them needs", n, delay, elapsed, need)
 	}
 
 	// Close is not held by an Append in flight.

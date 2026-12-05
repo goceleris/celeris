@@ -22,7 +22,7 @@ func replayCells(t *testing.T) []replayCell {
 	t.Helper()
 	var cells []replayCell
 	for _, c := range sseDisconnectCells(t) {
-		cells = append(cells, replayCell{c.name, c.engine, c.async, c.h2c})
+		cells = append(cells, replayCell(c))
 	}
 	return append(cells, replayCell{"std/h2c", celeris.Std, true, true})
 }
