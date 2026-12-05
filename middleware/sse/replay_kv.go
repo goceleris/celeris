@@ -172,56 +172,67 @@ func (s *kvStore) Append(ctx context.Context, e Event) (string, error) {
 }
 
 func (s *kvStore) Since(ctx context.Context, lastID string) ([]Event, error) {
+	pg, err := s.sinceLimit(ctx, lastID, 0)
+	return pg.events, err
+}
+
+// sinceLimit is Since with at most limit entries of the index (limit <= 0: all
+// of them), for the Broker's catch-up (see ringStore.sinceLimit). It copies only
+// the part of the index it reads, and reads that many records. last is the id of
+// the last index entry it read, also when that record was gone, so that the
+// catch-up can go on from it.
+func (s *kvStore) sinceLimit(ctx context.Context, lastID string, limit int) (replayPage, error) {
 	var lastSeq uint64
 	if lastID != "" {
 		n, err := strconv.ParseUint(lastID, 10, 64)
 		if err != nil {
-			return nil, ErrLastIDUnknown
+			return replayPage{}, ErrLastIDUnknown
 		}
 		lastSeq = n
 	}
 
 	s.indexMu.Lock()
-	snap := append([]uint64(nil), s.index...)
-	s.indexMu.Unlock()
-
-	if len(snap) == 0 {
+	if len(s.index) == 0 {
+		s.indexMu.Unlock()
 		if lastID != "" {
-			return nil, ErrLastIDUnknown
+			return replayPage{}, ErrLastIDUnknown
 		}
-		return nil, nil
+		return replayPage{}, nil
+	}
+	// Cursor older than oldest known seq: a gap in the local instance's
+	// retention. The Broker treats this as a fresh start (ErrLastIDUnknown).
+	if lastID != "" && lastSeq+1 < s.index[0] {
+		s.indexMu.Unlock()
+		return replayPage{}, ErrLastIDUnknown
+	}
+	// The index is sorted: find the first seq strictly greater than lastSeq.
+	startIdx := sort.Search(len(s.index), func(i int) bool { return s.index[i] > lastSeq })
+	end := len(s.index)
+	more := false
+	if limit > 0 && end-startIdx > limit {
+		end, more = startIdx+limit, true
+	}
+	snap := append([]uint64(nil), s.index[startIdx:end]...)
+	s.indexMu.Unlock()
+	if len(snap) == 0 {
+		return replayPage{}, nil
 	}
 
-	// Cursor older than oldest known seq — gap in the local instance's
-	// retention. Multi-instance setups should treat this as "fresh
-	// start"; the middleware does so via ErrLastIDUnknown.
-	if lastID != "" && lastSeq+1 < snap[0] {
-		return nil, ErrLastIDUnknown
-	}
-
-	// Snapshot is monotonic by construction — Append maintains the
-	// invariant via sorted insertion under indexMu. Find the first
-	// seq strictly greater than lastSeq.
-	startIdx := 0
-	for startIdx < len(snap) && snap[startIdx] <= lastSeq {
-		startIdx++
-	}
-
-	out := make([]Event, 0, len(snap)-startIdx)
-	for i := startIdx; i < len(snap); i++ {
-		id := strconv.FormatUint(snap[i], 10)
+	pg := replayPage{events: make([]Event, 0, len(snap)), last: strconv.FormatUint(snap[len(snap)-1], 10), more: more}
+	for _, seq := range snap {
+		id := strconv.FormatUint(seq, 10)
 		blob, err := s.kv.Get(ctx, s.eventKey(id))
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				continue // event aged out, skip
 			}
-			return out, err
+			return pg, err
 		}
 		var e Event
 		if err := json.Unmarshal(blob, &e); err != nil {
-			return out, err
+			return pg, err
 		}
-		out = append(out, e)
+		pg.events = append(pg.events, e)
 	}
-	return out, nil
+	return pg, nil
 }

@@ -120,7 +120,7 @@ func TestReview1538ClosePolicyHoleStress(t *testing.T) {
 // longer than the buffer, with publishers running, loses nothing and repeats
 // nothing. The replay takes no slot of the live queue and no policy applies to it.
 func TestReview1538DefaultConfigReplayThenLiveHasNoGap(t *testing.T) {
-	const backlog = 2000
+	const backlog = 20000
 	b := NewBroker(BrokerConfig{ReplayStore: NewRingBuffer(100000)})
 	defer b.Close()
 	for range backlog {
@@ -135,16 +135,16 @@ func TestReview1538DefaultConfigReplayThenLiveHasNoGap(t *testing.T) {
 				return
 			default:
 				b.Publish(Event{Data: "live"})
-				time.Sleep(20 * time.Microsecond)
+				time.Sleep(100 * time.Microsecond) // far fewer per second than the client takes live
 			}
 		}
 	})
-	j := join(t, b, "1", &delayStreamer{delay: time.Millisecond}) // ~1 ms per chunk of 64
+	j := join(t, b, "1", &delayStreamer{delay: 100 * time.Microsecond}) // 320 chunks of 64, then live
 	time.Sleep(200 * time.Millisecond)
 	close(stop)
 	wg.Wait()
 	total := int(b.recorded.Load())
-	for range 3000 { // the client is at most this many 1 ms chunks behind
+	for range 3000 {
 		if g := rvIDs(j.wire()); len(g) > 0 && g[len(g)-1] == total {
 			break
 		}

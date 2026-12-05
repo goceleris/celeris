@@ -49,7 +49,19 @@ type joiner struct {
 	stop    chan struct{}
 	done    chan struct{}
 	once    sync.Once
+	ctx     context.Context // the client's context (valid after the client is received)
+	cancel  context.CancelFunc
 }
+
+// clientPeek returns the client without consuming it from j.client.
+func (j *joiner) clientPeek() <-chan *Client {
+	ch := make(chan *Client, 1)
+	go func() { c := <-j.client; j.client <- c; ch <- c }()
+	return ch
+}
+
+// cancelClient ends the client's context, as a peer that goes away does.
+func (j *joiner) cancelClient() { j.cancel() }
 
 func (j *joiner) wire() string { return j.ms.allData() }
 
@@ -99,6 +111,7 @@ func join(t *testing.T, b *Broker, lastID string, rw ...stream.ResponseWriter) *
 	go func() {
 		defer close(j.done)
 		_ = New(Config{HeartbeatInterval: -1, Handler: func(c *Client) {
+			j.ctx, j.cancel = c.Context(), c.cancel
 			j.client <- c
 			unsub := b.Subscribe(c)
 			close(j.started)
@@ -972,7 +985,8 @@ func TestBrokerReplayPolicyDropLosesAndCloseRecovers(t *testing.T) {
 		b, ring := newBroker(BrokerPolicyClose)
 		defer b.Close()
 		j := join(t, b, "", &delayStreamer{delay: 30 * time.Millisecond})
-		clientCtx := (<-j.client).Context() // the client goes back to its pool when the handler returns
+		<-j.client
+		clientCtx := j.ctx // the client goes back to its pool when the handler returns
 		for range burst {
 			b.Publish(Event{Data: "x"})
 		}

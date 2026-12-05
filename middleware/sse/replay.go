@@ -35,11 +35,17 @@ var ErrLastIDUnknown = errors.New("sse: last-event-id unknown to replay store")
 // client or the subscription to Since, which a store should honour): a slow
 // Append delays every publisher (see [BrokerConfig.ReplayStore]).
 //
-// A catch-up repeats Since from the id of the last event the previous call
-// returned, so the id of every event Since returns has to be the id Append
-// returned for it (a store that returns an event without an id ends the
-// catch-up, as a failed Since does), and ids have to sort in append order in the
-// store's own sense of "after".
+// A catch-up reads Since again from the id of the last event the previous call
+// returned, until it has all the events recorded when the subscriber went live
+// (the fence, see [BrokerConfig.ReplayStore]), so the id of every event Since
+// returns has to be the id Append returned for it (a store that returns an event
+// with no id ends the catch-up, as a failed Since does), and ids have to sort in
+// append order in the store's own sense of "after". A Since that returns a page,
+// fewer events than the store holds, with a nil error, is read on from the last
+// event it returned; the in-tree stores do that internally (256 at a time), so
+// that a client far behind does not make the server hold everything after its id
+// at once. A store of your own that returns everything holds, per reconnecting
+// client, everything after its id: bound that by the retention, or return pages.
 type ReplayStore interface {
 	// Append records the event and returns the canonical ID the Broker
 	// writes on the wire. Implementations SHOULD ignore e.ID and assign their
@@ -59,6 +65,10 @@ type ReplayStore interface {
 	// Returns ErrLastIDUnknown if lastID is non-empty but cannot be
 	// interpreted. On any other error the Broker discards what Since
 	// returned with it.
+	//
+	// A store may return fewer events than it holds (a page), if the events it
+	// returns are the first ones after lastID, in order: the Broker reads on from
+	// the last of them.
 	//
 	// A store may skip an event it can no longer return (the KV store skips one
 	// whose record has expired by its TTL or been evicted, and returns the rest

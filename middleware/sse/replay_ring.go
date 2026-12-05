@@ -60,12 +60,21 @@ func (r *ringStore) Append(_ context.Context, e Event) (string, error) {
 	return id, nil
 }
 
-func (r *ringStore) Since(_ context.Context, lastID string) ([]Event, error) {
+func (r *ringStore) Since(ctx context.Context, lastID string) ([]Event, error) {
+	pg, err := r.sinceLimit(ctx, lastID, 0)
+	return pg.events, err
+}
+
+// sinceLimit is Since with at most limit events (limit <= 0: all of them), for
+// the Broker's catch-up, which reads the store in pieces so that the memory a
+// reconnecting subscriber holds does not depend on how much the store retains.
+// The result allocates for what it returns, not for what the ring holds.
+func (r *ringStore) sinceLimit(_ context.Context, lastID string, limit int) (replayPage, error) {
 	var lastSeq uint64
 	if lastID != "" {
 		n, err := strconv.ParseUint(lastID, 10, 64)
 		if err != nil {
-			return nil, ErrLastIDUnknown
+			return replayPage{}, ErrLastIDUnknown
 		}
 		lastSeq = n
 	}
@@ -75,29 +84,36 @@ func (r *ringStore) Since(_ context.Context, lastID string) ([]Event, error) {
 
 	if r.count == 0 {
 		if lastID != "" {
-			return nil, ErrLastIDUnknown
+			return replayPage{}, ErrLastIDUnknown
 		}
-		return nil, nil
+		return replayPage{}, nil
 	}
 
 	start := (r.head - r.count + r.cap) % r.cap
 	oldestSeq := r.entries[start].seq
 
-	// Cursor older than oldest retained entry — caller has fallen out
-	// of the retention window. The middleware logs this and falls
-	// through to a fresh handler invocation.
+	// Cursor older than oldest retained entry: the caller has fallen out
+	// of the retention window.
 	if lastID != "" && lastSeq+1 < oldestSeq {
-		return nil, ErrLastIDUnknown
+		return replayPage{}, ErrLastIDUnknown
 	}
 
-	out := make([]Event, 0, r.count)
-	for i := 0; i < r.count; i++ {
-		idx := (start + i) % r.cap
-		entry := r.entries[idx]
-		if entry.seq <= lastSeq {
-			continue
+	// The retained entries have consecutive sequence numbers from oldestSeq.
+	skip := 0
+	if lastSeq >= oldestSeq {
+		if lastSeq-oldestSeq+1 >= uint64(r.count) {
+			return replayPage{}, nil
 		}
-		out = append(out, entry.event)
+		skip = int(lastSeq - oldestSeq + 1)
 	}
-	return out, nil
+	n := r.count - skip
+	more := false
+	if limit > 0 && n > limit {
+		n, more = limit, true
+	}
+	out := make([]Event, 0, n)
+	for i := skip; i < skip+n; i++ {
+		out = append(out, r.entries[(start+i)%r.cap].event)
+	}
+	return replayPage{events: out, last: out[len(out)-1].ID, more: more}, nil
 }

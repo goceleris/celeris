@@ -24,8 +24,11 @@
 // events are published while it catches up (they are read from the store, not
 // queued for it, so the slow-subscriber policy does not apply to the catch-up;
 // Drop after the client is live stays lossy by contract, and [BrokerPolicyClose]
-// is the policy whose client reconnects and is caught up). A stream resumes from
-// at most one Broker with a store, subscribed once per connection. A per-client
+// is the policy whose client reconnects and is caught up). The catch-up reads the
+// store in pieces, so a reconnect wave holds a piece per client, not what the
+// store retains; a store that fails during it ends the stream, and the client's
+// reconnect is caught up. A stream resumes from at most one Broker with a store,
+// subscribed once per connection. A per-client
 // [Client.Send] is never recorded, and a client is never sent another client's
 // events on a replay. The middleware itself does not replay: a route without a
 // Broker store reads [Client.LastEventID] and sends the missed events from its

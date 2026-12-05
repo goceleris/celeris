@@ -17,12 +17,46 @@ import (
 // the publish lock. Nothing is lost with the default config (buffer 64, Drop)
 // however long the replay takes, and nothing is delivered twice.
 
-// Publishers publish many more events than the buffer holds during a replay
-// that a slow client takes its time over; every event arrives exactly once, in
-// order. Unscripted; run with -race -count 100.
+// Publishers publish many more events than the buffer holds while a client is
+// being caught up; every event arrives exactly once, in order, with the default
+// config (buffer 64, Drop). The client's writes are held, so every one of the
+// events is published while it is catching up (the publishers skip it; the events
+// are in the store), then released.
 func TestBrokerReplayCatchUpLosesNothingWithTheDefaultConfig(t *testing.T) {
 	const backlog, publishers, each = 300, 4, 300
 	b := NewBroker(BrokerConfig{ReplayStore: NewRingBuffer(100000)}) // buffer 64, policy Drop
+	defer b.Close()
+	for range backlog {
+		b.Publish(Event{Data: "old"})
+	}
+	cg := newChunkGate(t, 0)
+	j := join(t, b, "10", cg)
+	<-cg.hit // the catch-up is writing its first chunk
+	var wg sync.WaitGroup
+	for range publishers {
+		wg.Go(func() {
+			for range each {
+				b.Publish(Event{Data: "live"})
+			}
+		})
+	}
+	wg.Wait()
+	cg.release()
+	total := backlog + publishers*each
+	checkConsecutive(t, j.waitData(t, total-10), 11, total)
+	time.Sleep(5 * time.Millisecond) // a duplicate would arrive by now
+	checkConsecutive(t, wireData(j.finish()), 11, total)
+	if n := b.ReplayErrors(); n != 0 {
+		t.Fatalf("ReplayErrors %d", n)
+	}
+}
+
+// The same with the publishers running while the client catches up (a large
+// live buffer: what is checked is the catch-up and the switch, and a Drop after
+// the client is live stays lossy by contract).
+func TestBrokerReplayCatchUpExactlyOnceWithPublishersRunning(t *testing.T) {
+	const backlog, publishers, each = 300, 4, 300
+	b := NewBroker(BrokerConfig{ReplayStore: NewRingBuffer(100000), SubscriberBuffer: 100000})
 	defer b.Close()
 	for range backlog {
 		b.Publish(Event{Data: "old"})
@@ -38,15 +72,12 @@ func TestBrokerReplayCatchUpLosesNothingWithTheDefaultConfig(t *testing.T) {
 		})
 	}
 	close(start)
-	j := join(t, b, "10", &delayStreamer{delay: 200 * time.Microsecond}) // far slower than the publishers
+	j := join(t, b, "10", &delayStreamer{delay: 200 * time.Microsecond})
 	wg.Wait()
 	total := backlog + publishers*each
 	checkConsecutive(t, j.waitData(t, total-10), 11, total)
-	time.Sleep(5 * time.Millisecond) // a duplicate would arrive by now
+	time.Sleep(5 * time.Millisecond)
 	checkConsecutive(t, wireData(j.finish()), 11, total)
-	if n := b.ReplayErrors(); n != 0 {
-		t.Fatalf("ReplayErrors %d", n)
-	}
 }
 
 func wireData(wire string) []Event {
@@ -159,7 +190,7 @@ func TestBrokerReplayCatchUpCancelsAStoreCallInFlight(t *testing.T) {
 	before := runtime.NumGoroutine()
 	entered := make(chan struct{})
 	var b *Broker
-	st := &scriptStore{ReplayStore: NewRingBuffer(100)}
+	st := &scriptStore{ReplayStore: NewRingBuffer(1000)}
 	st.first = func() { b.Publish(Event{Data: "e2"}) } // recorded after Subscribe began reading: the drain must read again
 	st.later = func(ctx context.Context, _ string) ([]Event, error) {
 		close(entered)
@@ -167,7 +198,9 @@ func TestBrokerReplayCatchUpCancelsAStoreCallInFlight(t *testing.T) {
 		return nil, ctx.Err()
 	}
 	b = NewBroker(BrokerConfig{ReplayStore: st})
-	b.Publish(Event{Data: "e1"})
+	for range 100 { // a first read of more than a short one: the drain reads again
+		b.Publish(Event{Data: "e"})
+	}
 	j := join(t, b, "0")
 	select {
 	case <-entered:
@@ -189,9 +222,10 @@ func TestBrokerReplayCatchUpCancelsAStoreCallInFlight(t *testing.T) {
 // (Subscribe's), and later instead of Since on every later one (the drain's).
 type scriptStore struct {
 	ReplayStore
-	n     atomic.Int32
-	first func()
-	later func(context.Context, string) ([]Event, error)
+	n          atomic.Int32
+	first      func()
+	firstAfter func() // runs after the real read of the first call
+	later      func(context.Context, string) ([]Event, error)
 }
 
 func (s *scriptStore) Since(ctx context.Context, id string) ([]Event, error) {
@@ -199,53 +233,242 @@ func (s *scriptStore) Since(ctx context.Context, id string) ([]Event, error) {
 		if s.first != nil {
 			s.first()
 		}
-		return s.ReplayStore.Since(ctx, id)
+		evs, err := s.ReplayStore.Since(ctx, id)
+		if s.firstAfter != nil {
+			s.firstAfter()
+		}
+		return evs, err
 	}
 	return s.later(ctx, id)
 }
 
-// A store that fails during the catch-up is a failed Since: the subscriber goes
-// live from there, the failure is counted, a partial result that came with the
-// error is not delivered, and the events recorded while the catch-up was
-// reading are not delivered either (documented: a fresh start).
-func TestBrokerReplayCatchUpStoreErrorGoesLive(t *testing.T) {
+// A store that fails during the catch-up ends the stream (the client reconnects
+// from the last id it received and is caught up without a hole): the failure is
+// counted, a partial result that came with the error is not delivered, and the
+// events recorded while the catch-up was reading are not lost: the reconnect
+// gets them from the store. A failed first read is a fresh start instead (see
+// TestBrokerReplaySinceErrorIsAFreshStart).
+func TestBrokerReplayCatchUpStoreErrorEndsTheStream(t *testing.T) {
 	var b *Broker
-	hold := make(chan struct{})
-	st := &scriptStore{ReplayStore: NewRingBuffer(100)}
-	st.first = func() { b.Publish(Event{Data: "during"}) } // the drain has to read again
-	st.later = func(context.Context, string) ([]Event, error) {
-		<-hold
-		return []Event{{ID: "99", Data: "half"}}, errors.New("store down")
+	st := &scriptStore{ReplayStore: NewRingBuffer(1000)}
+	st.firstAfter = func() { b.Publish(Event{Data: "during"}) } // recorded after the first read: the drain has to read again
+	var failed atomic.Bool
+	st.later = func(ctx context.Context, id string) ([]Event, error) {
+		if failed.CompareAndSwap(false, true) { // the one read of the drain fails; the reconnect's work
+			return []Event{{ID: "99", Data: "half"}}, errors.New("store down")
+		}
+		return st.ReplayStore.Since(ctx, id)
 	}
 	b = NewBroker(BrokerConfig{ReplayStore: st})
 	defer b.Close()
-	for range 3 {
+	for range 100 {
 		b.Publish(Event{Data: "old"})
 	}
 	j := join(t, b, "0")
-	j.waitData(t, 4) // 3 old and the one published during Subscribe's read, all from the first read
-	close(hold)
+	<-j.client
+	cctx := j.ctx
+	select {
+	case <-j.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream was not ended by a failed read during the catch-up")
+	}
+	if cctx.Err() == nil {
+		t.Fatal("the client's context was not cancelled")
+	}
+	if n := b.ReplayErrors(); n != 1 {
+		t.Fatalf("ReplayErrors %d, want 1", n)
+	}
+	got := rvIDs(j.wire())
+	for i, id := range got {
+		if id != i+1 {
+			t.Fatalf("wire ids %v: a hole or a partial result", got)
+		}
+	}
+	last := got[len(got)-1]
+	// The reconnect (a real one: a fresh Client with the last id) gets the rest.
+	r := join(t, b, strconv.Itoa(last))
+	checkConsecutive(t, r.waitData(t, 101-last), last+1, 101)
+}
+
+// The fence. A pass that read the rest of the store and was short goes live under
+// the publish lock, noting the id of the last recorded event; the store is then
+// read, outside the lock, up to that id, and the queue has what follows it.
+
+// fenceBroker is a Broker whose store is scripted, with 10 events recorded and a
+// client that reconnects at 0: the first read returns the 10 (a short pass), and
+// firstAfter records one more, so the subscriber goes live with a fence and reads
+// the store a second time. The second read is later's.
+func fenceBroker(t *testing.T, later func(*Broker, context.Context, string) ([]Event, error)) (*Broker, *scriptStore) {
+	t.Helper()
+	var b *Broker
+	st := &scriptStore{ReplayStore: NewRingBuffer(1000)}
+	st.firstAfter = func() { b.Publish(Event{Data: "fence"}) } // id 11, the fence
+	st.later = func(ctx context.Context, id string) ([]Event, error) { return later(b, ctx, id) }
+	b = NewBroker(BrokerConfig{ReplayStore: st})
+	for range 10 {
+		b.Publish(Event{Data: "old"})
+	}
+	return b, st
+}
+
+// Events recorded while the fence read is in flight are queued for the
+// subscriber (it is live) and also returned by that read: the read is cut at the
+// fence, so each arrives once, in order.
+func TestBrokerReplayFenceReadCutsAtTheFence(t *testing.T) {
+	b, st := fenceBroker(t, nil)
+	st.later = func(ctx context.Context, id string) ([]Event, error) {
+		for range 5 {
+			b.Publish(Event{Data: "live"}) // ids 12..16: queued, and in what the read returns
+		}
+		return st.ReplayStore.Since(ctx, id)
+	}
+	defer b.Close()
+	j := join(t, b, "0")
+	checkConsecutive(t, j.waitData(t, 16), 1, 16)
+	time.Sleep(5 * time.Millisecond)
+	checkConsecutive(t, wireData(j.finish()), 1, 16)
+}
+
+// Close, a client that goes away and an unsubscribe during the fence read: the
+// read is cancelled, nothing deadlocks, no goroutine is left.
+func TestBrokerReplayFenceReadShutdown(t *testing.T) {
+	for _, how := range []string{"close", "cancel", "unsubscribe"} {
+		t.Run(how, func(t *testing.T) {
+			before := runtime.NumGoroutine()
+			entered := make(chan struct{})
+			b, _ := fenceBroker(t, func(_ *Broker, ctx context.Context, _ string) ([]Event, error) {
+				close(entered)
+				<-ctx.Done() // the fence read hangs until its context ends
+				return nil, ctx.Err()
+			})
+			j := join(t, b, "0")
+			<-j.client
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the fence read did not start")
+			}
+			switch how {
+			case "close":
+				b.Close()
+			case "cancel":
+				j.cancelClient()
+			case "unsubscribe":
+				go j.finish()
+			}
+			done := make(chan struct{})
+			go func() { j.finish(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the handler does not return while a fence read is in flight")
+			}
+			b.Close()
+			goroutinesSettleTo(t, before)
+		})
+	}
+}
+
+// A store that fails during the fence read ends the stream, as a failed read
+// before it does (the client reconnects and is caught up); a cursor that aged out
+// during it is not a failure: the subscriber goes on with its queue.
+func TestBrokerReplayFenceReadErrors(t *testing.T) {
+	t.Run("error", func(t *testing.T) {
+		b, _ := fenceBroker(t, func(*Broker, context.Context, string) ([]Event, error) {
+			return nil, errors.New("store down")
+		})
+		defer b.Close()
+		j := join(t, b, "0")
+		select {
+		case <-j.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream was not ended")
+		}
+		if n := b.ReplayErrors(); n != 1 {
+			t.Fatalf("ReplayErrors %d, want 1", n)
+		}
+		checkConsecutive(t, wireData(j.wire()), 1, 10) // no hole, nothing past it: the reconnect gets 11
+	})
+	t.Run("aged-out", func(t *testing.T) {
+		b, _ := fenceBroker(t, func(*Broker, context.Context, string) ([]Event, error) {
+			return nil, ErrLastIDUnknown
+		})
+		defer b.Close()
+		j := join(t, b, "0")
+		j.waitData(t, 10)
+		waitLive(t, b, j)
+		b.Publish(Event{Data: "after the fence"}) // id 12, from the queue
+		got := j.waitData(t, 11)
+		if got[10].ID != "12" || b.ReplayErrors() != 0 {
+			t.Fatalf("got %v, ReplayErrors %d", ids(got), b.ReplayErrors())
+		}
+		j.finish()
+	})
+}
+
+// pageCounter is a store that can limit a read, as the in-tree ones can, and
+// records the largest read it was asked for and how many it served.
+type pageCounter struct {
+	ReplayStore
+	inner   pagedStore
+	reads   atomic.Int64
+	maxRead atomic.Int64
+}
+
+func (p *pageCounter) sinceLimit(ctx context.Context, id string, limit int) (replayPage, error) {
+	p.reads.Add(1)
+	pg, err := p.inner.sinceLimit(ctx, id, limit)
+	if n := int64(len(pg.events)); n > p.maxRead.Load() {
+		p.maxRead.Store(n)
+	}
+	return pg, err
+}
+
+// A catch-up reads the store in pieces of at most replayPageSize events, however
+// much it retains, and delivers every event once and in order.
+func TestBrokerReplayCatchUpReadsInPieces(t *testing.T) {
+	const backlog = 5000
+	for name, mk := range map[string]func(*testing.T) ReplayStore{
+		"ring": func(*testing.T) ReplayStore { return NewRingBuffer(backlog + 100) },
+		"kv":   func(t *testing.T) ReplayStore { return newKVStoreT(t, backlog+100) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inner := mk(t)
+			st := &pageCounter{ReplayStore: inner, inner: inner.(pagedStore)}
+			b := NewBroker(BrokerConfig{ReplayStore: st})
+			defer b.Close()
+			for range backlog {
+				b.Publish(Event{Data: "old"})
+			}
+			j := join(t, b, "0")
+			checkConsecutive(t, j.waitData(t, backlog), 1, backlog)
+			if m := st.maxRead.Load(); m > replayPageSize {
+				t.Fatalf("a read returned %d events, want at most %d", m, replayPageSize)
+			}
+			if r := st.reads.Load(); r < backlog/replayPageSize {
+				t.Fatalf("%d reads for %d events: not in pieces", r, backlog)
+			}
+			time.Sleep(5 * time.Millisecond)
+			checkConsecutive(t, wireData(j.finish()), 1, backlog)
+		})
+	}
+}
+
+// waitLive waits until the joiner's subscriber has gone live (is not catching up).
+func waitLive(t *testing.T, b *Broker, j *joiner) {
+	t.Helper()
+	c := <-j.clientPeek()
 	deadline := time.Now().Add(5 * time.Second)
-	for b.ReplayErrors() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the failed read during the catch-up was not counted")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	// The subscriber is live now: the next event arrives (id 5), the partial result does not.
 	for {
-		b.Publish(Event{Data: "after"})
-		if len(wireData(j.wire())) >= 5 {
-			break
+		b.mu.RLock()
+		s := b.subscribers[c]
+		b.mu.RUnlock()
+		if s != nil && !s.catchingUp.Load() {
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no live event after the failed catch-up: %q", j.wire())
+			t.Fatal("the subscriber did not go live")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	for _, e := range wireData(j.finish()) {
-		if e.Data == "half" {
-			t.Fatal("a partial result that came with the error was delivered")
-		}
+		time.Sleep(200 * time.Microsecond)
 	}
 }
