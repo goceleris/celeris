@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,6 +107,98 @@ func TestPublishedEventSurvivesSendersNextRequest(t *testing.T) {
 			t.Logf("MW732SSE arm=%s replay=%s/%s ring=%s/%s wrong=%d", a.name, wireKind, wireData, ringKind, ringData, len(wrong))
 			if len(wrong) > 0 {
 				t.Errorf("the event published with event kind-aaaa and data msg-aaaa reads other bytes after the publisher's connection served two more requests:\n  %s", strings.Join(wrong, "\n  "))
+			}
+		})
+	}
+}
+
+// TestQueuedSendEventSurvivesSendersNextRequest pins the other site of the
+// celeris#732 class: the per-client queue of Client.Send in queued mode
+// (MaxQueueDepth > 0) keeps the Event until the drain formats it. The relaying
+// connection sends one event, with its type and its data from the path, through
+// the subscriber's Send, and then two more requests with the same layout and
+// other values (an async handler's request sits in a double buffer, so it takes
+// two), while the drain is held with the event it took off the queue
+// (sse.HoldWrites). Then the event the subscriber reads on the wire must still be
+// the first request's. Without the copy in sendQueued (ownEvent) it reads the
+// third request's bytes.
+func TestQueuedSendEventSurvivesSendersNextRequest(t *testing.T) {
+	for _, a := range sse732Arms(t) {
+		t.Run(a.name, func(t *testing.T) {
+			var regMu sync.Mutex
+			var reg *sse.Client
+			subscribed := make(chan struct{}, 1)
+			gate := make(chan struct{})
+			var gateOnce sync.Once
+			release := func() { gateOnce.Do(func() { close(gate) }) }
+			addr, stop := startSSE732(t, a, func(s *celeris.Server) {
+				s.GET("/events", sse.New(sse.Config{
+					HeartbeatInterval: -1,
+					MaxQueueDepth:     8,
+					Handler: func(cl *sse.Client) {
+						unhold := sse.HoldWrites(cl)
+						regMu.Lock()
+						reg = cl
+						regMu.Unlock()
+						subscribed <- struct{}{}
+						<-gate
+						unhold()
+						<-cl.Context().Done()
+					},
+				}))
+				s.GET("/say/:kind/:msg", func(c *celeris.Context) error {
+					regMu.Lock()
+					sub := reg
+					regMu.Unlock()
+					if err := sub.Send(sse.Event{Event: c.Param("kind"), Data: c.Param("msg")}); err != nil {
+						return err
+					}
+					return c.String(200, "ok")
+				})
+				s.GET("/zzz/:kind/:msg", func(c *celeris.Context) error { return c.String(200, "ok") })
+			})
+			defer stop()
+			defer release() // before stop: a drain parked on the held lock must not hold up the shutdown
+
+			ec, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ec.Close() }()
+			_ = ec.SetDeadline(time.Now().Add(20 * time.Second))
+			if _, err := fmt.Fprintf(ec, "GET /events HTTP/1.1\r\nHost: h\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			ebr := bufio.NewReader(ec)
+			select {
+			case <-subscribed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the SSE handler did not start")
+			}
+
+			rc, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rc.Close() }()
+			_ = rc.SetDeadline(time.Now().Add(20 * time.Second))
+			rbr := bufio.NewReader(rc)
+			for _, p := range []string{"/say/kind-aaaa/msg-aaaa", "/zzz/kind-bbbb/msg-bbbb", "/zzz/kind-cccc/msg-cccc"} {
+				if _, err := fmt.Fprintf(rc, "GET %s HTTP/1.1\r\nHost: h\r\n\r\n", p); err != nil {
+					t.Fatal(err)
+				}
+				if err := sse732ReadOK(rbr); err != nil {
+					t.Fatalf("%s: %v", p, err)
+				}
+			}
+			release()
+			kind, data, err := sse732ReadEvent(ebr)
+			if err != nil {
+				t.Fatalf("read the event on the subscriber's wire: %v", err)
+			}
+			t.Logf("MW732SSEQ arm=%s wire=%s/%s", a.name, kind, data)
+			if kind != "kind-aaaa" || data != "msg-aaaa" {
+				t.Errorf("the queued event sent with event kind-aaaa and data msg-aaaa reads event %q data %q after the sender's connection served two more requests", kind, data)
 			}
 		})
 	}
