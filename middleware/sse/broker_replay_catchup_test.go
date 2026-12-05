@@ -472,3 +472,89 @@ func waitLive(t *testing.T, b *Broker, j *joiner) {
 		time.Sleep(200 * time.Microsecond)
 	}
 }
+
+// A client whose live writes are slow (1 ms each) behind publishers that record
+// an event every 20 us, the default config (buffer 64): it keeps up during the
+// catch-up (64 events a write), but live the Broker writes one event at a time,
+// so under Drop it loses events once it is live, for good, as a Drop after the
+// client is live does by contract. With BrokerPolicyClose the client is closed
+// when its queue overflows, reconnects from the last id it received, is caught up
+// from the store again, and in the end has every event once: the policy a store
+// wants for such a client (or a SubscriberBuffer sized for the burst).
+func TestBrokerReplaySlowLiveClientNeedsTheClosePolicy(t *testing.T) {
+	run := func(t *testing.T, policy func(*Client, *PreparedEvent) BrokerPolicy) (all []int, total, reconnects int) {
+		const backlog = 2000
+		b := NewBroker(BrokerConfig{ReplayStore: NewRingBuffer(1 << 20), OnSlowSubscriber: policy})
+		defer b.Close()
+		for range backlog {
+			b.Publish(Event{Data: "old"})
+		}
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					b.Publish(Event{Data: "live"})
+					time.Sleep(20 * time.Microsecond)
+				}
+			}
+		})
+		time.AfterFunc(300*time.Millisecond, func() { close(stop) })
+		cursor := "1"
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			reconnects++
+			j := join(t, b, cursor, &delayStreamer{delay: time.Millisecond})
+			published := false
+			var publishedAt time.Time
+			for j.ctx.Err() == nil { // until the policy closes the client
+				select {
+				case <-stop:
+					if !published {
+						publishedAt = time.Now()
+					}
+					published = true
+				default:
+				}
+				if published && time.Since(publishedAt) > 2*time.Second {
+					break // under Drop the last events may have been lost for good
+				}
+				if g := rvIDs(j.wire()); published && len(g) > 0 && g[len(g)-1] == int(b.recorded.Load()) {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			got := rvIDs(j.finish())
+			all = append(all, got...)
+			if len(got) > 0 {
+				cursor = strconv.Itoa(got[len(got)-1])
+			}
+			if published && (len(all) > 0 && all[len(all)-1] == int(b.recorded.Load()) || time.Since(publishedAt) > 2*time.Second) {
+				break
+			}
+		}
+		wg.Wait()
+		return all, int(b.recorded.Load()), reconnects
+	}
+	holes := func(ids []int) (n int) {
+		for i := 1; i < len(ids); i++ {
+			if ids[i] != ids[i-1]+1 {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("close", func(t *testing.T) {
+		all, total, reconnects := run(t, func(*Client, *PreparedEvent) BrokerPolicy { return BrokerPolicyClose })
+		t.Logf("close: %d reconnects, %d events, %d holes, total %d", reconnects, len(all), holes(all), total)
+		checkConsecutiveInts(t, all, 2, total)
+	})
+	t.Run("drop", func(t *testing.T) {
+		all, total, reconnects := run(t, nil)
+		// Not asserted: under Drop the loss after the switch to live depends on the timing.
+		t.Logf("drop: %d reconnects, %d events of %d, %d holes (a Drop after the client is live stays lossy)", reconnects, len(all), total-1, holes(all))
+	})
+}

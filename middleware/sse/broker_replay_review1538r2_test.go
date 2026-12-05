@@ -46,6 +46,11 @@ func TestR2PagedSinceGoesLiveAfterOnePage(t *testing.T) {
 			t.Fatalf("paged Since: hole after id %d (next %d): the catch-up went live after one page", i, id)
 		}
 	}
+	// Completeness, not only no hole: all 100 recorded events and the live one,
+	// once each, with no failure counted.
+	if len(got) != 101 || b.ReplayErrors() != 0 {
+		t.Fatalf("paged Since: %d events (want 101), ReplayErrors %d", len(got), b.ReplayErrors())
+	}
 }
 
 // A1: sustained publishing and a client whose writes cost something: does the

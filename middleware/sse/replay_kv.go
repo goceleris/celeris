@@ -58,9 +58,14 @@ type KVReplayStoreConfig struct {
 // will see ID collisions across instances.
 //
 // The counter has no TTL (ids keep increasing across a quiet period longer than
-// TTL); the events do. A Since that lists an event whose record has expired
-// skips it and returns the rest with no error, so a replay can have a hole in
-// the middle for a client that was away longer than TTL (see
+// TTL); the events do, and with a TTL of 0 (the default) they do not expire at
+// all: the index lists the last MaxIndex events (65,536 by default), and when it
+// drops the oldest quarter the store deletes their records (in the background,
+// one Delete per event recorded), so the KV holds about MaxIndex records of this
+// store, not every event ever recorded. A Since that lists an event whose record
+// has expired or been deleted by that eviction skips it and returns the rest with
+// no error, so a replay can have a hole in the middle for a client that was away
+// longer than TTL or that fell out of the index while it was being read (see
 // [ReplayStore.Since]); set TTL longer than the longest absence you want to
 // resume.
 //
@@ -101,6 +106,10 @@ type kvStore struct {
 
 	indexMu sync.Mutex
 	index   []uint64 // ordered seqs the local instance has appended
+
+	evictMu    sync.Mutex
+	evictQueue []uint64 // seqs dropped from the index, whose records are to be deleted
+	evicting   bool
 }
 
 func (s *kvStore) eventKey(id string) string {
@@ -156,19 +165,58 @@ func (s *kvStore) Append(ctx context.Context, e Event) (string, error) {
 		copy(s.index[pos+1:], s.index[pos:])
 		s.index[pos] = seq
 	}
-	// Soft cap on the in-memory index: when full, drop the oldest 25 %.
-	// The blobs themselves age out via ttl in the KV; what we shed here
-	// is only the local cursor list, so a Since() against an aged-out
-	// cursor returns ErrLastIDUnknown — the documented behaviour.
+	// Soft cap on the in-memory index: when full, drop the oldest 25 %. A Since
+	// against an aged-out cursor returns ErrLastIDUnknown. The records of the
+	// events dropped are deleted from the KV (evict), or a KV without a TTL
+	// would keep every event ever recorded.
+	var dropped []uint64
 	if len(s.index) > s.maxIndex {
 		drop := s.maxIndex / 4
 		if drop < 1 {
 			drop = 1
 		}
+		dropped = append(dropped, s.index[:drop]...)
 		s.index = append(s.index[:0], s.index[drop:]...)
 	}
 	s.indexMu.Unlock()
+	if len(dropped) > 0 {
+		s.evict(dropped)
+	}
 	return id, nil
+}
+
+// evict deletes the records of events the index no longer lists. It is off the
+// publish path: one goroutine at a time takes what has been queued and deletes it
+// record by record (one Delete per event recorded, in steady state, so on a
+// networked KV one more round trip per event, in the background); the Delete
+// errors are ignored, since a record that stays is no worse than before. A
+// reader that took an id from the index before it was dropped and then reads a
+// deleted record skips it, as for a record that expired.
+func (s *kvStore) evict(seqs []uint64) {
+	s.evictMu.Lock()
+	s.evictQueue = append(s.evictQueue, seqs...)
+	if s.evicting {
+		s.evictMu.Unlock()
+		return
+	}
+	s.evicting = true
+	s.evictMu.Unlock()
+	go func() {
+		for {
+			s.evictMu.Lock()
+			batch := s.evictQueue
+			s.evictQueue = nil
+			if len(batch) == 0 {
+				s.evicting = false
+				s.evictMu.Unlock()
+				return
+			}
+			s.evictMu.Unlock()
+			for _, seq := range batch {
+				_ = s.kv.Delete(context.Background(), s.eventKey(strconv.FormatUint(seq, 10)))
+			}
+		}
+	}()
 }
 
 func (s *kvStore) Since(ctx context.Context, lastID string) ([]Event, error) {

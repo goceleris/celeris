@@ -146,19 +146,21 @@ type BrokerConfig struct {
 	// already had. A second Subscribe of the same stream, after an unsubscribe,
 	// replays again from the Last-Event-ID of the request.
 	//
-	// Slow subscribers. The catch-up is not charged to
+	// Slow subscribers. With a replay store, Drop still loses events for a client
+	// that cannot keep up; only Close (the client reconnects and is caught up)
+	// loses nothing. The catch-up is not charged to
 	// [BrokerConfig.SubscriberBuffer], and no policy applies to it: the Drop of
 	// the default policy cannot lose an event that arrives during a catch-up,
 	// because the subscriber is not offered it. Once the subscriber is live it is
 	// an ordinary subscriber: Drop after the client is live stays lossy by
 	// contract (the event is lost to that client for good: the next one it
 	// receives moves its Last-Event-ID past the hole, so no reconnect recovers
-	// it, although it is in the store), and a client whose live writes are slower
-	// than the events are recorded (the catch-up writes 64 events at a time, the
-	// live queue one) loses events once its queue is full. A lossless stream
-	// needs [BrokerPolicyClose] (the client reconnects from the last id it
-	// received and is caught up from the store) or a SubscriberBuffer that covers
-	// the bursts. With a store, while a policy callback for a subscriber is
+	// it, although it is in the store). A client whose cost per write is high
+	// keeps up during the catch-up, which writes 64 events at a time, and not live,
+	// where the queue is written one event per write: it loses events under Drop
+	// right after the switch to live, as it would on any live subscription. A store
+	// wants [BrokerPolicyClose] (the client reconnects from the last id it received
+	// and is caught up from the store) or a SubscriberBuffer sized for the burst. With a store, while a policy callback for a subscriber is
 	// pending, the later events are not offered to that subscriber either, so
 	// that none can overtake the one that did not fit; with Close the client then
 	// never receives an event past the hole, and its reconnect replays it.
@@ -189,6 +191,14 @@ type BrokerConfig struct {
 	// is per process, so every Last-Event-ID is unknown and a fresh start. After a
 	// network blip the clients read their own gaps, concurrently, outside every
 	// lock: one read per piece, and with the KV store one Get per event read.
+	//
+	// A wave costs CPU and store load, not memory: N clients each D events behind
+	// make N times D record reads, concurrently, and with a networked KV store
+	// N times D round trips, so the KV's throughput bounds how fast the wave is
+	// served (in-memory KV, 200 clients 100,000 events behind: 20 million reads in
+	// 17 s of wall time, about 0.9 us an event). Nothing of that is under the
+	// publish lock. A limit on what a client may be sent, or batched KV reads,
+	// would bound it further.
 	//
 	// Cost. Publishers serialise on the publish lock and on the store: an Append
 	// that takes d bounds the whole Broker at 1/d events a second, however many
@@ -674,7 +684,9 @@ func (b *Broker) readToFence(ctx context.Context, c *Client, s *brokerSubscriber
 		if !b.writeEvents(c, s, buf, events) {
 			return false
 		}
-		if !reached && !pg.more {
+		// A store of your own has no "more" to report: any page it returns is read
+		// on from its last event, until the fence or an empty read.
+		if !reached && !pg.more && b.pager != nil {
 			return b.catchUpFailed(ctx, c, s, errReplayFence, true)
 		}
 		cursor = pg.last
