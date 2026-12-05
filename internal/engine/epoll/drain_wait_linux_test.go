@@ -5,8 +5,12 @@ package epoll
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -207,4 +211,68 @@ func TestDrainBeforeDetach(t *testing.T) {
 	if err := cs.WaitDrain(context.Background(), 0); !errors.Is(err, conn.ErrWaitBeforeDetach) || time.Since(start) > time.Second {
 		t.Errorf("WaitDrain before Detach = %v after %v, want ErrWaitBeforeDetach at once", err, time.Since(start))
 	}
+}
+
+// run is only the registration of the loop's thread and a call of runLoop: the
+// loop's own defers stay open-coded in runLoop (a defer added to it pushed it out
+// of open coding, a larger frame and a runtime call at start and exit), and the
+// tests that scan the loop's source scan runLoop. A statement added to run
+// belongs in runLoop, or here on purpose.
+func TestRunOnlyRegistersTheLoopThreadAndCallsRunLoop(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "loop.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var run, runLoop *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv != nil {
+			switch fn.Name.Name {
+			case "run":
+				run = fn
+			case "runLoop":
+				runLoop = fn
+			}
+		}
+	}
+	if run == nil || runLoop == nil {
+		t.Fatalf("run %v, runLoop %v: want both methods of Loop", run != nil, runLoop != nil)
+	}
+	var calls []string
+	for _, st := range run.Body.List {
+		switch s := st.(type) {
+		case *ast.ExprStmt:
+			if c, ok := s.X.(*ast.CallExpr); ok {
+				calls = append(calls, "call "+exprName(c.Fun))
+			}
+		case *ast.DeferStmt:
+			if c, ok := s.Call.Fun.(*ast.CallExpr); ok { // defer conn.RegisterLoopThread()()
+				calls = append(calls, "defer "+exprName(c.Fun)+"()")
+			} else {
+				calls = append(calls, "defer "+exprName(s.Call.Fun))
+			}
+		default:
+			calls = append(calls, "other")
+		}
+	}
+	want := []string{"call runtime.LockOSThread", "defer conn.RegisterLoopThread()", "call l.runLoop"}
+	if "Loop" == "Worker" {
+		want[2] = "call w.runLoop"
+	}
+	if !slices.Equal(calls, want) {
+		t.Errorf("Loop.run is %v, want %v: it must only register the thread and call runLoop", calls, want)
+	}
+	if len(runLoop.Body.List) < 20 {
+		t.Errorf("runLoop has %d statements: the loop body is not there", len(runLoop.Body.List))
+	}
+}
+
+func exprName(e ast.Expr) string {
+	switch x := e.(type) {
+	case *ast.SelectorExpr:
+		return exprName(x.X) + "." + x.Sel.Name
+	case *ast.Ident:
+		return x.Name
+	}
+	return "?"
 }

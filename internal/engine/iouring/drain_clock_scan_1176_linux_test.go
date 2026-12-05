@@ -89,10 +89,10 @@ func TestShutdownDeadlinesReadNoWallClock1176(t *testing.T) {
 				"(a shutdown deadline is drainclock.Now, celeris#1176; the only mono reading is the stamp handed to processCQE)", c.fn, nows, ints, monos, c.monos)
 		}
 	}
-	// The branch of Worker.run that runs once the context is cancelled: its
+	// The branch of Worker.runLoop that runs once the context is cancelled: its
 	// clock is the drain's (celeris#1176); the wall readings of the loop come
 	// after it.
-	run := funcDecl1176(t, worker, "run")
+	run := funcDecl1176(t, worker, "runLoop")
 	var branch *ast.IfStmt
 	ast.Inspect(run.Body, func(n ast.Node) bool {
 		ifs, ok := n.(*ast.IfStmt)
