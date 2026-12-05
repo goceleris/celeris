@@ -2,12 +2,14 @@ package websocket
 
 import (
 	"bytes"
+	"compress/flate"
 	"errors"
 	"fmt"
 	"io"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -409,5 +411,94 @@ func TestNextWriterWriteAfterCloseFails(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A Write on a closed compressed writer touches nothing: Close returned the
+// flate writer to a pool shared by all connections, so a Write after Close
+// must not reach the compressor another connection's writer now holds.
+// Connection A closes a compressed writer and then keeps writing to it;
+// connection B streams a message through a writer from the same pool. B's
+// message must arrive intact, and under -race there is no data race.
+func TestClosedCompressedWriterDoesNotTouchOtherConnection(t *testing.T) {
+	const rounds = 200
+	var chunk [1500]byte
+	for i := range chunk {
+		chunk[i] = byte(i*7 + i>>2)
+	}
+	var arrivals atomic.Int32
+	closedA := make(chan struct{})
+	openB := make(chan struct{})
+	doneA := make(chan error, 1)
+	addr, shutdown := startServer(t, Config{EnableCompression: true, Handler: func(c *Conn) {
+		if arrivals.Add(1) == 1 { // connection A
+			w, err := c.NextWriter(TextMessage)
+			if err != nil {
+				doneA <- err
+				return
+			}
+			_, _ = w.Write([]byte("a"))
+			_ = w.Close()
+			close(closedA)
+			<-openB
+			var bad error
+			for i := 0; i < rounds*20; i++ {
+				if n, err := w.Write(chunk[:]); err == nil || n != 0 {
+					bad = fmt.Errorf("Write after Close returned (%d, %v), want (0, error)", n, err)
+					break
+				}
+			}
+			doneA <- bad
+			return
+		}
+		<-closedA // connection B
+		w, err := c.NextWriter(BinaryMessage)
+		if err != nil {
+			close(openB)
+			return
+		}
+		close(openB)
+		for i := 0; i < rounds; i++ {
+			_, _ = w.Write(chunk[:])
+			runtime.Gosched()
+		}
+		_ = w.Close()
+	}})
+	defer shutdown()
+
+	clA := dialRaw(t, addr)
+	defer clA.close()
+	clA.upgradeWithCompression(t, "/ws")
+	for arrivals.Load() < 1 {
+		runtime.Gosched()
+	}
+	clB := dialRaw(t, addr)
+	defer clB.close()
+	clB.upgradeWithCompression(t, "/ws")
+
+	// Connection B's message: every frame up to the final one, then inflate.
+	var comp bytes.Buffer
+	for {
+		fin, op, p := clB.readServerFrame(t)
+		if op != OpBinary && op != OpContinuation {
+			t.Fatalf("unexpected opcode %v", op)
+		}
+		comp.Write(p)
+		if fin {
+			break
+		}
+	}
+	comp.Write([]byte{0x00, 0x00, 0xff, 0xff})
+	got, err := io.ReadAll(flate.NewReader(&comp))
+	// The stream ends at a sync flush, with no final block: EOF there is expected.
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("connection B's message does not inflate: %v", err)
+	}
+	want := bytes.Repeat(chunk[:], rounds)
+	if !bytes.Equal(got, want) {
+		t.Errorf("connection B's message is corrupt: %d bytes, want %d", len(got), len(want))
+	}
+	if err := <-doneA; err != nil {
+		t.Error(err)
 	}
 }
