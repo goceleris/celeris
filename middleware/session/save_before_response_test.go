@@ -309,7 +309,7 @@ func runSaveMatrix(t *testing.T, e celeris.EngineType, h2, async bool, kinds []s
 	// Session, which Session says needs the caller's own synchronisation. That
 	// case has no defined outcome to assert (a data race under -race), so it is
 	// not run there rather than run and skipped.
-	if !(h2 || e == celeris.Std) {
+	if !h2 && e != celeris.Std {
 		kinds = slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return k == respDetachSet })
 	}
 	st := newLeakStore(250 * time.Millisecond)
