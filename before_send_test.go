@@ -240,3 +240,16 @@ func TestBeforeSendRegisteredAfterStreamWriterTaken(t *testing.T) {
 		t.Fatalf("before-send ran %d times, want 1", p.calls)
 	}
 }
+
+// Registering a function allocates nothing for a request with no StreamWriter:
+// a session request pays no allocation for it.
+func TestBeforeSendRegistrationDoesNotAllocate(t *testing.T) {
+	s, _ := newTestStream("GET", "/")
+	defer s.Release()
+	c := acquireContext(s)
+	defer releaseContext(c)
+	fn := func() error { return nil }
+	if n := testing.AllocsPerRun(100, func() { c.setBeforeSend(fn) }); n != 0 {
+		t.Fatalf("setBeforeSend allocated %v times", n)
+	}
+}

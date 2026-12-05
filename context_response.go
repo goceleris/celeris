@@ -2251,8 +2251,9 @@ func (c *Context) StreamWriter() *StreamWriter {
 	c.extended = true
 	c.written = true
 	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed}
-	if fn := c.beforeSend; fn != nil {
-		sw.pre = &fn
+	if c.beforeSend != nil {
+		f := c.beforeSend
+		sw.pre = &f
 	}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen

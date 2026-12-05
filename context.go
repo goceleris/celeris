@@ -766,7 +766,10 @@ func (c *Context) setBeforeSend(fn func() error) {
 	c.extended = true
 	c.beforeSend = fn
 	if sw := c.streamWriter; sw != nil {
-		sw.pre = &fn
+		// A copy made here, not &fn: taking fn's address would move the
+		// parameter to the heap on every call, taken branch or not.
+		f := fn
+		sw.pre = &f
 	}
 }
 
