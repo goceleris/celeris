@@ -7,7 +7,8 @@
 // parameters as v1.5.11 sends, so the driver connects through PgBouncer and other
 // poolers (a pooler refuses a startup parameter it does not track). The extended protocol
 // (every statement with arguments, cached, prepared or unnamed) asks for binary
-// results, which do not depend on session settings. The simple protocol (a
+// results, which do not depend on session settings, except for the columns of a
+// type without a codec on the cached and prepared paths (see below). The simple protocol (a
 // statement without arguments) reads the server's text, which a role or
 // database can change. The driver reads what it can:
 //
@@ -35,14 +36,27 @@
 //
 // The driver has no codec for time, timetz, interval, inet, cidr, macaddr,
 // macaddr8, oid, money, bit, the geometric types, tsvector, tsquery, ranges, and
-// the arrays of types without an array codec. On the extended protocol such a
-// column arrives in binary: scanning it into a *string is an error that names
-// the type and says to cast it to text in the query (SELECT col::text), a
-// *[]byte, *any and a sql.Scanner receive the value's wire bytes as in v1.5.11
-// (scan into a string for text), and on the simple protocol the text is the
-// value. A type the driver does not know at all (an
-// enum, a composite) is left as it was: an enum's binary form is its text.
-// Through database/sql the raw bytes still reach a *string, because database/sql
-// converts the driver's []byte itself: cast to text there. Typed codecs are
-// tracked in goceleris/celeris#1352.
+// the arrays of types without an array codec. For a statement the driver
+// prepares (the cached path, the default for a statement with arguments, and a
+// Prepare), the server is asked for these columns in text, and for every other
+// column in binary: the server's own text is the value, in a *string, a
+// *[]byte, an *any (a []byte) and a database/sql string destination. That text
+// follows the session's settings, as the simple protocol's does: an interval
+// follows IntervalStyle, money lc_monetary, and the date, timestamp and
+// timestamptz arrays DateStyle and TimeZone. A v1.5.11 program that decoded the
+// binary bytes of one of these columns by hand must read the text now.
+//
+// The unnamed path (auto_cache_statements=false, and a statement that is not
+// cached) sends Parse, Bind and Execute in one flight, so the columns are not
+// known when the Bind goes out and everything arrives in binary. There,
+// scanning such a column into a *string is an error that names the type and
+// says to cast it to text in the query (SELECT col::text), and a *[]byte, *any
+// and a sql.Scanner receive the value's wire bytes as in v1.5.11; through
+// database/sql the raw bytes reach a *string. Cast to text in the query
+// (SELECT col::text) to get the same value on every path. On the simple
+// protocol the text is the value.
+//
+// A type the driver does not know at all (an enum, a composite, an extension
+// type) is left as it was on every path: in binary, where an enum's form is its
+// text. Typed codecs are tracked in goceleris/celeris#1352.
 package postgres
