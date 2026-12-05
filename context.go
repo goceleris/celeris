@@ -766,7 +766,7 @@ func (c *Context) setBeforeSend(fn func() error) {
 	c.extended = true
 	c.beforeSend = fn
 	if sw := c.streamWriter; sw != nil {
-		sw.pre = fn
+		sw.pre = &fn
 	}
 }
 

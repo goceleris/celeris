@@ -1989,7 +1989,11 @@ type StreamWriter struct {
 	// registered later (Context.setBeforeSend). The writer holds its own copy
 	// and reads nothing of the Context, so a call that arrives after the request
 	// ended stays race-free (celeris#904).
-	pre func() error
+	//
+	// A pointer, not the func value: a func field would make StreamWriter
+	// incomparable, which is a change to its exported API. Nil for the
+	// request that registered none, which is every request but a session's.
+	pre *func() error
 }
 
 // markUsed records that this request's response may have reached the wire.
@@ -2008,7 +2012,7 @@ func (sw *StreamWriter) markUsed() error {
 					return stream.ErrStreamEnded
 				}
 			}
-			if err := sw.pre(); err != nil {
+			if err := (*sw.pre)(); err != nil {
 				return err
 			}
 		}
@@ -2246,7 +2250,10 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// as its own (BytesWritten).
 	c.extended = true
 	c.written = true
-	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed, pre: c.beforeSend}
+	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed}
+	if fn := c.beforeSend; fn != nil {
+		sw.pre = &fn
+	}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
 	}
