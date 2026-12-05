@@ -659,6 +659,12 @@ type Worker struct {
 	// data by identity class and hand-offs made with an op in flight.
 	// nil-safe so a bare test Worker literal can skip it.
 	handoffLoss *handoffLossStats
+	// wsYield is CELERIS_WS_YIELD, read once in newWorker (experiment, off by
+	// default; see engine.WSYieldEnv). wsPending is set, worker thread only,
+	// when a batch handed a websocket frame to a reader, and only while
+	// wsYield is on, so the wait costs one bool test with the switch off.
+	wsYield   bool
+	wsPending bool
 	// recvArm is the engine-wide recv-arming witness set (celeris#586);
 	// nil-safe so a bare test Worker literal can skip it.
 	recvArm *recvArmStats
@@ -1366,6 +1372,7 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 		sendZC:        tier.SupportsSendZC(),
 		async:         cfg.AsyncHandlers,
 		h1Only:        cfg.Protocol == engine.HTTP1 && !cfg.EnableH2Upgrade,
+		wsYield:       engine.WSYieldFromEnv(),
 		conns:         make([]*connState, fixedFileTableSize),
 		liveConns:     make([]int, 0, 1024),
 		handler:       handler,
@@ -1772,6 +1779,9 @@ func (w *Worker) run(ctx context.Context) {
 
 		var cqHead, cqTail uint32
 		w.loopSlot.Leave() // not in a batch while it waits
+		if w.wsPending {
+			w.yieldAfterWSBatch()
+		}
 		if w.sqpoll {
 			// SQPOLL path: kernel thread submits SQEs from the shared ring.
 			// We never call Submit() — just clear the pending counter.
@@ -4506,6 +4516,9 @@ func (w *Worker) handleRecv(c *completionEntry, fd int, now int64) {
 	// hitting any of the H2 / upgrade machinery in the binary's hot
 	// section.
 	if w.h1Only {
+		if w.wsYield && cs.h1State.DeliversWS() {
+			w.wsPending = true // ProcessH1 below hands this read to a websocket reader
+		}
 		if tryInline {
 			cs.h1State.InlineMode = true
 		}
@@ -4516,6 +4529,9 @@ func (w *Worker) handleRecv(c *completionEntry, fd int, now int64) {
 	} else {
 		switch engine.Protocol(cs.protocol.Load()) {
 		case engine.HTTP1:
+			if w.wsYield && cs.h1State.DeliversWS() {
+				w.wsPending = true // ProcessH1 below hands this read to a websocket reader
+			}
 			if tryInline {
 				cs.h1State.InlineMode = true
 			}

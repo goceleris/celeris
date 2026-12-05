@@ -294,6 +294,13 @@ type Loop struct {
 	fdCapDrops  uint64
 	fdCapWarned bool
 
+	// wsYield is CELERIS_WS_YIELD, read once in newLoop (experiment, off by
+	// default; see wsyield.go). wsPending is set, loop thread only, when a
+	// batch handed a websocket frame to a reader, and only while wsYield is on,
+	// so the wait below costs one bool test with the switch off.
+	wsYield   bool
+	wsPending bool
+
 	dirtyHead      *connState // head of intrusive doubly-linked dirty list
 	h2Conns        []int      // FDs of H2 connections (for write queue polling)
 	h2cfg          conn.H2Config
@@ -447,7 +454,8 @@ func newLoop(id, cpuID int, handler stream.Handler,
 			IdleTimeout:          cfg.IdleTimeout,
 			Logger:               cfg.Logger,
 		},
-		async: cfg.AsyncHandlers,
+		async:   cfg.AsyncHandlers,
+		wsYield: engine.WSYieldFromEnv(),
 	}
 }
 
@@ -699,6 +707,9 @@ func (l *Loop) run(ctx context.Context) {
 		}
 
 		l.loopSlot.Leave() // not in a batch while it waits
+		if l.wsPending {
+			l.yieldAfterWSBatch()
+		}
 		n, err := unix.EpollWait(l.epollFD, l.events, timeoutMs)
 		if err != nil {
 			if err == unix.EINTR {
@@ -2027,6 +2038,9 @@ func (l *Loop) drainRead(fd int, now int64) {
 			cs.protocol == engine.HTTP1
 		switch cs.protocol {
 		case engine.HTTP1:
+			if l.wsYield && cs.h1State.DeliversWS() {
+				l.wsPending = true // ProcessH1 below hands this read to a websocket reader
+			}
 			if tryInline {
 				cs.h1State.InlineMode = true
 			}

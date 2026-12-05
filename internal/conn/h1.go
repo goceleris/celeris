@@ -627,6 +627,16 @@ func CloseH1(state *H1State) {
 	state.chunkAliased = false
 }
 
+// DeliversWS reports whether ProcessH1 would hand the next bytes it is given
+// to the WebSocket sink instead of parsing them: the conn is detached and a
+// WebSocket delivery callback is installed. It is the condition ProcessH1
+// tests first, read the same way (Detached first, then WSDataDelivery, which
+// the upgrade installs before it detaches). The engines use it before a
+// ProcessH1 call to know whether the call delivers a frame to a reader.
+func (s *H1State) DeliversWS() bool {
+	return s.Detached.Load() && s.WSDataDelivery != nil
+}
+
 // ProcessH1 processes incoming H1 data, parsing requests and calling the handler.
 // The write callback is used to send response bytes back to the connection.
 func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.Handler,
