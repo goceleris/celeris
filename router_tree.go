@@ -309,7 +309,9 @@ func findSegmentEnd(path string) int {
 	return len(path)
 }
 
-// cleanPath collapses consecutive slashes and ensures a leading slash.
+// cleanPath collapses consecutive slashes: "//a///b" becomes "/a/b". It never
+// removes a trailing slash, which the route lookup tells apart ("/a/" and "/a"
+// are two paths, and "/a//" is "/a/").
 func cleanPath(path string) string {
 	if len(path) == 0 {
 		return "/"
@@ -331,9 +333,6 @@ func cleanPath(path string) string {
 			continue
 		}
 		buf = append(buf, path[i])
-	}
-	if len(buf) > 1 && buf[len(buf)-1] == '/' {
-		buf = buf[:len(buf)-1]
 	}
 	return string(buf)
 }
