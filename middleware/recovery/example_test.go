@@ -1,6 +1,8 @@
 package recovery_test
 
 import (
+	"log/slog"
+
 	"github.com/goceleris/celeris"
 
 	"github.com/goceleris/celeris/middleware/recovery"
@@ -26,4 +28,13 @@ func ExampleNew_stackAll() {
 		StackAll:  true,
 		StackSize: 8192,
 	})
+}
+
+func ExampleNew_logLevel() {
+	// A *slog.LevelVar is read at each log call, so the level of panic
+	// entries can change while the server runs. A nil LogLevel keeps
+	// slog.LevelError.
+	var level slog.LevelVar
+	level.Set(slog.LevelWarn)
+	_ = recovery.New(recovery.Config{LogLevel: &level})
 }
