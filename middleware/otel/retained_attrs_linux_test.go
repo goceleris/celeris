@@ -56,6 +56,7 @@ func TestAttributesSurviveNextRequest(t *testing.T) {
 				srv.Use(func(c *celeris.Context) error {
 					c.SetRequestID(c.Header("x-request-id"))
 					c.SetScheme(c.Header("x-forwarded-proto"))
+					c.SetClientIP(c.Header("x-forwarded-for"))
 					return c.Next()
 				})
 				srv.Use(celotel.New(celotel.Config{

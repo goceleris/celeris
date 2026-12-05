@@ -36,7 +36,7 @@ func TestAllowUnderLimit(t *testing.T) {
 	mw := New(Config{RPS: 100, Burst: 5, CleanupInterval: time.Hour, CleanupContext: ctx})
 
 	for range 5 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
 }
@@ -48,12 +48,12 @@ func TestBlockOverLimit(t *testing.T) {
 
 	// Consume all 3 tokens.
 	for range 3 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 		testutil.AssertNoError(t, err)
 	}
 
 	// 4th request should be blocked.
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -64,7 +64,7 @@ func TestRateLimitHeaders(t *testing.T) {
 
 	chain := []celeris.HandlerFunc{mw, okHandler}
 	rec, err := testutil.RunChain(t, chain, "GET", "/",
-		celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 	testutil.AssertHeader(t, rec, "x-ratelimit-limit", "10")
 	testutil.AssertHeader(t, rec, "x-ratelimit-remaining", "9")
@@ -81,10 +81,10 @@ func TestHeadersOnDeny(t *testing.T) {
 	mw := New(Config{RPS: 0.001, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
 
 	// Exhaust the single token.
-	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 
 	// Denied request: middleware returns error before c.Next(), so headers are on context but not flushed to recorder.
-	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err := mw(c)
 	testutil.AssertHTTPError(t, err, 429)
 
@@ -102,15 +102,15 @@ func TestDifferentKeysGetSeparateBuckets(t *testing.T) {
 	mw := New(Config{RPS: 0.001, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
 
 	// IP A uses its token.
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	testutil.AssertNoError(t, err)
 
 	// IP A is now blocked.
-	_, err = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 
 	// IP B should still be allowed (separate bucket).
-	_, err = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.2"))
+	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.2:4000"))
 	testutil.AssertNoError(t, err)
 }
 
@@ -126,13 +126,13 @@ func TestSkipPaths(t *testing.T) {
 	})
 
 	// Exhaust tokens on default path.
-	_, err := testutil.RunMiddlewareWithMethod(t, mw, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddlewareWithMethod(t, mw, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
-	_, err = testutil.RunMiddlewareWithMethod(t, mw, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err = testutil.RunMiddlewareWithMethod(t, mw, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 
 	// /health should bypass rate limiting entirely (no headers set on context).
-	c, _ := celeristest.NewContextT(t, "GET", "/health", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/health", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err = mw(c)
 	testutil.AssertNoError(t, err)
 	if got := contextHeader(c, "x-ratelimit-limit"); got != "" {
@@ -154,14 +154,14 @@ func TestSkipFunction(t *testing.T) {
 	})
 
 	// Exhaust tokens.
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
-	_, err = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 
 	// Skipped request should pass through (no headers set).
 	c, _ := celeristest.NewContextT(t, "GET", "/",
-		celeristest.WithHeader("x-forwarded-for", "1.2.3.4"),
+		celeristest.WithRemoteAddr("1.2.3.4:4000"),
 		celeristest.WithHeader("x-internal", "true"),
 	)
 	err = mw(c)
@@ -193,11 +193,11 @@ func TestTokenRefill(t *testing.T) {
 	mw := New(Config{RPS: 1, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
 
 	// Use the token.
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 
 	// Should be blocked now.
-	_, err = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -281,12 +281,12 @@ func TestCustomBurstAndRPS(t *testing.T) {
 
 	// Should allow exactly 5 requests.
 	for range 5 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
 
 	// 6th should fail.
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -295,8 +295,8 @@ func TestHTTP429Error(t *testing.T) {
 	defer cancel()
 	mw := New(Config{RPS: 0.001, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
 
-	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertError(t, err)
 	testutil.AssertHTTPError(t, err, 429)
 }
@@ -317,7 +317,7 @@ func TestConcurrentAccess(t *testing.T) {
 	for range goroutines {
 		go func() {
 			defer wg.Done()
-			c, _ := celeristest.NewContext("GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+			c, _ := celeristest.NewContext("GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 			err := mw(c)
 			celeristest.ReleaseContext(c)
 			if err != nil {
@@ -349,7 +349,7 @@ func TestDefaultConfig(t *testing.T) {
 
 	// Default burst is 20, should allow 20 requests.
 	for range 20 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
 }
@@ -363,19 +363,19 @@ func TestRemainingDecreases(t *testing.T) {
 
 	// First request: remaining should be burst-1 = 2.
 	rec, err := testutil.RunChain(t, chain, "GET", "/",
-		celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 	testutil.AssertHeader(t, rec, "x-ratelimit-remaining", "2")
 
 	// Second: remaining = 1.
 	rec, err = testutil.RunChain(t, chain, "GET", "/",
-		celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 	testutil.AssertHeader(t, rec, "x-ratelimit-remaining", "1")
 
 	// Third: remaining = 0.
 	rec, err = testutil.RunChain(t, chain, "GET", "/",
-		celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 	testutil.AssertHeader(t, rec, "x-ratelimit-remaining", "0")
 }
@@ -392,7 +392,7 @@ func TestCleanupContextCancellation(t *testing.T) {
 	cancel() // cancel immediately
 	// Should not panic or hang.
 	mw := New(Config{RPS: 10, Burst: 10, CleanupInterval: time.Millisecond, CleanupContext: ctx})
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 }
 
@@ -438,7 +438,7 @@ func TestDisableHeaders(t *testing.T) {
 	defer cancel()
 	mw := New(Config{RPS: 100, Burst: 10, DisableHeaders: true, CleanupInterval: time.Hour, CleanupContext: ctx})
 
-	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err := mw(c)
 	testutil.AssertNoError(t, err)
 
@@ -458,10 +458,10 @@ func TestDisableHeadersOnDeny(t *testing.T) {
 	defer cancel()
 	mw := New(Config{RPS: 0.001, Burst: 1, DisableHeaders: true, CleanupInterval: time.Hour, CleanupContext: ctx})
 
-	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	_ = mw(c)
 
-	c2, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c2, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err := mw(c2)
 	testutil.AssertHTTPError(t, err, 429)
 
@@ -487,9 +487,9 @@ func TestErrorHandlerCallback(t *testing.T) {
 		CleanupContext:  ctx,
 	})
 
-	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 
-	rec, err := testutil.RunMiddlewareWithMethod(t, mw, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	rec, err := testutil.RunMiddlewareWithMethod(t, mw, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 	if !called {
 		t.Fatal("expected ErrorHandler to be called")
@@ -506,8 +506,8 @@ func TestErrorHandlerNilUsesDefault(t *testing.T) {
 	defer cancel()
 	mw := New(Config{RPS: 0.001, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
 
-	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, _ = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -516,10 +516,10 @@ func TestRetryAfterHeaderOnDeny(t *testing.T) {
 	defer cancel()
 	mw := New(Config{RPS: 0.001, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
 
-	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	_ = mw(c)
 
-	c2, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c2, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err := mw(c2)
 	testutil.AssertHTTPError(t, err, 429)
 
@@ -534,7 +534,7 @@ func TestRetryAfterNotSetOnAllowed(t *testing.T) {
 	defer cancel()
 	mw := New(Config{RPS: 100, Burst: 10, CleanupInterval: time.Hour, CleanupContext: ctx})
 
-	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err := mw(c)
 	testutil.AssertNoError(t, err)
 
@@ -560,10 +560,10 @@ func TestErrorHandlerHeadersStillSet(t *testing.T) {
 		CleanupContext:  ctx,
 	})
 
-	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	_ = mw(c) // consume token
 
-	c2, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	c2, _ := celeristest.NewContextT(t, "GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	err := mw(c2)
 	testutil.AssertHTTPError(t, err, 429)
 
@@ -622,11 +622,11 @@ func TestRateConfigField(t *testing.T) {
 	mw := New(Config{Rate: "5-S", CleanupInterval: time.Hour, CleanupContext: ctx})
 	// Should allow 5 requests (burst=5).
 	for range 5 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
 	// 6th should be blocked.
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -641,7 +641,7 @@ func FuzzKeyExtraction(f *testing.F) {
 	mw := New(Config{RPS: 1e9, Burst: 1e9, CleanupInterval: time.Hour, CleanupContext: ctx})
 
 	f.Fuzz(func(_ *testing.T, ip string) {
-		c, _ := celeristest.NewContext("GET", "/", celeristest.WithHeader("x-forwarded-for", ip))
+		c, _ := celeristest.NewContext("GET", "/", celeristest.WithRemoteAddr(ip))
 		_ = mw(c)
 		celeristest.ReleaseContext(c)
 	})
@@ -926,7 +926,7 @@ func TestSkipFailedRequests(t *testing.T) {
 	}
 
 	// Now send a successful request — should still be allowed (tokens were refunded).
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 }
 
@@ -1208,7 +1208,7 @@ func TestSlidingWindowBasicAllow(t *testing.T) {
 	})
 
 	for range 5 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
 }
@@ -1225,11 +1225,11 @@ func TestSlidingWindowBlockOverLimit(t *testing.T) {
 	})
 
 	for range 3 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 		testutil.AssertNoError(t, err)
 	}
 
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -1246,7 +1246,7 @@ func TestSlidingWindowHeaders(t *testing.T) {
 
 	chain := []celeris.HandlerFunc{mw, okHandler}
 	rec, err := testutil.RunChain(t, chain, "GET", "/",
-		celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertNoError(t, err)
 	testutil.AssertHeader(t, rec, "x-ratelimit-limit", "10")
 
@@ -1267,13 +1267,13 @@ func TestSlidingWindowDifferentKeys(t *testing.T) {
 		CleanupContext:  ctx,
 	})
 
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	testutil.AssertNoError(t, err)
 
-	_, err = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.1"))
+	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.1:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 
-	_, err = testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "10.0.0.2"))
+	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("10.0.0.2:4000"))
 	testutil.AssertNoError(t, err)
 }
 
@@ -1328,7 +1328,7 @@ func TestSlidingWindowConcurrent(t *testing.T) {
 	for range goroutines {
 		go func() {
 			defer wg.Done()
-			c, _ := celeristest.NewContext("GET", "/", celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+			c, _ := celeristest.NewContext("GET", "/", celeristest.WithRemoteAddr("1.2.3.4:4000"))
 			err := mw(c)
 			celeristest.ReleaseContext(c)
 			if err != nil {
@@ -1364,11 +1364,11 @@ func TestSlidingWindowWithRate(t *testing.T) {
 	})
 
 	for range 5 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
 
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -1510,10 +1510,10 @@ func TestRateFuncFallback(t *testing.T) {
 	})
 
 	for range 3 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 
@@ -1530,7 +1530,7 @@ func TestRateFuncError(t *testing.T) {
 		CleanupContext:  ctx,
 	})
 
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	if err == nil {
 		t.Fatal("expected error from RateFunc")
 	}
@@ -1731,10 +1731,10 @@ func TestApplyDefaultsPreservesUserBurst(t *testing.T) {
 
 	// Should allow 10 requests (user's Burst), not 5.
 	for range 10 {
-		_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+		_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 		testutil.AssertNoError(t, err)
 	}
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("1.2.3.4:4000"))
 	testutil.AssertHTTPError(t, err, 429)
 }
 

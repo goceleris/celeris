@@ -126,7 +126,9 @@ func TestLoggerCustomFields(t *testing.T) {
 func TestLoggerClientIP(t *testing.T) {
 	log, buf := newTestLogger()
 	mw := New(Config{Output: log})
-	_, err := testutil.RunMiddleware(t, mw, celeristest.WithHeader("x-forwarded-for", "1.2.3.4"))
+	_, err := testutil.RunMiddleware(t, mw,
+		celeristest.WithRemoteAddr("1.2.3.4:4000"),
+		celeristest.WithHeader("x-forwarded-for", "5.6.7.8"))
 	testutil.AssertNoError(t, err)
 	if !strings.Contains(buf.String(), `"client_ip":"1.2.3.4"`) {
 		t.Fatalf("missing client_ip in log: %s", buf.String())
