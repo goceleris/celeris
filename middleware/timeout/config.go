@@ -50,7 +50,10 @@ type Config struct {
 	// the reference benchmark suite). Reach for it only when you
 	// genuinely need to interrupt CPU-bound or blocking handlers; the
 	// non-preemptive default uses a single context.WithTimeout and lets
-	// handlers cooperatively check c.Context().Done().
+	// handlers cooperatively check c.Context().Done(). In the default mode a
+	// handler that ignores the deadline and has already written its response
+	// when the deadline passes is not answered with the error response: the
+	// client gets the response the handler wrote.
 	Preemptive bool
 
 	// TimeoutErrors lists errors that should be treated as timeouts even
