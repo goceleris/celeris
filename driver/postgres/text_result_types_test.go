@@ -71,6 +71,8 @@ func TestTextResultTypesList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: generate it with CELERIS_UPDATE_TYPE_LISTS=1 go test -run '^TestTextResultTypesList$' ./driver/postgres/", err)
 	}
+	// A checkout with core.autocrlf=true gives the file CRLF line endings; the content is what counts.
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s differs from the code's list of types read as text (binaryOnlyTypes with no binary decoder); regenerate it:\n"+
 			"  CELERIS_UPDATE_TYPE_LISTS=1 go test -run '^TestTextResultTypesList$' ./driver/postgres/", textResultTypesFile)

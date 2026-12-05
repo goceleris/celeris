@@ -63,7 +63,15 @@
 // type the server answers the next call with SQLSTATE 0A000 (cached plan must
 // not change result type); the driver returns that error and drops the cached
 // statement, so the call after it prepares the query again. A statement from
-// Prepare keeps the server's copy and the error: prepare it again.
+// Prepare keeps the server's copy and the error: prepare it again. The one
+// exception: when the same query also runs through the cached path on the same
+// connection, Prepare and the cached path share one server statement, the cached
+// path's 0A000 drops it, and the Prepare handle prepares it again on its next
+// call.
+//
+// A domain over one of these types is read as its base type, so a plain domain
+// comes back as text; an array of such a domain has a type of its own and stays
+// binary, like the other user-defined types below.
 //
 // Extension and user-defined types (PostGIS geometry and geography, hstore,
 // ltree, composite types, range types you define, enum arrays, pgvector's vector) are left
