@@ -2,6 +2,7 @@ package celeris
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -2025,6 +2026,124 @@ func (sw *StreamWriter) BytesWritten() int64 {
 	return sw.bytesWritten.Load()
 }
 
+// Unsent reports how many bytes of the response the engine has accepted from
+// [StreamWriter.Write] and has not yet handed to the kernel (HTTP/2: not yet
+// sent for the peer's flow-control windows). It is a read: it takes no part in
+// sending and returns at once, on any goroutine and on the event loop too. It
+// answers for every engine and protocol (see [StreamWriter.WaitDrain] for the
+// table). A loop that polls it on the event loop thread to wait would spin that
+// loop while nothing sends the bytes: wait with [StreamWriter.WaitDrain] from a
+// goroutine instead.
+//
+// On HTTP/1.1 on epoll, io_uring and Adaptive the figure is what the 64 MiB
+// limit of [ErrStreamRefused] is measured against: a writer that keeps Unsent
+// well under it is never refused (before [Context.Detach] nothing is sent, so
+// it can only grow: write less than the limit, or Detach). It counts a
+// response still queued from earlier on the same connection, and under
+// io_uring a SEND_ZC's buffer until the kernel has released it.
+func (sw *StreamWriter) Unsent() int {
+	if sw.refused != nil {
+		return 0
+	}
+	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
+		return d.UnsentUse(sw.stream, sw.gen)
+	}
+	return 0
+}
+
+// WaitDrain blocks the calling goroutine until [StreamWriter.Unsent] is at
+// most maxUnsent, the connection ends, or ctx is done. It is how a handler
+// that produces a response faster than the client reads it (an export, a
+// large download, a feed) paces itself on the epoll, io_uring and Adaptive
+// engines, where [StreamWriter.Write] queues and returns: write a chunk or a
+// few, then WaitDrain(ctx, low) once Unsent passes a high mark. The default
+// Write never waits (a Hub fan-out or a broker must not stall on one slow
+// client), so a writer that never calls WaitDrain is cut at the 64 MiB limit
+// of [ErrStreamRefused] as before.
+//
+//	for chunk := range chunks {
+//		if _, err := sw.Write(chunk); err != nil {
+//			return err
+//		}
+//		if sw.Unsent() > 8<<20 {
+//			if err := sw.WaitDrain(ctx, 1<<20); err != nil {
+//				return err // the client left, the response was cut, or ctx ended
+//			}
+//		}
+//	}
+//
+// The same code is right on every engine and protocol; what each does is:
+//
+//	engine and protocol              Unsent                       WaitDrain
+//	std (HTTP/1.1, HTTP/2)           0 (Write blocks in the       nil at once
+//	                                 kernel itself)
+//	epoll, io_uring, Adaptive,       bytes staged (nothing is     ErrWaitBeforeDetach at
+//	HTTP/1.1, before Detach          sent until the handler       once
+//	                                 returns)
+//	same, after Detach, from a       bytes queued for the         waits (below)
+//	goroutine                        kernel
+//	same, after Detach, on the       bytes queued for the         ErrWaitOnLoop at once
+//	event loop (an inline handler)   kernel (a read)
+//	same, after Hijack               0                            ErrWaitBeforeDetach at
+//	                                                              once
+//	HTTP/2, route marked Async       bytes buffered for the       nil at once (Write
+//	                                 peer's window, normally 0    already waited for the
+//	                                                              window)
+//	HTTP/2, route not Async          bytes buffered for the       ErrWaitOnLoop at once
+//	                                 peer's window (the buffer
+//	                                 is not capped)
+//	HTTP/2, after the handler        0                            an error at once (the
+//	returned                                                      stream has ended)
+//
+// Where WaitDrain waits (a detached HTTP/1.1 connection) it returns nil once
+// Unsent is at most maxUnsent (a negative maxUnsent is 0), an error wrapping
+// [net.ErrClosed] if the connection ends first (the peer left, the server shut
+// down, the write timeout closed a stalled peer), [ErrStreamRefused] if the
+// engine cut the response at its limit, or ctx's error. It returns nil at once
+// when Unsent is already at most maxUnsent. On a detached connection called on
+// an event loop it returns [ErrWaitOnLoop] at once, whether or not anything is
+// unsent, so a handler that waits on the loop fails the first time it runs and
+// not only under a slow client (before Detach it returns
+// [ErrWaitBeforeDetach], on any thread). A handler that streams a large
+// response and waits must run on a goroutine: mark the route [Route.Async]
+// (it then also waits on HTTP/2) or [Context.Detach] and write from a
+// goroutine (HTTP/1.1).
+//
+// How soon it returns: the wait looks at the connection from time to time, it is
+// not woken by the engine, so that the engine's send paths carry nothing for it.
+// The interval follows the drain: it estimates how fast the client takes bytes
+// and sleeps about as long as the queue needs to come down to the mark, never
+// less than 50 microseconds and never more than 50 milliseconds. A queue that
+// reaches the mark, and a connection that ends, are noticed within that
+// ceiling of 50 ms (usually within a small fraction of the time the drain
+// takes); ctx ends the wait at once. Once a wait has settled at the ceiling it
+// costs the engine 20 short looks a second, however slow its client is; each
+// wait starts with a few quick looks (about ten in its first 100 milliseconds)
+// before it has seen the client drain.
+//
+// A wait is ended by the connection and by ctx, nothing else. The server's
+// WriteTimeout (60 s unless set) closes a detached connection whose peer takes
+// nothing for that long, which ends the wait. With WriteTimeout -1 that check
+// is off, and a peer that stays connected and never reads holds the goroutine
+// until the connection ends (the peer closes it, or the server shuts down) or
+// ctx is done. Pass a ctx with a deadline, or keep a WriteTimeout, for any wait
+// on a client you do not control. A sleeping wait holds no lock of the
+// connection: the engine keeps sending to the client and other connections are
+// not affected.
+//
+// A connection that never calls WaitDrain pays nothing for it: nothing is
+// allocated for it, and no engine path does anything on its account. Calls on
+// one StreamWriter must not be concurrent, as for its other methods.
+func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
+	if sw.refused != nil {
+		return sw.refused
+	}
+	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
+		return d.WaitDrainUse(ctx, sw.stream, sw.gen, maxUnsent)
+	}
+	return nil
+}
+
 // Flush asks the engine to send buffered data to the network. It is a request,
 // not a guarantee, and on HTTP/1.1 on epoll, io_uring and Adaptive (the Linux
 // default, which runs on the first two) it sends nothing: what reaches the
@@ -2041,7 +2160,9 @@ func (sw *StreamWriter) BytesWritten() int64 {
 // never ends. A response that needs more than that has to Detach. After Detach
 // each Write is handed to the connection at once (the calling goroutine
 // usually tries the send, and the engine finishes what the socket does not
-// take). The std engine flushes through [net/http.Flusher]. To deliver bytes
+// take). Flush does not wait for the client: to pace a writer against a slow
+// client, see [StreamWriter.Unsent] and [StreamWriter.WaitDrain]. The std
+// engine flushes through [net/http.Flusher]. To deliver bytes
 // while the handler is still running, Detach it (see
 // [Context.EngineSupportsAsyncDetach]).
 //

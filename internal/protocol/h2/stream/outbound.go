@@ -426,6 +426,22 @@ func (s *Stream) RunsOnPool() bool {
 	return s.manager != nil && s.flags.Load()&flagAsyncRunning != 0
 }
 
+// OutboundStateUse reports, for a StreamWriter's Unsent and WaitDrain, how much
+// DATA s holds buffered for the peer's flow-control windows, and whether it is
+// served by a worker-pool goroutine (RunsOnPool), whose Write waits for the
+// windows itself. It returns ErrStreamEnded once gen is no longer s's use.
+func (s *Stream) OutboundStateUse(gen uint64) (buffered int, onPool bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err = s.useErr(gen); err != nil {
+		return 0, false, err
+	}
+	if s.OutboundBuffer != nil {
+		buffered = s.OutboundBuffer.Len()
+	}
+	return buffered, s.RunsOnPool(), nil
+}
+
 // OutboundSend carries the DATA of one send to the connection (celeris#903).
 // It is called with the stream's lock held and must consume data, or copy it,
 // before it returns: data is a view of the stream's OutboundBuffer or of the
