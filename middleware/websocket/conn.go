@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/goceleris/celeris"
 )
 
 const (
@@ -81,6 +84,7 @@ type Conn struct {
 	engineReader  *chanReader  // non-nil for engine path; receives chunks from event loop
 	engineWriteFn func([]byte) // non-nil for engine path; routes writes through guarded writeFn
 	writeErr      atomic.Value // engine-reported I/O error (sticky); read by Write
+	writeErrMu    sync.Mutex   // serializes setWriteErr; never taken on the write path
 
 	// Sticky idle deadline (engine path). Updated after each successful read,
 	// honored by the engine's checkTimeouts sweep via SetWSIdleDeadline.
@@ -175,6 +179,50 @@ type engineWriter struct {
 // inconsistently typed value" on the second differing type. Boxing keeps the
 // stored dynamic type constant.
 type storedWriteErr struct{ err error }
+
+// errWriteRefused is what a write returns once the engine has refused the
+// connection's output: the peer stopped reading and more than the engine's
+// limit (64 MiB) was unsent, so it dropped a write and is closing the
+// connection. It wraps [celeris.ErrStreamRefused], the error a StreamWriter or
+// an SSE client gets for the same refusal, and [ErrWriteClosed], which is what
+// a write on the closed connection returns: errors.Is matches both. The write
+// that was refused returned nil (the engine's write hook has no error return);
+// the next write returns this, and so does every one after it, before and after
+// the engine has finished the close.
+var errWriteRefused = fmt.Errorf("%w: %w", ErrWriteClosed, celeris.ErrStreamRefused)
+
+// setWriteErr records the engine's error for the writes that follow and
+// returns the error the writes will return: the engine's refusal as
+// errWriteRefused, and a refusal once recorded is kept: a later error (the
+// peer's reset while the connection is closing, a failed send of the queue it
+// still flushes) does not replace it, so that every write after the refusal
+// returns it. Called from the engine's OnError, never on the write path.
+func (c *Conn) setWriteErr(err error) error {
+	if errors.Is(err, celeris.ErrStreamRefused) {
+		err = errWriteRefused
+	}
+	c.writeErrMu.Lock()
+	defer c.writeErrMu.Unlock()
+	if v := c.writeErr.Load(); v != nil && v.(storedWriteErr).err == errWriteRefused {
+		return errWriteRefused
+	}
+	c.writeErr.Store(storedWriteErr{err})
+	return err
+}
+
+// closedErr is the error of a write that finds the connection closed:
+// [ErrWriteClosed], or the refusal that closed it (errWriteRefused), so that a
+// write that comes after the engine finished the close returns the same error
+// as one that came before. It is read on the closed path only, and kept out of
+// line so that the write functions' fast path is the code it was.
+//
+//go:noinline
+func (c *Conn) closedErr() error {
+	if v := c.writeErr.Load(); v != nil && v.(storedWriteErr).err == errWriteRefused {
+		return errWriteRefused
+	}
+	return ErrWriteClosed
+}
 
 func (w *engineWriter) Write(p []byte) (int, error) {
 	if v := w.conn.writeErr.Load(); v != nil {
@@ -596,13 +644,21 @@ func (c *Conn) defaultPingHandler(data []byte) error {
 }
 
 // WriteMessage writes a complete message to the connection.
+//
+// On the native engines a peer that stops reading is refused at the engine's
+// unsent limit (64 MiB): the engine drops the write that finds that much
+// unsent and closes the connection. That write returns nil, because the
+// engine's write hook has no error return; the next write, and every one after
+// it, returns an error that wraps [celeris.ErrStreamRefused] (the error a
+// StreamWriter or an SSE client gets) and [ErrWriteClosed], so errors.Is
+// matches both, and a [Conn.ReadMessage] in progress returns it too.
 // If compression is negotiated and the payload exceeds the compression
 // threshold, the message is compressed transparently. Compression runs
 // before the write lock is taken so that ping/pong control frames can
 // interleave with large compressed data writes.
 func (c *Conn) WriteMessage(messageType MessageType, data []byte) error {
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	if c.fragWriting.Load() {
 		return errors.New("websocket: cannot call WriteMessage while NextWriter is active")
@@ -633,7 +689,7 @@ func (c *Conn) WriteMessage(messageType MessageType, data []byte) error {
 	defer c.putWriter()
 
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 
 	// Build frame header byte 0.
@@ -705,7 +761,7 @@ func (c *Conn) WritePing(data []byte) error {
 	defer c.putWriter()
 	defer c.unlockWrite()
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	err := writeFrame(c.bw, true, OpPing, data, c.writeHdr[:])
 	if err != nil {
@@ -736,7 +792,7 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		return ErrControlTooLarge
 	}
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 
 	timer := time.NewTimer(time.Until(deadline))
@@ -776,7 +832,7 @@ func (c *Conn) writePong(data []byte) error {
 	defer c.putWriter()
 	defer c.unlockWrite()
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	err := writeFrame(c.bw, true, OpPong, data, c.writeHdr[:])
 	if err != nil {

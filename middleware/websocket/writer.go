@@ -33,7 +33,7 @@ type messageWriter struct {
 // entire message).
 func (c *Conn) NextWriter(messageType MessageType) (io.WriteCloser, error) {
 	if c.closed.Load() {
-		return nil, ErrWriteClosed
+		return nil, c.closedErr()
 	}
 	c.fragWriting.Store(true)
 

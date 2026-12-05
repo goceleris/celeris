@@ -246,8 +246,11 @@ type H1State struct {
 	// detached connection (read error, write error, EPIPE, ECONNRESET, etc).
 	// Set by long-lived-stream middleware: WebSocket surfaces the error from
 	// the next user-level Read or Write call, SSE cancels its
-	// Client.Context() (celeris#494). Called under cs.detachMu — must not
-	// block.
+	// Client.Context() (celeris#494). The error is the cause: an errno, an
+	// EOF, or [ErrWriteRefused] when the engine refused bytes of a detached
+	// connection whose unsent backlog was over its limit, which it reports at
+	// once, from the write that was refused, ahead of the close it then makes.
+	// Called under cs.detachMu — must not block.
 	OnError func(err error)
 
 	// PauseRecv and ResumeRecv are set by the engine in OnDetach. The
