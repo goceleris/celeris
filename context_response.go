@@ -2116,8 +2116,10 @@ func (sw *StreamWriter) Unsent() int {
 // less than 50 microseconds and never more than 50 milliseconds. A queue that
 // reaches the mark, and a connection that ends, are noticed within that
 // ceiling of 50 ms (usually within a small fraction of the time the drain
-// takes); ctx ends the wait at once. A waiter whose client is slow therefore
-// costs the engine at most 20 short looks a second.
+// takes); ctx ends the wait at once. Once a wait has settled at the ceiling it
+// costs the engine 20 short looks a second, however slow its client is; each
+// wait starts with a few quick looks (about ten in its first 100 milliseconds)
+// before it has seen the client drain.
 //
 // A wait is ended by the connection and by ctx, nothing else. The server's
 // WriteTimeout (60 s unless set) closes a detached connection whose peer takes

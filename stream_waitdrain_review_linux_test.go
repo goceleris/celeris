@@ -171,49 +171,51 @@ func TestWaitDrainNativeHTTP2Rows(t *testing.T) {
 		{"inline route, 200 KiB", false, false, 200 << 10, ErrWaitOnLoop},
 		{"AsyncHandlers server, default route, 512 KiB", false, true, 512 << 10, ErrWaitOnLoop},
 	}
-	for _, e := range []EngineType{Epoll, IOUring, Adaptive} {
-		for _, r := range rows {
-			t.Run(e.String()+"/"+r.name, func(t *testing.T) {
-				res := make(chan wdProbe, 1)
-				addr, _ := wdStartNative(t, e, Config{AsyncHandlers: r.serverAsy}, func(s *Server) {
-					rt := s.GET("/x", func(c *Context) error {
-						sw := c.StreamWriter()
-						if err := sw.WriteHeader(200, nil); err != nil {
-							return err
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			for _, e := range []EngineType{Epoll, IOUring, Adaptive} {
+				t.Run(e.String(), func(t *testing.T) {
+					res := make(chan wdProbe, 1)
+					addr, _ := wdStartNative(t, e, Config{AsyncHandlers: r.serverAsy}, func(s *Server) {
+						rt := s.GET("/x", func(c *Context) error {
+							sw := c.StreamWriter()
+							if err := sw.WriteHeader(200, nil); err != nil {
+								return err
+							}
+							if _, err := sw.Write(make([]byte, r.size)); err != nil {
+								return err
+							}
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer cancel()
+							res <- wdProbeOf(ctx, sw)
+							return sw.Close()
+						})
+						if r.async {
+							rt.Async()
 						}
-						if _, err := sw.Write(make([]byte, r.size)); err != nil {
-							return err
-						}
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						res <- wdProbeOf(ctx, sw)
-						return sw.Close()
 					})
-					if r.async {
-						rt.Async()
+					var protos http.Protocols
+					protos.SetUnencryptedHTTP2(true)
+					cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Protocols: &protos}}
+					resp, err := cl.Get("http://" + addr + "/x")
+					if err != nil {
+						t.Fatal(err)
+					}
+					n, _ := io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.ProtoMajor != 2 || n != int64(r.size) {
+						t.Fatalf("proto %d, body %d", resp.ProtoMajor, n)
+					}
+					p := wdWait(t, res, 10*time.Second, "probe")
+					t.Logf("Unsent=%d WaitDrain=%v after %v", p.unsent, p.err, p.elapsed)
+					if p.elapsed > 200*time.Millisecond {
+						t.Errorf("WaitDrain took %v", p.elapsed)
+					}
+					if r.wantErr == nil && p.err != nil || r.wantErr != nil && !errors.Is(p.err, r.wantErr) {
+						t.Errorf("WaitDrain = %v, want %v", p.err, r.wantErr)
 					}
 				})
-				var protos http.Protocols
-				protos.SetUnencryptedHTTP2(true)
-				cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Protocols: &protos}}
-				resp, err := cl.Get("http://" + addr + "/x")
-				if err != nil {
-					t.Fatal(err)
-				}
-				n, _ := io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				if resp.ProtoMajor != 2 || n != int64(r.size) {
-					t.Fatalf("proto %d, body %d", resp.ProtoMajor, n)
-				}
-				p := wdWait(t, res, 10*time.Second, "probe")
-				t.Logf("Unsent=%d WaitDrain=%v after %v", p.unsent, p.err, p.elapsed)
-				if p.elapsed > 200*time.Millisecond {
-					t.Errorf("WaitDrain took %v", p.elapsed)
-				}
-				if r.wantErr == nil && p.err != nil || r.wantErr != nil && !errors.Is(p.err, r.wantErr) {
-					t.Errorf("WaitDrain = %v, want %v", p.err, r.wantErr)
-				}
-			})
-		}
+			}
+		})
 	}
 }

@@ -43,7 +43,8 @@ type DrainHost interface {
 // fall to the mark, at most drainPollCeiling. A connection that ends while a waiter
 // sleeps is noticed when the sleep ends: at most drainPollCeiling late, which is
 // what WaitDrain's godoc promises. At the ceiling a waiter costs the engine 20
-// short lock acquisitions a second, whatever its client does.
+// short lock acquisitions a second, whatever its client does; each wait starts
+// with a ramp from the floor (about ten looks in its first 100 milliseconds).
 const (
 	drainPollFloor   = 50 * time.Microsecond
 	drainPollCeiling = 50 * time.Millisecond
