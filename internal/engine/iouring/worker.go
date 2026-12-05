@@ -1415,6 +1415,9 @@ func (w *Worker) run(ctx context.Context) {
 	// a worker often runs on it, so the affinity and the policy are also put
 	// back on the way out.
 	runtime.LockOSThread()
+	// A handler that runs inline on this thread must not wait for the conn it
+	// serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain).
+	defer conn.RegisterLoopThread()()
 	w.runCtx = ctx
 
 	// The save reads the whole mask, however many CPUs the kernel has

@@ -465,6 +465,9 @@ func (l *Loop) run(ctx context.Context) {
 	// the runtime parks it for good instead, and a loop often runs on it, so
 	// the affinity and the policy are also put back on the way out.
 	runtime.LockOSThread()
+	// A handler that runs inline on this thread must not wait for the conn it
+	// serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain).
+	defer conn.RegisterLoopThread()()
 
 	// The save reads the whole mask, however many CPUs the kernel has
 	// (platform.SaveThreadAffinity). It fails only on a syscall error or a

@@ -209,6 +209,8 @@ method (*SkipHelper) ShouldSkip(*Context) bool
 method (*StreamWriter) BytesWritten() int64
 method (*StreamWriter) Close() error
 method (*StreamWriter) Flush() error
+method (*StreamWriter) Unsent() int
+method (*StreamWriter) WaitDrain(context.Context, int) error
 method (*StreamWriter) Write([]byte) (int, error)
 method (*StreamWriter) WriteHeader(int, [][2]string) error
 method (EngineType) String() string
@@ -329,6 +331,8 @@ var ErrRouteNotFound error
 var ErrServiceUnavailable *HTTPError
 var ErrStreamRefused error
 var ErrUnauthorized *HTTPError
+var ErrWaitBeforeDetach error
+var ErrWaitOnLoop error
 exposed type github.com/goceleris/celeris/internal/engine.EventLoopProvider interface
 exposed type github.com/goceleris/celeris/internal/engine.EventLoopProvider interface, NumWorkers() int
 exposed type github.com/goceleris/celeris/internal/engine.EventLoopProvider interface, WorkerLoop(int) github.com/goceleris/celeris/internal/engine.WorkerLoop
