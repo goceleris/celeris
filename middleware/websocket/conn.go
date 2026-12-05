@@ -45,7 +45,10 @@ const (
 // (a second NextWriter returns an error), and while it is open
 // [Conn.WriteMessage] and [Conn.WritePreparedMessage] return an error and
 // only control frames go out. Reading is not safe for multiple goroutines:
-// use one reader.
+// use one reader. [Conn.GracefulClose] reads until the peer's close frame, so
+// it is a reader: call it from the reading goroutine, or from a writer
+// goroutine send [Conn.WriteControl] with [OpClose] and let the reader see the
+// peer's close.
 type Conn struct {
 	conn net.Conn
 	br   *bufio.Reader
@@ -821,6 +824,11 @@ func (c *Conn) writeCloseProtocol(code int, text string) {
 }
 
 // GracefulClose sends a close frame and waits for the peer's response.
+//
+// It reads until the peer's close frame arrives, so it is a reader: call it
+// from the goroutine that reads, never while another goroutine reads the
+// connection. From a writer goroutine use [Conn.WriteControl] with [OpClose]
+// instead and let the reader see the peer's close frame.
 //
 // On the hijack path the deadline is enforced via net.Conn.SetReadDeadline.
 // On the engine path (chanReader-backed reads) net.Conn is nil, so a

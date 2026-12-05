@@ -40,7 +40,10 @@
 // (a second NextWriter returns an error), and while it is open
 // [Conn.WriteMessage] and [Conn.WritePreparedMessage] return an error and
 // only control frames go out. Reading is not safe for multiple goroutines:
-// use one reader.
+// use one reader. [Conn.GracefulClose] reads until the peer's close frame, so
+// it is a reader: call it from the reading goroutine, or from a writer
+// goroutine send [Conn.WriteControl] with [OpClose] and let the reader see the
+// peer's close.
 //
 // [Config] options control origin checking ([Config.CheckOrigin], default
 // same-origin), subprotocol negotiation ([Config.Subprotocols]),

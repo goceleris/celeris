@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"errors"
 	"io"
+	"sync/atomic"
 )
 
 // messageWriter implements io.WriteCloser for sending a fragmented
@@ -17,6 +18,7 @@ type messageWriter struct {
 	c       *Conn
 	opcode  Opcode
 	started bool
+	closed  atomic.Bool // Close ran: a second Close does nothing
 }
 
 // NextWriter returns an io.WriteCloser for sending a message of the given
@@ -27,8 +29,14 @@ type messageWriter struct {
 // frame and the frames of two messages must not be mixed on the wire (RFC
 // 6455 section 5.4). While a writer is open, NextWriter returns an error
 // (as do [Conn.WriteMessage], with WriteText, WriteBinary and
-// WriteJSON, and [Conn.WritePreparedMessage]); close the writer first. Have one goroutine
-// hold the writer, or take your own lock around NextWriter ... Close.
+// WriteJSON, and [Conn.WritePreparedMessage]); close the writer first. Have
+// one goroutine hold the writer, or take your own lock around
+// NextWriter ... Close. A writer that is never closed (a panic recovered in
+// the handler while it is open, for one) keeps every later NextWriter and
+// WriteMessage returning an error until the handler returns.
+//
+// Close sends the final frame once; calling Close again, as `defer w.Close()`
+// next to an explicit Close does, returns nil and sends nothing.
 //
 // Control frames (ping/pong/close) can still be sent concurrently while
 // a NextWriter is active — they are not blocked.
@@ -85,6 +93,9 @@ func (w *messageWriter) Write(p []byte) (int, error) {
 // Close sends the final (empty) frame with FIN=1 and clears the fragmented
 // write flag.
 func (w *messageWriter) Close() error {
+	if !w.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	w.c.lockWrite()
 	defer w.c.unlockWrite()
 	defer w.c.putWriter() // return pooled buffer
@@ -117,6 +128,7 @@ type compressedMessageWriter struct {
 		Flush() error
 	}
 	fwLevel int
+	closed  atomic.Bool // Close ran: a second Close does nothing
 }
 
 func newCompressedMessageWriter(c *Conn, opcode Opcode) *compressedMessageWriter {
@@ -189,6 +201,9 @@ func (w *compressedMessageWriter) emitFrame(fin bool) error {
 }
 
 func (w *compressedMessageWriter) Close() error {
+	if !w.closed.CompareAndSwap(false, true) {
+		return nil // already closed: its flate writer is back in the pool
+	}
 	defer w.c.fragWriting.Store(false)
 
 	// Flush remaining compressed data.

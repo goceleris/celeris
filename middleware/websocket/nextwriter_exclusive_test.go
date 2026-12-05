@@ -2,6 +2,7 @@ package websocket
 
 import (
 	"bytes"
+	"fmt"
 	"runtime"
 	"sync"
 	"testing"
@@ -249,6 +250,90 @@ func TestWriteMessageNeverInsideOpenNextWriter(t *testing.T) {
 				}
 			}
 			<-done
+		})
+	}
+}
+
+// Closing a NextWriter writer twice (`defer w.Close()` next to an explicit
+// Close) sends the final frame once and leaves another writer's claim alone.
+func TestNextWriterSecondCloseDoesNothing(t *testing.T) {
+	for _, compress := range []bool{false, true} {
+		name := "plain"
+		if compress {
+			name = "compress"
+		}
+		t.Run(name, func(t *testing.T) {
+			type result struct {
+				closeErr1, closeErr2 error
+				thirdErr, msgErr     error
+				secondOK             bool
+			}
+			res := make(chan result, 1)
+			handler := func(c *Conn) {
+				var r result
+				defer func() { res <- r }()
+				w1, err := c.NextWriter(TextMessage)
+				if err != nil {
+					return
+				}
+				_, _ = w1.Write([]byte("a"))
+				r.closeErr1 = w1.Close()
+				// A second writer claims the connection; the late second Close of
+				// the first writer must not release that claim.
+				w2, err := c.NextWriter(TextMessage)
+				r.secondOK = err == nil
+				r.closeErr2 = w1.Close()
+				_, third := c.NextWriter(TextMessage)
+				r.thirdErr = third
+				r.msgErr = c.WriteMessage(BinaryMessage, []byte("z"))
+				if w2 != nil {
+					_, _ = w2.Write([]byte("b"))
+					_ = w2.Close()
+				}
+				// The marker: a binary message after everything above.
+				_ = c.WriteMessage(BinaryMessage, []byte("marker"))
+			}
+			cfg := Config{Handler: handler, EnableCompression: compress}
+			addr, shutdown := startServer(t, cfg)
+			defer shutdown()
+			cl := dialRaw(t, addr)
+			defer cl.close()
+			if compress {
+				cl.upgradeWithCompression(t, "/ws")
+			} else {
+				cl.upgrade(t, "/ws")
+			}
+			var ops []string
+			for {
+				fin, op, p := cl.readServerFrame(t)
+				ops = append(ops, fmt.Sprintf("%v/fin=%v/%d", op, fin, len(p)))
+				if op == OpBinary && string(p) == "marker" {
+					break
+				}
+				if len(ops) > 20 {
+					t.Fatalf("no marker after %v", ops)
+				}
+			}
+			// Plain: a (text, not final), final continuation of w1, b (text, not
+			// final), final continuation of w2, marker. Compressed: one frame per
+			// writer.
+			want := 5
+			if compress {
+				want = 3
+			}
+			if len(ops) != want {
+				t.Errorf("frames on the wire = %v, want %d (a second Close must send nothing)", ops, want)
+			}
+			r := <-res
+			if !r.secondOK || r.closeErr1 != nil || r.closeErr2 != nil {
+				t.Errorf("second writer ok=%v, Close errors %v and %v, want ok and nil", r.secondOK, r.closeErr1, r.closeErr2)
+			}
+			if r.thirdErr == nil {
+				t.Error("NextWriter accepted after the first writer's second Close: the second writer's claim was released")
+			}
+			if r.msgErr == nil {
+				t.Error("WriteMessage accepted after the first writer's second Close while the second writer is open")
+			}
 		})
 	}
 }
