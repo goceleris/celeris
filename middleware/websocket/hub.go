@@ -41,8 +41,15 @@ type HubConfig struct {
 	// runtime.GOMAXPROCS(0)*4 — which keeps goroutine pressure
 	// bounded on very-large fan-outs while still leaving slow conns
 	// non-blocking for the rest. Set to a negative value to opt OUT
-	// (true unbounded) for benchmarks; set to a positive integer to
-	// override the default.
+	// (true unbounded: one write per Conn at once) for benchmarks; set
+	// to a positive integer to override the default.
+	//
+	// A write that blocks occupies one of the MaxConcurrency slots and
+	// never delays the writes to the other Conns, while a slot is free.
+	// On a large hub the slots are workers, each taking the next Conn
+	// when it finishes one, and the goroutine that called Broadcast is one
+	// of them; on a small hub each Conn is written by a goroutine of its
+	// own. Either way at most MaxConcurrency writes run at once.
 	MaxConcurrency int
 }
 
@@ -119,6 +126,14 @@ func (h *Hub) Len() int {
 // the message reached and the first per-Conn error encountered (if any
 // — failures are routed through [HubConfig.OnSlowConn]).
 //
+// Broadcast returns when every write has returned, so no write is still
+// in flight and the count is final. The writes run concurrently, on up to
+// [HubConfig.MaxConcurrency] goroutines, and the goroutine that called
+// Broadcast may be one of them: [HubConfig.OnSlowConn] can be called on it
+// as well as on other goroutines, concurrently with itself. The policies it
+// returns are applied after the last write: a Conn to remove or close is
+// unregistered, and closed, then.
+//
 // Ordering: each individual Conn's wire writes are serialised by
 // Conn's own write semaphore, so a single Broadcast's frame arrives
 // at every Conn intact. Across calls to Broadcast there is no
@@ -148,7 +163,8 @@ func (h *Hub) BroadcastPrepared(pm *PreparedMessage) (int, error) {
 // second Hub.
 //
 // The membership snapshot happens under the Hub's read lock; pred is
-// invoked LOCK-FREE against that snapshot. Parallel Register / unregister
+// invoked LOCK-FREE against that snapshot, on the calling goroutine and in
+// snapshot order, so it is never called concurrently. Parallel Register / unregister
 // calls during dispatch are not observed by this broadcast.
 func (h *Hub) BroadcastFilter(messageType MessageType, data []byte, pred func(*Conn) bool) (int, error) {
 	if pred == nil {
@@ -184,35 +200,138 @@ func (h *Hub) snapshot() ([]*Conn, bool) {
 	return out, true
 }
 
-// dispatch performs the per-Conn write for snap. Each conn's write
-// runs in its own goroutine so a slow conn cannot gate the rest;
-// MaxConcurrency, if positive, caps goroutine pressure via a semaphore.
-// Removals/closes triggered by OnSlowConn are deferred until after the
-// broadcast so the snapshot we are iterating is not mutated mid-loop.
-func (h *Hub) dispatch(snap []*Conn, pm *PreparedMessage, pred func(*Conn) bool) (int, error) {
-	var (
-		delivered atomic.Int64
-		mu        sync.Mutex
-		firstErr  error
-		toRemove  []*Conn
-		toClose   []*Conn
-	)
+// hubWorkersMin is the smallest number of matching Conns for which a
+// broadcast uses per-broadcast workers instead of one goroutine per Conn.
+// Below it the goroutine-per-Conn form is kept: it starts at most as many
+// goroutines as there are Conns, none of them waits behind another, and the
+// calling goroutine only starts them. See Hub.dispatch.
+const hubWorkersMin = 256
 
-	// Concurrency cap: 0 ⇒ DefaultHubConcurrency (GOMAXPROCS*4);
-	// negative ⇒ unbounded (one goroutine per matching conn). The
-	// default keeps peak goroutine count bounded on a 10K-conn fan-
-	// out without hurting the small-N case (the semaphore is unused
-	// when concurrent dispatches stay below the cap).
-	var sema chan struct{}
+// hubDispatch is the state one broadcast shares between its writers.
+type hubDispatch struct {
+	h  *Hub
+	pm *PreparedMessage
+
+	mu       sync.Mutex
+	firstErr error
+	toRemove []*Conn
+	toClose  []*Conn
+}
+
+// writeOne writes pm to c and applies the OnSlowConn policy to a failure. It
+// reports whether the write was delivered. A panic in c.WritePreparedMessage
+// or in OnSlowConn is recovered here, so the goroutine that called writeOne
+// carries on with its next Conn: the panic becomes firstErr (if none is set)
+// and c is closed after the broadcast.
+//
+// A Conn that panics is treated as HubPolicyClose: a Conn or callback that
+// panics on this Broadcast is likely to panic on the next, and leaving it
+// registered would amplify the failure.
+func (d *hubDispatch) writeOne(c *Conn) (delivered bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			delivered = false
+			d.mu.Lock()
+			if d.firstErr == nil {
+				d.firstErr = fmt.Errorf("panic in dispatch goroutine: %v", r)
+			}
+			d.toClose = append(d.toClose, c)
+			d.mu.Unlock()
+		}
+	}()
+	err := c.WritePreparedMessage(d.pm)
+	if err == nil {
+		return true
+	}
+	policy := HubPolicyClose
+	if d.h.cfg.OnSlowConn != nil {
+		policy = d.h.cfg.OnSlowConn(c, err)
+	}
+	d.mu.Lock()
+	if d.firstErr == nil {
+		d.firstErr = err
+	}
+	switch policy {
+	case HubPolicyDrop:
+		// keep registered; skip this delivery
+	case HubPolicyRemove:
+		d.toRemove = append(d.toRemove, c)
+	case HubPolicyClose:
+		d.toClose = append(d.toClose, c)
+	}
+	d.mu.Unlock()
+	return false
+}
+
+// finish applies the removals and closes collected by writeOne. It runs after
+// every writer of the broadcast has returned, so the snapshot being iterated
+// is never mutated mid-broadcast.
+func (d *hubDispatch) finish(delivered int64) (int, error) {
+	for _, c := range d.toRemove {
+		d.h.unregister(c)
+	}
+	for _, c := range d.toClose {
+		d.h.unregister(c)
+		_ = c.Close()
+	}
+	return int(delivered), d.firstErr
+}
+
+// dispatch performs the per-Conn write for snap, to the Conns pred accepts
+// (all of them when pred is nil). pred is called on the calling goroutine, in
+// snapshot order, never concurrently.
+//
+// Two forms write the Conns. Both keep a slow Conn from gating the others,
+// both run at most MaxConcurrency writes at once and both apply OnSlowConn
+// from the writing goroutine:
+//
+//   - perConn starts one goroutine per Conn. It is used when the snapshot
+//     holds fewer than hubWorkersMin Conns, and when MaxConcurrency is
+//     negative: for those the broadcast is exactly what it was before the
+//     worker form existed, pred included, which is called between the
+//     goroutine starts.
+//   - workers starts at most MaxConcurrency workers that take the Conns one
+//     at a time from a shared cursor. It is used when hubWorkersMin or more
+//     Conns match, where one goroutine start per Conn costs more than the
+//     workers do. pred is applied to the whole snapshot first.
+func (h *Hub) dispatch(snap []*Conn, pm *PreparedMessage, pred func(*Conn) bool) (int, error) {
+	d := &hubDispatch{h: h, pm: pm}
 	maxConc := h.cfg.MaxConcurrency
 	if maxConc == 0 {
 		maxConc = DefaultHubConcurrency()
 	}
+	if maxConc < 0 || len(snap) < hubWorkersMin {
+		return d.perConn(snap, pred, maxConc)
+	}
+	targets := snap
+	if pred != nil {
+		targets = make([]*Conn, 0, len(snap))
+		for _, c := range snap {
+			if pred(c) {
+				targets = append(targets, c)
+			}
+		}
+	}
+	if len(targets) < hubWorkersMin {
+		return d.perConn(targets, nil, maxConc)
+	}
+	return d.workers(targets, maxConc)
+}
+
+// perConn writes to every Conn of snap that pred accepts (all when pred is
+// nil), each in its own goroutine. A positive maxConc caps the writes in
+// flight with a semaphore acquired by the calling goroutine before it starts
+// the next one; a Conn whose write blocks therefore holds one slot and
+// nothing else. maxConc <= 0 is unbounded.
+func (d *hubDispatch) perConn(snap []*Conn, pred func(*Conn) bool, maxConc int) (int, error) {
+	var (
+		delivered atomic.Int64
+		wg        sync.WaitGroup
+		sema      chan struct{}
+	)
 	if maxConc > 0 {
 		sema = make(chan struct{}, maxConc)
 	}
-
-	var wg sync.WaitGroup
 	for _, c := range snap {
 		if pred != nil && !pred(c) {
 			continue
@@ -226,60 +345,57 @@ func (h *Hub) dispatch(snap []*Conn, pm *PreparedMessage, pred func(*Conn) bool)
 			if sema != nil {
 				defer func() { <-sema }()
 			}
-			// Recover from panics in c.WritePreparedMessage or in the
-			// user's OnSlowConn callback. Without this, one bad
-			// callback brings down the entire process — every other
-			// in-flight broadcast goroutine takes the panic with it.
-			defer func() {
-				if r := recover(); r != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("panic in dispatch goroutine: %v", r)
-					}
-					// Treat a panicking conn as Close-policy: a Conn
-					// or callback that panics on this Broadcast is
-					// likely to panic on the next, and leaving it
-					// registered would amplify the failure. The
-					// recover already swallowed the panic so the
-					// goroutine exits cleanly via wg.Done.
-					toClose = append(toClose, c)
-					mu.Unlock()
-				}
-			}()
-			err := c.WritePreparedMessage(pm)
-			if err == nil {
+			if d.writeOne(c) {
 				delivered.Add(1)
-				return
 			}
-			policy := HubPolicyClose
-			if h.cfg.OnSlowConn != nil {
-				policy = h.cfg.OnSlowConn(c, err)
-			}
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			switch policy {
-			case HubPolicyDrop:
-				// keep registered; skip this delivery
-			case HubPolicyRemove:
-				toRemove = append(toRemove, c)
-			case HubPolicyClose:
-				toClose = append(toClose, c)
-			}
-			mu.Unlock()
 		}(c)
 	}
 	wg.Wait()
+	return d.finish(delivered.Load())
+}
 
-	for _, c := range toRemove {
-		h.unregister(c)
+// workers writes to every Conn in targets with min(maxConc, len(targets))
+// workers, the calling goroutine being one of them, so a broadcast starts one
+// goroutine fewer than that. Each worker takes the next unwritten Conn from a
+// shared atomic cursor. A Conn whose write blocks holds one worker; the
+// cursor hands the Conns that worker would have taken to the others.
+// maxConc must be positive.
+func (d *hubDispatch) workers(targets []*Conn, maxConc int) (int, error) {
+	n := len(targets)
+	w := min(maxConc, n)
+	var (
+		next      atomic.Int64
+		delivered atomic.Int64
+		wg        sync.WaitGroup
+	)
+	work := func() {
+		var mine int64
+		defer func() { delivered.Add(mine) }()
+		for {
+			i := int(next.Add(1)) - 1
+			if i >= n {
+				return
+			}
+			if d.writeOne(targets[i]) {
+				mine++
+			}
+		}
 	}
-	for _, c := range toClose {
-		h.unregister(c)
-		_ = c.Close()
+	wg.Add(w - 1)
+	for range w - 1 {
+		go func() {
+			defer wg.Done()
+			work()
+		}()
 	}
-	return int(delivered.Load()), firstErr
+	// The deferred Wait keeps the Hub.Close guarantee (no write is in flight
+	// once the broadcast returns) even if work exits the caller's goroutine
+	// with runtime.Goexit, which writeOne cannot recover.
+	func() {
+		defer wg.Wait()
+		work()
+	}()
+	return d.finish(delivered.Load())
 }
 
 func (h *Hub) unregister(c *Conn) {
