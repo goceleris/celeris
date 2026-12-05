@@ -180,6 +180,15 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 			errs := make(chan error, 64)
 			base := startServerWith(t, celeris.Config{Engine: e, Workers: 2, Protocol: celeris.H2C}, func(s *celeris.Server) {
 				s.Use(New(Config{Store: st}))
+				// Tells the goroutine when the handler chain has returned, so
+				// its first call is late whatever the machine's load.
+				s.Use(func(c *celeris.Context) error {
+					returned := make(chan struct{})
+					c.Set("returned", returned)
+					err := c.Next()
+					close(returned)
+					return err
+				})
 				s.GET("/late", func(c *celeris.Context) error {
 					FromContext(c).Set("seen", ".")
 					sw := c.StreamWriter()
@@ -190,9 +199,12 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 					// is the goroutine's until it is done, and let the
 					// goroutine's first call come after the handler returned.
 					done := c.Detach()
+					v, _ := c.Get("returned")
+					returned := v.(chan struct{})
 					go func() {
 						defer done()
-						time.Sleep(30 * time.Millisecond)
+						<-returned
+						time.Sleep(20 * time.Millisecond)
 						errs <- sw.WriteHeader(200, nil)
 					}()
 					return nil
