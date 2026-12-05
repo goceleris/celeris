@@ -3251,8 +3251,16 @@ func (c *pgConn) doExtendedQuery(ctx context.Context, stmtName, query string, ar
 		// mutated.
 		cols := make([]protocol.ColumnDesc, len(cachedCols))
 		copy(cols, cachedCols)
-		for i := range cols {
-			cols[i].FormatCode = resultFormatAt(resultFormats, i)
+		if len(resultFormats) == 1 {
+			// The common case, one code for every column: the loop it always was.
+			f := resultFormats[0]
+			for i := range cols {
+				cols[i].FormatCode = f
+			}
+		} else {
+			for i := range cols {
+				cols[i].FormatCode = resultFormatAt(resultFormats, i)
+			}
 		}
 		req.columns = cols
 		req.extended.Columns = cols
