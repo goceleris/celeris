@@ -148,7 +148,7 @@ All middleware is in-tree under [`middleware/`](middleware/) — 46 importable p
 | [`secure`](middleware/secure) | Security headers (HSTS, CSP, COOP/CORP/COEP, OWASP defaults) |
 | [`session`](middleware/session) | Cookie-based sessions on the unified [`store.KV`](middleware/store) (memory / Redis / Postgres / memcached adapters) |
 | [`singleflight`](middleware/singleflight) | Request coalescing (collapse identical in-flight requests) |
-| [`sse`](middleware/sse) | Server-Sent Events: heartbeat, Last-Event-ID replay, per-client slow-client policy, and a `Broker` for fan-out (see [Streaming](#streaming-sse--websocket--chunked)) |
+| [`sse`](middleware/sse) | Server-Sent Events: heartbeat, per-client slow-client policy, and a `Broker` for fan-out with Last-Event-ID replay (see [Streaming](#streaming-sse--websocket--chunked)) |
 | [`static`](middleware/static) | Static file serving with directory browse, ETag / Last-Modified caching |
 | [`store`](middleware/store) | Unified in-memory `KV` (sharded, TTL eviction) shared by session / csrf / ratelimit / cache / idempotency; Redis / Postgres / memcached adapters live under the respective `session/*store` and `ratelimit/*store` subpackages |
 | [`swagger`](middleware/swagger) | OpenAPI spec + Swagger UI (embedded) / Scalar / ReDoc (pinned CDN, opt-in) |
@@ -282,11 +282,11 @@ func stream(c *celeris.Context) error {
 
 ### SSE
 
-[`middleware/sse`](middleware/sse) provides heartbeats, Last-Event-ID replay via a pluggable `ReplayStore`, and a fan-out `Broker`:
+[`middleware/sse`](middleware/sse) provides heartbeats, a fan-out `Broker` and, on the Broker, Last-Event-ID replay via a pluggable `ReplayStore`:
 
 - **`NewBroker(BrokerConfig{...})`** — publish to N subscribers, each with a bounded queue.
 - **`BrokerConfig.OnSlowSubscriber`** — returns a `BrokerPolicy` (Drop / Remove / Close) when a subscriber's queue is full; slow-subscriber handling is bounded by `DefaultBrokerSlowConcurrency()` (`GOMAXPROCS*4`) so a misbehaving callback can't fan out unboundedly.
-- **Last-Event-ID replay** — on reconnect the broker reads `Since(lastID)` from the replay store and re-sends missed events.
+- **`BrokerConfig.ReplayStore`** — `NewRingBuffer(n)` or `NewKVReplayStore(...)`. `Publish` records each event under the store's id; on reconnect `Subscribe` catches the client up from the store (`Since(lastID)`, read until it reaches the head), once and in order, ahead of the live events, however many clients are connected and however many events are published meanwhile: the catch-up takes nothing from the subscriber's queue, so the slow-subscriber policy does not apply to it. After the client is live `Drop` stays lossy (use `BrokerPolicyClose` for a stream that must not lose events). A per-client `Client.Send` is never recorded and never replayed to another client; resume for a private per-client stream is planned for v1.6.1.
 
 ## Database drivers
 

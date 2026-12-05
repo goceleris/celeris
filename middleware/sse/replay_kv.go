@@ -20,12 +20,6 @@ import (
 // Set [KVReplayStoreConfig.MaxIndex] to override.
 const MaxKVReplayIndex = 65536
 
-// DefaultAsyncAppendConcurrency is the cap on in-flight async-append
-// goroutines when [KVReplayStoreConfig.AsyncAppend] is on. A stalled
-// KV without this cap could pile up unbounded goroutines under heavy
-// publish load.
-const DefaultAsyncAppendConcurrency = 64
-
 // KVReplayStoreConfig tunes [NewKVReplayStore]. The KV / Prefix / TTL
 // fields are required (the constructor errors when KV is nil); the
 // rest have sensible defaults.
@@ -45,32 +39,6 @@ type KVReplayStoreConfig struct {
 	// [MaxKVReplayIndex].
 	MaxIndex int
 
-	// AsyncAppend, when true, makes [ReplayStore.Append] return as
-	// soon as the local ID has been allocated — the actual KV.Set
-	// fires in a background goroutine. Trades durability for latency:
-	//   - An Append() that returns successfully is NOT guaranteed to
-	//     be in the KV when the next reconnect happens.
-	//   - A Since() that runs concurrently with a still-flight Append
-	//     may observe ErrNotFound on that id and skip it. Documented
-	//     visibility window for the AsyncAppend mode.
-	// Use only when wire-write latency dominates and replay can
-	// tolerate eventual consistency.
-	//
-	// Backpressure: at the [KVReplayStoreConfig.AsyncAppendConcurrency]
-	// cap, Append blocks the caller until a goroutine slot frees. This
-	// is intentional — under heavy publish load against a stalled KV,
-	// blocking the publisher is preferable to letting goroutine count
-	// explode. Visible-latency backpressure beats unbounded memory
-	// growth.
-	AsyncAppend bool
-
-	// AsyncAppendConcurrency caps the number of in-flight goroutines
-	// spawned by AsyncAppend. Zero means [DefaultAsyncAppendConcurrency].
-	// A slow / stalled KV (e.g. a Redis instance under degraded
-	// network) without this cap could pile up unbounded goroutines.
-	// At the cap, Append blocks (see [KVReplayStoreConfig.AsyncAppend]).
-	AsyncAppendConcurrency int
-
 	// CounterKey is the KV key under which the cross-instance counter
 	// lives. Zero value ⇒ "<prefix>seq". Only consulted when the
 	// supplied [store.KV] also implements [store.Counter]; otherwise
@@ -89,6 +57,13 @@ type KVReplayStoreConfig struct {
 // store falls back to a per-process counter; multi-instance setups
 // will see ID collisions across instances.
 //
+// The counter has no TTL (ids keep increasing across a quiet period longer than
+// TTL); the events do. A Since that lists an event whose record has expired
+// skips it and returns the rest with no error, so a replay can have a hole in
+// the middle for a client that was away longer than TTL (see
+// [ReplayStore.Since]); set TTL longer than the longest absence you want to
+// resume.
+//
 // Returns an error when [KVReplayStoreConfig.KV] is nil.
 func NewKVReplayStore(cfg KVReplayStoreConfig) (ReplayStore, error) {
 	if cfg.KV == nil {
@@ -102,20 +77,12 @@ func NewKVReplayStore(cfg KVReplayStoreConfig) (ReplayStore, error) {
 	if counterKey == "" {
 		counterKey = cfg.Prefix + "seq"
 	}
-	asyncCap := cfg.AsyncAppendConcurrency
-	if asyncCap <= 0 {
-		asyncCap = DefaultAsyncAppendConcurrency
-	}
 	s := &kvStore{
-		kv:          cfg.KV,
-		prefix:      cfg.Prefix,
-		ttl:         cfg.TTL,
-		maxIndex:    maxIdx,
-		asyncAppend: cfg.AsyncAppend,
-		counterKey:  counterKey,
-	}
-	if cfg.AsyncAppend {
-		s.asyncSlots = make(chan struct{}, asyncCap)
+		kv:         cfg.KV,
+		prefix:     cfg.Prefix,
+		ttl:        cfg.TTL,
+		maxIndex:   maxIdx,
+		counterKey: counterKey,
 	}
 	if c, ok := cfg.KV.(store.Counter); ok {
 		s.counter = c
@@ -124,15 +91,13 @@ func NewKVReplayStore(cfg KVReplayStoreConfig) (ReplayStore, error) {
 }
 
 type kvStore struct {
-	kv          store.KV
-	counter     store.Counter // nil ⇒ fall back to localSeq
-	prefix      string
-	counterKey  string
-	ttl         time.Duration
-	maxIndex    int
-	asyncAppend bool
-	asyncSlots  chan struct{} // nil unless AsyncAppend; bounds goroutines
-	localSeq    atomic.Uint64
+	kv         store.KV
+	counter    store.Counter // nil ⇒ fall back to localSeq
+	prefix     string
+	counterKey string
+	ttl        time.Duration
+	maxIndex   int
+	localSeq   atomic.Uint64
 
 	indexMu sync.Mutex
 	index   []uint64 // ordered seqs the local instance has appended
@@ -144,7 +109,10 @@ func (s *kvStore) eventKey(id string) string {
 
 func (s *kvStore) nextID(ctx context.Context) (uint64, string, error) {
 	if s.counter != nil {
-		n, err := s.counter.Increment(ctx, s.counterKey, s.ttl)
+		// No TTL on the counter: it must outlive the events, or after a quiet
+		// period longer than the TTL the ids would start again at 1 and reuse
+		// (overwrite) the ids of events a client may still resume from.
+		n, err := s.counter.Increment(ctx, s.counterKey, 0)
 		if err != nil {
 			return 0, "", fmt.Errorf("kv counter increment: %w", err)
 		}
@@ -167,25 +135,7 @@ func (s *kvStore) Append(ctx context.Context, e Event) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if s.asyncAppend {
-		// Fire-and-forget the KV write. Caller gets the id immediately;
-		// the event reaches the store after wire delivery (or never,
-		// if the KV rejects it — the error is silently dropped, see
-		// [KVReplayStoreConfig.AsyncAppend] for the documented
-		// durability tradeoff). asyncSlots caps the number of in-flight
-		// writes so a stalled KV cannot accumulate unbounded goroutines
-		// under heavy publish load — at the cap, Append blocks the
-		// caller until a slot frees, providing natural backpressure
-		// that mimics the sync path. The goroutine uses
-		// context.Background() so a cancelled per-Send ctx does not
-		// abort an in-flight Set; on process exit, in-flight Sets may
-		// be lost.
-		s.asyncSlots <- struct{}{}
-		go func() {
-			defer func() { <-s.asyncSlots }()
-			_ = s.kv.Set(context.Background(), s.eventKey(id), blob, s.ttl)
-		}()
-	} else if err := s.kv.Set(ctx, s.eventKey(id), blob, s.ttl); err != nil {
+	if err := s.kv.Set(ctx, s.eventKey(id), blob, s.ttl); err != nil {
 		return "", err
 	}
 	// Index insertion preserves monotonicity even under concurrent
