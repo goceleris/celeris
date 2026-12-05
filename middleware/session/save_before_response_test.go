@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -301,6 +302,16 @@ func TestSessionSavedBeforeResponseLeaves(t *testing.T) {
 }
 
 func runSaveMatrix(t *testing.T, e celeris.EngineType, h2, async bool, kinds []string, filePath string) {
+	// The detachset arm (a detached goroutine that sets a value after the
+	// handler has returned) exists only where the handler waits for its goroutine.
+	// On HTTP/1.1 over a native engine the handler returns first, so the goroutine
+	// changes the session while the middleware saves it: concurrent use of one
+	// Session, which Session says needs the caller's own synchronisation. That
+	// case has no defined outcome to assert (a data race under -race), so it is
+	// not run there rather than run and skipped.
+	if !(h2 || e == celeris.Std) {
+		kinds = slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return k == respDetachSet })
+	}
 	st := newLeakStore(250 * time.Millisecond)
 	cfg := celeris.Config{Engine: e, Workers: 2}
 	if h2 {
@@ -321,15 +332,8 @@ func runSaveMatrix(t *testing.T, e celeris.EngineType, h2, async bool, kinds []s
 		})
 	})
 	client := matrixClient(t, h2)
-	join := h2 || e == celeris.Std
 	for _, k := range kinds {
 		t.Run(k, func(t *testing.T) {
-			if k == respDetachSet && !join {
-				// The goroutine changes the session while the middleware saves
-				// it after the handler returned: concurrent use of one Session,
-				// which Session says needs the caller's own synchronisation.
-				t.Skip("concurrent use of a Session is outside its contract")
-			}
 			resp, err := client.Get(base + "/w/" + k)
 			if err != nil {
 				t.Fatalf("GET: %v", err)

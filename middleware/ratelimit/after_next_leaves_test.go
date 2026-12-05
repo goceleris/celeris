@@ -6,23 +6,25 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/goceleris/celeris"
 )
 
-// slowUndoStore is a Store with Undo whose refund takes a while, as one to a
-// remote backend does, and which records when it ends.
-type slowUndoStore struct {
-	mu       sync.Mutex
-	tokens   int
-	delay    time.Duration
-	undoDone atomic.Bool
+// gatedUndoStore is a Store with Undo whose refund waits until the test lets it
+// go, standing in for a slow remote backend, so the order of the refund and the
+// response does not depend on timing. The wait is bounded so a test that fails
+// cannot hang.
+type gatedUndoStore struct {
+	mu      sync.Mutex
+	tokens  int
+	release chan struct{} // closed by the test to let Undo finish
+	undone  chan struct{} // closed when the first Undo has finished
+	once    sync.Once
 }
 
-func (s *slowUndoStore) Allow(string) (bool, int, time.Time, error) {
+func (s *gatedUndoStore) Allow(string) (bool, int, time.Time, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tokens <= 0 {
@@ -32,29 +34,45 @@ func (s *slowUndoStore) Allow(string) (bool, int, time.Time, error) {
 	return true, s.tokens, time.Now().Add(time.Minute), nil
 }
 
-func (s *slowUndoStore) Undo(string) error {
-	time.Sleep(s.delay)
+func (s *gatedUndoStore) Undo(string) error {
+	select {
+	case <-s.release:
+	case <-time.After(10 * time.Second):
+	}
 	s.mu.Lock()
 	s.tokens++
 	s.mu.Unlock()
-	s.undoDone.Store(true)
+	s.once.Do(func() { close(s.undone) })
 	return nil
 }
 
-// TestAfterNextLeaves_RefundCompleteBeforeResponseLeaves: with
-// SkipSuccessfulRequests the token of a 2xx request is refunded after
-// c.Next(). The handler writes its response at once, so the refund must be
-// complete at the moment the client holds the response headers: a client
-// that sends its next request on receiving the response must not be
-// answered 429 for a token the first request was to give back.
+func (s *gatedUndoStore) refunded() bool {
+	select {
+	case <-s.undone:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestAfterNextLeaves_RefundFollowsResponseOnSlowStore pins a documented limit
+// (celeris#1546). With SkipSuccessfulRequests the token of a 2xx request is
+// refunded after c.Next(), and the handler writes its response at once, so the
+// client holds the response before the refund is complete: on a store whose
+// Undo is slow, a client that sends its next request on receiving the response
+// is answered 429 for a token the first request is about to give back. Holding
+// the response around the chain would refuse a StreamWriter to every handler
+// behind these options, so the order is stated in Config and here, not changed.
 //
-// Open item, not changed here: the refund runs after the chain, so on a store
-// whose Undo is slow the client can be ahead of it. Holding the response around
-// the chain would refuse a StreamWriter to every handler behind these options.
-// Remove the Skip to see the gap.
-func TestAfterNextLeaves_RefundCompleteBeforeResponseLeaves(t *testing.T) {
-	t.Skip("open item: the refund is applied after the response is sent")
-	st := &slowUndoStore{tokens: 1, delay: 200 * time.Millisecond}
+// The store holds Undo until the test lets it go, so the order is exact: the
+// first response arrives while the refund is blocked, and the next request is
+// refused. If the client does not get the response until the refund is done,
+// the limit is gone: update the Config documentation and this test.
+func TestAfterNextLeaves_RefundFollowsResponseOnSlowStore(t *testing.T) {
+	st := &gatedUndoStore{tokens: 1, release: make(chan struct{}), undone: make(chan struct{})}
+	var released sync.Once
+	release := func() { released.Do(func() { close(st.release) }) }
+	t.Cleanup(release)
 
 	base := startStdServer(t, func(s *celeris.Server) {
 		s.Use(New(Config{
@@ -65,29 +83,50 @@ func TestAfterNextLeaves_RefundCompleteBeforeResponseLeaves(t *testing.T) {
 		}))
 		s.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
 	})
+	// One connection per request: the first connection's handler is still in
+	// Undo, so a second request on it would wait for the handler to return.
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 
-	resp, err := http.Get(base + "/")
+	resp, err := client.Get(base + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	refunded := st.undoDone.Load() // headers in hand, nothing waited for since
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("first: got %d, want 200", resp.StatusCode)
 	}
-	if !refunded {
-		t.Fatal("the client holds the response before its token has been refunded")
+	if st.refunded() {
+		t.Fatal("the limit is gone: the client got the response only after its token was refunded; update the Config documentation of SkipSuccessfulRequests and this test")
 	}
 
-	resp, err = http.Get(base + "/")
+	// The refund is still held: the token is not back, so the next request is
+	// refused.
+	resp, err = client.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("second request while the refund is pending: got %d, want 429", resp.StatusCode)
+	}
+
+	// Once the refund finishes the token is back.
+	release()
+	select {
+	case <-st.undone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refund did not finish after it was released")
+	}
+	resp, err = client.Get(base + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
-		t.Fatalf("second request at once: got %d, want 200 (the first one's token is refunded)", resp.StatusCode)
+		t.Fatalf("after the refund: got %d, want 200", resp.StatusCode)
 	}
 }
 
