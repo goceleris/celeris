@@ -211,6 +211,26 @@ func (f *fakeBinaryServer) serve(c net.Conn) {
 				f.mu.Unlock()
 				writeResp(resp, op, status, 0, opaque, nil, nil, []byte("denied"))
 			}
+		case protocol.OpAppend, protocol.OpPrepend:
+			// Like a real server: a missing key is ITEM_NOT_STORED.
+			f.mu.Lock()
+			it, ok := f.store[key]
+			if ok {
+				casCtr++
+				if op == protocol.OpAppend {
+					it.value = append(append([]byte(nil), it.value...), value...)
+				} else {
+					it.value = append(append([]byte(nil), value...), it.value...)
+				}
+				it.cas = casCtr
+				f.store[key] = it
+			}
+			f.mu.Unlock()
+			if ok {
+				writeResp(resp, op, protocol.StatusOK, casCtr, opaque, nil, nil, nil)
+			} else {
+				writeResp(resp, op, protocol.StatusItemNotStored, 0, opaque, nil, nil, []byte("Not stored"))
+			}
 		case protocol.OpDelete:
 			f.mu.Lock()
 			_, ok := f.store[key]
@@ -368,8 +388,14 @@ func TestBinaryAddReplace(t *testing.T) {
 	if errors.Is(err, ErrCASConflict) {
 		t.Fatalf("Add of a present key matches ErrCASConflict: %v", err)
 	}
-	if err := c.Replace(ctx, "missing", "x", 0); !errors.Is(err, ErrCacheMiss) {
-		t.Fatalf("expected ErrCacheMiss, got %v", err)
+	// A binary REPLACE of a missing key is answered with KEY_NOT_FOUND; Replace
+	// reports ErrNotStored, as its documentation and the text protocol say.
+	err = c.Replace(ctx, "missing", "x", 0)
+	if !errors.Is(err, ErrNotStored) {
+		t.Fatalf("expected ErrNotStored, got %v", err)
+	}
+	if errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("Replace of a missing key matches ErrCacheMiss: %v", err)
 	}
 }
 

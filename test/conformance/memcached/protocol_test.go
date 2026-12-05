@@ -166,12 +166,11 @@ func TestProtocol_Replace_Missing(t *testing.T) {
 			ctx := ctxWithTimeout(t, 5*time.Second)
 			key := uniqueKey(t, "proto_rep_missing")
 
-			// Text: NOT_STORED -> ErrNotStored. Binary: StatusKeyNotFound ->
-			// ErrCacheMiss. Both are semantically equivalent for Replace-on-
-			// missing; accept either.
+			// Text: NOT_STORED. Binary: KEY_NOT_FOUND. Both are ErrNotStored,
+			// as the Replace documentation says, and neither is a cache miss.
 			err := c.Replace(ctx, key, "no", 0)
-			if !errors.Is(err, celmc.ErrNotStored) && !errors.Is(err, celmc.ErrCacheMiss) {
-				t.Fatalf("Replace missing = %v, want ErrNotStored or ErrCacheMiss", err)
+			if !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCacheMiss) {
+				t.Fatalf("Replace missing = %v, want ErrNotStored and not ErrCacheMiss", err)
 			}
 		})
 	}
