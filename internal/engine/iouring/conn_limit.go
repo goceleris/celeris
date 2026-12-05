@@ -172,10 +172,12 @@ func (w *Worker) handleAcceptLimited(ctx context.Context, c *completionEntry, no
 	}
 	if !w.limiter.TryAcquire() {
 		// The limit was reached between the arm and this accept: the residue.
-		closeFD(newFD)
+		// Counted before the close, so a client that sees the close finds the
+		// count already moved.
 		if w.connLimitRejected != nil {
 			w.connLimitRejected.Add(1)
 		}
+		closeFD(newFD)
 	} else {
 		w.onAcceptedFD(ctx, newFD, now, false)
 	}

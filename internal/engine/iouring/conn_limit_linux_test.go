@@ -92,7 +92,8 @@ func startLimited(t *testing.T, n int) (*Engine, string) {
 
 type limClient struct {
 	net.Conn
-	br *bufio.Reader
+	br             *bufio.Reader
+	answeredBefore bool
 }
 
 func limDial(t *testing.T, addr string) *limClient {
@@ -241,6 +242,14 @@ func TestConnLimitResidueAndRecovery(t *testing.T) {
 	// The worker cancels the multishot accept and arms the exact path; until
 	// that has happened a connection can still be a residue. Try until one
 	// waits (as it must once the exact path is armed), counting the closed ones.
+	// The connections that wait, in the order they came. On a tier with
+	// multishot accept the first one was the residue and is gone; on a tier
+	// without it (the base tier) every accept takes the exact path from the
+	// start, nothing is closed, and the first one waits with the others.
+	var waiting []*limClient
+	if err == nil {
+		waiting = append(waiting, c)
+	}
 	var d *limClient
 	for try := 0; try < 40; try++ {
 		d = limDial(t, addr)
@@ -261,22 +270,51 @@ func TestConnLimitResidueAndRecovery(t *testing.T) {
 	if r := e.Metrics().ConnLimitRejected; r != rejected {
 		t.Fatalf("ConnLimitRejected = %d, but %d clients were closed", r, rejected)
 	}
-	// On the exact path nothing more is rejected.
+	// The other worker may still have its multishot accept armed (it has had no
+	// completion, so it does not know the limit is reached): a connection that
+	// lands on its listener is the residue too. Either way, every closed client
+	// is counted, and every client that is not closed waits.
+	waiting = append(waiting, d)
 	d2 := limDial(t, addr)
 	d2.send()
-	if ok, err := d2.answered(300 * time.Millisecond); ok || err != nil {
-		t.Fatalf("a connection on the exact path: served=%v err=%v", ok, err)
+	if ok, err := d2.answered(300 * time.Millisecond); ok {
+		t.Fatal("a connection was served at the limit")
+	} else if err != nil {
+		rejected++
+	} else {
+		waiting = append(waiting, d2)
 	}
 	if r := e.Metrics().ConnLimitRejected; r != rejected {
-		t.Fatalf("ConnLimitRejected moved from %d to %d on the exact path", rejected, r)
+		t.Fatalf("ConnLimitRejected = %d, but %d clients were closed", r, rejected)
 	}
-	_ = d2.Close()
-	lim.Release() // a slot frees: the waiting connection is served
-	if ok, err := d.answered(10 * time.Second); !ok {
-		t.Fatalf("the waiting connection was not served after a release: %v", err)
+	// Each slot that frees serves exactly one of the waiting connections (which
+	// one is up to the kernel: the workers listen on their own sockets).
+	external := int64(4)
+	for served := 1; served <= len(waiting); served++ {
+		lim.Release()
+		external--
+		var got int
+		for dl := time.Now().Add(10 * time.Second); got < served && time.Now().Before(dl); {
+			got = 0
+			for _, w := range waiting {
+				if w.answeredBefore {
+					got++
+				} else if ok, err := w.answered(20 * time.Millisecond); err != nil {
+					t.Fatalf("a waiting connection was closed: %v", err)
+				} else if ok {
+					w.answeredBefore = true
+					got++
+				}
+			}
+		}
+		if got != served {
+			t.Fatalf("after %d release(s) %d of the waiting connections were served, want %d", served, got, served)
+		}
 	}
-	_ = d.Close()
-	for range 3 {
+	for _, w := range waiting {
+		_ = w.Close()
+	}
+	for range external {
 		lim.Release()
 	}
 	for dl := time.Now().Add(10 * time.Second); lim.Count() != 0 && time.Now().Before(dl); {
