@@ -76,29 +76,6 @@ type Config struct {
 	// observability or escalating policies. Default: [ClientPolicyDrop].
 	OnSlowClient func(c *Client, e Event) ClientPolicy
 
-	// ReplayStore persists events for Last-Event-ID resume. When nil
-	// (default), Client.LastEventID() returns the header but replay is
-	// the user's problem — matches today's behavior. When set, the
-	// middleware:
-	//   - on connect with a Last-Event-ID, reads Since(lastID) and
-	//     writes the missed events to the wire BEFORE invoking Handler;
-	//   - wraps Send so each call also Appends to the store, rewriting
-	//     the wire id: field with the canonical store-assigned ID;
-	//   - on Since returning [ErrLastIDUnknown], silently falls
-	//     through and still invokes Handler — the original header
-	//     value remains visible via [Client.LastEventID] so the
-	//     user's resumption logic can react.
-	//
-	// Performance note: synchronous Append runs INSIDE the per-Client
-	// write lock so wire order matches store order. A slow store
-	// (e.g. Redis over a degraded network) directly stalls Send and
-	// any concurrent heartbeat or SendComment. For low-latency
-	// publishing against a remote KV, prefer
-	// [NewKVReplayStore] with [KVReplayStoreConfig.AsyncAppend] = true
-	// so Append returns immediately and the actual KV.Set fires in
-	// the background.
-	ReplayStore ReplayStore
-
 	// OnConnect is called when a new SSE client connects, before Handler.
 	// The celeris.Context is available for extracting request metadata.
 	// Return a non-nil error to reject the connection.

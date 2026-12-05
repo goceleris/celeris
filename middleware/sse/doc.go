@@ -15,10 +15,16 @@
 // [Config.OnSlowClient] (drop/close policy), and per-broker-subscriber via
 // [BrokerConfig.SubscriberBuffer].
 //
-// Reconnection replay is available via [Config.ReplayStore]: supply
-// [NewRingBuffer] for in-process replay or [NewKVReplayStore] for
-// distributed replay backed by a KV store. The middleware calls
-// [Client.LastEventID] and replays missed events automatically.
+// Reconnection replay is configured on the Broker: set
+// [BrokerConfig.ReplayStore] to [NewRingBuffer] (in process) or
+// [NewKVReplayStore] (backed by a KV store). [Broker.Publish] then records each
+// event under an id of the store's, and [Broker.Subscribe] sends a client that
+// reconnects with a Last-Event-ID the events it missed, once and in order,
+// ahead of the live ones, however many clients are connected. A per-client
+// [Client.Send] is never recorded, and a client is never sent another client's
+// events on a replay. The middleware itself does not replay: a route without a
+// Broker store reads [Client.LastEventID] and sends the missed events from its
+// own source. Resume for a private per-client stream is planned for v1.6.1.
 //
 // Heartbeat comments are sent every [DefaultHeartbeatInterval] (15 s) by
 // default; configure with [Config.HeartbeatInterval]. The middleware works
@@ -57,8 +63,9 @@
 //     for a stream that sends a few events a minute that can take hours.
 //     Setting [celeris.Config.SocketSendBuf] fixes the size of the buffer and
 //     so shortens it; or end streams yourself: return from the handler after a
-//     maximum age (the browser's EventSource reconnects, and with a
-//     [Config.ReplayStore] it resumes from its Last-Event-ID), or have the
+//     maximum age (the browser's EventSource reconnects, and a handler that
+//     subscribes to a [Broker] with a [BrokerConfig.ReplayStore] resumes from its
+//     Last-Event-ID), or have the
 //     page send a request now and then and close the stream of a client that
 //     has not. A client that keeps reading, however slowly (there is no
 //     minimum rate), is not disconnected, and neither is one with nothing
