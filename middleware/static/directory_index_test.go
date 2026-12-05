@@ -98,3 +98,19 @@ func TestDirectoryRequests(t *testing.T) {
 		}
 	}
 }
+
+// Only GET and HEAD are served: any other method for a directory URL goes on to
+// the next handler.
+func TestDirectoryRequestOtherMethodsGoOn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("ROOT-INDEX"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chain := []celeris.HandlerFunc{New(Config{Root: dir}), func(c *celeris.Context) error { return c.String(404, "next") }}
+	for _, method := range []string{"OPTIONS", "POST", "PUT", "DELETE"} {
+		rec, err := testutil.RunChain(t, chain, method, "/")
+		if err != nil || rec.StatusCode != 404 || rec.BodyString() != "next" {
+			t.Errorf("%s /: status %d body %q err %v, want the next handler's 404", method, rec.StatusCode, rec.BodyString(), err)
+		}
+	}
+}
