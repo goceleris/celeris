@@ -15,7 +15,7 @@ import (
 
 // rfTable creates a table (id int, c int4) with one row (1, 7) and returns its
 // name and the cached query that reads c.
-func rfTable(t *testing.T, ctx context.Context, db *sql.DB, label string) (table, query string) {
+func rfTable(ctx context.Context, t *testing.T, db *sql.DB, label string) (table, query string) {
 	t.Helper()
 	table = uniqueTableName(t, label)
 	for _, q := range []string{
@@ -39,7 +39,7 @@ func TestResultFormatsSchemaChangeOnTheNativePool(t *testing.T) {
 	db := openDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	table, q := rfTable(t, ctx, db, "nativepool")
+	table, q := rfTable(ctx, t, db, "nativepool")
 	p, err := openPoolEngine(dsnFromEnv(t), postgres.WithMaxOpen(1))
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestResultFormatsPrepareSharesTheCachedStatement(t *testing.T) {
 	db := openDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	table, q := rfTable(t, ctx, db, "shared")
+	table, q := rfTable(ctx, t, db, "shared")
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
