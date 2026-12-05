@@ -166,3 +166,46 @@ func TestScanRawOidIntoNumberDestinations(t *testing.T) {
 		t.Errorf("oid into *int64: %d err %v", n, err)
 	}
 }
+
+// A streamed row (the event loop's asynchronous path past 64 rows) holds the
+// decoded value; a native *[]byte of the eight decoded types still gets the
+// wire bytes, as on the buffered path (decision 1), and *string the text.
+func TestStreamedRowBytesOfTheEightAreWireBytes(t *testing.T) {
+	for _, c := range []struct {
+		oid  uint32
+		wire []byte
+		text string
+	}{
+		{protocol.OIDInet, []byte{2, 32, 0, 4, 10, 0, 0, 1}, "10.0.0.1"},
+		{protocol.OIDMacaddr, []byte{8, 0, 0x2b, 1, 2, 3}, "08:00:2b:01:02:03"},
+		{protocol.OIDOid, []byte{0xff, 0xff, 0xff, 0xff}, "4294967295"},
+		{protocol.OIDTime, []byte{0, 0, 0, 10, 0x8b, 0xe6, 0x26, 0x08}, "12:34:56.789"},
+	} {
+		rowCh := make(chan [][]byte, 1)
+		rowCh <- [][]byte{c.wire}
+		close(rowCh)
+		doneCh := make(chan struct{})
+		close(doneCh)
+		var errVal atomic.Pointer[error]
+		sr := &streamRows{
+			columns: []protocol.ColumnDesc{{Name: "v", TypeOID: c.oid, FormatCode: protocol.FormatBinary}},
+			codecs:  []*protocol.TypeCodec{protocol.LookupOID(c.oid)},
+			rowCh:   rowCh,
+			doneCh:  doneCh,
+			errVal:  &errVal,
+		}
+		rows := acquireRows(sr, nil, nil)
+		if !rows.Next() {
+			t.Fatalf("oid %d: no row", c.oid)
+		}
+		var b []byte
+		if err := rows.Scan(&b); err != nil || !slices.Equal(b, c.wire) {
+			t.Errorf("oid %d streamed into *[]byte: %q err %v, want the wire bytes %q", c.oid, b, err, c.wire)
+		}
+		var s string
+		if err := rows.Scan(&s); err != nil || s != c.text {
+			t.Errorf("oid %d streamed into *string: %q err %v, want %q", c.oid, s, err, c.text)
+		}
+		_ = rows.Close()
+	}
+}

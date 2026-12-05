@@ -922,6 +922,14 @@ func (r *Rows) Scan(dest ...any) error {
 			if sr.codecs[i] != nil && isTimeOID(sr.codecs[i].OID) && rawCellGuard(dest[i], sr.current[i], sr.codecs[i], binaryFmt) {
 				continue
 			}
+			// A *[]byte holds the wire bytes of the types that have a binary-to-text
+			// decoder, as on the buffered path (scanRaw): r.current holds the decoded
+			// value here, which is the text. Only these eight types: any other coded
+			// type keeps what this path has always given it.
+			if d, ok := dest[i].(*[]byte); ok && binaryFmt && sr.codecs[i] != nil && isBinaryTextOID(sr.codecs[i].OID) {
+				*d = append((*d)[:0:0], sr.current[i]...)
+				continue
+			}
 		}
 		if err := scanValue(dest[i], v); err != nil {
 			return fmt.Errorf("celeris-postgres: column %d: %w", i, err)
