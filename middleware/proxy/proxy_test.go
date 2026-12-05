@@ -10,8 +10,8 @@ import (
 
 // Tests use multi-entry XFF chains so the middleware's right-to-left walk
 // (which sets SetClientIP) produces a different result than Context.ClientIP's
-// native leftmost-entry fallback. This lets us distinguish "middleware set the
-// override" from "Context read the header natively".
+// native result, the connection's peer address. This lets us distinguish
+// "middleware set the override" from "Context fell back to the peer".
 
 func TestEmptyTrustedProxiesNoOp(t *testing.T) {
 	mw := New(Config{})
@@ -22,8 +22,8 @@ func TestEmptyTrustedProxiesNoOp(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (no override), got %q", ip)
+	if ip := ctx.ClientIP(); ip != "1.2.3.4" {
+		t.Fatalf("expected native ClientIP=1.2.3.4 (peer, no override), got %q", ip)
 	}
 }
 
@@ -38,8 +38,8 @@ func TestUntrustedPeerIgnoresHeaders(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (untrusted peer), got %q", ip)
+	if ip := ctx.ClientIP(); ip != "203.0.113.1" {
+		t.Fatalf("expected native ClientIP=203.0.113.1 (untrusted peer), got %q", ip)
 	}
 }
 
@@ -86,8 +86,8 @@ func TestTrustedPeerXFFAllTrusted(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ip := ctx.ClientIP(); ip != "10.0.0.2" {
-		t.Fatalf("expected native ClientIP=10.0.0.2, got %q", ip)
+	if ip := ctx.ClientIP(); ip != "10.0.0.1" {
+		t.Fatalf("expected native ClientIP=10.0.0.1 (peer, every hop trusted), got %q", ip)
 	}
 }
 
@@ -135,8 +135,8 @@ func TestMalformedXFFStopsWalk(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (malformed XFF), got %q", ip)
+	if ip := ctx.ClientIP(); ip != "10.0.0.1" {
+		t.Fatalf("expected native ClientIP=10.0.0.1 (peer, malformed XFF), got %q", ip)
 	}
 }
 
@@ -216,8 +216,8 @@ func TestSkipPathsBypass(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (skip path), got %q", ip)
+	if ip := ctx.ClientIP(); ip != "10.0.0.1" {
+		t.Fatalf("expected native ClientIP=10.0.0.1 (peer, skip path), got %q", ip)
 	}
 }
 
@@ -235,8 +235,8 @@ func TestSkipFuncBypass(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (skip func), got %q", ip)
+	if ip := ctx.ClientIP(); ip != "10.0.0.1" {
+		t.Fatalf("expected native ClientIP=10.0.0.1 (peer, skip func), got %q", ip)
 	}
 }
 
@@ -371,11 +371,11 @@ func TestXRealIPInvalidValueIgnored(t *testing.T) {
 		TrustedProxies: []string{"10.0.0.0/8"},
 		TrustedHeaders: []string{"x-real-ip"},
 	})
-	// Provide a multi-entry XFF so native ClientIP returns the leftmost ("100.0.0.1").
+	// Provide a multi-entry XFF to show the native ClientIP ignores it.
 	// XFF is not in TrustedHeaders, so the middleware ignores it.
 	// X-Real-IP is invalid -> middleware does not call SetClientIP.
 	// If the middleware had called SetClientIP("not-a-valid-ip"), ClientIP()
-	// would return that. Instead, native fallback reads XFF leftmost.
+	// would return that. Instead, native ClientIP is the peer address.
 	ctx, _ := celeristest.NewContextT(t, "GET", "/",
 		celeristest.WithRemoteAddr("10.0.0.1:1234"),
 		celeristest.WithHeader("x-real-ip", "not-a-valid-ip"),
@@ -384,9 +384,9 @@ func TestXRealIPInvalidValueIgnored(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Native ClientIP reads XFF leftmost ("100.0.0.1") since no override was set.
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (invalid X-Real-IP ignored), got %q", ip)
+	// Native ClientIP is the peer address since no override was set.
+	if ip := ctx.ClientIP(); ip != "10.0.0.1" {
+		t.Fatalf("expected native ClientIP=10.0.0.1 (peer, invalid X-Real-IP ignored), got %q", ip)
 	}
 }
 
@@ -440,7 +440,7 @@ func TestCustomHeaderInvalidValueIgnored(t *testing.T) {
 		TrustedProxies: []string{"10.0.0.0/8"},
 		TrustedHeaders: []string{"cf-connecting-ip"},
 	})
-	// Provide XFF so native ClientIP returns leftmost ("100.0.0.1").
+	// Provide XFF to show the native ClientIP ignores it.
 	// cf-connecting-ip is invalid -> middleware does not call SetClientIP.
 	ctx, _ := celeristest.NewContextT(t, "GET", "/",
 		celeristest.WithRemoteAddr("10.0.0.1:1234"),
@@ -450,9 +450,9 @@ func TestCustomHeaderInvalidValueIgnored(t *testing.T) {
 	if err := mw(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Native ClientIP reads XFF leftmost since no override was set.
-	if ip := ctx.ClientIP(); ip != "100.0.0.1" {
-		t.Fatalf("expected native ClientIP=100.0.0.1 (invalid custom header), got %q", ip)
+	// Native ClientIP is the peer address since no override was set.
+	if ip := ctx.ClientIP(); ip != "10.0.0.1" {
+		t.Fatalf("expected native ClientIP=10.0.0.1 (peer, invalid custom header), got %q", ip)
 	}
 }
 

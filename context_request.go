@@ -429,34 +429,54 @@ func (c *Context) SetScheme(scheme string) {
 	c.schemeOverride = strings.ToLower(strings.TrimSpace(scheme))
 }
 
-// ClientIP extracts the client IP. If SetClientIP has been called, the
-// override value is returned. When [Config.TrustedProxies] is configured,
-// the X-Forwarded-For chain is walked right-to-left and entries from
-// trusted networks are skipped; the first untrusted IP is returned. When
-// TrustedProxies is empty (default), the leftmost XFF entry is returned
-// (legacy behavior). Falls back to X-Real-Ip, then empty string.
+// ClientIP returns the client's IP address. If SetClientIP has been called,
+// the override value is returned.
+//
+// ClientIP does not trust forwarding headers unless trusted proxies are
+// configured. When [Config.TrustedProxies] is empty (the default), the
+// result is the host part of the connection's peer address and the
+// X-Forwarded-For and X-Real-Ip headers are ignored, so a client cannot
+// choose the value by writing them. When TrustedProxies is configured, the
+// X-Forwarded-For chain is walked right-to-left and entries from trusted
+// networks are skipped; the first untrusted IP is returned. If the request
+// carries no X-Forwarded-For header, X-Real-Ip is used; if it carries
+// neither, or every X-Forwarded-For entry is trusted, the peer address is
+// returned.
+//
+// Behind a reverse proxy, configure Config.TrustedProxies or install the
+// proxy middleware, which validates the forwarding headers against its own
+// trusted networks and calls [Context.SetClientIP].
+//
+// The result is empty only when the connection has no peer address.
 func (c *Context) ClientIP() string {
 	if c.clientIPOverride != "" {
 		return c.clientIPOverride
 	}
+	if c.trustedNets == nil {
+		return c.peerHost()
+	}
 	if xff := c.Header("x-forwarded-for"); xff != "" {
-		if c.trustedNets != nil {
-			return c.clientIPFromTrustedXFF(xff)
-		}
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+		return c.clientIPFromTrustedXFF(xff)
 	}
 	if xri := c.Header("x-real-ip"); xri != "" {
 		return strings.TrimSpace(xri)
 	}
-	return ""
+	return c.peerHost()
+}
+
+// peerHost returns the host part of the connection's peer address, or the
+// address unchanged when it has no port.
+func (c *Context) peerHost() string {
+	addr := c.RemoteAddr()
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 // clientIPFromTrustedXFF walks the XFF chain right-to-left, skipping IPs that
 // fall within the configured trusted proxy networks. Returns the first
-// untrusted IP, or falls back to RemoteAddr if all are trusted.
+// untrusted IP, or falls back to the peer address if all are trusted.
 func (c *Context) clientIPFromTrustedXFF(xff string) string {
 	parts := strings.Split(xff, ",")
 	for i := len(parts) - 1; i >= 0; i-- {
@@ -466,13 +486,9 @@ func (c *Context) clientIPFromTrustedXFF(xff string) string {
 		}
 		ip := net.ParseIP(raw)
 		if ip == nil {
-			// Malformed entry — do not skip into attacker-controlled
-			// entries further left. Fall back to RemoteAddr.
-			addr := c.RemoteAddr()
-			if host, _, err := net.SplitHostPort(addr); err == nil {
-				return host
-			}
-			return addr
+			// Malformed entry: do not skip into client-controlled
+			// entries further left. Fall back to the peer address.
+			return c.peerHost()
 		}
 		// Normalize IPv4-mapped IPv6 (::ffff:x.x.x.x) and IPv4-compatible
 		// IPv6 (::x.x.x.x, deprecated RFC 4291) to IPv4 so that trusted
@@ -492,11 +508,7 @@ func (c *Context) clientIPFromTrustedXFF(xff string) string {
 		}
 	}
 	// All XFF entries are trusted proxies; fall back to remote peer.
-	addr := c.RemoteAddr()
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
-	}
-	return addr
+	return c.peerHost()
 }
 
 // SetClientIP overrides the value returned by ClientIP. This is useful in
