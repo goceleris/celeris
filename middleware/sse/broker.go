@@ -517,6 +517,9 @@ type replayPage struct {
 	// more is true when the store holds records after last that the read did
 	// not cover because of the limit.
 	more bool
+	// noProgress is set for a store read with Since only: the read did not move
+	// past the cursor (see readStore).
+	noProgress bool
 }
 
 // pagedStore is implemented by the in-tree stores: Since with an upper bound on
@@ -548,18 +551,20 @@ func (b *Broker) readStore(ctx context.Context, cursor string) (replayPage, erro
 	} else {
 		pg.events, err = b.cfg.ReplayStore.Since(ctx, cursor)
 		if err == nil && len(pg.events) > 0 {
+			dropped := false
 			if pg.events[0].ID == cursor {
 				pg.events = pg.events[1:] // a store whose Since includes lastID: the client has it
+				dropped = true
 			}
 			if n := len(pg.events); n > 0 {
 				pg.last = pg.events[n-1].ID
 			}
-			if pg.last == "" || pg.last == cursor {
-				// The read did not move past the cursor (the same page again, or
-				// only the cursor's own event): reading on from it would write the
-				// same events for ever. It is a failed read.
-				err = errReplayNoProgress
-			}
+			// The read did not move past the cursor: the same page again, or only
+			// the cursor's own event. That is no failure where nothing is known to
+			// follow the cursor (a client that missed nothing, at an inclusive
+			// store's head); readToFence, which knows events follow it, takes it
+			// for one.
+			pg.noProgress = (dropped && len(pg.events) == 0) || (pg.last != "" && pg.last == cursor)
 		}
 	}
 	if err == nil && len(pg.events) > 0 && pg.events[len(pg.events)-1].ID == "" {
@@ -684,6 +689,11 @@ func (b *Broker) readToFence(ctx context.Context, c *Client, s *brokerSubscriber
 		pg, err := b.readStore(ctx, cursor)
 		if err != nil {
 			return b.catchUpFailed(ctx, c, s, err, true)
+		}
+		if pg.noProgress {
+			// Events after the cursor are known to exist (the fence is beyond it),
+			// and the read does not move past it: reading on would repeat for ever.
+			return b.catchUpFailed(ctx, c, s, errReplayNoProgress, true)
 		}
 		if pg.last == "" {
 			// Nothing after the cursor: it is at or past the head of the store (an

@@ -64,14 +64,18 @@ type KVReplayStoreConfig struct {
 // dropped before (in the background, one Delete per event recorded; one eviction
 // late, so that a replay reading ids it took from the index is not cut short),
 // so the KV holds up to MaxIndex plus MaxIndex/4 records of this store while it
-// runs, not every event ever recorded. That bound is per process: the index is
-// per process, so records written before a restart are not deleted by this
-// store (with a counter, as with Redis; without one the ids restart at 1 and
-// overwrite them): set TTL to bound them. A Since that lists an event whose record
-// has expired skips it and returns the rest with no error, so a replay can have a
-// hole in the middle for a client that was away longer than TTL (see
-// [ReplayStore.Since]); set TTL longer than the longest absence you want to
-// resume.
+// runs, not every event ever recorded. A single read that spans a whole eviction
+// can still lose records; a read is at most 256 events, so that needs a MaxIndex
+// under about 1,024.
+//
+// The bound is per process: the index is per process, so records written before
+// a restart are not deleted by this store (with a counter, as with Redis; without
+// one the ids restart at 1 and overwrite them): set TTL to bound them.
+//
+// A Since that lists an event whose record has expired skips it and returns the
+// rest with no error, so a replay can have a hole in the middle for a client that
+// was away longer than TTL (see [ReplayStore.Since]); set TTL longer than the
+// longest absence you want to resume.
 //
 // Returns an error when [KVReplayStoreConfig.KV] is nil.
 func NewKVReplayStore(cfg KVReplayStoreConfig) (ReplayStore, error) {
