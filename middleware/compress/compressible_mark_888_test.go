@@ -100,7 +100,9 @@ func TestMarkedNotModifiedFollowsTheRule888(t *testing.T) {
 		{"marked, encodable", Config{}, "gzip", notModified(`"h"`, mark888{5000, "text/plain"}), `W/"h"`},
 		{"marked, size at MinLength", Config{MinLength: 5000}, "gzip", notModified(`"h"`, mark888{5000, "text/plain"}), `W/"h"`},
 		{"marked, size under MinLength", Config{MinLength: 5001}, "gzip", notModified(`"h"`, mark888{5000, "text/plain"}), `"h"`},
-		{"marked, MinLength 0 encodes any non-empty", Config{MinLength: 0}, "gzip", notModified(`"h"`, mark888{1, "text/plain"}), `W/"h"`},
+		{"marked, MinLength 1 encodes any non-empty", Config{MinLength: 1}, "gzip", notModified(`"h"`, mark888{1, "text/plain"}), `W/"h"`},
+		{"marked, MinLength 0 keeps the default 256", Config{MinLength: 0}, "gzip", notModified(`"h"`, mark888{255, "text/plain"}), `"h"`},
+		{"marked, size at the default MinLength", Config{}, "gzip", notModified(`"h"`, mark888{256, "text/plain"}), `W/"h"`},
 		{"marked, empty", Config{}, "gzip", notModified(`"h"`, mark888{0, "text/plain"}), `"h"`},
 		{"marked, excluded type", Config{}, "gzip", notModified(`"h"`, mark888{5000, "image/png"}), `"h"`},
 		{"marked, excluded type in another case", Config{}, "gzip", notModified(`"h"`, mark888{5000, "Image/PNG"}), `"h"`},
@@ -114,17 +116,7 @@ func TestMarkedNotModifiedFollowsTheRule888(t *testing.T) {
 		{"a value that is not a marker", Config{}, "gzip", notModified(`"h"`, "yes"), `"h"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := defaultConfig
-			if tc.cfg.MinLength != 0 || tc.name == "marked, MinLength 0 encodes any non-empty" {
-				cfg.MinLength = tc.cfg.MinLength
-			}
-			if tc.cfg.Encodings != nil {
-				cfg.Encodings = tc.cfg.Encodings
-			}
-			if tc.cfg.ExcludedContentTypes != nil {
-				cfg.ExcludedContentTypes = tc.cfg.ExcludedContentTypes
-			}
-			opts := []celeristest.Option{celeristest.WithHandlers(New(cfg), tc.h)}
+			opts := []celeristest.Option{celeristest.WithHandlers(New(tc.cfg), tc.h)}
 			if tc.ae != "" {
 				opts = append(opts, celeristest.WithHeader("accept-encoding", tc.ae))
 			}

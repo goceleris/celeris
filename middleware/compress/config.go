@@ -37,8 +37,10 @@ type Config struct {
 
 	// MinLength is the minimum response body size (in bytes) required for
 	// compression. Responses smaller than this are sent uncompressed.
-	// Default: 256 (when no Config is passed to New).
-	// Set to 0 to compress all non-empty responses regardless of size.
+	// Default: 256. A Config that leaves MinLength at 0 keeps the default,
+	// as a call to New with no Config does. To compress every non-empty
+	// response whatever its size, set MinLength to 1. A negative value
+	// panics.
 	MinLength int
 
 	// Encodings lists the supported encodings in server-side priority order.
@@ -99,8 +101,11 @@ var supportedEncodings = map[string]struct{}{
 }
 
 func applyDefaults(cfg Config) Config {
-	// MinLength: 0 means "compress all non-empty responses" (no threshold).
-	// The default 256 comes from defaultConfig (used when no Config is passed).
+	// MinLength: 0 is unset and keeps the default 256. Compressing every
+	// non-empty response is MinLength 1.
+	if cfg.MinLength == 0 {
+		cfg.MinLength = defaultConfig.MinLength
+	}
 	if len(cfg.Encodings) == 0 {
 		cfg.Encodings = defaultConfig.Encodings
 	}

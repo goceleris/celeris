@@ -35,7 +35,9 @@ var ErrHijackNotSupported = stream.ErrHijackNotSupported
 var ErrHijackAfterDetach = errors.New("celeris: cannot hijack a detached context")
 
 // ErrAcceptControlNotSupported is returned by PauseAccept/ResumeAccept when
-// the active engine does not implement accept control (e.g. std engine).
+// the engine does not implement accept control, and before the server has
+// started. Of the engines only std does not implement it: epoll, io_uring and
+// adaptive do.
 var ErrAcceptControlNotSupported = errors.New("celeris: engine does not support accept control")
 
 // ErrDetached is returned by response methods (JSON, Blob, XML, HTML, String,
