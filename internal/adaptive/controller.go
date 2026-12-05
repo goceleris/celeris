@@ -56,6 +56,12 @@ type controllerState struct {
 	upTicks   int
 	downTicks int
 
+	// faultSwitch says the last evaluate that recommended a switch did so
+	// because the active engine is erroring (the error-rate safety revert), not
+	// because of load. Set by evaluate on every call, read by the eval tick under
+	// switchMu: a fault-driven switch is never deferred for the connection limit.
+	faultSwitch bool
+
 	// buildFailures counts consecutive failed lazy standby builds, and
 	// buildRetryAt is when evaluate may next recommend a LOAD-driven switch
 	// after the last of them (celeris#656). Without it the controller, whose
@@ -147,6 +153,7 @@ func newController(primary, secondary engine.Engine, sampler TelemetrySampler, l
 // driven entirely by conns-per-worker (with payload-size and error-rate
 // refinements); the frozen check, oscillation lock and cooldown gate it.
 func (c *controller) evaluate(now time.Time, frozen bool) bool {
+	c.state.faultSwitch = false
 	if frozen {
 		return false
 	}
@@ -184,6 +191,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		if snap.ErrorRate > c.errorRevertRate {
 			c.state.downTicks = 0
 			c.state.upTicks = 0
+			c.state.faultSwitch = true
 			c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
 			return true
 		}
@@ -247,6 +255,7 @@ func (c *controller) evaluateDown(snap TelemetrySnapshot, cpw float64) bool {
 	if snap.ErrorRate > c.errorRevertRate {
 		c.state.downTicks = 0
 		c.state.upTicks = 0
+		c.state.faultSwitch = true
 		c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
 		return true
 	}
