@@ -35,8 +35,8 @@ func TestCatchAllValueHasOneForm(t *testing.T) {
 	}
 }
 
-// Static serves what it served before at the exact prefix: its tail is "/"
-// now, where it was "", and both name the root of the directory.
+// Static at the exact prefix: its tail is "/" now, where it was "", and both
+// name the root of the directory, which Static answers as a missing file.
 func TestStaticAtTheExactPrefix(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o600); err != nil {
@@ -46,11 +46,10 @@ func TestStaticAtTheExactPrefix(t *testing.T) {
 	s.Static("/assets", dir)
 	g := s.Group("/g")
 	g.Static("/assets", dir)
-	// The exact prefix, however many slashes, answers as the directory does:
-	// never the 200 of a file, and the same before the tail took the "/" form.
+	// The exact prefix, however many slashes, is the directory: a 404.
 	for _, p := range []string{"/assets/", "//assets//", "/g/assets/"} {
-		if got := serve421(t, s, "GET", p); got.status != 400 {
-			t.Errorf("GET %s = %d, want 400 (invalid file path, as for an empty tail)", p, got.status)
+		if got := serve421(t, s, "GET", p); got.status != 404 {
+			t.Errorf("GET %s = %d, want 404", p, got.status)
 		}
 	}
 	if got := serve421(t, s, "GET", "/assets/a.txt"); got.status != 200 || got.body != "A" {
@@ -59,9 +58,9 @@ func TestStaticAtTheExactPrefix(t *testing.T) {
 	if got := serve421(t, s, "GET", "/g/assets/a.txt"); got.status != 200 || got.body != "A" {
 		t.Errorf("GET /g/assets/a.txt = %d %q, want 200 A", got.status, got.body)
 	}
-	// The directory itself is never a 200 body, at "/assets/" as at "/assets/.".
-	if a, b := serve421(t, s, "GET", "/assets/"), serve421(t, s, "GET", "/assets/."); a.status != b.status || a.status == 200 {
-		t.Errorf("GET /assets/ = %d, GET /assets/. = %d, want the same status and not 200", a.status, b.status)
+	// The directory is the same 404 at "/assets/" as at "/assets/.".
+	if got := serve421(t, s, "GET", "/assets/."); got.status != 404 {
+		t.Errorf("GET /assets/. = %d, want 404", got.status)
 	}
 	if got := serve421(t, s, "GET", "/assets"); got.status != 404 {
 		t.Errorf("GET /assets = %d, want 404 (no route without the slash)", got.status)
