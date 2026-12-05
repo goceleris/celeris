@@ -57,6 +57,13 @@ type KVReplayStoreConfig struct {
 // store falls back to a per-process counter; multi-instance setups
 // will see ID collisions across instances.
 //
+// The counter has no TTL (ids keep increasing across a quiet period longer than
+// TTL); the events do. A Since that lists an event whose record has expired
+// skips it and returns the rest with no error, so a replay can have a hole in
+// the middle for a client that was away longer than TTL (see
+// [ReplayStore.Since]); set TTL longer than the longest absence you want to
+// resume.
+//
 // Returns an error when [KVReplayStoreConfig.KV] is nil.
 func NewKVReplayStore(cfg KVReplayStoreConfig) (ReplayStore, error) {
 	if cfg.KV == nil {
@@ -102,7 +109,10 @@ func (s *kvStore) eventKey(id string) string {
 
 func (s *kvStore) nextID(ctx context.Context) (uint64, string, error) {
 	if s.counter != nil {
-		n, err := s.counter.Increment(ctx, s.counterKey, s.ttl)
+		// No TTL on the counter: it must outlive the events, or after a quiet
+		// period longer than the TTL the ids would start again at 1 and reuse
+		// (overwrite) the ids of events a client may still resume from.
+		n, err := s.counter.Increment(ctx, s.counterKey, 0)
 		if err != nil {
 			return 0, "", fmt.Errorf("kv counter increment: %w", err)
 		}

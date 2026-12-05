@@ -20,7 +20,12 @@
 // [NewKVReplayStore] (backed by a KV store). [Broker.Publish] then records each
 // event under an id of the store's, and [Broker.Subscribe] sends a client that
 // reconnects with a Last-Event-ID the events it missed, once and in order,
-// ahead of the live ones, however many clients are connected. A per-client
+// ahead of the live ones, however many clients are connected and however many
+// events are published while it catches up (they are read from the store, not
+// queued for it, so the slow-subscriber policy does not apply to the catch-up;
+// Drop after the client is live stays lossy by contract, and [BrokerPolicyClose]
+// is the policy whose client reconnects and is caught up). A stream resumes from
+// at most one Broker with a store, subscribed once per connection. A per-client
 // [Client.Send] is never recorded, and a client is never sent another client's
 // events on a replay. The middleware itself does not replay: a route without a
 // Broker store reads [Client.LastEventID] and sends the missed events from its

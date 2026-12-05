@@ -27,12 +27,19 @@ var ErrLastIDUnknown = errors.New("sse: last-event-id unknown to replay store")
 //     resume from this one's log.
 //
 // The Broker calls Append for one event at a time, from the publish lock, so
-// the order of the ids is the order of delivery. It calls Since for
-// a subscriber under the same lock, so an Append never runs while a Since
-// does, but several Since calls can overlap. Both have to be safe for
+// the order of the ids is the order of delivery. It calls Since from the
+// goroutines of the subscribers that are catching up, outside every lock, so
+// Since calls overlap each other and Append calls. Both have to be safe for
 // concurrent use. The Broker has no timeout of its own for either call (it
-// passes context.Background() to Append and the client's context to Since):
-// a slow Append delays every publisher (see [BrokerConfig.ReplayStore]).
+// passes context.Background() to Append, and a context that ends with the
+// client or the subscription to Since, which a store should honour): a slow
+// Append delays every publisher (see [BrokerConfig.ReplayStore]).
+//
+// A catch-up repeats Since from the id of the last event the previous call
+// returned, so the id of every event Since returns has to be the id Append
+// returned for it (a store that returns an event without an id ends the
+// catch-up, as a failed Since does), and ids have to sort in append order in the
+// store's own sense of "after".
 type ReplayStore interface {
 	// Append records the event and returns the canonical ID the Broker
 	// writes on the wire. Implementations SHOULD ignore e.ID and assign their
@@ -52,5 +59,12 @@ type ReplayStore interface {
 	// Returns ErrLastIDUnknown if lastID is non-empty but cannot be
 	// interpreted. On any other error the Broker discards what Since
 	// returned with it.
+	//
+	// A store may skip an event it can no longer return (the KV store skips one
+	// whose record has expired by its TTL or been evicted, and returns the rest
+	// with no error): a replay then has a hole in the middle that neither the
+	// Broker nor the client can see, an event from a period longer than the TTL
+	// ago. A ring buffer has no such hole: an event it has dropped is before the
+	// oldest it keeps, and a cursor before that is ErrLastIDUnknown.
 	Since(ctx context.Context, lastID string) ([]Event, error)
 }

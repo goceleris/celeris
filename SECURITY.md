@@ -68,9 +68,13 @@ Security-relevant changes:
   decides what happens when a queue fills (`Drop`, `Remove`, or `Close`).
   Default is `Drop` — leaves the stream coherent (every event is whole),
   but a dropped event is not recovered by `Last-Event-ID` replay: the next
-  event the subscriber receives moves its cursor past it. `Close` with a
+  event the subscriber receives moves its cursor past it (`Drop` after the
+  client is live stays lossy by contract). `Close` with a
   `BrokerConfig.ReplayStore` is the policy whose client reconnects from before
-  the loss and gets it back. Per-client
+  the loss and gets it back: no event past the hole reaches it before it is
+  closed. A reconnecting client is caught up from the store, and the events
+  published meanwhile are read from the store too, not queued, so `Drop` does not
+  apply to the catch-up. Per-client
   `sse.Config.MaxQueueDepth` + `OnSlowClient` (`Drop`/`Close`/`Block`)
   sit one layer below for direct `Client.Send` callers. The slow-path
   goroutine fan-out is bounded by `SlowSubscriberConcurrency` so a
