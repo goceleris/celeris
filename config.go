@@ -29,6 +29,9 @@ type EngineType engine.EngineType
 
 const (
 	// Adaptive dynamically switches between Epoll and IOUring based on load (default on Linux).
+	// With [Config.MaxConns] set, a switch waits while the limit is reached
+	// and happens once a slot is free: the engine it leaves cannot take the
+	// clients waiting in its accept queue past the limit, and would reset them.
 	Adaptive EngineType = EngineType(engine.Adaptive)
 	// Epoll uses Linux edge-triggered epoll for I/O (Linux only).
 	Epoll EngineType = EngineType(engine.Epoll)
@@ -777,18 +780,23 @@ type Config struct {
 	// streams it carries. A WebSocket or SSE connection counts for its whole
 	// life, a detached connection until it closes, and a hijacked connection
 	// until the net.Conn that [Context.Hijack] returned is closed. With a limit
-	// set that net.Conn is a wrapper around the *net.TCPConn: it forwards
-	// CloseWrite, CloseRead, SetKeepAlive, SetKeepAlivePeriod, SetLinger,
-	// SetNoDelay, SyscallConn and ReadFrom, but a type assertion to *net.TCPConn
-	// fails. A connection the adaptive engine hands from one of its engines to
+	// set that net.Conn is a wrapper around the *net.TCPConn, and so is every
+	// connection of the std engine: it forwards io.ReaderFrom, io.WriterTo,
+	// SyscallConn, File, CloseWrite, CloseRead, SetKeepAlive,
+	// SetKeepAlivePeriod, SetKeepAliveConfig, SetLinger, SetNoDelay,
+	// SetReadBuffer, SetWriteBuffer and MultipathTCP, but a type assertion to
+	// *net.TCPConn on it fails. Its NetConn method returns the *net.TCPConn
+	// (reach it with an assertion to interface{ NetConn() net.Conn }); closing
+	// that conn does not give the slot back, closing the wrapper does. With no
+	// limit the hijacked connection is the engine's own *net.TCPConn, as before. A connection the adaptive engine hands from one of its engines to
 	// the other keeps its slot. Connections made by the driver packages
 	// (PostgreSQL, Redis, Memcached) are outgoing and are not counted.
 	//
 	// [Server.PauseAccept] at the limit closes the listeners as it does below
 	// it: connections still waiting in the accept queue are reset, as the pause
 	// cannot take them past the limit. For the same reason the adaptive engine
-	// does not switch engines while the limit is reached; it switches once a slot
-	// is free.
+	// does not switch engines while the limit is reached: a switch waits and
+	// happens once a slot is free.
 	MaxConns int
 
 	// MemoryLimitBytes is an OPTIONAL soft heap ceiling applied via

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -675,5 +676,119 @@ func TestMaxConnsPauseAccept(t *testing.T) {
 			mcSettle()
 			mcExact(t, m.addr, 1, 300*time.Millisecond)
 		})
+	}
+}
+
+// TestMaxConnsHijackedConnType: with a limit set the hijacked connection is a
+// wrapper (a type assertion to *net.TCPConn fails; NetConn returns the real
+// connection, which closes without giving the slot back); with no limit it is
+// the engine's own *net.TCPConn, as before.
+func TestMaxConnsHijackedConnType(t *testing.T) {
+	for _, e := range mcEngines(t) {
+		for _, limit := range []int{0, 2} {
+			name := e.name + "/unlimited"
+			if limit > 0 {
+				name = e.name + "/limited"
+			}
+			t.Run(name, func(t *testing.T) {
+				got := make(chan net.Conn, 1)
+				m := mcStart(t, e.typ, limit, nil, func(s *celeris.Server) {
+					s.GET("/hijack", func(c *celeris.Context) error {
+						conn, err := c.Hijack()
+						if err != nil {
+							return err
+						}
+						_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhj")
+						got <- conn
+						return nil
+					})
+				})
+				a := mcDial(t, m.addr)
+				defer func() { _ = a.Close() }()
+				a.req("/hijack")
+				if ok, err := a.answered(10 * time.Second); !ok {
+					t.Fatalf("not answered: %v", err)
+				}
+				var conn net.Conn
+				select {
+				case conn = <-got:
+				case <-time.After(5 * time.Second):
+					t.Fatal("no hijacked conn")
+				}
+				defer func() { _ = conn.Close() }()
+				_, isTCP := conn.(*net.TCPConn)
+				nc, hasNetConn := conn.(interface{ NetConn() net.Conn })
+				if limit == 0 {
+					if !isTCP || hasNetConn {
+						t.Fatalf("no limit: conn is %T (a *net.TCPConn %v, has NetConn %v), want the engine's own *net.TCPConn", conn, isTCP, hasNetConn)
+					}
+					return
+				}
+				if isTCP || !hasNetConn {
+					t.Fatalf("limit set: conn is %T (a *net.TCPConn %v, has NetConn %v), want a wrapper with NetConn", conn, isTCP, hasNetConn)
+				}
+				realConn, ok := nc.NetConn().(*net.TCPConn)
+				if !ok {
+					t.Fatalf("NetConn() is %T, want *net.TCPConn", nc.NetConn())
+				}
+				// The optional methods work through the wrapper.
+				if cw, ok := conn.(interface{ CloseWrite() error }); !ok || cw.CloseWrite() != nil {
+					t.Fatalf("CloseWrite through the wrapper: %v", ok)
+				}
+				if k, ok := conn.(interface{ SetNoDelay(bool) error }); !ok || k.SetNoDelay(true) != nil {
+					t.Fatalf("SetNoDelay through the wrapper: %v", ok)
+				}
+				if sc, ok := conn.(interface {
+					SyscallConn() (syscall.RawConn, error)
+				}); !ok {
+					t.Fatal("no SyscallConn on the wrapper")
+				} else if rc, err := sc.SyscallConn(); err != nil || rc == nil {
+					t.Fatalf("SyscallConn: %v", err)
+				}
+				// Closing the real connection leaves the slot held; the wrapper's Close frees it.
+				_ = realConn.Close()
+				_ = a.Close()
+				b := mcDial(t, m.addr)
+				defer func() { _ = b.Close() }()
+				b.req("/ping")
+				if ok, err := b.answered(10 * time.Second); !ok {
+					t.Fatalf("one slot of 2 should be free: %v", err)
+				}
+				c2 := mcDial(t, m.addr)
+				defer func() { _ = c2.Close() }()
+				c2.req("/ping")
+				if ok, err := c2.answered(400 * time.Millisecond); ok || err != nil {
+					t.Fatalf("the second slot was free while the wrapper was unclosed: served=%v err=%v", ok, err)
+				}
+				_ = conn.Close()
+				if ok, err := c2.answered(10 * time.Second); !ok {
+					t.Fatalf("not served after the wrapper's Close: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestMaxConnsStdKeepsTheFilePath: with a limit set the std engine still sends
+// a file (net/http reaches io.ReaderFrom on the wrapper, which forwards to the
+// *net.TCPConn's, the sendfile path).
+func TestMaxConnsStdKeepsTheFilePath(t *testing.T) {
+	dir := t.TempDir()
+	payload := strings.Repeat("celeris-file-", 100000)
+	path := dir + "/big.bin"
+	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := mcStart(t, celeris.Std, 2, nil, func(s *celeris.Server) {
+		s.GET("/file", func(c *celeris.Context) error { return c.File(path) })
+	})
+	resp, err := http.Get("http://" + m.addr + "/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != payload {
+		t.Fatalf("file body: %d bytes (want %d), err %v", len(body), len(payload), err)
 	}
 }

@@ -3,6 +3,7 @@ package limit
 import (
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -37,8 +38,17 @@ func (c *Conn) Close() error {
 	return err
 }
 
-// Unwrap returns the connection that is wrapped.
-func (c *Conn) Unwrap() net.Conn { return c.Conn }
+// NetConn returns the connection that is wrapped, the real *net.TCPConn on
+// every engine (as tls.Conn.NetConn returns the connection under TLS). Code that
+// needs the concrete type, a type assertion to *net.TCPConn, reaches it here:
+//
+//	if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
+//		c = nc.NetConn()
+//	}
+//
+// Closing the connection it returns does not give the slot back: Close the
+// wrapper for that.
+func (c *Conn) NetConn() net.Conn { return c.Conn }
 
 // CloseWrite forwards to the wrapped connection (net/http half-closes before
 // it closes a connection it is done with).
@@ -64,6 +74,59 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 		return rf.ReadFrom(r)
 	}
 	return io.Copy(struct{ io.Writer }{c.Conn}, r)
+}
+
+// WriteTo forwards to the wrapped connection, so io.Copy from it keeps the
+// kernel's splice path where the wrapped connection has one.
+func (c *Conn) WriteTo(w io.Writer) (int64, error) {
+	if wt, ok := c.Conn.(io.WriterTo); ok {
+		return wt.WriteTo(w)
+	}
+	return io.Copy(w, struct{ io.Reader }{c.Conn})
+}
+
+// File forwards to the wrapped connection (a *net.TCPConn returns a duplicate
+// of its descriptor). Closing that file does not close the connection or give
+// the slot back.
+func (c *Conn) File() (*os.File, error) {
+	if f, ok := c.Conn.(interface{ File() (*os.File, error) }); ok {
+		return f.File()
+	}
+	return nil, errNoSupport
+}
+
+// SetReadBuffer forwards to the wrapped connection.
+func (c *Conn) SetReadBuffer(bytes int) error {
+	if k, ok := c.Conn.(interface{ SetReadBuffer(int) error }); ok {
+		return k.SetReadBuffer(bytes)
+	}
+	return errNoSupport
+}
+
+// SetWriteBuffer forwards to the wrapped connection.
+func (c *Conn) SetWriteBuffer(bytes int) error {
+	if k, ok := c.Conn.(interface{ SetWriteBuffer(int) error }); ok {
+		return k.SetWriteBuffer(bytes)
+	}
+	return errNoSupport
+}
+
+// SetKeepAliveConfig forwards to the wrapped connection.
+func (c *Conn) SetKeepAliveConfig(config net.KeepAliveConfig) error {
+	if k, ok := c.Conn.(interface {
+		SetKeepAliveConfig(net.KeepAliveConfig) error
+	}); ok {
+		return k.SetKeepAliveConfig(config)
+	}
+	return errNoSupport
+}
+
+// MultipathTCP forwards to the wrapped connection.
+func (c *Conn) MultipathTCP() (bool, error) {
+	if k, ok := c.Conn.(interface{ MultipathTCP() (bool, error) }); ok {
+		return k.MultipathTCP()
+	}
+	return false, errNoSupport
 }
 
 // SetKeepAlive forwards to the wrapped connection.
