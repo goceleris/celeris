@@ -238,6 +238,37 @@ func TestResultFormatsExecUnchanged(t *testing.T) {
 	}
 }
 
+// A statement with no row description at all (an INSERT without RETURNING, run
+// as a query) sends the single binary code and returns no columns, on the
+// prepared and on the cached path.
+func TestResultFormatsNoRowDescription(t *testing.T) {
+	s := newFakeFormatServer(func(string) []fakeCol { return nil })
+	c, ctx := openFormatConn(t, s, true, 16)
+	st, err := c.PrepareContext(ctx, "INSERT INTO t(id) VALUES($1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		rows, err := st.(*pgStmt).QueryContext(ctx, oneArg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(rows.Columns()); n != 0 {
+			t.Errorf("%d columns, want none", n)
+		}
+		_ = rows.Close()
+		wantCodes(t, "prepared INSERT", s.lastBind(t), []int16{1})
+	}
+	for range 2 {
+		rows, err := c.QueryContext(ctx, "SELECT 1 WHERE $1::int = 0", oneArg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+		wantCodes(t, "cached, no description", s.lastBind(t), []int16{1})
+	}
+}
+
 // The formats are computed when the statement is prepared and reused by every
 // execution: the cached statement's slice is the one every Bind sends.
 func TestResultFormatsComputedOncePerPrepare(t *testing.T) {
