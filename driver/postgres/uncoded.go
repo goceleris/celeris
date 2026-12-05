@@ -112,3 +112,15 @@ func binaryOnlyGuard(dest any, codec *protocol.TypeCodec, col protocol.ColumnDes
 	}
 	return nil
 }
+
+// isBinaryTextOID reports whether oid is one of the types that have a
+// binary-to-text decoder (time, timetz, interval, inet, cidr, macaddr, macaddr8,
+// oid): a native *[]byte holds their wire bytes on every path.
+func isBinaryTextOID(oid uint32) bool {
+	switch oid {
+	case protocol.OIDTime, protocol.OIDTimetz, protocol.OIDInterval, protocol.OIDInet,
+		protocol.OIDCidr, protocol.OIDMacaddr, protocol.OIDMacaddr8, protocol.OIDOid:
+		return true
+	}
+	return false
+}

@@ -57,8 +57,9 @@
 // returns, updated by a later report) and prints what that server prints. Behind a
 // connection pooler that is the version the pooler reports at connect (PgBouncer
 // forwards its server's); a server whose version changes behind a pooler while a
-// connection stays open keeps the old reading on that connection, and a version
-// string with no leading number leaves the PostgreSQL 17 reading. Only the
+// connection stays open keeps the old reading on that connection, and a report
+// with no leading number (a pooler's own string) leaves the reading as it was (a
+// connection that never had a parsable report reads as 17). Only the
 // all-maximum interval depends on it. None of the eight
 // depends on DateStyle or TimeZone. The simple protocol is unchanged: a
 // statement without arguments returns the server's text, and an *any there is
@@ -66,6 +67,21 @@
 // or duration: scan it into a string, or cast it in the query
 // (EXTRACT(EPOCH FROM ...)). Arrays of these types have no decoder and are
 // read as the types below.
+//
+// Through database/sql, macaddr and macaddr8 are text: scan into a string and
+// parse it.
+//
+//	var s string
+//	err := row.Scan(&s) // then: hw, err := net.ParseMAC(s)
+//
+// Scanning into a net.HardwareAddr (or a net.IP, or any named []byte type) fails
+// in database/sql's own conversion, with its message: sql: Scan error on column
+// index 0, name "macaddr": unsupported Scan, storing driver.Value type string into
+// type *net.HardwareAddr. It returned the address in v1.5.x, when the driver
+// handed database/sql the binary wire bytes; the driver hands database/sql a
+// string now, which is what makes a *string right. The native Pool has never
+// accepted a *net.HardwareAddr or a *net.IP (unsupported scan dest type), and
+// keeps the wire bytes in a *[]byte.
 //
 // # Types without a codec
 //

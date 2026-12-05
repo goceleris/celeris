@@ -986,22 +986,25 @@ type pgConn struct {
 }
 
 // noteServerVersion records what the reported server_version means for the
-// interval decoder. A missing or unparsable version leaves the default (the
-// PostgreSQL 17 reading). It is called wherever the conn stores a
-// server_version ParameterStatus, so the flag and ServerParam read one value:
-// the connection's own report. Behind PgBouncer that is the backend's version,
-// which the pooler forwards at client login, not the pooler's; a backend that
-// changes version mid-connection keeps the old reading until a new
-// ParameterStatus arrives (see [protocol.IntervalPre17Codec]).
+// interval decoder. Only a version that starts with a number updates the
+// reading: a report with no leading number (a pooler's own string such as
+// "PgBouncer 1.24", an empty value) leaves the reading as it was, and a conn
+// that has not yet had a parsable report has the PostgreSQL 17 reading. It is
+// called wherever the conn stores a server_version ParameterStatus, so the flag
+// and ServerParam read one value: the connection's own report. Behind PgBouncer
+// that is the backend's version, which the pooler forwards at client login, not
+// the pooler's; a backend that changes version mid-connection keeps the old
+// reading until a new parsable ParameterStatus arrives (see
+// [protocol.IntervalPre17Codec]).
 func (c *pgConn) noteServerVersion(v string) {
-	if v == "" {
-		return
-	}
 	major := 0
 	for i := 0; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ {
 		major = major*10 + int(v[i]-'0')
 	}
-	c.pre17.Store(major > 0 && major < 17)
+	if major == 0 {
+		return
+	}
+	c.pre17.Store(major < 17)
 }
 
 // pinPre17Codecs swaps the interval codec of the columns of a result on a

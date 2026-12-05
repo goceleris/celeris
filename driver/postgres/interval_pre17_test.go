@@ -60,12 +60,48 @@ func TestIntervalExtremeFollowsServerVersion(t *testing.T) {
 }
 
 func TestNoteServerVersion(t *testing.T) {
-	for v, want := range map[string]bool{"9.6.24": true, "14.22": true, "16.13 (Debian)": true, "17.0": false, "17beta1": false, "18.3": false, "x": false} {
+	for v, want := range map[string]bool{"9.6.24": true, "14.22": true, "16.13 (Debian)": true, "16devel": true, "17.0": false, "17beta1": false, "18.3": false} {
 		c := &pgConn{}
 		c.noteServerVersion(v)
-		c.noteServerVersion("") // an empty report does not undo what was learned
-		if v != "" && c.pre17.Load() != want {
+		if c.pre17.Load() != want {
 			t.Errorf("server_version %q: pre17 = %v, want %v", v, !want, want)
 		}
+	}
+}
+
+// Only a report that starts with a number updates the reading. A pooler's own
+// string, an empty value or a leading space leaves it as it was: 16 followed by
+// "PgBouncer 1.24.1" stays 16, 17 followed by one stays 17, and a conn with no
+// parsable report reads as 17.
+func TestNoteServerVersionIgnoresAReportWithNoLeadingNumber(t *testing.T) {
+	for _, junk := range []string{"PgBouncer 1.24.1", "", " 16.13", "v16.13", "0.9", "x"} {
+		c := &pgConn{}
+		c.noteServerVersion("16.13")
+		c.noteServerVersion(junk)
+		if !c.pre17.Load() {
+			t.Errorf("16.13 then %q: the reading changed to 17", junk)
+		}
+		c = &pgConn{}
+		c.noteServerVersion("17.2")
+		c.noteServerVersion(junk)
+		if c.pre17.Load() {
+			t.Errorf("17.2 then %q: the reading changed to 16", junk)
+		}
+		c = &pgConn{}
+		c.noteServerVersion(junk)
+		if c.pre17.Load() {
+			t.Errorf("%q alone: pre17 set, want the 17 reading", junk)
+		}
+	}
+	// A later parsable report replaces the reading, either way.
+	c := &pgConn{}
+	c.noteServerVersion("17.2")
+	c.noteServerVersion("16.13")
+	if !c.pre17.Load() {
+		t.Error("17 then 16: want pre17")
+	}
+	c.noteServerVersion("17.9")
+	if c.pre17.Load() {
+		t.Error("16 then 17: want the 17 reading")
 	}
 }

@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"os"
@@ -148,6 +149,89 @@ func TestStreamedDecodedTypesAgainstServer(t *testing.T) {
 					t.Fatalf("got %d rows", n)
 				}
 				t.Logf("%s %s: 3000 rows streamed, server_version %s", c.typ, mode, version)
+			})
+		}
+	}
+}
+
+// Decision 1: a native *[]byte of the eight decoded types holds the wire bytes on
+// every path of the extended protocol, the streamed path included (there the row
+// holds the decoded value, so Rows.Scan hands a *[]byte the raw cell). The same
+// query gives the same bytes buffered and streamed. Only the eight: a coded type
+// outside them keeps what the streamed path has always given it.
+func TestStreamedNativeBytesAreWireBytesOfTheEight(t *testing.T) {
+	raw := os.Getenv("CELERIS_PG_DSN")
+	if raw == "" {
+		t.Skip("skipping: CELERIS_PG_DSN not set")
+	}
+	dsn, err := ParseDSN(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, err := eventloop.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eventloop.Release(prov)
+	for _, c := range []struct {
+		expr string
+		wire []byte
+	}{
+		{"'12:34:56.789'::time", []byte{0, 0, 0, 10, 0x8b, 0xe6, 0x26, 0x08}},
+		{"'12:34:56.789+05:30'::timetz", []byte{0, 0, 0, 10, 0x8b, 0xe6, 0x26, 0x08, 0xff, 0xff, 0xb2, 0xa8}},
+		{"'1 day 02:03:04'::interval", intervalWire(7384000000, 1, 0)},
+		{"'10.0.0.1'::inet", []byte{2, 32, 0, 4, 10, 0, 0, 1}},
+		{"'10.0.0.0/8'::cidr", []byte{2, 8, 1, 4, 10, 0, 0, 0}},
+		{"'08:00:2b:01:02:03'::macaddr", []byte{8, 0, 0x2b, 1, 2, 3}},
+		{"'08:00:2b:01:02:03:04:05'::macaddr8", []byte{8, 0, 0x2b, 1, 2, 3, 4, 5}},
+		{"4294967295::oid", []byte{0xff, 0xff, 0xff, 0xff}},
+	} {
+		for _, asyncOnly := range []bool{false, true} {
+			name := c.expr
+			if asyncOnly {
+				name += " streamed"
+			} else {
+				name += " buffered"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				conn, err := dialConn(ctx, prov, nil, dsn, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = conn.Close() }()
+				n := 3000
+				if asyncOnly {
+					conn.syncLoop = nil // the asynchronous path, which streams past 64 rows
+				} else {
+					n = 3
+				}
+				inner, err := conn.QueryContext(ctx, "SELECT "+c.expr+", repeat('x', 300) FROM generate_series(1, "+strconv.Itoa(n)+") WHERE $1::int = 1",
+					[]driver.NamedValue{{Ordinal: 1, Value: int64(1)}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := inner.(*streamRows); ok != asyncOnly {
+					t.Fatalf("streamed = %v, want %v", ok, asyncOnly)
+				}
+				rows := acquireRows(inner, nil, nil)
+				defer func() { _ = rows.Close() }()
+				var pad string
+				got := 0
+				for rows.Next() {
+					var b []byte
+					if err := rows.Scan(&b, &pad); err != nil {
+						t.Fatalf("row %d: *[]byte: %v", got+1, err)
+					}
+					if !bytes.Equal(b, c.wire) {
+						t.Fatalf("row %d: *[]byte = %q, want the wire bytes %q", got+1, b, c.wire)
+					}
+					got++
+				}
+				if err := rows.Err(); err != nil || got != n {
+					t.Fatalf("%d rows, err %v, want %d", got, err, n)
+				}
 			})
 		}
 	}
