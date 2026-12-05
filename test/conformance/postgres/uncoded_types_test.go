@@ -236,3 +236,71 @@ func TestUncodedTypesNullAndMultiDimArray(t *testing.T) {
 		t.Errorf("2-D array: got %v err %v, want a multi-dimensional error", a, err)
 	}
 }
+
+// A result large enough to stream (the event loop streams from 64 rows on, and
+// always from 1000 rows on) carries the same text. CELERIS_CONFORMANCE_ENGINE
+// and CELERIS_CONFORMANCE_STREAMING run the suite on the event loop, where the
+// native Pool and database/sql both stream; the 50-row result is the buffered one.
+func TestUncodedTypesStreamedRows(t *testing.T) {
+	pool := openSettingsPool(t, dsnFromEnv(t))
+	db := openDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const q = "SELECT g::int4, ('10.0.' || (g/256)::text || '.' || (g%256)::text)::inet, ('1 day ' || g::text || ' seconds')::interval " +
+		"FROM generate_series(1, $1::int) g"
+	wantIP := func(i int64) string {
+		return "10.0." + strconv.FormatInt(i/256, 10) + "." + strconv.FormatInt(i%256, 10)
+	}
+	for _, n := range []int{50, 2000, 5000} {
+		t.Run(strconv.Itoa(n)+"/native", func(t *testing.T) {
+			rows, err := pool.QueryContext(ctx, q, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			got := 0
+			for rows.Next() {
+				var i int64
+				var ip, iv string
+				if err := rows.Scan(&i, &ip, &iv); err != nil {
+					t.Fatalf("row %d: %v", got, err)
+				}
+				if want := wantIP(i); ip != want {
+					t.Fatalf("row %d: inet %q, want %q", got, ip, want)
+				}
+				if !strings.HasPrefix(iv, "1 day ") {
+					t.Fatalf("row %d: interval %q, want its text", got, iv)
+				}
+				got++
+			}
+			if err := rows.Err(); err != nil || got != n {
+				t.Fatalf("%d rows, err %v, want %d", got, err, n)
+			}
+		})
+		t.Run(strconv.Itoa(n)+"/database-sql", func(t *testing.T) {
+			rows, err := db.QueryContext(ctx, q, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rows.Close() }()
+			got := 0
+			for rows.Next() {
+				var i int64
+				var ip, iv string
+				if err := rows.Scan(&i, &ip, &iv); err != nil {
+					t.Fatalf("row %d: %v", got, err)
+				}
+				if want := wantIP(i); ip != want {
+					t.Fatalf("row %d: inet %q, want %q", got, ip, want)
+				}
+				if !strings.HasPrefix(iv, "1 day ") {
+					t.Fatalf("row %d: interval %q, want its text", got, iv)
+				}
+				got++
+			}
+			if err := rows.Err(); err != nil || got != n {
+				t.Fatalf("%d rows, err %v, want %d", got, err, n)
+			}
+		})
+	}
+}
