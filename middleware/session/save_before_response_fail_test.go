@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,17 +179,9 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 		t.Run(engineName(e), func(t *testing.T) {
 			st := newLeakStore(time.Millisecond)
 			errs := make(chan error, 64)
+			var gates atomic.Pointer[chan struct{}]
 			base := startServerWith(t, celeris.Config{Engine: e, Workers: 2, Protocol: celeris.H2C}, func(s *celeris.Server) {
 				s.Use(New(Config{Store: st}))
-				// Tells the goroutine when the handler chain has returned, so
-				// its first call is late whatever the machine's load.
-				s.Use(func(c *celeris.Context) error {
-					returned := make(chan struct{})
-					c.Set("returned", returned)
-					err := c.Next()
-					close(returned)
-					return err
-				})
 				s.GET("/late", func(c *celeris.Context) error {
 					FromContext(c).Set("seen", ".")
 					sw := c.StreamWriter()
@@ -198,12 +191,13 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 					// The valid shape (celeris#904): detach, so the Context
 					// is the goroutine's until it is done, and let the
 					// goroutine's first call come after the handler returned.
+					// The client has the whole response when the test closes
+					// the gate, so the stream's use is over whatever the load.
 					done := c.Detach()
-					v, _ := c.Get("returned")
-					returned := v.(chan struct{})
+					gate := gates.Load()
 					go func() {
 						defer done()
-						<-returned
+						<-*gate
 						time.Sleep(20 * time.Millisecond)
 						errs <- sw.WriteHeader(200, nil)
 					}()
@@ -218,12 +212,15 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 			client := matrixClient(t, true)
 			const n = 20
 			for i := 0; i < n; i++ {
+				gate := make(chan struct{})
+				gates.Store(&gate)
 				resp, err := client.Get(base + "/late")
 				if err != nil {
 					t.Fatal(err)
 				}
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
+				close(gate)
 				// Requests that take pooled sessions while the late call is pending.
 				for j := 0; j < 5; j++ {
 					r2, err := client.Get(base + "/other")
