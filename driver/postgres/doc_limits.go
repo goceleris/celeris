@@ -53,8 +53,13 @@
 // in the session's style. The interval with months, days and microseconds all at
 // their largest (smallest) value is infinity (-infinity) on PostgreSQL 17 and
 // later and an ordinary finite interval before: the driver reads the server's
-// version from ParameterStatus once per connection and prints what that server
-// prints. None of the eight
+// version from the connection's own ParameterStatus (the one [Conn.ServerParam]
+// returns, updated by a later report) and prints what that server prints. Behind a
+// connection pooler that is the version the pooler reports at connect (PgBouncer
+// forwards its server's); a server whose version changes behind a pooler while a
+// connection stays open keeps the old reading on that connection, and a version
+// string with no leading number leaves the PostgreSQL 17 reading. Only the
+// all-maximum interval depends on it. None of the eight
 // depends on DateStyle or TimeZone. The simple protocol is unchanged: a
 // statement without arguments returns the server's text, and an *any there is
 // that text as a []byte. An interval, time or timetz is not decoded to a Go time
