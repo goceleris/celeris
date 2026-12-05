@@ -311,7 +311,9 @@ func (w *Worker) retainZCSendBufsAtShutdown() {
 			case udRecv, udSend:
 				w.staleConnCQE(c, int(ud&fdMask), ud)
 			case udAccept:
-				if c.Res >= 0 && !w.fixedFiles {
+				// A poll of the limited accept (decodeGen != 0) reports a
+				// readiness mask, not a descriptor.
+				if c.Res >= 0 && !w.fixedFiles && decodeGen(ud) == 0 {
 					closeFD(int(c.Res))
 				}
 			}

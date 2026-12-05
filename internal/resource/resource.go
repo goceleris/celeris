@@ -47,7 +47,10 @@ type Resources struct {
 	// native engines (Linux). 0, the default, is off: busy polling is opt-in
 	// (celeris#1036). See celeris.Config.SocketBusyPoll.
 	SocketBusyPoll time.Duration
-	// MaxConns is the max simultaneous connections per worker (0 = unlimited).
+	// MaxConns is the user's limit on open connections, server-wide (0 = no
+	// limit, the default). It is set only from celeris.Config.MaxConns; the
+	// engines read it through Config.ConnLimit and never through Resolve, whose
+	// MaxConns is a default for sizing.
 	MaxConns int
 	// WorkloadHint is an OPTIONAL operator concurrency declaration; the only
 	// input that can make the adaptive engine START on io_uring (see WorkloadHint).
@@ -102,7 +105,9 @@ type ResolvedResources struct {
 	BufferSize int
 	// MaxEvents is the max events returned per epoll_wait call.
 	MaxEvents int
-	// MaxConns is the resolved max connections per worker.
+	// MaxConns is the resolved sizing default (65536 unless set). It is NOT the
+	// connection limit: the limit is Resources.MaxConns, the user's value, and
+	// is applied only when the user set it (Config.ConnLimit).
 	MaxConns int
 	// SocketRecv is the resolved SO_RCVBUF size.
 	SocketRecv int

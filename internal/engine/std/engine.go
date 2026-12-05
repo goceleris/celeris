@@ -15,6 +15,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 
@@ -95,6 +96,10 @@ type Engine struct {
 		closeCount atomic.Uint64
 	}
 	once sync.Once
+
+	// limiter is the server-wide connection limit (celeris.Config.MaxConns), nil
+	// when the user set none. Listen wraps the listener in a limitListener.
+	limiter *limit.Limiter
 }
 
 // New creates a new StdEngine.
@@ -109,6 +114,9 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		handler: handler,
 		cfg:     cfg,
 		logger:  cfg.Logger,
+		// The adaptive engine never builds a std engine; a standalone one
+		// builds its limiter from the user's MaxConns, nil when there is none.
+		limiter: cfg.ConnLimit(),
 	}
 	e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
 	e.drainCtx, e.drainCancel = context.WithCancelCause(context.Background())
@@ -247,6 +255,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// Wrap the listener so a transient Accept error doesn't tear the whole
 	// server down (see resilientListener).
 	ln = &resilientListener{Listener: ln, logger: e.logger}
+	if e.limiter != nil {
+		// Outside the resilient listener, so its retries after a transient
+		// error are one slot's. The connections it hands out give their slot
+		// back when closed, a hijacked one when the user closes it.
+		ln = newLimitListener(ln, e.limiter)
+	}
 	e.listener.Store(&ln)
 	e.logger.Info("std engine listening", "addr", ln.Addr().String())
 
