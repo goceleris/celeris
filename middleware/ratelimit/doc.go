@@ -3,8 +3,9 @@
 //
 // [New] returns a [celeris.HandlerFunc] that enforces per-key request limits
 // using a sharded token-bucket algorithm by default. Keys default to the client
-// IP via [celeris.Context.ClientIP]; supply [Config.KeyFunc] to key on anything
-// else (API key, user ID, etc.).
+// IP via [celeris.Context.ClientIP], which is the connection's peer address
+// unless trusted proxies are configured; supply [Config.KeyFunc] to key on
+// anything else (API key, user ID, etc.).
 //
 // Core configuration fields: [Config.RPS] and [Config.Burst] set the static
 // rate; [Config.Rate] accepts human-readable strings ("100-M", "1000-H") parsed
