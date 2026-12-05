@@ -596,6 +596,16 @@ func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, 
 		panic("path must begin with '/'")
 	}
 	validatePath(path)
+	segments := splitPath(path)
+
+	// Refuse a second parameter name at a position before anything is
+	// registered: the tree is left as it was (see paramConflict).
+	if root := r.getTree(method); root != nil {
+		if other, name := paramConflict(root, segments); other != nil {
+			panic(fmt.Sprintf("celeris: route %s %s conflicts with route %s %s: parameters :%s and :%s at the same position, give them one name",
+				method, path, method, anyRoute(other), name, other.paramKey))
+		}
+	}
 
 	async := r.resolveAsync(as)
 	// celeris#356: a route that inherits the server-level AsyncHandlers=true
@@ -631,8 +641,6 @@ func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, 
 		return route
 	}
 
-	// Split path into segments for insertion.
-	segments := splitPath(path)
 	current := root
 	for _, seg := range segments {
 		current = insertChild(current, seg)

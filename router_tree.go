@@ -71,6 +71,79 @@ func splitPath(path string) []segment {
 	return segs
 }
 
+// paramConflict returns the existing parameter node that a route made of segs
+// would sit beside under another name, and the route's name for it: the first
+// position where the route has a parameter, the tree already has one with a
+// different name, and the segments before it are the same. It reads the tree
+// and never changes it. A position where the route would split an existing
+// static node is a new position, with no sibling to conflict with.
+func paramConflict(root *node, segs []segment) (other *node, name string) {
+	n := root
+	for _, seg := range segs {
+		switch seg.kind {
+		case param:
+			key := seg.text[1:]
+			var same *node
+			for _, ch := range n.children {
+				if ch.nType != param {
+					continue
+				}
+				if ch.paramKey != key {
+					return ch, key
+				}
+				same = ch
+			}
+			if same == nil {
+				return nil, ""
+			}
+			n = same
+		case catchAll:
+			return nil, ""
+		default:
+			if n = descendStatic(n, seg.text); n == nil {
+				return nil, ""
+			}
+		}
+	}
+	return nil, ""
+}
+
+// descendStatic returns the node of n's static subtree that holds exactly text,
+// or nil when text ends inside a node or leaves the tree.
+func descendStatic(n *node, text string) *node {
+	for _, ch := range n.children {
+		if ch.nType != static {
+			continue
+		}
+		cp := longestPrefix(text, ch.path)
+		if cp == 0 {
+			continue
+		}
+		if cp < len(ch.path) {
+			return nil
+		}
+		if cp == len(text) {
+			return ch
+		}
+		return descendStatic(ch, text[cp:])
+	}
+	return nil
+}
+
+// anyRoute returns the pattern of a route registered at or below n, to name the
+// route that a conflicting registration is with.
+func anyRoute(n *node) string {
+	if n.fullPath != "" {
+		return n.fullPath
+	}
+	for _, ch := range n.children {
+		if p := anyRoute(ch); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
 func insertChild(parent *node, seg segment) *node {
 	switch seg.kind {
 	case param:

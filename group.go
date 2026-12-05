@@ -130,7 +130,9 @@ func (g *RouteGroup) Any(path string, handlers ...HandlerFunc) []*Route {
 	return routes
 }
 
-// Handle registers a handler for the given HTTP method and path pattern.
+// Handle registers a handler for the given HTTP method and path pattern. It
+// panics as [Server.Handle] does for a parameter name that conflicts with a
+// route of the same method.
 func (g *RouteGroup) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return g.handle(method, path, handlers...)
 }
