@@ -227,7 +227,7 @@ func TestResultFormatsTypeEdges(t *testing.T) {
 		"'{}'::inet[]",
 		"NULL::inet",
 		"'{1.5,NULL}'::numeric[]",
-		"'{celeris=r/celeris}'::aclitem[]",
+		"ARRAY[makeaclitem('pg_database_owner'::regrole,'pg_database_owner'::regrole,'SELECT',false)]",
 		"'a:1 b:2'::tsvector",
 		"'happy'::" + en,
 	} {
