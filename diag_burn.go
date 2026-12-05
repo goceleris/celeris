@@ -1,7 +1,9 @@
 package celeris
 
 import (
+	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -17,6 +19,9 @@ var (
 func startDiagBurn() {
 	diagBurnOnce.Do(func() {
 		n, _ := strconv.Atoi(os.Getenv("CELERIS_DIAG_BURN"))
+		if n > 0 {
+			fmt.Fprintf(os.Stderr, "[diag-burn] started %d spinning goroutines (GOMAXPROCS %d)\n", n, runtime.GOMAXPROCS(0)) // proof in server.log that the burn ran
+		}
 		for range max(n, 0) {
 			go func() {
 				for x := uint64(0); ; x++ {
