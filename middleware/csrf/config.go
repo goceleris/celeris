@@ -39,7 +39,7 @@ type Config struct {
 	// CookieMaxAge is the max-age of the CSRF cookie in seconds. Zero
 	// keeps the default; a negative value makes a session cookie, one
 	// sent with no Max-Age attribute (deleted when the browser closes).
-	// Before this rule 0 meant a session cookie and a negative value the
+	// Before v1.6.0 0 meant a session cookie and a negative value the
 	// default; the two meanings swapped, so code that passed 0 for a
 	// session cookie now passes -1.
 	// Default: 86400 (24 hours).

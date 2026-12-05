@@ -35,9 +35,12 @@ type Config struct {
 	// Default: 4096.
 	StackSize int
 
-	// DisableLogStack disables all panic logging on recovery. When true,
-	// panics are still caught and the error handler is called, but no log
-	// entry is emitted. Default: false (panics are logged with stack traces).
+	// DisableLogStack turns off the "panic recovered" entry, the one that
+	// carries the stack trace. Panics are still caught and the error handler
+	// is called. The other entries are still logged: "panic after context
+	// cancelled", "panic after response committed", "panic in error handler"
+	// and "broken pipe" (turned off by [Config.DisableBrokenPipeLog]).
+	// Default: false.
 	DisableLogStack bool
 
 	// StackAll captures all goroutine stacks, not just the current one.

@@ -45,25 +45,25 @@ type Config struct {
 	// DisableLive turns off the liveness probe. By default (false) the
 	// probe answers on [Config.LivePath]. When true, requests for that
 	// path pass through to the next handler, and LivePath is ignored (it
-	// is neither validated nor compared with the other paths). It
-	// replaces the old way of turning the probe off, an empty LivePath,
-	// which now keeps the default path.
+	// is neither validated nor compared with the other paths). Before
+	// v1.6.0 an empty LivePath turned the probe off; it now keeps the default
+	// path.
 	DisableLive bool
 
 	// DisableReady turns off the readiness probe. By default (false) the
 	// probe answers on [Config.ReadyPath]. When true, requests for that
 	// path pass through to the next handler, and ReadyPath is ignored (it
-	// is neither validated nor compared with the other paths). It
-	// replaces the old way of turning the probe off, an empty ReadyPath,
-	// which now keeps the default path.
+	// is neither validated nor compared with the other paths). Before
+	// v1.6.0 an empty ReadyPath turned the probe off; it now keeps the default
+	// path.
 	DisableReady bool
 
 	// DisableStart turns off the startup probe. By default (false) the
 	// probe answers on [Config.StartPath]. When true, requests for that
 	// path pass through to the next handler, and StartPath is ignored (it
-	// is neither validated nor compared with the other paths). It
-	// replaces the old way of turning the probe off, an empty StartPath,
-	// which now keeps the default path.
+	// is neither validated nor compared with the other paths). Before
+	// v1.6.0 an empty StartPath turned the probe off; it now keeps the default
+	// path.
 	DisableStart bool
 
 	// LiveChecker reports whether the process is alive.

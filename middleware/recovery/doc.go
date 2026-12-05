@@ -14,7 +14,7 @@
 //   - [Config].ErrorHandler: error handler (receives the panic as an error).
 //   - [Config].BrokenPipeHandler: custom handler for broken pipe / ECONNRESET panics.
 //   - [Config].StackSize: max bytes for stack trace capture (default 4096; zero or negative keeps the default).
-//   - [Config].DisableLogStack: suppress all panic log output when true.
+//   - [Config].DisableLogStack: turn off the "panic recovered" entry (the one with the stack); other panic entries are still logged.
 //   - [Config].LogLevel: a [slog.Leveler] for normal panic entries, read at each log call, so a [slog.LevelVar] works (nil keeps the default [slog.LevelError]; [slog.LevelInfo] is a value).
 //   - [Config].Logger: slog logger (default [slog.Default]).
 //   - [Config].Skip / [Config].SkipPaths: skip recovery for selected requests.
