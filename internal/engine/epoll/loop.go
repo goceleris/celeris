@@ -726,7 +726,6 @@ func (l *Loop) run(ctx context.Context) {
 			now = l.cachedNow
 			l.loopSlot.Enter(now) // the batch below runs handlers: a stuck one shows (celeris#1170)
 		}
-		timerOnly := false // the batch is the sweep timer's tick and nothing else (celeris#1194)
 		for i := range n {
 			ev := &l.events[i]
 			fd := int(ev.Fd)
@@ -754,7 +753,6 @@ func (l *Loop) run(ctx context.Context) {
 				if l.sweepDue(mono.Now()) {
 					l.checkTimeouts()
 				}
-				timerOnly = n == 1
 				continue
 			}
 
@@ -880,7 +878,9 @@ func (l *Loop) run(ctx context.Context) {
 		// each time (a wait of 1 ms ten times, then 2 ms, where an idle loop
 		// settles at 4 ms), which is 675 wakeups a second on an idle loop
 		// where 215 are enough (measured, docker arm64).
-		if n > 0 && !timerOnly {
+		// ZIDLE (cost lane of the sse-fanout pair, never merged): a round whose only event is the sweep timer's tick counts as activity again and resets the idle
+		// back-off, as in v1.5.11 (celeris#1194 / #1197 undone for this one decision); everything else of #1197 is unchanged.
+		if n > 0 {
 			l.consecutiveEmpty = 0
 		} else if owedDriverReads == 0 {
 			l.consecutiveEmpty++
