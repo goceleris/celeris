@@ -948,10 +948,13 @@ type Config struct {
 	OnDisconnect func(addr string)
 
 	// TrustedProxies is a list of trusted proxy CIDR ranges (e.g., "10.0.0.0/8",
-	// "172.16.0.0/12", "192.168.0.0/16"). When set, ClientIP() only trusts
-	// X-Forwarded-For hops from these networks. When empty (the default),
-	// ClientIP() does not trust forwarding headers: it returns the
-	// connection's peer address and ignores X-Forwarded-For and X-Real-Ip.
+	// "172.16.0.0/12", "192.168.0.0/16"). When set, ClientIP() reads
+	// X-Forwarded-For and X-Real-Ip only if the connection's immediate peer is
+	// itself inside these networks (any other peer is reported as the peer
+	// address), and then only trusts X-Forwarded-For hops from these networks.
+	// When empty (the default), ClientIP() does not trust forwarding headers:
+	// it returns the connection's peer address and ignores X-Forwarded-For and
+	// X-Real-Ip.
 	TrustedProxies []string
 
 	// Logger is the structured logger (default slog.Default()).

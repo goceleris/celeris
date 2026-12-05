@@ -1712,3 +1712,113 @@ func TestClientIPOverrideBeatsEverything(t *testing.T) {
 		t.Fatalf("expected override 192.0.2.99, got %q", got)
 	}
 }
+
+// TestClientIPUntrustedPeer pins that with trusted proxies configured the
+// forwarding headers are honoured only when the immediate peer is itself
+// inside them; any other peer is reported as it is.
+func TestClientIPUntrustedPeer(t *testing.T) {
+	tests := []struct {
+		name     string
+		remote   string
+		headers  [][2]string
+		cidrs    []string
+		expected string
+	}{
+		{
+			name:     "x-forwarded-for from an untrusted peer",
+			remote:   "198.51.100.7:5000",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "198.51.100.7",
+		},
+		{
+			name:     "x-forwarded-for chain from an untrusted peer",
+			remote:   "198.51.100.7:5000",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50, 10.0.0.1"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "198.51.100.7",
+		},
+		{
+			name:     "x-real-ip from an untrusted peer",
+			remote:   "198.51.100.7:5000",
+			headers:  [][2]string{{"x-real-ip", "203.0.113.50"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "198.51.100.7",
+		},
+		{
+			name:   "both headers from an untrusted peer",
+			remote: "198.51.100.7:5000",
+			headers: [][2]string{
+				{"x-forwarded-for", "203.0.113.50"},
+				{"x-real-ip", "203.0.113.51"},
+			},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "198.51.100.7",
+		},
+		{
+			name:     "x-forwarded-for from a trusted peer",
+			remote:   "10.0.0.2:5000",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "203.0.113.50",
+		},
+		{
+			name:     "x-real-ip from a trusted peer",
+			remote:   "10.0.0.2:5000",
+			headers:  [][2]string{{"x-real-ip", "203.0.113.51"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "203.0.113.51",
+		},
+		{
+			name:     "ipv6 peer outside the trusted networks",
+			remote:   "[2001:db8::9]:5000",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"fd00::/8"},
+			expected: "2001:db8::9",
+		},
+		{
+			name:     "ipv6 peer inside the trusted networks",
+			remote:   "[fd00::2]:5000",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"fd00::/8"},
+			expected: "203.0.113.50",
+		},
+		{
+			name:     "ipv4-mapped peer outside the trusted networks",
+			remote:   "[::ffff:198.51.100.7]:5000",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "::ffff:198.51.100.7",
+		},
+		{
+			name:     "ipv4-mapped peer inside the trusted networks",
+			remote:   "[::ffff:10.0.0.2]:5000",
+			headers:  [][2]string{{"x-real-ip", "203.0.113.51"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "203.0.113.51",
+		},
+		{
+			name:     "peer that is not an ip address",
+			remote:   "@",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "@",
+		},
+		{
+			name:     "no peer address",
+			remote:   "",
+			headers:  [][2]string{{"x-forwarded-for", "203.0.113.50"}},
+			cidrs:    []string{"10.0.0.0/8"},
+			expected: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := clientIPContext(t, tt.remote, tt.headers, tt.cidrs...)
+			if got := c.ClientIP(); got != tt.expected {
+				t.Fatalf("expected %q, got %q", tt.expected, got)
+			}
+		})
+	}
+}

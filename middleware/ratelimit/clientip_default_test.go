@@ -65,3 +65,38 @@ func TestDefaultKeyIsPeerHostWithoutPort(t *testing.T) {
 	_, err = testutil.RunMiddleware(t, mw, celeristest.WithRemoteAddr("203.0.113.10:4000"))
 	testutil.AssertNoError(t, err)
 }
+
+// TestDefaultKeyWithTrustedProxies pins both directions when trusted proxies
+// are configured: forwarding headers choose the key only when the peer is a
+// trusted proxy.
+func TestDefaultKeyWithTrustedProxies(t *testing.T) {
+	const requests = 20
+	run := func(t *testing.T, remote string) (passed int) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mw := New(Config{RPS: 0.001, Burst: 1, CleanupInterval: time.Hour, CleanupContext: ctx})
+		for i := range requests {
+			_, err := testutil.RunMiddleware(t, mw,
+				celeristest.WithTrustedProxies("10.0.0.0/8"),
+				celeristest.WithRemoteAddr(remote),
+				celeristest.WithHeader("x-forwarded-for", fmt.Sprintf("198.51.100.%d", i+1)),
+			)
+			if err == nil {
+				passed++
+			}
+		}
+		return passed
+	}
+
+	t.Run("untrusted peer", func(t *testing.T) {
+		if got := run(t, "203.0.113.9:4000"); got != 1 {
+			t.Fatalf("burst-1 limiter passed %d of %d requests from one untrusted peer, want 1", got, requests)
+		}
+	})
+	t.Run("trusted peer", func(t *testing.T) {
+		if got := run(t, "10.0.0.2:4000"); got != requests {
+			t.Fatalf("burst-1 limiter passed %d of %d requests with distinct forwarded clients, want %d", got, requests, requests)
+		}
+	})
+}
