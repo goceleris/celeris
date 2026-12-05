@@ -66,9 +66,20 @@ type fuzzRig struct {
 func newFuzzRig(t *testing.T) *fuzzRig {
 	t.Helper()
 	dsn := dsnFromEnv(t)
+	// The pools are opened on the engine of the run (CELERIS_CONFORMANCE_ENGINE), so
+	// the engine arms of the suite read the 1000-row batches through the event
+	// loop, where a result streams; standalone, the Pool runs as the suite always did.
+	open := func(dsn string) *postgres.Pool {
+		p, err := openPoolEngine(dsn, postgres.WithMaxOpen(2))
+		if err != nil {
+			t.Fatalf("postgres.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
+	}
 	r := &fuzzRig{
-		cached:  openSettingsPool(t, dsn),
-		unnamed: openSettingsPool(t, withParams(dsn, "auto_cache_statements=false")),
+		cached:  open(dsn),
+		unnamed: open(withParams(dsn, "auto_cache_statements=false")),
 		db:      openDB(t),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
