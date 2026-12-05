@@ -49,6 +49,10 @@
 // /users/settings, /users/search and /users/:id registered, /users/se is
 // answered by /users/:id with id "se". Repeated slashes inside a request path
 // are collapsed before the lookup.
+// Registering a route that already exists (the same method and pattern, or a
+// catch-all at the same position under another name) replaces the earlier
+// handler and logs a warning; a replaced catch-all takes the new name, so
+// /f/*a followed by /f/*b answers with the parameter "b".
 //
 // By default handlers run inline on the I/O worker; mark I/O-bound routes with
 // [Route.Async] (or flip the default via [Config.AsyncHandlers]) to dispatch

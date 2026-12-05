@@ -88,6 +88,9 @@ func insertChild(parent *node, seg segment) *node {
 		key := seg.text[1:] // strip '*'
 		for _, ch := range parent.children {
 			if ch.nType == catchAll {
+				// A catch-all registered again takes the new name along with the
+				// new handler (addRoute replaces that and logs the overwrite).
+				ch.paramKey = key
 				return ch
 			}
 		}
