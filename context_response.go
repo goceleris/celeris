@@ -2100,13 +2100,24 @@ func (sw *StreamWriter) Unsent() int {
 // [net.ErrClosed] if the connection ends first (the peer left, the server shut
 // down, the write timeout closed a stalled peer), [ErrStreamRefused] if the
 // engine cut the response at its limit, or ctx's error. It returns nil at once
-// when Unsent is already at most maxUnsent. WaitDrain never blocks an event
-// loop: called on one it returns [ErrWaitOnLoop] at once, whether or not
-// anything is unsent, so a handler that waits on the loop fails the first time
-// it runs and not only under a slow client. A handler that streams a large
+// when Unsent is already at most maxUnsent. On a detached connection called on
+// an event loop it returns [ErrWaitOnLoop] at once, whether or not anything is
+// unsent, so a handler that waits on the loop fails the first time it runs and
+// not only under a slow client (before Detach it returns
+// [ErrWaitBeforeDetach], on any thread). A handler that streams a large
 // response and waits must run on a goroutine: mark the route [Route.Async]
 // (it then also waits on HTTP/2) or [Context.Detach] and write from a
 // goroutine (HTTP/1.1).
+//
+// How soon it returns: the wait looks at the connection from time to time, it is
+// not woken by the engine, so that the engine's send paths carry nothing for it.
+// The interval follows the drain: it estimates how fast the client takes bytes
+// and sleeps about as long as the queue needs to come down to the mark, never
+// less than 50 microseconds and never more than 50 milliseconds. A queue that
+// reaches the mark, and a connection that ends, are noticed within that
+// ceiling of 50 ms (usually within a small fraction of the time the drain
+// takes); ctx ends the wait at once. A waiter whose client is slow therefore
+// costs the engine at most 20 short looks a second.
 //
 // A wait is ended by the connection and by ctx, nothing else. The server's
 // WriteTimeout (60 s unless set) closes a detached connection whose peer takes
@@ -2118,9 +2129,9 @@ func (sw *StreamWriter) Unsent() int {
 // connection: the engine keeps sending to the client and other connections are
 // not affected.
 //
-// A wait costs nothing on a connection that never calls it. The state it
-// needs is made by the first WaitDrain of a connection. Calls on one
-// StreamWriter must not be concurrent, as for its other methods.
+// A connection that never calls WaitDrain pays nothing for it: nothing is
+// allocated for it, and no engine path does anything on its account. Calls on
+// one StreamWriter must not be concurrent, as for its other methods.
 func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 	if sw.refused != nil {
 		return sw.refused

@@ -76,13 +76,14 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 var ErrStreamRefused = conn.ErrWriteRefused
 
 // ErrWaitOnLoop is what [StreamWriter.WaitDrain] returns, at once and without
-// waiting, when it is called where waiting would stall an event loop: on the
-// thread of an epoll or io_uring event loop (a handler the engine runs inline:
-// a route that is not marked Async, unless [Config.AsyncHandlers] or the
-// adaptive promotion has moved it to a goroutine), or, on HTTP/2, from a
-// handler that is not on the worker pool. Wait from a goroutine
-// ([Context.Detach] on HTTP/1.1) or mark the route [Route.Async]. It is a
-// programming error to be found in a test, not a condition to retry.
+// waiting, when it is called on a detached connection where waiting would stall
+// an event loop: on the thread of an epoll or io_uring event loop (a handler
+// the engine runs inline: a route that is not marked Async, until the adaptive
+// promotion of [Config.AsyncHandlers] has moved it to a goroutine; setting
+// AsyncHandlers alone does not move a route), or, on HTTP/2, from a handler
+// that is not on the worker pool. Wait from a goroutine ([Context.Detach] on
+// HTTP/1.1) or mark the route [Route.Async]. It is a programming error to be
+// found in a test, not a condition to retry.
 var ErrWaitOnLoop = conn.ErrWaitOnLoop
 
 // ErrWaitBeforeDetach is what [StreamWriter.WaitDrain] returns, at once and

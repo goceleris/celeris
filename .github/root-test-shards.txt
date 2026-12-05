@@ -105,10 +105,9 @@ b TestShutdownPoolWaitGateRequestsInProgressAndIdleConns885
 b TestShutdownIdleAndInProgressH1ConnsWithoutHTTP2_1165
 b TestShutdownPoolWaitGateClosesIdleH1AndEndsDetached885
 
-# StreamWriter.WaitDrain (celeris#1542): paced streams, stalls and both-ends-blocked cells, 9 to 36 s each under -race (97 s without it for the large streams, which skip under it), shared out between a and b.
+# StreamWriter.WaitDrain (celeris#1542): paced streams, stalls and both-ends-blocked cells, 9 to 36 s each under -race (the 256 MiB and 1 GiB streams are TestWaitDrainLargeStreams in ./test/server, run without -race by the large-response job), shared out between a and b.
 a TestWaitDrainNativeAfterDetach
 a TestWaitDrainNativePeerCloses
 a TestWaitDrainNativeStallEndsByWriteTimeout
 b TestWaitDrainNativeBothEndsBlocked
 b TestWaitDrainAdaptiveSwitchMidStream
-b TestWaitDrainNativeLargeStreams

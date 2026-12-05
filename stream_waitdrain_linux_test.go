@@ -406,33 +406,46 @@ func wdBackground() (context.Context, context.CancelFunc) {
 	return context.WithCancel(context.Background())
 }
 
+// wdBareBackground is context.Background() itself: its Done channel is nil, the
+// path of a wait that has nothing to register with.
+func wdBareBackground() (context.Context, context.CancelFunc) {
+	return context.Background(), func() {}
+}
+
 // Ends of a wait: the peer closes, or resets. With WriteTimeout off and no
 // deadline the wait holds as long as the peer stays connected, which is
-// documented, and ends with the connection.
+// documented, and ends with the connection. Both a ctx that can be cancelled and
+// the bare context.Background() (a nil Done channel) are tried.
 func TestWaitDrainNativePeerCloses(t *testing.T) {
-	for _, rst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("rst=%v", rst), func(t *testing.T) {
-			wdForEachEngine(t, func(t *testing.T, e EngineType) {
-				res := make(chan wdStall, 1)
-				addr, _ := wdStartNative(t, e, Config{WriteTimeout: -1}, func(s *Server) {
-					s.GET("/x", wdStallHandler(wdBackground, res)).Async()
+	ctxs := []struct {
+		name string
+		mk   func() (context.Context, context.CancelFunc)
+	}{{"cancellable ctx", wdBackground}, {"bare Background", wdBareBackground}}
+	for _, c := range ctxs {
+		for _, rst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/rst=%v", c.name, rst), func(t *testing.T) {
+				wdForEachEngine(t, func(t *testing.T, e EngineType) {
+					res := make(chan wdStall, 1)
+					addr, _ := wdStartNative(t, e, Config{WriteTimeout: -1}, func(s *Server) {
+						s.GET("/x", wdStallHandler(c.mk, res)).Async()
+					})
+					nc := wdHold(t, addr, "/x")
+					select {
+					case out := <-res:
+						t.Fatalf("WaitDrain returned (%v) while the peer was connected, WriteTimeout is off and ctx has no deadline", out.err)
+					case <-time.After(1500 * time.Millisecond): // holds: that is the documented behavior without a deadline
+					}
+					if rst {
+						_ = nc.(*net.TCPConn).SetLinger(0)
+					}
+					_ = nc.Close()
+					out := wdWait(t, res, 15*time.Second, "the wait after the peer closed")
+					if !errors.Is(out.err, net.ErrClosed) {
+						t.Errorf("WaitDrain after the peer closed = %v, want an error wrapping net.ErrClosed", out.err)
+					}
 				})
-				nc := wdHold(t, addr, "/x")
-				select {
-				case out := <-res:
-					t.Fatalf("WaitDrain returned (%v) while the peer was connected, WriteTimeout is off and ctx has no deadline", out.err)
-				case <-time.After(1500 * time.Millisecond): // holds: that is the documented behavior without a deadline
-				}
-				if rst {
-					_ = nc.(*net.TCPConn).SetLinger(0)
-				}
-				_ = nc.Close()
-				out := wdWait(t, res, 15*time.Second, "the wait after the peer closed")
-				if !errors.Is(out.err, net.ErrClosed) {
-					t.Errorf("WaitDrain after the peer closed = %v, want an error wrapping net.ErrClosed", out.err)
-				}
 			})
-		})
+		}
 	}
 }
 
@@ -737,38 +750,4 @@ func TestWaitDrainAdaptiveSwitchMidStream(t *testing.T) {
 		t.Errorf("unsent reached %d across the switch, want at most %d", out.maxUnsent, bound)
 	}
 	t.Logf("switched %v -> %v -> back with %d waits, max unsent %d KiB", before, mid, out.waits, out.maxUnsent>>10)
-}
-
-// 256 MiB and 1 GiB to a client that reads at about 200 MB/s: both complete,
-// and what the engine holds unsent never passes the high mark plus a chunk
-// (the 64 MiB limit is never near).
-func TestWaitDrainNativeLargeStreams(t *testing.T) {
-	if testing.Short() {
-		t.Skip("streams 1.25 GiB through loopback")
-	}
-	if wdRaceEnabled {
-		t.Skip("the race detector makes a GiB take minutes; the paced streams of TestWaitDrainNativeAfterDetach run under it")
-	}
-	sizes := []int64{256 << 20, 1 << 30}
-	for _, total := range sizes {
-		t.Run(fmt.Sprintf("%dMiB", total>>20), func(t *testing.T) {
-			wdForEachEngine(t, func(t *testing.T, e EngineType) {
-				const chunk, high, low = 256 << 10, 8 << 20, 1 << 20
-				res := make(chan wdStreamResult, 1)
-				addr, _ := wdStartNative(t, e, Config{}, func(s *Server) {
-					s.GET("/x", wdPaced(wdRoute{async: true, goro: true}, total, chunk, high, low, res)).Async()
-				})
-				start := time.Now()
-				got, err := wdSlowGet("http://"+addr+"/x", 1<<20, 5*time.Millisecond)
-				out := wdWait(t, res, 120*time.Second, "writer")
-				if err != nil || got != total || out.err != nil {
-					t.Fatalf("client got %d of %d (err %v), writer err %v", got, total, err, out.err)
-				}
-				if bound := high + chunk + 4096; out.maxUnsent > bound {
-					t.Errorf("unsent reached %d MiB, want at most %d", out.maxUnsent>>20, bound>>20)
-				}
-				t.Logf("%v: %d MiB in %v, %d waits, max unsent %d MiB", e, total>>20, time.Since(start).Round(time.Millisecond), out.waits, out.maxUnsent>>20)
-			})
-		})
-	}
 }

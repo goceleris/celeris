@@ -190,19 +190,18 @@ func (d *detachedStreamErr) Unsent() int {
 }
 
 // WaitDrain is conn.DrainQuery for a detached conn: it blocks the calling
-// goroutine until at most max bytes are queued, the conn ends (conn.ErrConnClosed,
-// or conn.ErrWriteRefused when the engine cut the response) or ctx is done.
-// On an event loop's thread it returns conn.ErrWaitOnLoop at once, queued or
-// not: that thread is the one that sends the bytes, and a wait there would
-// stall every conn of the loop until ctx ended. The wait state is made here, on
-// the first call, under detachMu.
+// goroutine until at most maxUnsent bytes are unsent, the conn ends
+// (conn.ErrConnClosed, or conn.ErrWriteRefused when the engine cut the
+// response) or ctx is done. It polls the conn under detachMu at a short backoff
+// (conn.PollDrain), so the send paths of the engine carry nothing for it. On an
+// event loop's thread it returns conn.ErrWaitOnLoop at once, queued or not: that
+// thread is the one that sends the bytes, and a wait there would stall every
+// conn of the loop until ctx ended.
 func (d *detachedStreamErr) WaitDrain(ctx context.Context, maxUnsent int) error {
 	if conn.OnLoopThread() {
 		return conn.ErrWaitOnLoop
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.cs.h1State.Drain(d.mu, d).Wait(ctx, maxUnsent)
+	return conn.PollDrain(ctx, maxUnsent, d.mu, d)
 }
 
 // DrainState is conn.DrainHost: the queued bytes and the error that ends a
@@ -216,15 +215,6 @@ func (d *detachedStreamErr) DrainState() (int, error) {
 		return 0, conn.ErrConnClosed
 	}
 	return csPendingBytes(cs), nil
-}
-
-// wakeDrain wakes a goroutine in WaitDrain. detachMu is held. It is called
-// where the conn's queue went down or the conn ended, and only for a conn that
-// has a detachMu.
-func (cs *connState) wakeDrain() {
-	if h := cs.h1State; h != nil {
-		h.WakeDrain()
-	}
 }
 
 // connState holds per-connection state for the epoll engine.

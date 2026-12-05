@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 )
 
-// fakeDrainHost is a connection as Drain sees it, guarded by mu.
+// fakeDrainHost is a connection as PollDrain sees it, guarded by mu.
 type fakeDrainHost struct {
 	mu     sync.Mutex
 	unsent int
@@ -18,114 +19,144 @@ type fakeDrainHost struct {
 
 func (h *fakeDrainHost) DrainState() (int, error) { return h.unsent, h.err }
 
-func (h *fakeDrainHost) set(d *Drain, unsent int, err error) {
+func (h *fakeDrainHost) set(unsent int, err error) {
 	h.mu.Lock()
 	h.unsent, h.err = unsent, err
-	d.Wake()
 	h.mu.Unlock()
 }
 
-func TestDrainWaitsForTheMarkAndEnds(t *testing.T) {
+func pollAsync(ctx context.Context, h *fakeDrainHost, mark int) chan error {
+	ch := make(chan error, 1)
+	go func() { ch <- PollDrain(ctx, mark, &h.mu, h) }()
+	return ch
+}
+
+// A wait ends when the queue is at the mark, not before, and a drained
+// connection does not wait at all.
+func TestPollDrainWaitsForTheMark(t *testing.T) {
 	h := &fakeDrainHost{unsent: 100}
-	d := NewDrain(&h.mu, h)
-	wait := func(ctx context.Context, mark int) chan error {
-		ch := make(chan error, 1)
-		go func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			ch <- d.Wait(ctx, mark)
-		}()
-		return ch
-	}
-	ch := wait(context.Background(), 10)
-	time.Sleep(20 * time.Millisecond)
-	h.set(d, 50, nil)
+	ch := pollAsync(context.Background(), h, 10)
+	time.Sleep(30 * time.Millisecond)
+	h.set(50, nil)
 	select {
 	case err := <-ch:
 		t.Fatalf("returned %v above the mark", err)
-	case <-time.After(30 * time.Millisecond):
+	case <-time.After(80 * time.Millisecond):
 	}
-	h.set(d, 10, nil)
-	if err := <-ch; err != nil {
-		t.Fatalf("at the mark: %v", err)
+	h.set(10, nil)
+	select {
+	case err := <-ch:
+		if err != nil {
+			t.Fatalf("at the mark: %v", err)
+		}
+	case <-time.After(drainPollCeiling + time.Second):
+		t.Fatal("not ended within the ceiling after the queue reached the mark")
 	}
+	start := time.Now()
+	if err := PollDrain(context.Background(), 10, &h.mu, h); err != nil || time.Since(start) > 50*time.Millisecond {
+		t.Fatalf("a drained connection: %v after %v", err, time.Since(start))
+	}
+}
 
+// The ends: the host's error (a close), ctx cancel and deadline, a ctx done
+// before the call, and a negative mark that means 0. A close is noticed within the
+// ceiling.
+func TestPollDrainEnds(t *testing.T) {
 	errEnd := errors.New("ended")
-	h.set(d, 100, nil)
-	ch = wait(context.Background(), 0)
-	time.Sleep(20 * time.Millisecond)
-	h.set(d, 100, errEnd)
-	if err := <-ch; !errors.Is(err, errEnd) {
-		t.Fatalf("after the host ended: %v", err)
+	h := &fakeDrainHost{unsent: 100}
+	ch := pollAsync(context.Background(), h, 0)
+	time.Sleep(30 * time.Millisecond)
+	closedAt := time.Now()
+	h.set(100, errEnd)
+	select {
+	case err := <-ch:
+		if !errors.Is(err, errEnd) {
+			t.Fatalf("after the host ended: %v", err)
+		}
+		if d := time.Since(closedAt); d > drainPollCeiling+time.Second {
+			t.Fatalf("a close was noticed after %v, want within the ceiling %v", d, drainPollCeiling)
+		}
+	case <-time.After(drainPollCeiling + 2*time.Second):
+		t.Fatal("a close did not end the wait")
 	}
 
-	h.set(d, 100, nil)
+	h = &fakeDrainHost{unsent: 100}
 	ctx, cancel := context.WithCancel(context.Background())
-	ch = wait(ctx, 0)
-	time.Sleep(20 * time.Millisecond)
+	ch = pollAsync(ctx, h, 0)
+	time.Sleep(30 * time.Millisecond)
 	cancel()
 	if err := <-ch; !errors.Is(err, context.Canceled) {
 		t.Fatalf("after cancel: %v", err)
 	}
-	if d.waiters != 0 {
-		t.Fatalf("%d waiters left registered", d.waiters)
+	dctx, dcancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer dcancel()
+	if err := PollDrain(dctx, 0, &h.mu, h); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline: %v", err)
+	}
+	if err := PollDrain(ctx, 0, &h.mu, h); !errors.Is(err, context.Canceled) {
+		t.Fatalf("done before the call: %v", err)
+	}
+	emptyHost := &fakeDrainHost{}
+	if err := PollDrain(context.Background(), -7, &emptyHost.mu, emptyHost); err != nil {
+		t.Fatalf("negative mark on a drained host: %v", err)
 	}
 }
 
-// Two waiters with different marks: the wake serves the one that is due, and the
-// other keeps waiting.
-func TestDrainTwoWaiters(t *testing.T) {
-	h := &fakeDrainHost{unsent: 100}
-	d := NewDrain(&h.mu, h)
-	run := func(mark int) chan error {
-		ch := make(chan error, 1)
-		go func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			ch <- d.Wait(context.Background(), mark)
-		}()
-		return ch
-	}
-	low, high := run(10), run(60)
-	time.Sleep(30 * time.Millisecond)
-	h.set(d, 50, nil)
-	if err := <-high; err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-low:
-		t.Fatalf("the waiter of mark 10 returned %v at 50", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	h.set(d, 0, nil)
-	if err := <-low; err != nil {
-		t.Fatal(err)
-	}
-}
+// The interval follows the drain: a queue draining at a steady rate is looked
+// at about when it will reach the mark, not at every millisecond, and a stalled
+// one settles at the ceiling.
+func TestPollDrainIntervalFollowsTheDrain(t *testing.T) {
+	var polls atomic.Int64
+	DrainPollHook = func() { polls.Add(1) }
+	defer func() { DrainPollHook = nil }()
 
-// A connection that never waits holds a nil pointer and wakes nothing; the first
-// Drain makes the state, once.
-func TestH1StateDrainIsLazy(t *testing.T) {
-	s := NewH1State()
-	if s.drain != nil {
-		t.Fatal("a new H1State holds a drain")
+	// 1000 bytes drain at 10 KB/s: 100 ms to the mark at 0.
+	h := &fakeDrainHost{unsent: 1000}
+	start := time.Now()
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			el := time.Since(start)
+			h.set(max(0, 1000-int(el.Seconds()*10000)), nil)
+		}
+	}()
+	err := PollDrain(context.Background(), 0, &h.mu, h)
+	close(stop)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
 	}
-	s.WakeDrain() // no state: nothing to wake
-	h := &fakeDrainHost{}
-	d := s.Drain(&h.mu, h)
-	if d == nil || s.Drain(&h.mu, h) != d {
-		t.Fatal("Drain did not make the state once")
+	if n := polls.Load(); n > 12 {
+		t.Errorf("%d looks for a 100 ms drain, want a handful (the first few at the floor, then one about when it empties)", n)
+	}
+	if took > 100*time.Millisecond+drainPollCeiling+200*time.Millisecond {
+		t.Errorf("took %v for a 100 ms drain", took)
+	}
+
+	// A stalled peer: nothing drains. The looks settle at the ceiling: about
+	// 20 a second, not 1000.
+	polls.Store(0)
+	stalled := &fakeDrainHost{unsent: 1000}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if err := PollDrain(ctx, 0, &stalled.mu, stalled); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if n := polls.Load(); n > 45 {
+		t.Errorf("%d looks in 1.5 s at a stall, want at most about 30 (20 a second at the ceiling)", n)
 	}
 }
 
 // H1State is allocated one per connection. It holds pointers and is over 512
-// bytes, so the allocator adds an 8-byte header and the object is
-// size+8 bytes: 696+8 is exactly the 704-byte Go size class, and one more
-// word makes it 712, the 768 class, 64 bytes more for every connection of the
-// server, whether or not it ever waits (measured: +65 B/op in
-// BenchmarkDetachAllocs). The field that points to the drain state is paid for by
-// packing the two chunk flags together. Put a new field into a hole, or raise
-// this bound on purpose, with a measurement.
+// bytes, so the allocator adds an 8-byte header and the object is size+8 bytes:
+// 696+8 is exactly the 704-byte Go size class, and one more word makes it 712,
+// the 768 class, 64 more bytes for every connection of the server. Put a new
+// field into a hole, or raise this bound on purpose, with a measurement.
 func TestH1StateStaysInItsSizeClass(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("size classes below are the 64-bit ones")

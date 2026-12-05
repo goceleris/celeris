@@ -11,7 +11,6 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/goceleris/celeris/internal/ctxkit"
@@ -166,19 +165,16 @@ type H1State struct {
 	// (AtRequestBoundary) uses it to refuse a conn whose buffer holds a
 	// half-received chunked body.
 	chunkedInProgress bool
-	// chunkAliased: chunkBuf is a view of state.buffer's array (scanChunked),
-	// so the buffer must be given up before it is written again. Declared beside
-	// chunkedInProgress so the two flags share one word: apart they left seven
-	// bytes of padding each, which put H1State over the Go size class it is
-	// allocated in (see TestH1StateStaysInItsSizeClass).
-	chunkAliased bool
-	chunkHeadLen int
+	chunkHeadLen      int
 	// chunkExcess is the non-data framing of the chunked request in flight
 	// beyond what its data pays for, as net/http counts it (celeris#889): each
 	// chunk adds its size line and the CRLF after its data, takes off 16 plus
 	// twice its data, and the sum is floored at 0. Past maxChunkExcess the
 	// request is refused. Carried across ProcessH1 calls with the body.
 	chunkExcess int64
+	// chunkAliased: chunkBuf is a view of state.buffer's array (scanChunked),
+	// so the buffer must be given up before it is written again.
+	chunkAliased bool
 	// chunkBuf is the decoded chunked body of the request in flight. It is
 	// handed to the handler and dropped, never reused: a handler may keep
 	// c.Body() until it returns, and an async or detached one longer. A large
@@ -186,7 +182,6 @@ type H1State struct {
 	chunkBuf           []byte
 	req                h1.Request
 	rw                 h1ResponseAdapter // embedded — reused per request, avoids heap alloc
-	drain              *Drain            // the wait of a detached conn for its unsent bytes; nil until the first WaitDrain (drain.go)
 	stream             *stream.Stream    // per-connection cached stream (avoids pool Get/Put per request)
 	RemoteAddr         string
 	HijackFn           func() (net.Conn, error)                            // set by engine; nil if unsupported
@@ -491,26 +486,6 @@ type WriteErrQuery interface {
 // the detached query with the write hook (UpdateWriteFn). nil removes it.
 func (s *H1State) SetWriteErrQuery(q WriteErrQuery) {
 	s.rw.writeErr = q
-}
-
-// Drain returns the connection's wait for its unsent bytes, making it on the
-// first call. The engine calls it with the connection's detach lock held, from
-// a WaitDrain, so that a connection that never waits allocates nothing for it
-// (host is the engine's query of the connection).
-func (s *H1State) Drain(mu *sync.Mutex, host DrainHost) *Drain {
-	if s.drain == nil {
-		s.drain = NewDrain(mu, host)
-	}
-	return s.drain
-}
-
-// WakeDrain wakes a goroutine waiting in WaitDrain, if there is one. The
-// engine calls it with the connection's detach lock held after a flush, a send
-// completion or a close changed what the connection has queued.
-func (s *H1State) WakeDrain() {
-	if d := s.drain; d != nil {
-		d.Wake()
-	}
 }
 
 // SetWriteBodyFn installs a scatter-gather body writer on the response

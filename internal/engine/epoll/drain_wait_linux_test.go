@@ -19,9 +19,6 @@ import (
 // wake, the ends of a wait, the loop-thread guard, and the cost of a conn that
 // never asks.
 
-// drainSink keeps a rig alive past its function.
-var drainSink *detachedStreamErr
-
 func drainRig() (*connState, *detachedStreamErr, *sync.Mutex) {
 	mu := &sync.Mutex{}
 	cs := &connState{detachMu: mu, h1State: conn.NewH1State()}
@@ -37,8 +34,9 @@ func setUnsent(cs *connState, mu *sync.Mutex, n int) {
 }
 
 // A conn that never asks pays nothing: the query is the allocation Detach
-// always made, at its size, Unsent allocates nothing, and the wait state is made
-// by the first WaitDrain, once.
+// always made, at its size, with no state of a wait in it, and the send paths
+// of the engine call nothing for it (there is no wake). Unsent allocates
+// nothing, and a WaitDrain that finds the conn drained allocates nothing.
 func TestDrainCostsNothingUntilAsked(t *testing.T) {
 	if got := unsafe.Sizeof(detachedStreamErr{}); got != 16 {
 		t.Errorf("detachedStreamErr is %d bytes, want 16: Detach allocates one per conn, and must not allocate more for a drain it may never use", got)
@@ -48,44 +46,15 @@ func TestDrainCostsNothingUntilAsked(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { _ = q.Unsent() }); n != 0 {
 		t.Errorf("Unsent allocates %v times, want 0", n)
 	}
-	// The first WaitDrain makes the state (one allocation, with its Cond); later
-	// ones, and a wake with no waiter, allocate nothing.
 	setUnsent(cs, mu, 0)
-	// The first WaitDrain of a conn makes the wait state (one allocation, with its
-	// Cond): a fresh conn with and without one, measured as a difference.
-	// Both rigs escape to a sink, so that the difference is the wait state and not
-	// the stack allocation the compiler could give a rig that nothing keeps.
-	withFirst := testing.AllocsPerRun(50, func() {
-		_, q, _ := drainRig()
-		drainSink = q
-		_ = q.WaitDrain(context.Background(), 0)
-	})
-	without := testing.AllocsPerRun(50, func() {
-		_, q, _ := drainRig()
-		drainSink = q
-	})
-	if d := withFirst - without; d != 1 {
-		t.Errorf("the first WaitDrain makes %v allocations, want 1 (the wait state)", d)
-	}
 	if n := testing.AllocsPerRun(100, func() { _ = q.WaitDrain(context.Background(), 0) }); n != 0 {
 		t.Errorf("a WaitDrain that finds the conn drained allocates %v times, want 0", n)
 	}
-	mu.Lock()
-	n := testing.AllocsPerRun(100, func() { cs.wakeDrain() })
-	mu.Unlock()
-	if n != 0 {
-		t.Errorf("wakeDrain allocates %v times, want 0", n)
-	}
-	// A conn that never asked has no state to wake.
-	cs2, _, mu2 := drainRig()
-	mu2.Lock()
-	cs2.wakeDrain()
-	mu2.Unlock()
 }
 
-// A wait ends when the flush that brings the queue to its mark wakes it, and not
-// before.
-func TestDrainWakes(t *testing.T) {
+// A wait ends within the poll ceiling of the queue coming down to the mark, and
+// not before.
+func TestDrainPollsToTheMark(t *testing.T) {
 	cs, q, mu := drainRig()
 	setUnsent(cs, mu, 1000)
 	done := make(chan error, 1)
@@ -96,26 +65,20 @@ func TestDrainWakes(t *testing.T) {
 		t.Fatalf("WaitDrain returned %v with 1000 unsent and a mark of 400", err)
 	default:
 	}
-	setUnsent(cs, mu, 500) // down, not to the mark: a wake must leave it waiting
-	mu.Lock()
-	cs.wakeDrain()
-	mu.Unlock()
+	setUnsent(cs, mu, 500) // down, not to the mark
 	select {
 	case err := <-done:
 		t.Fatalf("WaitDrain returned %v with 500 unsent and a mark of 400", err)
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(100 * time.Millisecond):
 	}
 	setUnsent(cs, mu, 400)
-	mu.Lock()
-	cs.wakeDrain()
-	mu.Unlock()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("WaitDrain = %v, want nil at the mark", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("WaitDrain not woken when the queue reached its mark")
+		t.Fatal("WaitDrain did not see the queue reach its mark")
 	}
 	if got := q.Unsent(); got != 400 {
 		t.Errorf("Unsent = %d, want 400", got)
@@ -141,7 +104,6 @@ func TestDrainEnds(t *testing.T) {
 			time.Sleep(30 * time.Millisecond)
 			mu.Lock()
 			c.end(cs)
-			cs.wakeDrain()
 			mu.Unlock()
 			select {
 			case err := <-done:

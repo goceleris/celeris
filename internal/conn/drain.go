@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 // ErrWaitOnLoop is what a wait for a response to drain returns when it is
@@ -30,49 +31,60 @@ type DrainQuery interface {
 	WaitDrain(ctx context.Context, maxUnsent int) error
 }
 
-// DrainHost is the engine's view of one detached connection for Drain: its
+// DrainHost is the engine's view of one detached connection for PollDrain: its
 // unsent bytes, and the error that ends a wait (nil while the connection is
 // open). Both are read with the connection's detach lock held.
 type DrainHost interface {
 	DrainState() (unsent int, err error)
 }
 
-// Drain is the wait of one detached connection for its unsent bytes to go
-// out. It is allocated by the first WaitDrain of the connection and by no
-// other call, so a connection that never waits (every WebSocket and SSE
-// connection, nearly every stream) carries a nil pointer in H1State and
-// nothing else. All of its fields are guarded by the connection's detach lock,
-// which is also the lock of its condition: Wait releases it while it sleeps,
-// so the event loop and the guarded write hook proceed.
-type Drain struct {
-	cond    sync.Cond
-	host    DrainHost
-	waiters int
-	want    int // the highest mark any waiter waits for
-}
+// The sleeps of PollDrain. A fast drain is looked at again after drainPollFloor
+// (50 microseconds at the least); a slow one after the time its queue needs to
+// fall to the mark, at most drainPollCeiling. A connection that ends while a waiter
+// sleeps is noticed when the sleep ends: at most drainPollCeiling late, which is
+// what WaitDrain's godoc promises. At the ceiling a waiter costs the engine 20
+// short lock acquisitions a second, whatever its client does.
+const (
+	drainPollFloor   = 50 * time.Microsecond
+	drainPollCeiling = 50 * time.Millisecond
+)
 
-// NewDrain returns the wait of the connection that mu guards.
-func NewDrain(mu *sync.Mutex, host DrainHost) *Drain {
-	return &Drain{cond: sync.Cond{L: mu}, host: host}
-}
+// DrainPollHook is called once per look of PollDrain at its host when it is
+// not nil: a hook for the tests that count looks, which production leaves nil.
+var DrainPollHook func()
 
-// Wait blocks until the host's unsent bytes are at most maxUnsent, the host reports
-// an error (the connection ended) or ctx is done, and returns that error or
-// ctx's. The detach lock is held on entry and on return.
-func (d *Drain) Wait(ctx context.Context, maxUnsent int) error {
+// PollDrain waits for a detached connection to drain: it returns nil once
+// host's unsent bytes are at most maxUnsent (a negative mark is 0), the error
+// the host reports when the connection ends, or ctx's error. It reads the host
+// under mu, the connection's detach lock, and sleeps between reads without
+// holding it. The send paths of the engines know nothing of it: there is no
+// wake to call from them, so a connection whose handler never waits carries
+// nothing for it, and a waiting one costs the engine a short lock per look.
+//
+// The interval follows the drain. From the bytes that went out since the wait
+// began it estimates the rate, and sleeps about the time the queue needs to
+// fall to the mark: a client that takes 1 MiB/s with 7 MiB to go is looked at
+// every few tens of milliseconds, not every millisecond. With no progress seen
+// yet the sleep doubles from drainPollFloor to drainPollCeiling, which is where a
+// stalled peer's waiter settles.
+func PollDrain(ctx context.Context, maxUnsent int, mu *sync.Mutex, host DrainHost) error {
 	if maxUnsent < 0 {
 		maxUnsent = 0
 	}
-	if done := ctx.Done(); done != nil {
-		stop := context.AfterFunc(ctx, func() {
-			d.cond.L.Lock()
-			d.cond.Broadcast()
-			d.cond.L.Unlock()
-		})
-		defer stop()
-	}
+	var (
+		timer    *time.Timer
+		start    time.Time
+		first    int
+		delay    = drainPollFloor
+		needRate bool
+	)
 	for {
-		unsent, err := d.host.DrainState()
+		mu.Lock()
+		unsent, err := host.DrainState()
+		mu.Unlock()
+		if h := DrainPollHook; h != nil {
+			h()
+		}
 		if err != nil {
 			return err
 		}
@@ -82,23 +94,29 @@ func (d *Drain) Wait(ctx context.Context, maxUnsent int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d.waiters++
-		if d.waiters == 1 || maxUnsent > d.want {
-			d.want = maxUnsent
+		now := time.Now()
+		if !needRate {
+			start, first, needRate = now, unsent, true
+		} else if gone := first - unsent; gone > 0 {
+			// bytes per nanosecond since the wait began, and the time the rest
+			// above the mark takes at that rate
+			if el := now.Sub(start); el > 0 {
+				need := time.Duration(float64(unsent-maxUnsent) * float64(el) / float64(gone))
+				delay = min(max(need, drainPollFloor), drainPollCeiling)
+			}
+		} else {
+			delay = min(delay*2, drainPollCeiling)
 		}
-		d.cond.Wait()
-		d.waiters--
-	}
-}
-
-// Wake wakes the waiters when the connection has ended or its unsent bytes
-// have come down to the mark of one of them. The engine calls it with the
-// detach lock held after a flush, a send completion or a close.
-func (d *Drain) Wake() {
-	if d.waiters == 0 {
-		return
-	}
-	if unsent, err := d.host.DrainState(); err != nil || unsent <= d.want {
-		d.cond.Broadcast()
+		if timer == nil {
+			timer = time.NewTimer(delay)
+			defer timer.Stop()
+		} else {
+			timer.Reset(delay)
+		}
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
