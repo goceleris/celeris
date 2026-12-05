@@ -16,7 +16,7 @@ var pinThreadToCPU = platform.PinToCPU
 // planWorkerCPUs chooses the CPU of every loop for a listener bound to addr
 // (the concrete address the engine binds). A variable so a test can stand in a
 // plan.
-var planWorkerCPUs = platform.PlanWorkerCPUsFor
+var planWorkerCPUs = platform.PlanWorkerCPUsAllAllowed // ZLOOP12 (cost lane of the sse-fanout pair, never merged): one loop per allowed CPU as in v1.5.11; main has platform.PlanWorkerCPUsFor
 
 // detectNUMA reads the host's NUMA topology, for the MaxEvents split in Listen.
 // A variable so a test can stand in a topology.
