@@ -204,7 +204,7 @@ func rtSupportBehaviourRows() []supporttable.Row {
 // classification leaves the matrix.
 var rtGaps = []supporttable.Gap{
 	{ID: "R3", Release: supporttable.V161, Kind: supporttable.KindError, Fix: "#1362", Issue: "#1357",
-		Summary: "On Linux, a client opened without `WithEngine` cannot write a single value of 4 MiB or more (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument). macOS and Windows do not have this limit. The limit stays through v1.6.0; raising it is planned for v1.6.1.",
+		Summary: "On Linux, a single value of 4 MiB or more (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument) cannot be written in these cases: a client opened without `WithEngine`; a client opened with `WithEngine` on a server that has no route marked `Async` or `UsesDriver` and does not set `AsyncHandlers`, when it is opened before the server starts (any engine) or after it starts on the Std engine. It works with `WithEngine` when the server has an `Async` or `UsesDriver` route or sets `AsyncHandlers` (any engine, opened before or after Start), and with `WithEngine` opened after Start on epoll, io_uring and adaptive. macOS and Windows do not have this limit. The limit stays through v1.6.0; raising it is planned for v1.6.1.",
 		Error:   "celeris/engine: worker write queue full",
 		Match:   "worker write queue full"},
 }
