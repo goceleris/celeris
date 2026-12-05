@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/driver/postgres"
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // This file is the round-trip matrix for the common PostgreSQL column types:
@@ -40,8 +41,11 @@ import (
 // test/drivercmp/postgres/roundtrip_ref_test.go, a separate module so the
 // reference drivers never reach consumers of celeris.
 //
-// Cells that are wrong today are classified in rtKnownBug and run only with
-// `-tags 'postgres pgrtbugs'`; the default build leaves them out (no skip).
+// Cells that are wrong today are classified in rtKnownBug. The default build
+// runs them too and requires them to fail (supporttable.RunKnownBug): a
+// classified cell that passes fails the run, so a fix cannot leave its
+// classification, and the documented gap, behind. With `-tags 'postgres
+// pgrtbugs'` each wrong read-back is a FAIL line of the run, with its message.
 
 // rtWant checks a value read back as `any`.
 type rtWant func(got any) error
@@ -322,8 +326,9 @@ func rtCases() []rtCase {
 }
 
 // rtKnownBug classifies a cell that fails today. The ids are the entries of
-// the failures list in the PR description; the default build does not run
-// them (rtKnownBugs is false). dest is one of any, native, str, bytes, null.
+// rtGaps in roundtrip_support_test.go. TestRoundTripTypes runs a classified
+// cell and requires it to fail, so a classification that outlives its fix
+// fails the run. dest is one of any, native, str, bytes, null.
 func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	bin := proto != "simple"
 	switch c.kind {
@@ -336,7 +341,10 @@ func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	case "array":
 		if bin && (dest == "str" || dest == "bytes") {
 			if api == "pool" {
-				return "B4 Pool.Scan raw fast path returns the binary array bytes (an error once the raw copy is limited to codecs whose binary form is the value, #1333)"
+				if dest == "str" {
+					return "B4 Pool.Scan into *string is an error for an array on a query with arguments"
+				}
+				return "B4 Pool.Scan into *[]byte returns the binary array bytes (the decision of B1)"
 			}
 			return "B4 binary arrays decode to []driver.Value, which database/sql cannot scan into string or []byte"
 		}
@@ -345,16 +353,8 @@ func rtKnownBug(c *rtCase, api, proto, dest string) string {
 			return "B12 multi-dimensional arrays are flattened (dimensions lost)"
 		}
 	case "int", "numeric", "uuid", "bool", "float":
-		if api == "pool" && bin && (dest == "str" || dest == "bytes") {
-			return "B1 Pool.Scan raw fast path returns the binary wire bytes for " + c.typ
-		}
-	case "bytea":
-		if api == "pool" && !bin && dest == "bytes" {
-			return "B2 Pool.Scan raw fast path returns the text hex form of bytea"
-		}
-	case "datebc":
-		if !bin && dest != "null" {
-			return "B5 simple protocol cannot parse a BC date"
+		if api == "pool" && bin && dest == "bytes" {
+			return "B1 native Pool: *[]byte keeps the bytes as the server sent them (the binary wire form) for " + c.typ + ", as v1.5.11"
 		}
 	}
 	return ""
@@ -529,24 +529,24 @@ func TestRoundTripTypes(t *testing.T) {
 						q = sel + "$1"
 						args = []any{id}
 					}
-					cell := func(dest string, run func(t *testing.T)) {
+					cell := func(dest string, run func(t supporttable.T)) {
 						bug := ""
 						if !isNull { // NULL is a length of -1 in either format: never affected
 							bug = rtKnownBug(&c, v.api, v.proto, dest)
 						}
-						if bug != "" && !rtKnownBugs {
-							return
-						}
 						name := fmt.Sprintf("%s/%s/row%d/%s", v.api, v.proto, id, dest)
 						t.Run(name, func(t *testing.T) {
 							if bug != "" {
-								t.Logf("known bug: %s", bug)
+								// A classified cell must still fail: when it passes, the
+								// bug is fixed and the classification is stale.
+								supporttable.RunKnownBug(t, bug, rtKnownBugs, run)
+								return
 							}
 							run(t)
 						})
 					}
 
-					cell("any", func(t *testing.T) {
+					cell("any", func(t supporttable.T) {
 						var got any
 						if err := v.query(ctx, q, args...).Scan(&got); err != nil {
 							t.Fatalf("Scan(any): %v", err)
@@ -563,7 +563,7 @@ func TestRoundTripTypes(t *testing.T) {
 					})
 					if isNull {
 						if c.null != nil && id == 4 {
-							cell("null", func(t *testing.T) {
+							cell("null", func(t supporttable.T) {
 								dest, valid := c.null()
 								if err := v.query(ctx, q, args...).Scan(dest); err != nil {
 									t.Fatalf("Scan(sql.Null*): %v", err)
@@ -579,7 +579,7 @@ func TestRoundTripTypes(t *testing.T) {
 						continue
 					}
 					for i, mk := range c.nat {
-						cell(fmt.Sprintf("native%d", i), func(t *testing.T) {
+						cell(fmt.Sprintf("native%d", i), func(t supporttable.T) {
 							dest, get := mk()
 							if err := v.query(ctx, q, args...).Scan(dest); err != nil {
 								t.Fatalf("Scan(%T): %v", dest, err)
@@ -590,7 +590,7 @@ func TestRoundTripTypes(t *testing.T) {
 						})
 					}
 					if c.text != "" || c.kind == "text" {
-						cell("str", func(t *testing.T) {
+						cell("str", func(t supporttable.T) {
 							var got string
 							if err := v.query(ctx, q, args...).Scan(&got); err != nil {
 								t.Fatalf("Scan(string): %v", err)
@@ -601,7 +601,7 @@ func TestRoundTripTypes(t *testing.T) {
 						})
 					}
 					if c.text != "" || c.raw != nil {
-						cell("bytes", func(t *testing.T) {
+						cell("bytes", func(t supporttable.T) {
 							var got []byte
 							if err := v.query(ctx, q, args...).Scan(&got); err != nil {
 								t.Fatalf("Scan([]byte): %v", err)

@@ -6,6 +6,11 @@
 // something the matrix does not. The documentation site (goceleris/docs)
 // renders its driver pages from these files.
 //
+// The classifiers say which cells fail today, and the table is built from them
+// without a server, so a classification that outlives its fix would keep a fixed
+// gap on the page. RunKnownBug closes that: the matrix runs every classified cell
+// and fails when one passes.
+//
 // A test calls Verify with the table it built. Verify fails when the committed
 // file differs from the table, and rewrites the file when
 // CELERIS_UPDATE_SUPPORT_TABLES=1 is set:
@@ -192,7 +197,7 @@ func Finish(t testing.TB, tbl *Table, meta []Gap) {
 			}
 		}
 	}
-	tbl.Gaps = nil
+	tbl.Gaps = []Gap{}
 	for _, g := range meta {
 		if !used[g.ID] {
 			t.Errorf("gap %s is in the gap list but no row refers to it: drop it (its fix landed) or fix the classifier", g.ID)

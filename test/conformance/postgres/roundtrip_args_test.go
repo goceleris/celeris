@@ -11,6 +11,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // rtNamedString and rtNamedInt are defined types, rtValuer a driver.Valuer:
@@ -40,8 +42,8 @@ func rtArgCases() []rtArgCase {
 	ts := time.Date(2025, 1, 15, 12, 34, 56, 789123000, time.UTC)
 	tsPlus := time.Date(2025, 1, 15, 12, 34, 56, 0, time.FixedZone("p0530", 5*3600+1800))
 	const (
-		bValuer  = "B6 database/sql hands driver.Valuer, sql.Null*, defined types and the integer widths other than int/int32/int64 to the driver unconverted (CheckNamedValue returns nil) and encodeOne rejects them"
-		bRawMsg  = "B7 json.RawMessage is a defined type that encodeOne does not unwrap"
+		bValuer  = "B6P the native Pool does not apply database/sql's conversion: driver.Valuer, sql.Null*, defined types, pointers and the integer widths other than int/int32/int64 reach encodeOne, which rejects them"
+		bRawMsg  = "B6P json.RawMessage is a defined type that the native Pool's encodeOne does not unwrap"
 		bTime    = "B9 time.Time is sent as RFC 3339 text, which `time` does not parse"
 		bYear    = "B9 time.Time before year 1 is sent as RFC 3339 text with a negative year, which timestamptz rejects"
 		bArrays  = "B8 slices ([]string, []int64, []any) are not accepted as array parameters"
@@ -142,7 +144,10 @@ func rtArgCases() []rtArgCase {
 // chooses per Go type (encodeOne), so this is the write half of the matrix in
 // roundtrip_types_test.go.
 //
-// Cells that fail today carry a bug id and run only with -tags pgrtbugs.
+// Cells that fail today carry a bug id. The default build runs them too and
+// requires them to fail (supporttable.RunKnownBug): a classified cell that
+// passes fails the run, so a fix cannot leave its classification behind. With
+// -tags pgrtbugs each wrong read-back is a FAIL line of the run.
 func TestRoundTripArgs(t *testing.T) {
 	variants := rtOpenVariants(t)
 	cases := rtArgCases()
@@ -156,20 +161,22 @@ func TestRoundTripArgs(t *testing.T) {
 				if v.proto == "simple" {
 					continue // a parameter needs the extended protocol
 				}
-				if c.bug != "" && !rtKnownBugs {
-					continue
-				}
+				bug := rtArgBug(c.bug, v.api)
 				t.Run(v.api+"/"+v.proto, func(t *testing.T) {
-					if c.bug != "" {
-						t.Logf("known bug: %s", c.bug)
+					check := func(t supporttable.T) {
+						var got sql.NullString
+						if err := v.query(ctx, q, c.arg).Scan(&got); err != nil {
+							t.Fatalf("%s with %T(%v): %v", q, c.arg, c.arg, err)
+						}
+						if got.Valid == c.null || got.String != c.want {
+							t.Fatalf("%T(%v) as %s: got %q (valid=%v), want %q (NULL=%v)", c.arg, c.arg, c.typ, got.String, got.Valid, c.want, c.null)
+						}
 					}
-					var got sql.NullString
-					if err := v.query(ctx, q, c.arg).Scan(&got); err != nil {
-						t.Fatalf("%s with %T(%v): %v", q, c.arg, c.arg, err)
+					if bug != "" {
+						supporttable.RunKnownBug(t, bug, rtKnownBugs, check)
+						return
 					}
-					if got.Valid == c.null || got.String != c.want {
-						t.Fatalf("%T(%v) as %s: got %q (valid=%v), want %q (NULL=%v)", c.arg, c.arg, c.typ, got.String, got.Valid, c.want, c.null)
-					}
+					check(t)
 				})
 			}
 		})

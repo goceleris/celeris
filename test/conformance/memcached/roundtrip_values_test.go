@@ -13,6 +13,7 @@ import (
 	"time"
 
 	celmc "github.com/goceleris/celeris/driver/memcached"
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // This file reads back what the memcached driver writes, and what a server
@@ -76,14 +77,13 @@ var mcTooLargeCases = []struct {
 	n    int
 }{{"1MiB", 1 << 20}, {"2MiB", 2 << 20}}
 
-// mcKnownBug classifies a Gets round trip that fails today: M1, the binary
-// protocol drops an empty value from a GET reply (state.go dispatchBinary
-// appends an item only when the value is non-empty), so Gets reports a miss for
-// an item that exists. The cell runs only with the mcrtbugs tag.
-func mcKnownBug(proto celmc.Protocol, valueLen int) string {
-	if proto == celmc.ProtocolBinary && valueLen == 0 {
-		return "M1 binary Gets on an empty value reports a cache miss"
-	}
+// mcKnownBug classifies a Gets round trip that fails today. There is none: M1
+// (the binary protocol dropped an empty value from a GET reply, so Gets reported
+// a miss for an item that exists) was fixed by #1354. The classifier stays, with
+// its build tags, for the next one: a classified cell runs in the default build
+// as a cell that must fail (supporttable.RunKnownBug), so a classification that
+// outlives its fix fails the run.
+func mcKnownBug(_ celmc.Protocol, _ int) string {
 	return ""
 }
 
@@ -116,17 +116,23 @@ func TestRoundTripValues(t *testing.T) {
 						t.Fatalf("GetMultiBytes: %d entries, %v", len(m), err)
 					}
 				})
-				if mcKnownBug(proto, len(tc.v)) != "" && !mcKnownBugs {
-					continue
-				}
 				t.Run(tc.name+"_gets", func(t *testing.T) {
-					if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
-						t.Fatalf("SetBytes: %v", err)
+					gets := func(t supporttable.T) {
+						if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
+							t.Fatalf("SetBytes: %v", err)
+						}
+						it, err := c.Gets(ctx, key)
+						if err != nil || !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
+							t.Fatalf("Gets: %d bytes, cas %d, %v", len(it.Value), it.CAS, err)
+						}
 					}
-					it, err := c.Gets(ctx, key)
-					if err != nil || !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
-						t.Fatalf("Gets: %d bytes, cas %d, %v", len(it.Value), it.CAS, err)
+					if bug := mcKnownBug(proto, len(tc.v)); bug != "" {
+						// A classified cell must still fail: when it passes, the bug is
+						// fixed and the classification is stale.
+						supporttable.RunKnownBug(t, bug, mcKnownBugs, gets)
+						return
 					}
+					gets(t)
 				})
 			}
 			for _, tc := range tooLarge {

@@ -211,15 +211,20 @@ func rtArgLabel(arg any) string {
 	return rtDestName(arg)
 }
 
-// rtArgGap is the gap of an argument cell. The native Pool never goes through
-// database/sql's CheckNamedValue, so the conversion bug that is fixed there
-// (B6, and B7 which has the same cause) is a separate gap on the Pool (B6P).
-func rtArgGap(bug, api string) string {
-	id := rtGapID(bug)
-	if api == "pool" && (id == "B6" || id == "B7") {
-		return "B6P"
+// rtArgBug is the classification of an argument cell on an API. database/sql
+// converts the wrappers and integer widths itself since #1340 (CheckNamedValue),
+// so the cases classified B6P fail on the native Pool only, which does not use
+// that conversion.
+func rtArgBug(bug, api string) string {
+	if rtGapID(bug) == "B6P" && api == "sql" {
+		return ""
 	}
-	return id
+	return bug
+}
+
+// rtArgGap is the gap of an argument cell.
+func rtArgGap(bug, api string) string {
+	return rtGapID(rtArgBug(bug, api))
 }
 
 func rtSlug(s string) string {
@@ -257,27 +262,16 @@ func rtUniqueIDs(t *testing.T, rows []supporttable.Row) {
 // that stays through v1.6.0. A gap must be dropped here when its classification
 // leaves rtKnownBug (TestSupportTable fails for a stale entry).
 var rtGaps = []supporttable.Gap{
-	{ID: "B1", Release: supporttable.V160, Fix: "#1333", Issue: "#1334",
-		Summary: "With the native `Pool`, scanning an integer, numeric or uuid column into a `string` or a `[]byte` on a query with arguments gave the raw binary wire bytes instead of the text."},
-	{ID: "B2", Release: supporttable.V160, Fix: "#1333",
-		Summary: "With the native `Pool` and a query without arguments, scanning a bytea column into a `[]byte` gave the text form (`\\x00ff...`) instead of the bytes."},
-	{ID: "B3", Release: supporttable.V160,
-		Summary: "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) came back as raw binary bytes. The same query without arguments returned the text."},
+	{ID: "B1", Release: supporttable.V160,
+		Summary: "native `Pool`: `*[]byte` keeps the bytes as the server sent them, as v1.5.11; values come from `*string` or a typed destination. This applies to an integer, numeric or uuid column on a query with arguments, where the server sends the binary form."},
+	{ID: "B3", Release: supporttable.V161, Fix: "#1367",
+		Summary: "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) comes back as raw binary bytes. The same query without arguments returns the text. Planned fix: v1.6.1; a v1.6.0 error guard is being sized."},
 	{ID: "B4", Release: supporttable.V161,
-		Summary: "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool` you get the raw binary bytes today and an error as well from v1.6.0 on. Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
+		Summary: "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool`, a `*string` is an error as well and a `*[]byte` keeps the binary bytes (as in B1). Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
 		Error:   "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string"},
-	{ID: "B5", Release: supporttable.V160, Fix: "#1341",
-		Summary: "A BC date cannot be read from a query without arguments. The same value is read correctly when the query has arguments.",
-		Error:   "parsing time \"0044-03-15 BC\": extra text: \" BC\""},
-	{ID: "B6", Release: supporttable.V160, Fix: "#1340",
-		Summary: "With `database/sql`, the wrappers and integer widths that it normally converts for you are rejected as arguments: `sql.NullString`, `sql.NullInt64` and the other `sql.Null*` types, anything that implements `driver.Valuer`, your own defined types, pointers, and `int16`, `uint8`, `uint32` and `uint64`. Writing a NULL with `sql.NullString{}` fails the same way.",
-		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},
 	{ID: "B6P", Release: supporttable.V161,
-		Summary: "The native `Pool` rejects the same values (`sql.Null*`, `driver.Valuer`, defined types, pointers, `json.RawMessage`, `int16`, `uint8`, `uint32`, `uint64`) as arguments, because it does not use the conversion `database/sql` applies. Pass the plain value instead, or use `database/sql`.",
+		Summary: "The native `Pool` rejects `sql.Null*`, `driver.Valuer`, defined types, pointers, `json.RawMessage`, `int16`, `uint8`, `uint32` and `uint64` as arguments, because it does not use the conversion `database/sql` applies (`database/sql` converts them since v1.6.0). Pass the plain value instead, or use `database/sql`.",
 		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},
-	{ID: "B7", Release: supporttable.V160, Fix: "#1340",
-		Summary: "With `database/sql`, `json.RawMessage` is rejected as an argument, because it is a defined type, as your own types are. Go reports its type as `jsontext.Value`.",
-		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type jsontext.Value; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},
 	{ID: "B8", Release: supporttable.V161,
 		Summary: "Go slices (`[]string`, `[]int64`) are not accepted as array arguments. Pass the PostgreSQL array text, such as `{a,b}`, as a `string`.",
 		Error:   "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type []string; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"},

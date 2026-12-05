@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	celredis "github.com/goceleris/celeris/driver/redis"
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // This file reads every RESP reply type back from a real server through the
@@ -25,8 +28,10 @@ import (
 // RESP2 client receives the server's own downgrade (bulk, integer, flat
 // array), which is the second column of expectations.
 //
-// Cells that fail today carry a bug id (rtKnownBug) and run only with
-// `-tags 'redis redisrtbugs'`.
+// Cells that fail today carry a bug id and run in the default build too, as
+// cells that must fail (supporttable.RunKnownBug): a classified cell that
+// passes fails the run. With `-tags 'redis redisrtbugs'` each wrong read-back is
+// a FAIL line of the run.
 
 // renderValue is the string form the expectations use.
 func renderValue(v celredis.Value) string {
@@ -226,11 +231,18 @@ func TestRESPReplyTypes(t *testing.T) {
 // rtBulkSizes are the bulk value sizes TestRESPLargeAndBinaryBulk always runs.
 var rtBulkSizes = []int{1<<20 - 1, 1 << 20, 1<<20 + 1, 3<<20 + 13}
 
-// rtBulkSizesOverLinuxCap are the sizes that fail today (R3), so they run only
-// with the redisrtbugs tag: on Linux the event loop caps one outbound write at
-// 4 MiB (driver/internal/eventloop maxPendingBytes), so a SET of a value of
-// 4 MiB or more fails with ErrQueueFull; Redis takes 512 MiB.
+// rtBulkSizesOverLinuxCap are the sizes that fail today (R3): on Linux the
+// standalone event loop (a client opened without WithEngine) caps one outbound
+// write at 4 MiB (driver/internal/eventloop maxPendingBytes), so a SET of a
+// value of 4 MiB or more fails with ErrQueueFull; Redis takes 512 MiB.
+// TestRESPLargeAndBinaryBulk runs them on Linux, standalone, and requires them
+// to fail (supporttable.RunKnownBug), so the day the cap
+// is lifted the run fails until R3 is dropped from rtGaps and the table is
+// regenerated.
 var rtBulkSizesOverLinuxCap = []int{4<<20 + 13, 17 << 20}
+
+// rtBugR3 is the classification of the sizes over the Linux cap.
+const rtBugR3 = "R3 a single value of 4 MiB or more cannot be written on Linux (the worker write queue is full)"
 
 // TestRESPLargeAndBinaryBulk: a bulk reply larger than the reader's 1 MiB
 // inline limit is copied out of the buffer, and CRLF, '$' and '+' inside a
@@ -248,35 +260,48 @@ func TestRESPLargeAndBinaryBulk(t *testing.T) {
 		framing := append(append([]byte{}, all...), "\r\n$5\r\nhello\r\n+OK\r\n:1\r\n*1\r\n"...)
 		payloads := map[string][]byte{"all_bytes_and_framing": framing}
 		sizes := append([]int{}, rtBulkSizes...)
-		if rtKnownBugs {
+		over := map[string]bool{}
+		// The cap is the standalone loop's: a client opened on a server's engine
+		// (CELERIS_CONFORMANCE_ENGINE) writes these sizes, and macOS and Windows
+		// have no cap.
+		if runtime.GOOS == "linux" && engineProvider() == nil {
 			sizes = append(sizes, rtBulkSizesOverLinuxCap...)
 		}
 		for _, n := range sizes {
-			payloads["size_"+strconv.Itoa(n)] = bytes.Repeat([]byte("0123456789abcdef\r\n"), n/18+1)[:n]
+			name := "size_" + strconv.Itoa(n)
+			payloads[name] = bytes.Repeat([]byte("0123456789abcdef\r\n"), n/18+1)[:n]
+			over[name] = slices.Contains(rtBulkSizesOverLinuxCap, n)
 		}
 		for name, p := range payloads {
 			t.Run(name, func(t *testing.T) {
-				if err := c.SetBytes(ctx, k, p, 0); err != nil {
-					t.Fatalf("SetBytes: %v", err)
+				roundTrip := func(t supporttable.T) {
+					if err := c.SetBytes(ctx, k, p, 0); err != nil {
+						t.Fatalf("SetBytes: %v", err)
+					}
+					got, err := c.GetBytes(ctx, k)
+					if err != nil {
+						t.Fatalf("GetBytes: %v", err)
+					}
+					if !bytes.Equal(got, p) {
+						t.Fatalf("GetBytes: %d bytes back, want %d, equal=false", len(got), len(p))
+					}
+					s, err := c.Get(ctx, k)
+					if err != nil || s != string(p) {
+						t.Fatalf("Get: len %d, err %v; want %d bytes", len(s), err, len(p))
+					}
+					v, err := c.Do(ctx, "GET", k)
+					if err != nil || v.Type != celredis.TyBulk || !bytes.Equal(v.Str, p) {
+						t.Fatalf("Do(GET): %v, %v", err, v != nil && v.Type == celredis.TyBulk)
+					}
+					if n, err := c.DoInt(ctx, "STRLEN", k); err != nil || n != int64(len(p)) {
+						t.Fatalf("STRLEN = %d, %v; want %d", n, err, len(p))
+					}
 				}
-				got, err := c.GetBytes(ctx, k)
-				if err != nil {
-					t.Fatalf("GetBytes: %v", err)
+				if over[name] {
+					supporttable.RunKnownBug(t, rtBugR3, rtKnownBugs, roundTrip)
+					return
 				}
-				if !bytes.Equal(got, p) {
-					t.Fatalf("GetBytes: %d bytes back, want %d, equal=false", len(got), len(p))
-				}
-				s, err := c.Get(ctx, k)
-				if err != nil || s != string(p) {
-					t.Fatalf("Get: len %d, err %v; want %d bytes", len(s), err, len(p))
-				}
-				v, err := c.Do(ctx, "GET", k)
-				if err != nil || v.Type != celredis.TyBulk || !bytes.Equal(v.Str, p) {
-					t.Fatalf("Do(GET): %v, %v", err, v != nil && v.Type == celredis.TyBulk)
-				}
-				if n, err := c.DoInt(ctx, "STRLEN", k); err != nil || n != int64(len(p)) {
-					t.Fatalf("STRLEN = %d, %v; want %d", n, err, len(p))
-				}
+				roundTrip(t)
 			})
 		}
 		// The same connection still frames correctly after the large replies.
@@ -333,30 +358,31 @@ func TestRESPTypedHelpers(t *testing.T) {
 			if resp == 2 {
 				bug = r.bug2
 			}
-			if bug != "" && !rtKnownBugs {
-				continue
-			}
 			t.Run(r.name, func(t *testing.T) {
+				check := func(t supporttable.T) {
+					args := []any{"EVAL", r.script, 0}
+					s, err := c.DoString(ctx, args...)
+					if got := show(s, err); got != r.str {
+						t.Errorf("DoString = %q, want %q", got, r.str)
+					}
+					n, err := c.DoInt(ctx, args...)
+					if got := show(strconv.FormatInt(n, 10), err); got != r.integer {
+						t.Errorf("DoInt = %q, want %q", got, r.integer)
+					}
+					b, err := c.DoBool(ctx, args...)
+					if got := show(strconv.FormatBool(b), err); got != r.boolean {
+						t.Errorf("DoBool = %q, want %q", got, r.boolean)
+					}
+					sl, err := c.DoSlice(ctx, args...)
+					if got := show(strings.Join(sl, "|"), err); got != r.slice {
+						t.Errorf("DoSlice = %q, want %q", got, r.slice)
+					}
+				}
 				if bug != "" {
-					t.Logf("known bug: %s", bug)
+					supporttable.RunKnownBug(t, bug, rtKnownBugs, check)
+					return
 				}
-				args := []any{"EVAL", r.script, 0}
-				s, err := c.DoString(ctx, args...)
-				if got := show(s, err); got != r.str {
-					t.Errorf("DoString = %q, want %q", got, r.str)
-				}
-				n, err := c.DoInt(ctx, args...)
-				if got := show(strconv.FormatInt(n, 10), err); got != r.integer {
-					t.Errorf("DoInt = %q, want %q", got, r.integer)
-				}
-				b, err := c.DoBool(ctx, args...)
-				if got := show(strconv.FormatBool(b), err); got != r.boolean {
-					t.Errorf("DoBool = %q, want %q", got, r.boolean)
-				}
-				sl, err := c.DoSlice(ctx, args...)
-				if got := show(strings.Join(sl, "|"), err); got != r.slice {
-					t.Errorf("DoSlice = %q, want %q", got, r.slice)
-				}
+				check(t)
 			})
 		}
 	})

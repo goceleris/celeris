@@ -203,7 +203,7 @@ func rtSupportBehaviourRows() []supporttable.Row {
 // TestSupportTable fails for an entry no row refers to, so drop an entry when its
 // classification leaves the matrix.
 var rtGaps = []supporttable.Gap{
-	{ID: "R3", Release: supporttable.V160,
-		Summary: "On Linux, a single value of 4 MiB or more cannot be written (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument). macOS and Windows do not have this limit.",
+	{ID: "R3", Release: supporttable.V161, Fix: "#1362", Issue: "#1357",
+		Summary: "On Linux, a client opened without `WithEngine` cannot write a single value of 4 MiB or more (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument). macOS and Windows do not have this limit. The limit stays through v1.6.0; raising it is planned for v1.6.1.",
 		Error:   "celeris/engine: worker write queue full"},
 }

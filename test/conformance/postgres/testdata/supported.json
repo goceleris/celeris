@@ -27,20 +27,13 @@
             "any",
             "*int16",
             "*int64",
-            "*int"
+            "*int",
+            "*string"
           ],
           "null": [
             "*sql.NullInt64"
           ],
           "fails": [
-            {
-              "dest": "*string",
-              "gap": "B1",
-              "scope": [
-                "pool/ext",
-                "pool/nocache"
-              ]
-            },
             {
               "dest": "*[]byte",
               "gap": "B1",
@@ -59,20 +52,13 @@
             "any",
             "*int32",
             "*int64",
-            "*int"
+            "*int",
+            "*string"
           ],
           "null": [
             "*sql.NullInt64"
           ],
           "fails": [
-            {
-              "dest": "*string",
-              "gap": "B1",
-              "scope": [
-                "pool/ext",
-                "pool/nocache"
-              ]
-            },
             {
               "dest": "*[]byte",
               "gap": "B1",
@@ -90,20 +76,13 @@
           "works": [
             "any",
             "*int64",
-            "*int"
+            "*int",
+            "*string"
           ],
           "null": [
             "*sql.NullInt64"
           ],
           "fails": [
-            {
-              "dest": "*string",
-              "gap": "B1",
-              "scope": [
-                "pool/ext",
-                "pool/nocache"
-              ]
-            },
             {
               "dest": "*[]byte",
               "gap": "B1",
@@ -144,20 +123,13 @@
           "label": "numeric",
           "returns": "`string`",
           "works": [
-            "any"
+            "any",
+            "*string"
           ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
-            {
-              "dest": "*string",
-              "gap": "B1",
-              "scope": [
-                "pool/ext",
-                "pool/nocache"
-              ]
-            },
             {
               "dest": "*[]byte",
               "gap": "B1",
@@ -225,19 +197,11 @@
           "label": "bytea",
           "returns": "`[]byte`",
           "works": [
-            "any"
+            "any",
+            "*[]byte"
           ],
           "null": [
             "*sql.NullString"
-          ],
-          "fails": [
-            {
-              "dest": "*[]byte",
-              "gap": "B2",
-              "scope": [
-                "pool/simple"
-              ]
-            }
           ]
         },
         {
@@ -258,20 +222,13 @@
           "label": "uuid",
           "returns": "`string`",
           "works": [
-            "any"
+            "any",
+            "*string"
           ],
           "null": [
             "*sql.NullString"
           ],
           "fails": [
-            {
-              "dest": "*string",
-              "gap": "B1",
-              "scope": [
-                "pool/ext",
-                "pool/nocache"
-              ]
-            },
             {
               "dest": "*[]byte",
               "gap": "B1",
@@ -298,27 +255,12 @@
           "id": "date-bc-a-year-before-1",
           "label": "date (BC, a year before 1)",
           "returns": "`time.Time`",
-          "works": [],
+          "works": [
+            "any",
+            "*time.Time"
+          ],
           "null": [
             "*sql.NullTime"
-          ],
-          "fails": [
-            {
-              "dest": "any",
-              "gap": "B5",
-              "scope": [
-                "pool/simple",
-                "sql/simple"
-              ]
-            },
-            {
-              "dest": "*time.Time",
-              "gap": "B5",
-              "scope": [
-                "pool/simple",
-                "sql/simple"
-              ]
-            }
           ]
         },
         {
@@ -1357,15 +1299,6 @@
           "fails": [
             {
               "dest": "int2",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "int2",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1379,15 +1312,6 @@
           "label": "byte",
           "works": [],
           "fails": [
-            {
-              "dest": "int4",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "int4",
               "gap": "B6P",
@@ -1405,15 +1329,6 @@
           "fails": [
             {
               "dest": "int8",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "int8",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1427,15 +1342,6 @@
           "label": "uint64",
           "works": [],
           "fails": [
-            {
-              "dest": "int8",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "int8",
               "gap": "B6P",
@@ -1453,15 +1359,6 @@
           "fails": [
             {
               "dest": "text",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "text",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1475,15 +1372,6 @@
           "label": "your own defined integer type",
           "works": [],
           "fails": [
-            {
-              "dest": "int4",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "int4",
               "gap": "B6P",
@@ -1501,15 +1389,6 @@
           "fails": [
             {
               "dest": "text",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "text",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1523,15 +1402,6 @@
           "label": "sql.NullString",
           "works": [],
           "fails": [
-            {
-              "dest": "text",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "text",
               "gap": "B6P",
@@ -1549,15 +1419,6 @@
           "fails": [
             {
               "dest": "text",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "text",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1571,15 +1432,6 @@
           "label": "sql.NullInt64",
           "works": [],
           "fails": [
-            {
-              "dest": "int8",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "int8",
               "gap": "B6P",
@@ -1597,15 +1449,6 @@
           "fails": [
             {
               "dest": "int8",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "int8",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1619,15 +1462,6 @@
           "label": "sql.NullBool",
           "works": [],
           "fails": [
-            {
-              "dest": "bool",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "bool",
               "gap": "B6P",
@@ -1645,15 +1479,6 @@
           "fails": [
             {
               "dest": "float8",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "float8",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1667,15 +1492,6 @@
           "label": "sql.NullTime",
           "works": [],
           "fails": [
-            {
-              "dest": "timestamptz",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "timestamptz",
               "gap": "B6P",
@@ -1693,15 +1509,6 @@
           "fails": [
             {
               "dest": "int4",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "int4",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1717,15 +1524,6 @@
           "fails": [
             {
               "dest": "text",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
-            {
-              "dest": "text",
               "gap": "B6P",
               "scope": [
                 "pool/ext",
@@ -1739,15 +1537,6 @@
           "label": "*string holding NULL",
           "works": [],
           "fails": [
-            {
-              "dest": "text",
-              "gap": "B6",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
-              ]
-            },
             {
               "dest": "text",
               "gap": "B6P",
@@ -1787,15 +1576,6 @@
               "scope": [
                 "pool/ext",
                 "pool/nocache"
-              ]
-            },
-            {
-              "dest": "json",
-              "gap": "B7",
-              "scope": [
-                "sql/ext",
-                "sql/nocache",
-                "sql/prep"
               ]
             }
           ]
@@ -1843,9 +1623,7 @@
     {
       "id": "B1",
       "release": "v1.6.0",
-      "summary": "With the native `Pool`, scanning an integer, numeric or uuid column into a `string` or a `[]byte` on a query with arguments gave the raw binary wire bytes instead of the text.",
-      "fix": "#1333",
-      "issue": "#1334"
+      "summary": "native `Pool`: `*[]byte` keeps the bytes as the server sent them, as v1.5.11; values come from `*string` or a typed destination. This applies to an integer, numeric or uuid column on a query with arguments, where the server sends the binary form."
     },
     {
       "id": "B11",
@@ -1859,48 +1637,22 @@
       "summary": "A two-dimensional array is returned flattened, as one list of all its elements. A change that makes it an error is planned for v1.6.0. Read it as text, `SELECT col::text`, until it is supported."
     },
     {
-      "id": "B2",
-      "release": "v1.6.0",
-      "summary": "With the native `Pool` and a query without arguments, scanning a bytea column into a `[]byte` gave the text form (`\\x00ff...`) instead of the bytes.",
-      "fix": "#1333"
-    },
-    {
       "id": "B3",
-      "release": "v1.6.0",
-      "summary": "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) came back as raw binary bytes. The same query without arguments returned the text."
+      "release": "v1.6.1",
+      "summary": "On a query with arguments, a prepared statement or a query the driver caches, a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum) comes back as raw binary bytes. The same query without arguments returns the text. Planned fix: v1.6.1; a v1.6.0 error guard is being sized.",
+      "fix": "#1367"
     },
     {
       "id": "B4",
       "release": "v1.6.1",
-      "summary": "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool` you get the raw binary bytes today and an error as well from v1.6.0 on. Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
+      "summary": "An array column cannot be scanned into a `string` or a `[]byte` on a query with arguments. With `database/sql` you get the error below. With the native `Pool`, a `*string` is an error as well and a `*[]byte` keeps the binary bytes (as in B1). Scan it into an `any` and read the `[]driver.Value`, or cast it to text in the query (`SELECT col::text`). Whether an array comes back as a Go slice or as the text literal also depends on whether the query had arguments.",
       "error": "sql: Scan error on column index 0, name \"c\": unsupported Scan, storing driver.Value type []driver.Value into type *string"
-    },
-    {
-      "id": "B5",
-      "release": "v1.6.0",
-      "summary": "A BC date cannot be read from a query without arguments. The same value is read correctly when the query has arguments.",
-      "error": "parsing time \"0044-03-15 BC\": extra text: \" BC\"",
-      "fix": "#1341"
-    },
-    {
-      "id": "B6",
-      "release": "v1.6.0",
-      "summary": "With `database/sql`, the wrappers and integer widths that it normally converts for you are rejected as arguments: `sql.NullString`, `sql.NullInt64` and the other `sql.Null*` types, anything that implements `driver.Valuer`, your own defined types, pointers, and `int16`, `uint8`, `uint32` and `uint64`. Writing a NULL with `sql.NullString{}` fails the same way.",
-      "error": "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec",
-      "fix": "#1340"
     },
     {
       "id": "B6P",
       "release": "v1.6.1",
-      "summary": "The native `Pool` rejects the same values (`sql.Null*`, `driver.Valuer`, defined types, pointers, `json.RawMessage`, `int16`, `uint8`, `uint32`, `uint64`) as arguments, because it does not use the conversion `database/sql` applies. Pass the plain value instead, or use `database/sql`.",
+      "summary": "The native `Pool` rejects `sql.Null*`, `driver.Valuer`, defined types, pointers, `json.RawMessage`, `int16`, `uint8`, `uint32` and `uint64` as arguments, because it does not use the conversion `database/sql` applies (`database/sql` converts them since v1.6.0). Pass the plain value instead, or use `database/sql`.",
       "error": "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type sql.NullString; convert to bool/int64/float64/string/[]byte/time.Time or register a codec"
-    },
-    {
-      "id": "B7",
-      "release": "v1.6.0",
-      "summary": "With `database/sql`, `json.RawMessage` is rejected as an argument, because it is a defined type, as your own types are. Go reports its type as `jsontext.Value`.",
-      "error": "celeris-postgres: encode arg 1: celeris-postgres: unsupported argument type jsontext.Value; convert to bool/int64/float64/string/[]byte/time.Time or register a codec",
-      "fix": "#1340"
     },
     {
       "id": "B8",
