@@ -371,6 +371,7 @@ func (l *Loop) stopDetachedProducers() {
 				}
 			}
 			cs.detachClosed = true
+			cs.wakeDrain()
 			if cs.h1State.WSReady.Load() && cs.h1State.OnDetachClose != nil {
 				cs.h1State.OnDetachClose()
 				cs.h1State.OnDetachClose = nil

@@ -1415,6 +1415,9 @@ func (w *Worker) run(ctx context.Context) {
 	// a worker often runs on it, so the affinity and the policy are also put
 	// back on the way out.
 	runtime.LockOSThread()
+	// A handler that runs inline on this thread must not wait for the conn it
+	// serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain).
+	defer conn.RegisterLoopThread()()
 	w.runCtx = ctx
 
 	// The save reads the whole mask, however many CPUs the kernel has
@@ -3676,6 +3679,7 @@ func (w *Worker) initProtocol(cs *connState) {
 						w.zc.noteInlineBytes(uint64(n))
 						if n >= len(cs.writeBuf) {
 							cs.writeBuf = cs.writeBuf[:0]
+							cs.wakeDrain() // a waiter of another goroutine: the queue went down here
 							mu.Unlock()
 							return
 						}
@@ -3692,6 +3696,7 @@ func (w *Worker) initProtocol(cs *connState) {
 					// detachMu (held), so not a racy read.
 					validation.IouringInlineGuardBlockedZC.Add(1)
 				}
+				cs.wakeDrain()
 				mu.Unlock()
 				// Signal the event loop to flush the remainder. Do NOT call
 				// markDirty from this goroutine — dirtyHead is worker-local.
@@ -4799,6 +4804,7 @@ func (w *Worker) handleSend(c *completionEntry, fd int, now int64) {
 		cs.zcNotifPending = false
 		closeAfter := w.completeSend(cs, fd, int(cs.zcSentBytes), now, true)
 		if mu != nil {
+			cs.wakeDrain()
 			mu.Unlock()
 		}
 		if closeAfter {
@@ -4917,6 +4923,7 @@ func (w *Worker) handleSend(c *completionEntry, fd int, now int64) {
 
 	closeAfter := w.completeSend(cs, fd, int(c.Res), now, cs.sendIsZC)
 	if mu != nil {
+		cs.wakeDrain()
 		mu.Unlock()
 	}
 	if closeAfter {
@@ -5304,6 +5311,7 @@ func (w *Worker) closeConn(fd int) {
 		windowClose := !cs.detachClosed && cs.asyncDetachPending && !cs.detachCounted
 		cs.detachClosed = true
 		cs.writeEnded.Store(true) // detachedStreamErr reads it without detachMu
+		cs.wakeDrain()            // a goroutine in WaitDrain ends with the conn
 		// Acquire barrier: only invoke OnDetachClose once the WS upgrade has
 		// fully wired the conn (WSReady). Otherwise the read of OnDetachClose —
 		// and the ws.Close() it calls — races the upgrade installing it and the
@@ -8563,6 +8571,7 @@ func endDetachedWrites(cs *connState) {
 	}
 	cs.detachClosed = true
 	cs.writeEnded.Store(true) // detachedStreamErr reads it without detachMu
+	cs.wakeDrain()
 	// Acquire barrier — see the primary close path: skip OnDetachClose
 	// until the WS upgrade has fully wired the conn (WSReady) to avoid
 	// racing the post-Detach wiring on the async goroutine.

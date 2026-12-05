@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/goceleris/celeris/internal/ctxkit"
@@ -182,6 +183,7 @@ type H1State struct {
 	chunkBuf           []byte
 	req                h1.Request
 	rw                 h1ResponseAdapter // embedded — reused per request, avoids heap alloc
+	drain              *Drain            // the wait of a detached conn for its unsent bytes; nil until the first WaitDrain (drain.go)
 	stream             *stream.Stream    // per-connection cached stream (avoids pool Get/Put per request)
 	RemoteAddr         string
 	HijackFn           func() (net.Conn, error)                            // set by engine; nil if unsupported
@@ -486,6 +488,26 @@ type WriteErrQuery interface {
 // the detached query with the write hook (UpdateWriteFn). nil removes it.
 func (s *H1State) SetWriteErrQuery(q WriteErrQuery) {
 	s.rw.writeErr = q
+}
+
+// Drain returns the connection's wait for its unsent bytes, making it on the
+// first call. The engine calls it with the connection's detach lock held, from
+// a WaitDrain, so that a connection that never waits allocates nothing for it
+// (host is the engine's query of the connection).
+func (s *H1State) Drain(mu *sync.Mutex, host DrainHost) *Drain {
+	if s.drain == nil {
+		s.drain = NewDrain(mu, host)
+	}
+	return s.drain
+}
+
+// WakeDrain wakes a goroutine waiting in WaitDrain, if there is one. The
+// engine calls it with the connection's detach lock held after a flush, a send
+// completion or a close changed what the connection has queued.
+func (s *H1State) WakeDrain() {
+	if d := s.drain; d != nil {
+		d.Wake()
+	}
 }
 
 // SetWriteBodyFn installs a scatter-gather body writer on the response

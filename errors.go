@@ -61,12 +61,35 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 // bytes over the limit is dropped; the one that took them over was staged, so
 // the unsent bytes are bounded at the limit plus one chunk.
 //
+// The limit is on what is unsent, so a writer that paces itself never meets
+// it: [StreamWriter.Unsent] reports the figure it is measured against and
+// [StreamWriter.WaitDrain] waits, from a goroutine, until the client has taken
+// enough for the writer to go on. A response that is longer than the limit is
+// written that way, after [Context.Detach]. Write itself never waits, and a
+// writer that never calls either is cut at the limit.
+//
 // It is not an error of a connection that went away: that one wraps
 // [net.ErrClosed], so a handler can tell a peer that left (stop quietly) from
 // a response the engine cut (the client sees a body that never ends, and the
 // handler may want to log it). The std engine and HTTP/2 do not return it:
 // they report their own errors.
 var ErrStreamRefused = conn.ErrWriteRefused
+
+// ErrWaitOnLoop is what [StreamWriter.WaitDrain] returns, at once and without
+// waiting, when it is called where waiting would stall an event loop: on the
+// thread of an epoll or io_uring event loop (a handler the engine runs inline,
+// which is every handler of a route that is not marked Async), or, on HTTP/2,
+// from a handler that is not on the worker pool. Wait from a goroutine
+// ([Context.Detach] on HTTP/1.1) or mark the route [Route.Async]. It is a
+// programming error to be found in a test, not a condition to retry.
+var ErrWaitOnLoop = conn.ErrWaitOnLoop
+
+// ErrWaitBeforeDetach is what [StreamWriter.WaitDrain] returns, at once and
+// without waiting, on HTTP/1.1 on the epoll, io_uring and Adaptive engines
+// before [Context.Detach]: nothing of the response is sent while the handler
+// runs, so waiting could not make progress. Detach the Context and write from
+// a goroutine.
+var ErrWaitBeforeDetach = conn.ErrWaitBeforeDetach
 
 // ErrUnauthorized is the canonical 401 [HTTPError] used by all auth-style
 // middleware (jwt, keyauth, basicauth). Each package re-exports it under

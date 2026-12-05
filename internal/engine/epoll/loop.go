@@ -465,6 +465,9 @@ func (l *Loop) run(ctx context.Context) {
 	// the runtime parks it for good instead, and a loop often runs on it, so
 	// the affinity and the policy are also put back on the way out.
 	runtime.LockOSThread()
+	// A handler that runs inline on this thread must not wait for the conn it
+	// serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain).
+	defer conn.RegisterLoopThread()()
 
 	// The save reads the whole mask, however many CPUs the kernel has
 	// (platform.SaveThreadAffinity). It fails only on a syscall error or a
@@ -2243,6 +2246,7 @@ func (l *Loop) flushInline(cs *connState, fd int) (done bool) {
 	}
 	refused := cs.writeRefused
 	if mu != nil {
+		cs.wakeDrain() // an inline handler that detached and started a goroutine that waits
 		mu.Unlock()
 	}
 	if refused {
@@ -3132,10 +3136,12 @@ func (l *Loop) initProtocol(cs *connState) {
 					cs.asyncClosed.Store(true) // teardown via drainDetachQueue
 				} else if !csWritePending(cs) {
 					cs.pendingBytes = 0
+					cs.wakeDrain() // a waiter of another goroutine: the queue went down here
 					mu.Unlock()
 					return
 				} else {
 					cs.pendingBytes = csPendingBytes(cs)
+					cs.wakeDrain()
 				}
 				mu.Unlock()
 				// Signal the event loop to flush the remainder / tear down. Do
@@ -4419,6 +4425,7 @@ func (l *Loop) flushDirty() {
 			cs.pendingBytes = 0
 			cs.endWrite()
 			if mu := cs.detachMu; mu != nil {
+				cs.wakeDrain()
 				mu.Unlock()
 			}
 			l.removeDirty(cs)
@@ -4445,6 +4452,7 @@ func (l *Loop) flushDirty() {
 			}
 			cs.noteWriteProgress(queued, cs.pendingBytes)
 			if mu := cs.detachMu; mu != nil {
+				cs.wakeDrain()
 				mu.Unlock()
 			}
 			l.armEpollOut(cs)
@@ -4649,6 +4657,9 @@ func (l *Loop) handleWritable(cs *connState) {
 		cs.h1State.OnError(err)
 	}
 	if mu != nil {
+		if err == nil {
+			cs.wakeDrain()
+		}
 		mu.Unlock()
 	}
 	if err != nil {
@@ -5578,6 +5589,7 @@ func (l *Loop) closeConn(fd int) {
 			}
 		}
 		cs.detachClosed = true
+		cs.wakeDrain() // a goroutine in WaitDrain ends with the conn
 		// Acquire barrier: only invoke OnDetachClose once the WS upgrade has
 		// fully wired the conn (WSReady). Otherwise the read of OnDetachClose —
 		// and the ws.Close() it calls — races the upgrade installing it and the
@@ -5790,6 +5802,7 @@ func (l *Loop) shutdown() {
 				}
 			}
 			cs.detachClosed = true
+			cs.wakeDrain()
 			// Acquire barrier — see closeConn: skip OnDetachClose until the WS
 			// upgrade has fully wired the conn (WSReady) to avoid racing the
 			// post-Detach wiring on the async goroutine.

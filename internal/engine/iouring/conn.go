@@ -110,6 +110,18 @@ func (cs *connState) StreamWriteErr(n int) error {
 	return nil
 }
 
+// Unsent is conn.DrainQuery for a conn that is not detached: the response
+// bytes staged and not sent, queued or in a SEND in flight, the figure
+// StreamWriteErr measures the limit against. Nothing is sent while the handler
+// runs, so a StreamWriter that asks sees what it has written since the handler
+// began. No lock, as StreamWriteErr's.
+func (cs *connState) Unsent() int { return len(cs.writeBuf) + len(cs.sendBuf) }
+
+// WaitDrain is conn.DrainQuery for a conn that is not detached: waiting cannot
+// make progress, because the response is sent after the handler returns, so it
+// returns at once with conn.ErrWaitBeforeDetach.
+func (cs *connState) WaitDrain(context.Context, int) error { return conn.ErrWaitBeforeDetach }
+
 // detachedStreamErr is the write-error query of a detached conn
 // (conn.WriteErrQuery, swapped in by OnDetach with the guarded write hook),
 // whose handler goroutine writes without the worker's lock. The state it asks
@@ -142,6 +154,58 @@ func (d *detachedStreamErr) StreamWriteErr(int) error {
 		return conn.ErrWriteRefused
 	}
 	return conn.ErrConnClosed
+}
+
+// Unsent is conn.DrainQuery for a detached conn: the bytes queued or in a SEND
+// in flight, read under detachMu. A SEND_ZC pins its buffer until the kernel's
+// notification, so the figure comes down late for those sends. It may be asked
+// on the event loop (it is a read).
+func (d *detachedStreamErr) Unsent() int {
+	d.mu.Lock()
+	n := d.cs.unsent()
+	d.mu.Unlock()
+	return n
+}
+
+// WaitDrain is conn.DrainQuery for a detached conn: it blocks the calling
+// goroutine until at most max bytes are unsent, the conn ends (conn.ErrConnClosed,
+// or conn.ErrWriteRefused when the engine cut the response) or ctx is done.
+// On an event loop's thread it returns conn.ErrWaitOnLoop at once, queued or
+// not: that thread is the one that completes the sends, and a wait there would
+// stall every conn of the loop until ctx ended. The wait state is made here, on
+// the first call, under detachMu.
+func (d *detachedStreamErr) WaitDrain(ctx context.Context, maxUnsent int) error {
+	if conn.OnLoopThread() {
+		return conn.ErrWaitOnLoop
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cs.h1State.Drain(d.mu, d).Wait(ctx, maxUnsent)
+}
+
+// DrainState is conn.DrainHost: the unsent bytes and the error that ends a
+// wait, under detachMu. closing is not read: closeConn sets it after it has
+// released detachMu, and it sets detachClosed first, under the lock.
+func (d *detachedStreamErr) DrainState() (int, error) {
+	cs := d.cs
+	if cs.writeRefused {
+		return 0, conn.ErrWriteRefused
+	}
+	if cs.writeEnded.Load() || cs.detachClosed || cs.asyncClosed.Load() {
+		return 0, conn.ErrConnClosed
+	}
+	return cs.unsent(), nil
+}
+
+func (cs *connState) unsent() int { return len(cs.writeBuf) + len(cs.sendBuf) }
+
+// wakeDrain wakes a goroutine in WaitDrain. detachMu is held. It is called
+// where the conn's queue went down or the conn ended, and only for a conn that
+// has a detachMu.
+func (cs *connState) wakeDrain() {
+	if h := cs.h1State; h != nil {
+		h.WakeDrain()
+	}
 }
 
 type connState struct {
