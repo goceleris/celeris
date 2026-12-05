@@ -32,9 +32,20 @@ const (
 	BinaryMessage = OpBinary
 )
 
-// Conn represents a WebSocket connection. It is safe for one goroutine to
-// read and another to write concurrently, but not for multiple readers or
-// multiple writers.
+// Conn represents a WebSocket connection.
+//
+// Any number of goroutines may call the write methods ([Conn.WriteMessage],
+// [Conn.WriteText], [Conn.WriteBinary], [Conn.WriteJSON],
+// [Conn.WritePreparedMessage], [Conn.WritePing], [Conn.WriteControl], and
+// the [Hub] broadcasts) at the same time, because each message or control
+// frame is written whole under a per-connection lock, so frames never
+// interleave; the order between goroutines is not defined. One goroutine may
+// read while others write. The exception is [Conn.NextWriter], which builds
+// one message from several writes: only one writer may be open at a time
+// (a second NextWriter returns an error), and while it is open
+// [Conn.WriteMessage] and [Conn.WritePreparedMessage] return an error and
+// only control frames go out. Reading is not safe for multiple goroutines:
+// use one reader.
 type Conn struct {
 	conn net.Conn
 	br   *bufio.Reader
