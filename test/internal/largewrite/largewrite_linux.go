@@ -155,19 +155,40 @@ func Run[C any](t *testing.T, open func(t *testing.T, srv *celeris.Server) C, us
 
 // ioUringUsable reports whether the kernel can run an io_uring engine. Without
 // one the io_uring rows are not run and the log says so; with
-// CELERIS_REQUIRE_IOURING_WORKERS=1 that is a failure.
+// CELERIS_REQUIRE_IOURING_WORKERS=1 that is a failure. The probe runs once, and
+// with the variable set a probe that finds no usable ring is retried for up to
+// 10 s: the ring of an engine stopped a moment ago can still be charged to
+// RLIMIT_MEMLOCK (the same reason test/server retries).
 func ioUringUsable(t *testing.T) bool {
 	t.Helper()
-	p := probe.Probe()
-	if p.IOUringTier >= celerisengine.High && p.ProvidedBuffers {
+	require := os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1"
+	ioProbeOnce.Do(func() {
+		ok := func(p celerisengine.CapabilityProfile) bool {
+			return p.IOUringTier >= celerisengine.High && p.ProvidedBuffers
+		}
+		ioProfile = probe.Probe()
+		ioUsable = ok(ioProfile)
+		for deadline := time.Now().Add(10 * time.Second); require && !ioUsable && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+			ioProfile = probe.Probe()
+			ioUsable = ok(ioProfile)
+		}
+	})
+	if ioUsable {
 		return true
 	}
-	if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
-		t.Fatalf("io_uring tier=%s kernel=%s, and CELERIS_REQUIRE_IOURING_WORKERS=1 forbids dropping the io_uring rows", p.IOUringTier, p.KernelVersion)
+	if require {
+		t.Fatalf("io_uring tier=%s kernel=%s, and CELERIS_REQUIRE_IOURING_WORKERS=1 forbids dropping the io_uring rows", ioProfile.IOUringTier, ioProfile.KernelVersion)
 	}
-	t.Logf("io_uring tier=%s kernel=%s: the io_uring rows are not run", p.IOUringTier, p.KernelVersion)
+	t.Logf("io_uring tier=%s kernel=%s: the io_uring rows are not run", ioProfile.IOUringTier, ioProfile.KernelVersion)
 	return false
 }
+
+var (
+	ioProbeOnce sync.Once
+	ioUsable    bool
+	ioProfile   celerisengine.CapabilityProfile
+)
 
 // start starts srv on a loopback listener and returns when it answers; the
 // cleanup stops it and waits for Start to return. A start that fails with
@@ -206,6 +227,10 @@ func start(t *testing.T, srv *celeris.Server) {
 	}
 }
 
+// pingClient has a timeout: a server that accepts and never answers must not
+// hang the wait past its own deadline.
+var pingClient = &http.Client{Timeout: 2 * time.Second}
+
 func waitReady(srv *celeris.Server, addr string, done <-chan error) error {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -218,7 +243,7 @@ func waitReady(srv *celeris.Server, addr string, done <-chan error) error {
 		default:
 		}
 		if srv.Addr() != nil {
-			if resp, err := http.Get("http://" + addr + "/ping"); err == nil {
+			if resp, err := pingClient.Get("http://" + addr + "/ping"); err == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode == 200 {
 					return nil

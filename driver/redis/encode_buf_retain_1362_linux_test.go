@@ -1,3 +1,5 @@
+//go:build linux
+
 package redis
 
 // celeris#1362: raising the standalone loop's per-write cap to 64 MiB would let
