@@ -255,10 +255,7 @@ func TestRunOnlyRegistersTheLoopThreadAndCallsRunLoop(t *testing.T) {
 			calls = append(calls, "other")
 		}
 	}
-	want := []string{"call runtime.LockOSThread", "defer conn.RegisterLoopThread()", "call l.runLoop"}
-	if "Worker" == "Worker" {
-		want[2] = "call w.runLoop"
-	}
+	want := []string{"call runtime.LockOSThread", "defer conn.RegisterLoopThread()", "call w.runLoop"}
 	if !slices.Equal(calls, want) {
 		t.Errorf("Worker.run is %v, want %v: it must only register the thread and call runLoop", calls, want)
 	}
