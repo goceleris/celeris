@@ -26,6 +26,14 @@ func ExampleNew_customMinLength() {
 	})
 }
 
+func ExampleNew_compressEverything() {
+	// A Config that leaves MinLength at 0 keeps the default of 256 bytes.
+	// MinLength 1 compresses every non-empty response.
+	_ = compress.New(compress.Config{
+		MinLength: 1,
+	})
+}
+
 func ExampleNew_excludedContentTypes() {
 	_ = compress.New(compress.Config{
 		ExcludedContentTypes: []string{

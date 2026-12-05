@@ -8,7 +8,7 @@ type Config struct, BrokenPipeHandler func(*github.com/goceleris/celeris.Context
 type Config struct, DisableBrokenPipeLog bool
 type Config struct, DisableLogStack bool
 type Config struct, ErrorHandler func(*github.com/goceleris/celeris.Context, error) error
-type Config struct, LogLevel log/slog.Level
+type Config struct, LogLevel log/slog.Leveler
 type Config struct, Logger *log/slog.Logger
 type Config struct, Skip func(*github.com/goceleris/celeris.Context) bool
 type Config struct, SkipPaths []string

@@ -103,9 +103,9 @@ type Config struct {
 	// epoll and io_uring engines keep the port bound, to a socket that never
 	// listens, while accepting is paused and until they stop, so it stays the
 	// same across a pause and resume of accepting. Adaptive (the default on
-	// Linux) does not support [Server.PauseAccept]. It holds the port of any
-	// address, not only port 0, from when it is built until its Listen returns
-	// or the server begins to shut down. That includes a moment in which an
+	// Linux) holds the port of any address, not only port 0, from when it is
+	// built until its Listen returns or the server begins to shut down, a
+	// pause of accepting included. That includes a moment in which an
 	// engine switch leaves no sub-engine listening, which can only happen
 	// where the switch gives up waiting for the incoming engine's listener
 	// (with [Config.DisableDeferAccept] the outgoing engine's listen sockets
@@ -948,9 +948,13 @@ type Config struct {
 	OnDisconnect func(addr string)
 
 	// TrustedProxies is a list of trusted proxy CIDR ranges (e.g., "10.0.0.0/8",
-	// "172.16.0.0/12", "192.168.0.0/16"). When set, ClientIP() only trusts
-	// X-Forwarded-For hops from these networks. When empty, ClientIP() trusts
-	// all proxy headers (legacy behavior).
+	// "172.16.0.0/12", "192.168.0.0/16"). When set, ClientIP() reads
+	// X-Forwarded-For and X-Real-Ip only if the connection's immediate peer is
+	// itself inside these networks (any other peer is reported as the peer
+	// address), and then only trusts X-Forwarded-For hops from these networks.
+	// When empty (the default), ClientIP() does not trust forwarding headers:
+	// it returns the connection's peer address and ignores X-Forwarded-For and
+	// X-Real-Ip.
 	TrustedProxies []string
 
 	// Logger is the structured logger (default slog.Default()).

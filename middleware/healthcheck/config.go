@@ -27,17 +27,44 @@ type Config struct {
 	// interception. Matching is exact (no glob or prefix support).
 	SkipPaths []string
 
-	// LivePath is the URL path for the liveness probe.
+	// LivePath is the URL path for the liveness probe. An empty value
+	// keeps the default; to turn the probe off set [Config.DisableLive].
 	// Default: "/livez".
 	LivePath string
 
-	// ReadyPath is the URL path for the readiness probe.
+	// ReadyPath is the URL path for the readiness probe. An empty value
+	// keeps the default; to turn the probe off set [Config.DisableReady].
 	// Default: "/readyz".
 	ReadyPath string
 
-	// StartPath is the URL path for the startup probe.
+	// StartPath is the URL path for the startup probe. An empty value
+	// keeps the default; to turn the probe off set [Config.DisableStart].
 	// Default: "/startupz".
 	StartPath string
+
+	// DisableLive turns off the liveness probe. By default (false) the
+	// probe answers on [Config.LivePath]. When true, requests for that
+	// path pass through to the next handler, and LivePath is ignored (it
+	// is neither validated nor compared with the other paths). Before
+	// v1.6.0 an empty LivePath turned the probe off; it now keeps the default
+	// path.
+	DisableLive bool
+
+	// DisableReady turns off the readiness probe. By default (false) the
+	// probe answers on [Config.ReadyPath]. When true, requests for that
+	// path pass through to the next handler, and ReadyPath is ignored (it
+	// is neither validated nor compared with the other paths). Before
+	// v1.6.0 an empty ReadyPath turned the probe off; it now keeps the default
+	// path.
+	DisableReady bool
+
+	// DisableStart turns off the startup probe. By default (false) the
+	// probe answers on [Config.StartPath]. When true, requests for that
+	// path pass through to the next handler, and StartPath is ignored (it
+	// is neither validated nor compared with the other paths). Before
+	// v1.6.0 an empty StartPath turned the probe off; it now keeps the default
+	// path.
+	DisableStart bool
 
 	// LiveChecker reports whether the process is alive.
 	// Default: always true.
@@ -91,7 +118,26 @@ var defaultConfig = Config{
 }
 
 func applyDefaults(cfg Config) Config {
-	// Paths: empty string means "disabled" — do not fill with default.
+	// A disabled probe has no path (validate skips it); an empty path of
+	// an enabled probe keeps the default.
+	switch {
+	case cfg.DisableLive:
+		cfg.LivePath = ""
+	case cfg.LivePath == "":
+		cfg.LivePath = defaultConfig.LivePath
+	}
+	switch {
+	case cfg.DisableReady:
+		cfg.ReadyPath = ""
+	case cfg.ReadyPath == "":
+		cfg.ReadyPath = defaultConfig.ReadyPath
+	}
+	switch {
+	case cfg.DisableStart:
+		cfg.StartPath = ""
+	case cfg.StartPath == "":
+		cfg.StartPath = defaultConfig.StartPath
+	}
 	if cfg.LiveChecker == nil {
 		cfg.LiveChecker = defaultConfig.LiveChecker
 	}
@@ -118,7 +164,7 @@ func (cfg Config) validate() {
 	}
 	for _, p := range paths {
 		if p.value == "" {
-			continue // disabled probe
+			continue // disabled probe (applyDefaults left no path)
 		}
 		if p.value[0] != '/' {
 			panic(fmt.Sprintf("healthcheck: %s %q must start with '/'", p.name, p.value))

@@ -36,9 +36,13 @@ type Config struct {
 	// CookieDomain is the domain attribute of the CSRF cookie.
 	CookieDomain string
 
-	// CookieMaxAge is the max-age of the CSRF cookie in seconds.
-	// Default: 86400 (24 hours). Set to 0 for a session cookie
-	// (deleted when the browser closes).
+	// CookieMaxAge is the max-age of the CSRF cookie in seconds. Zero
+	// keeps the default; a negative value makes a session cookie, one
+	// sent with no Max-Age attribute (deleted when the browser closes).
+	// Before v1.6.0 0 meant a session cookie and a negative value the
+	// default; the two meanings swapped, so code that passed 0 for a
+	// session cookie now passes -1.
+	// Default: 86400 (24 hours).
 	CookieMaxAge int
 
 	// CookieSecure flags the cookie for HTTPS-only transmission.
@@ -142,10 +146,9 @@ func applyDefaults(cfg Config) Config {
 	// JS-readable CSRF cookies in cookie-based double-submit. This is a
 	// security invariant, not a preference.
 	cfg.CookieHTTPOnly = true
-	// CookieMaxAge: 0 means "session cookie" (no Max-Age attribute).
-	// Only default when the value is negative (invalid); the defaultConfig
-	// already carries 86400 for the no-args path.
-	if cfg.CookieMaxAge < 0 {
+	// CookieMaxAge: 0 keeps the default; a negative value is left as it is
+	// and New turns it into a session cookie (no Max-Age attribute).
+	if cfg.CookieMaxAge == 0 {
 		cfg.CookieMaxAge = defaultConfig.CookieMaxAge
 	}
 	return cfg
