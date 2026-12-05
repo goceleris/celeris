@@ -987,7 +987,12 @@ type pgConn struct {
 
 // noteServerVersion records what the reported server_version means for the
 // interval decoder. A missing or unparsable version leaves the default (the
-// PostgreSQL 17 reading).
+// PostgreSQL 17 reading). It is called wherever the conn stores a
+// server_version ParameterStatus, so the flag and ServerParam read one value:
+// the connection's own report. Behind PgBouncer that is the backend's version,
+// which the pooler forwards at client login, not the pooler's; a backend that
+// changes version mid-connection keeps the old reading until a new
+// ParameterStatus arrives (see [protocol.IntervalPre17Codec]).
 func (c *pgConn) noteServerVersion(v string) {
 	if v == "" {
 		return
