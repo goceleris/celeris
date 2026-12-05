@@ -19,6 +19,9 @@ import (
 // wake, the ends of a wait, the loop-thread guard, and the cost of a conn that
 // never asks.
 
+// drainSink keeps a rig alive past its function.
+var drainSink *detachedStreamErr
+
 func drainRig() (*connState, *detachedStreamErr, *sync.Mutex) {
 	mu := &sync.Mutex{}
 	cs := &connState{detachMu: mu, h1State: conn.NewH1State()}
@@ -48,12 +51,21 @@ func TestDrainCostsNothingUntilAsked(t *testing.T) {
 	// The first WaitDrain makes the state (one allocation, with its Cond); later
 	// ones, and a wake with no waiter, allocate nothing.
 	setUnsent(cs, mu, 0)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_ = q.WaitDrain(context.Background(), 0)
-	runtime.ReadMemStats(&after)
-	if n := after.Mallocs - before.Mallocs; n < 1 || n > 2 {
-		t.Errorf("the first WaitDrain made %d allocations, want the wait state (1, 2 with the runtime's own)", n)
+	// The first WaitDrain of a conn makes the wait state (one allocation, with its
+	// Cond): a fresh conn with and without one, measured as a difference.
+	// Both rigs escape to a sink, so that the difference is the wait state and not
+	// the stack allocation the compiler could give a rig that nothing keeps.
+	withFirst := testing.AllocsPerRun(50, func() {
+		_, q, _ := drainRig()
+		drainSink = q
+		_ = q.WaitDrain(context.Background(), 0)
+	})
+	without := testing.AllocsPerRun(50, func() {
+		_, q, _ := drainRig()
+		drainSink = q
+	})
+	if d := withFirst - without; d != 1 {
+		t.Errorf("the first WaitDrain makes %v allocations, want 1 (the wait state)", d)
 	}
 	if n := testing.AllocsPerRun(100, func() { _ = q.WaitDrain(context.Background(), 0) }); n != 0 {
 		t.Errorf("a WaitDrain that finds the conn drained allocates %v times, want 0", n)

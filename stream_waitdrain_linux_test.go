@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/adaptive"
+	celerisengine "github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/probe"
 )
 
 // The native HTTP/1.1 rows of the StreamWriter.Unsent and WaitDrain table, on
@@ -26,10 +28,34 @@ import (
 
 func wdNativeEngines() []EngineType { return []EngineType{Epoll, IOUring, Adaptive} }
 
+// wdSkipUnlessIOUring skips a test that needs io_uring at the tier the engine's
+// pause and send paths need (high, with provided buffers), with the message the
+// base-tier job's tally looks for. Under CELERIS_REQUIRE_IOURING_WORKERS=1 it
+// first retries for 10 s: the memlock of rings stopped moments ago is still charged.
+func wdSkipUnlessIOUring(t *testing.T) {
+	t.Helper()
+	p := probe.Probe()
+	usable := func() bool { return p.IOUringTier >= celerisengine.High && p.ProvidedBuffers }
+	if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
+		for dl := time.Now().Add(10 * time.Second); !usable() && time.Now().Before(dl); p = probe.Probe() {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !usable() {
+		if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
+			t.Fatalf("io_uring tier=%v kernel=%s: no usable io_uring -- CELERIS_REQUIRE_IOURING_WORKERS=1 forbids skipping", p.IOUringTier, p.KernelVersion)
+		}
+		t.Skipf("io_uring tier=%v kernel=%s: no usable io_uring (provided buffers %t)", p.IOUringTier, p.KernelVersion, p.ProvidedBuffers)
+	}
+}
+
 // wdStartNative is wdStart for a native engine: an io_uring that cannot start
 // here skips the test, or fails it under CELERIS_REQUIRE_IOURING_WORKERS=1.
 func wdStartNative(t *testing.T, e EngineType, cfg Config, register func(*Server)) (string, *Server) {
 	t.Helper()
+	if e == IOUring {
+		wdSkipUnlessIOUring(t)
+	}
 	cfg.Engine = e
 	if cfg.Workers == 0 {
 		cfg.Workers = 2
@@ -199,9 +225,9 @@ func wdWait[T any](t *testing.T, ch <-chan T, d time.Duration, what string) T {
 // the handler has staged and WaitDrain, which could not make progress, returns
 // ErrWaitBeforeDetach at once, on the event loop and on a dispatch goroutine.
 func TestWaitDrainNativeBeforeDetach(t *testing.T) {
-	wdForEachEngine(t, func(t *testing.T, e EngineType) {
-		for _, async := range []bool{false, true} {
-			t.Run(fmt.Sprintf("async=%v", async), func(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%v", async), func(t *testing.T) {
+			wdForEachEngine(t, func(t *testing.T, e EngineType) {
 				got := make(chan wdProbe, 1)
 				addr, _ := wdStartNative(t, e, Config{}, func(s *Server) {
 					rt := s.GET("/x", func(c *Context) error {
@@ -231,17 +257,17 @@ func TestWaitDrainNativeBeforeDetach(t *testing.T) {
 					t.Errorf("WaitDrain before Detach = %v after %v, want ErrWaitBeforeDetach at once", p.err, p.elapsed)
 				}
 			})
-		}
-	})
+		})
+	}
 }
 
 // Row: after Detach, from a goroutine. The stream of a writer that waits is
 // complete and its unsent bytes stay bounded, on every route shape.
 func TestWaitDrainNativeAfterDetach(t *testing.T) {
 	const total, chunk, high, low = 48 << 20, 64 << 10, 4 << 20, 512 << 10
-	wdForEachEngine(t, func(t *testing.T, e EngineType) {
-		for _, r := range wdRoutes {
-			t.Run(r.name, func(t *testing.T) {
+	for _, r := range wdRoutes {
+		t.Run(r.name, func(t *testing.T) {
+			wdForEachEngine(t, func(t *testing.T, e EngineType) {
 				res := make(chan wdStreamResult, 1)
 				addr, _ := wdStartNative(t, e, Config{}, func(s *Server) {
 					rt := s.GET("/x", wdPaced(r, total, chunk, high, low, res))
@@ -262,8 +288,8 @@ func TestWaitDrainNativeAfterDetach(t *testing.T) {
 				}
 				t.Logf("%v: %d waits, max unsent %d KiB", e, out.waits, out.maxUnsent>>10)
 			})
-		}
-	})
+		})
+	}
 }
 
 // Row: after Detach, on the event loop. A handler that is not Async runs on the
@@ -669,6 +695,7 @@ func TestWaitDrainNativeBothEndsBlocked(t *testing.T) {
 // goes on working across the switch.
 func TestWaitDrainAdaptiveSwitchMidStream(t *testing.T) {
 	const total, chunk, high, low = 96 << 20, 64 << 10, 4 << 20, 512 << 10
+	wdSkipUnlessIOUring(t)
 	res := make(chan wdStreamResult, 1)
 	addr, s := wdStartNative(t, Adaptive, Config{}, func(s *Server) {
 		s.GET("/x", wdPaced(wdRoute{async: true, goro: true}, total, chunk, high, low, res)).Async()
@@ -719,10 +746,10 @@ func TestWaitDrainNativeLargeStreams(t *testing.T) {
 	if testing.Short() {
 		t.Skip("streams 1.25 GiB through loopback")
 	}
-	sizes := []int64{256 << 20, 1 << 30}
 	if wdRaceEnabled {
-		sizes = sizes[:1] // the race detector makes a GiB take minutes
+		t.Skip("the race detector makes a GiB take minutes; the paced streams of TestWaitDrainNativeAfterDetach run under it")
 	}
+	sizes := []int64{256 << 20, 1 << 30}
 	for _, total := range sizes {
 		t.Run(fmt.Sprintf("%dMiB", total>>20), func(t *testing.T) {
 			wdForEachEngine(t, func(t *testing.T, e EngineType) {
