@@ -715,16 +715,24 @@ func (e *Engine) runEvalLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			e.switchMu.Lock()
-			shouldSwitch := e.ctrl.evaluate(now, e.frozen.Load())
-			if adaptiveDebugEnabled {
-				e.logTickDebug(now, shouldSwitch)
-			}
-			e.switchMu.Unlock()
-			if shouldSwitch {
-				e.performSwitch()
-			}
+			e.evalTick(now)
 		}
+	}
+}
+
+// evalTick is one tick of the eval loop: the controller decides, and a switch
+// it recommends is performed. fault says the recommendation is a fall back from
+// an erroring engine, which never waits for the connection limit.
+func (e *Engine) evalTick(now time.Time) {
+	e.switchMu.Lock()
+	shouldSwitch := e.ctrl.evaluate(now, e.frozen.Load())
+	fault := e.ctrl.state.faultSwitch
+	if adaptiveDebugEnabled {
+		e.logTickDebug(now, shouldSwitch)
+	}
+	e.switchMu.Unlock()
+	if shouldSwitch {
+		e.performSwitchFor(fault)
 	}
 }
 
@@ -863,6 +871,14 @@ func (e *Engine) abortStandbyBuild(standby engine.EngineType, err error) {
 }
 
 func (e *Engine) performSwitch() {
+	e.performSwitchFor(false)
+}
+
+// performSwitchFor is performSwitch for a switch the controller recommended
+// because of load (fault false) or because the active engine is erroring (fault
+// true). Only the first waits for the connection limit (Config.MaxConns): a
+// server must never be held on an engine that is erroring.
+func (e *Engine) performSwitchFor(fault bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -909,8 +925,10 @@ func (e *Engine) performSwitch() {
 	// them past the limit: they would be reset. The switch waits for a slot,
 	// which it finds as soon as the load is under the limit again, and the
 	// controller recommends it again. Not under a user's PauseAccept: the
-	// listeners are closed then and nobody waits in a queue.
-	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 && !e.userPaused {
+	// listeners are closed then and nobody waits in a queue, and never for a
+	// fault-driven fallback, which may reset clients queued for a slot rather
+	// than keep the server on an engine that is erroring.
+	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 && !e.userPaused && !fault {
 		e.switchRejected.Add(1)
 		if e.limitDeferLogged.CompareAndSwap(false, true) {
 			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot would be reset",
