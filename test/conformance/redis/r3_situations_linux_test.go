@@ -93,11 +93,17 @@ func TestRESPLargeWriteBySituation(t *testing.T) {
 							defer cancel()
 							_ = srv.Shutdown(ctx)
 						})
-						for i := 0; i < 100; i++ {
+						for i := 0; i < 400; i++ {
 							select {
 							case err := <-startErr:
 								t.Fatalf("the server did not start: %v", err)
 							default:
+							}
+							// A native engine publishes its event-loop provider a moment
+							// after it answers: a client opened before that runs standalone.
+							if e.native && srv.EventLoopProvider() == nil {
+								time.Sleep(50 * time.Millisecond)
+								continue
 							}
 							if resp, err := http.Get("http://" + ln.Addr().String() + "/ping"); err == nil {
 								_ = resp.Body.Close()
@@ -107,7 +113,7 @@ func TestRESPLargeWriteBySituation(t *testing.T) {
 							}
 							time.Sleep(50 * time.Millisecond)
 						}
-						t.Fatalf("the server did not answer in 5 s")
+						t.Fatalf("the server did not answer in 20 s")
 					}
 					var c *celredis.Client
 					if after {

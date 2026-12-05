@@ -460,6 +460,10 @@ func rtKnownBugRunner(t *testing.T, db *sql.DB) *supporttable.KnownBugs {
 	return supporttable.NewKnownBugs(t, rtServerVersion(t, db), rtClassifiedOn, rtFlaky, rtGaps)
 }
 
+// rtDesignChanged is what a failure of a by-design cell tells the person who
+// changed the behaviour it asserts.
+const rtDesignChanged = "this cell is by design (B1, rtDesign) and the behaviour changed. If the change is intended, narrow rtDesign (the paths and types it lists) in roundtrip_types_test.go, restate B1's summary in rtGaps (roundtrip_support_test.go), and regenerate testdata/supported.json with CELERIS_UPDATE_SUPPORT_TABLES=1 go test -tags postgres -run '^TestSupportTable$' ./test/conformance/postgres/. A type that now comes back as text is a cell for the classifier (B3, B3P) or an ordinary cell, not a by-design one"
+
 // rtWireBytes asserts the decision of rtDesign: the *[]byte (or *any) of the
 // native Pool holds the bytes of the value's binary wire form, which the server
 // writes with the type's send function.
@@ -481,14 +485,14 @@ func rtWireBytes(ctx context.Context, t *testing.T, db *sql.DB, v rtConn, c *rtC
 		}
 		b, ok := a.([]byte)
 		if !ok {
-			t.Fatalf("Scan(any) of %s: got %T(%v), want the wire bytes", c.typ, a, a)
+			t.Fatalf("Scan(any) of %s: got %T(%v), want the wire bytes: "+rtDesignChanged, c.typ, a, a)
 		}
 		got = b
 	} else if err := v.query(ctx, q, args...).Scan(&got); err != nil {
 		t.Fatalf("Scan([]byte): %v", err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Fatalf("%s: got %q, want the wire bytes %q of %s(c)", dest, rtClip(string(got)), rtClip(string(want)), send)
+		t.Fatalf("%s: got %q, want the wire bytes %q of %s(c): "+rtDesignChanged, dest, rtClip(string(got)), rtClip(string(want)), send)
 	}
 }
 

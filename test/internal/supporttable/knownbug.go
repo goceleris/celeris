@@ -216,7 +216,7 @@ func (k *KnownBugs) modeChange(t T, bug string, p *probe) string {
 }
 
 func staleMessage(bug string) string {
-	return fmt.Sprintf("this cell is classified as a known bug (%s) but it passes: the bug is fixed, so drop the classification from the classifier, drop its entry from the gap list when no cell refers to it any more, and regenerate testdata/supported.json (CELERIS_UPDATE_SUPPORT_TABLES=1, the command is in the file)", bug)
+	return fmt.Sprintf("this cell is classified as a known bug (%s) but it passes: the bug is fixed, so drop or narrow the classification in the classifier (narrow it when the cell still fails on some paths, such as the no-cache ones), drop the gap's entry from the gap list when no cell refers to it any more or update its summary when it only partly flips, and regenerate testdata/supported.json (CELERIS_UPDATE_SUPPORT_TABLES=1, the command is in the file)", bug)
 }
 
 // probe is the T a cell body sees: it records whether the body failed. With

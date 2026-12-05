@@ -1950,7 +1950,8 @@
       "release": "v1.6.1",
       "summary": "On a query with arguments, a prepared statement or a query the driver caches, `database/sql` returns the raw binary bytes of a column of a type the driver has no decoder for (time, timetz, interval, inet, cidr, macaddr, oid, and arrays of numeric, date, timestamptz or enum), in a `string`, a `[]byte` or an `any`, with no error. The native `Pool` does the same for an array of a user-defined enum read into a `string`. The same query without arguments returns the text. Decoders for the scalar types are planned for v1.6.1; a v1.6.0 error guard is being sized.",
       "kind": "wrong-value",
-      "fix": "#1367"
+      "fix": "#1367",
+      "issue": "#1411"
     },
     {
       "id": "B3P",

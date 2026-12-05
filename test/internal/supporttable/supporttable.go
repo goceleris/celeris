@@ -44,7 +44,9 @@ const UpdateEnv = "CELERIS_UPDATE_SUPPORT_TABLES"
 const (
 	V160 = "v1.6.0" // a correctness fix that ships with v1.6.0
 	V161 = "v1.6.1" // a known gap that stays through v1.6.0, tracked for v1.6.1
-	// ByDesign marks a gap entry that records a decision, not a defect: the
+	// ByDesign marks a gap entry that records a decision, not a defect (not the
+	// row field by_design, which lists destinations that return an error on
+	// purpose): the
 	// cells that refer to it behave as the summary says, and the matrix asserts
 	// that behaviour (it must still hold) instead of the value a caller might
 	// expect. A ByDesign entry has no Fix and no Issue.
@@ -89,6 +91,9 @@ type Row struct {
 	Null []string `json:"null,omitempty"`
 	// ByDesign lists destinations that return an error on purpose, for
 	// example Client.DoInt on a bulk string that is not a number.
+	// This is a different thing from the gap release ByDesign ("by_design" in a
+	// gap entry), which records a decided behaviour of cells that are listed in
+	// Fails. The names are shared; the places and the meanings are not.
 	ByDesign []string `json:"by_design,omitempty"`
 	// Fails lists the destinations that give a wrong value or an error today,
 	// with the gap and the variants it applies to.
