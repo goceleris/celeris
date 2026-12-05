@@ -565,6 +565,11 @@ func (b *Broker) readStore(ctx context.Context, cursor string) (replayPage, erro
 			// store's head); readToFence, which knows events follow it, takes it
 			// for one.
 			pg.noProgress = (dropped && len(pg.events) == 0) || (pg.last != "" && pg.last == cursor)
+			if pg.noProgress {
+				// Such a read holds only events the client already has: it is an
+				// empty read, whatever it was asked by.
+				pg.events, pg.last = nil, ""
+			}
 		}
 	}
 	if err == nil && len(pg.events) > 0 && pg.events[len(pg.events)-1].ID == "" {

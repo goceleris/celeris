@@ -72,10 +72,14 @@ type ReplayStore interface {
 	// returns are the first ones after lastID, in order: the Broker reads on from
 	// the last of them.
 	//
-	// What Since returns must move past lastID: a read whose last event is lastID
-	// itself (the same page again, or an event at lastID only) is a failed read,
-	// since reading on from it would repeat for ever. An event at lastID that
-	// leads a longer page is dropped (the client has it).
+	// What Since returns should move past lastID. A read whose last event is
+	// lastID itself (the same page again, or an event at lastID only) holds only
+	// events the client already has: the Broker takes it for an empty read and
+	// writes none of it. When events are known to follow lastID (the read up to the
+	// fence) it is a failed read instead, counted in [Broker.ReplayErrors], and the
+	// stream ends, so that a store that repeats a page cannot make the Broker
+	// loop. An event at lastID that leads a longer page is dropped (the client has
+	// it).
 	//
 	// A store may skip an event it can no longer return (the KV store skips one
 	// whose record has expired by its TTL or been evicted, and returns the rest
