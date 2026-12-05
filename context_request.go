@@ -441,9 +441,13 @@ func (c *Context) SetScheme(scheme string) {
 // the immediate peer is itself inside those networks; a request from any other
 // peer yields the peer address. For a trusted peer, the X-Forwarded-For chain
 // is walked right-to-left, entries from trusted networks are skipped and the
-// first untrusted IP is returned. If the request carries no X-Forwarded-For
-// header, X-Real-Ip is used; if it carries neither, or every X-Forwarded-For
-// entry is trusted, the peer address is returned.
+// first untrusted IP is returned. A request may carry several X-Forwarded-For
+// lines (a proxy that adds its own line leaves the one it received in front
+// of it): they are read in order as one list, the last line last, and empty
+// lines are ignored. If the request carries no X-Forwarded-For header,
+// X-Real-Ip is used when it is an IP address; if it carries neither, or
+// X-Real-Ip is not an address, or every X-Forwarded-For entry is trusted, the
+// peer address is returned.
 //
 // Behind a reverse proxy, configure Config.TrustedProxies or install the
 // proxy middleware, which validates the forwarding headers against its own
@@ -458,13 +462,59 @@ func (c *Context) ClientIP() string {
 	if c.trustedNets == nil || !c.trustedIP(net.ParseIP(peer)) {
 		return peer
 	}
-	if xff := c.Header("x-forwarded-for"); xff != "" {
+	if xff := c.joinedHeader("x-forwarded-for"); xff != "" {
 		return c.clientIPFromTrustedXFF(xff)
 	}
-	if xri := c.Header("x-real-ip"); xri != "" {
-		return strings.TrimSpace(xri)
+	if xri := strings.TrimSpace(c.Header("x-real-ip")); net.ParseIP(xri) != nil {
+		return xri
 	}
 	return peer
+}
+
+// joinedHeader returns every non-empty line of the named request header, in
+// the order they arrived, joined with ",", which is how a list header sent in
+// several lines reads as one (RFC 9110 section 5.3). key must be lowercase.
+//
+// Every engine delivers the lines of a name as separate entries of the
+// stream's header list, in order (only Cookie is joined before the handler
+// runs), so this walks that list, without the trailers an HTTP/2 client sent
+// after the body (the list holds them too, after the request's own fields; a
+// trailer is not a line of the request's header). A request with one
+// non-empty line gets it back unchanged and allocates nothing; only two or more
+// lines are joined.
+func (c *Context) joinedHeader(key string) string {
+	c.stream.MaterializeHeaders()
+	return joinHeaderLines(c.stream.RequestFields(), key)
+}
+
+// joinHeaderLines is joinedHeader over a header list.
+func joinHeaderLines(hdrs [][2]string, key string) string {
+	first, n, size := "", 0, 0
+	for _, h := range hdrs {
+		if h[0] != key || h[1] == "" {
+			continue
+		}
+		if n == 0 {
+			first = h[1]
+		}
+		n++
+		size += len(h[1])
+	}
+	if n < 2 {
+		return first
+	}
+	var b strings.Builder
+	b.Grow(size + n - 1)
+	for _, h := range hdrs {
+		if h[0] != key || h[1] == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(h[1])
+	}
+	return b.String()
 }
 
 // trustedIP reports whether ip falls within the configured trusted proxy
