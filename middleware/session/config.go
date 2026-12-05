@@ -150,6 +150,10 @@ type Config struct {
 	// goroutine fan-out, so a slow store applies backpressure rather than
 	// exploding goroutine count. Writes are serialized in enqueue order.
 	//
+	// With WriteBehind true the write is enqueued when the response is first
+	// sent, and a change made after the response is enqueued again: a request
+	// that changes the session on both sides of its response makes two writes.
+	//
 	// WriteBehind has no effect on [Session.Destroy] (cookie/session removal
 	// stays synchronous) and is independent of the cookie write, which is
 	// emitted synchronously at the first mutation of the request (see the
