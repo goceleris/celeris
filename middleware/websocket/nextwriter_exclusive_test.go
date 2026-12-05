@@ -2,8 +2,11 @@ package websocket
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -333,6 +336,77 @@ func TestNextWriterSecondCloseDoesNothing(t *testing.T) {
 			}
 			if r.msgErr == nil {
 				t.Error("WriteMessage accepted after the first writer's second Close while the second writer is open")
+			}
+		})
+	}
+}
+
+// Write after Close on a NextWriter writer returns an error and sends
+// nothing: the frame would land inside the next writer's message (plain), or
+// go into a compressor that Close returned to the pool and that another
+// writer may now hold (compressed).
+func TestNextWriterWriteAfterCloseFails(t *testing.T) {
+	for _, compress := range []bool{false, true} {
+		name := "plain"
+		if compress {
+			name = "compress"
+		}
+		t.Run(name, func(t *testing.T) {
+			errCh := make(chan error, 1)
+			handler := func(c *Conn) {
+				w1, err := c.NextWriter(TextMessage)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = w1.Write([]byte("a"))
+				_ = w1.Close()
+				w2, err := c.NextWriter(BinaryMessage)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = w2.Write([]byte("b1"))
+				n, werr := w1.Write([]byte("STRAY"))
+				if werr == nil || n != 0 {
+					werr = fmt.Errorf("Write after Close returned (%d, %v), want (0, error)", n, werr)
+				} else if !errors.Is(werr, io.ErrClosedPipe) {
+					werr = fmt.Errorf("Write after Close returned %v, want io.ErrClosedPipe", werr)
+				} else {
+					werr = nil
+				}
+				errCh <- werr
+				_, _ = w2.Write([]byte("b2"))
+				_ = w2.Close()
+				_ = c.WriteMessage(BinaryMessage, []byte("marker"))
+			}
+			addr, shutdown := startServer(t, Config{Handler: handler, EnableCompression: compress})
+			defer shutdown()
+			cl := dialRaw(t, addr)
+			defer cl.close()
+			if compress {
+				cl.upgradeWithCompression(t, "/ws")
+			} else {
+				cl.upgrade(t, "/ws")
+			}
+			var ops []string
+			for {
+				fin, op, p := cl.readServerFrame(t)
+				ops = append(ops, fmt.Sprintf("%v/fin=%v/%q", op, fin, p))
+				if op == OpBinary && string(p) == "marker" {
+					break
+				}
+				if len(ops) > 20 {
+					t.Fatalf("no marker after %v", ops)
+				}
+			}
+			if err := <-errCh; err != nil {
+				t.Error(err)
+			}
+			for _, o := range ops {
+				if strings.Contains(o, "STRAY") {
+					t.Errorf("a frame written after Close is on the wire: %v", ops)
+				}
 			}
 		})
 	}

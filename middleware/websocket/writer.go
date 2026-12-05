@@ -36,7 +36,8 @@ type messageWriter struct {
 // WriteMessage returning an error until the handler returns.
 //
 // Close sends the final frame once; calling Close again, as `defer w.Close()`
-// next to an explicit Close does, returns nil and sends nothing.
+// next to an explicit Close does, returns nil and sends nothing. Write after
+// Close returns [io.ErrClosedPipe] and sends nothing.
 //
 // Control frames (ping/pong/close) can still be sent concurrently while
 // a NextWriter is active — they are not blocked.
@@ -66,6 +67,9 @@ func (c *Conn) NextWriter(messageType MessageType) (io.WriteCloser, error) {
 // message opcode; subsequent calls send continuation frames. All frames
 // except the last have FIN=0.
 func (w *messageWriter) Write(p []byte) (int, error) {
+	if w.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -139,6 +143,9 @@ func newCompressedMessageWriter(c *Conn, opcode Opcode) *compressedMessageWriter
 }
 
 func (w *compressedMessageWriter) Write(p []byte) (int, error) {
+	if w.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
 	n, err := w.fw.Write(p)
 	if err != nil {
 		return n, err
