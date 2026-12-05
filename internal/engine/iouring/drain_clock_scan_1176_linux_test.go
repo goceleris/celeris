@@ -112,10 +112,10 @@ func TestShutdownDeadlinesReadNoWallClock1176(t *testing.T) {
 		return true
 	})
 	if branch == nil {
-		t.Fatal("Worker.run has no `if ctx.Err() != ...` branch: the scan is out of date")
+		t.Fatal("Worker.runLoop has no `if ctx.Err() != ...` branch: the scan is out of date")
 	}
 	if nows, ints, monos := wallReads1176(branch.Body); nows != 0 || ints != 0 || monos != 0 {
-		t.Errorf("the cancelled-context branch of Worker.run reads the wall clock (%d time.Now, %d Unix*, %d mono): "+
+		t.Errorf("the cancelled-context branch of Worker.runLoop reads the wall clock (%d time.Now, %d Unix*, %d mono): "+
 			"its deadlines are drainclock.Now", nows, ints, monos)
 	}
 }

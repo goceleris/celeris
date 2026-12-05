@@ -244,6 +244,8 @@ func TestRunOnlyRegistersTheLoopThreadAndCallsRunLoop(t *testing.T) {
 		case *ast.ExprStmt:
 			if c, ok := s.X.(*ast.CallExpr); ok {
 				calls = append(calls, "call "+exprName(c.Fun))
+			} else {
+				calls = append(calls, "other") // a receive or any other expression statement
 			}
 		case *ast.DeferStmt:
 			if c, ok := s.Call.Fun.(*ast.CallExpr); ok { // defer conn.RegisterLoopThread()()
