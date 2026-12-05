@@ -10,7 +10,7 @@ import (
 
 // Tests use multi-entry XFF chains so the middleware's right-to-left walk
 // (which sets SetClientIP) produces a different result than Context.ClientIP's
-// native result, the connection's peer address. This lets us distinguish
+// native result, the connection's peer address. This tells apart
 // "middleware set the override" from "Context fell back to the peer".
 
 func TestEmptyTrustedProxiesNoOp(t *testing.T) {

@@ -435,8 +435,7 @@ func (c *Context) SetScheme(scheme string) {
 // ClientIP does not trust forwarding headers unless trusted proxies are
 // configured. When [Config.TrustedProxies] is empty (the default), the
 // result is the host part of the connection's peer address and the
-// X-Forwarded-For and X-Real-Ip headers are ignored, so a client cannot
-// choose the value by writing them.
+// X-Forwarded-For and X-Real-Ip headers are ignored.
 //
 // When TrustedProxies is configured, the forwarding headers are read only if
 // the immediate peer is itself inside those networks; a request from any other
