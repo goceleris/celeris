@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -311,9 +312,92 @@ func (c *Context) BodyReader() io.Reader {
 }
 
 // Bind auto-detects the request body format from the Content-Type header
-// and deserializes into v. Supports application/json (default) and
-// application/xml. Returns [ErrEmptyBody] if the body is empty, or the
-// underlying encoding/json or encoding/xml error if deserialization fails.
+// and deserializes it into v: application/xml and text/xml are decoded as
+// XML, and every other content type, or none, as JSON. A form body
+// (application/x-www-form-urlencoded or multipart/form-data) is not decoded
+// as a form here: Bind would read it as JSON and fail, so use [Context.BindForm]
+// for one, or [Context.BindAll], which routes a form body to the form binder.
+// Bind reads the body only, and uses the encoding/json and encoding/xml field
+// names, not the source tags below.
+//
+// Returns [ErrEmptyBody] if the body is empty. A body that does not decode is
+// an [HTTPError] with status 400 that wraps the encoding/json or encoding/xml
+// error: find it with errors.As. A v that is not a non-nil pointer is a
+// mistake in the caller's code and comes back as the decoder's plain error.
+// A body over [Config.MaxRequestBodySize] never reaches the handler: it is
+// refused with 413.
+//
+// # Binding structs
+//
+// [Context.BindQuery], [Context.BindParams], [Context.BindHeader],
+// [Context.BindForm] and [Context.BindAll] fill a struct from the request by
+// field tag, all by the same rules:
+//
+//	type ListReq struct {
+//	    ID    int      `param:"id"`
+//	    Page  int      `query:"page"  default:"1"`
+//	    Tags  []string `query:"tag"`
+//	    Trace string   `header:"X-Request-Id"`
+//	    Name  string   `form:"name"`
+//	}
+//
+//	Sources and tags
+//	  param:"name"   path parameter           Context.BindParams
+//	  query:"name"   query string             Context.BindQuery
+//	  header:"Name"  request header           Context.BindHeader, name matched without regard to case
+//	  form:"name"    form body field          Context.BindForm
+//	  (none)         JSON or XML body         Context.Bind, by the encoding/json and encoding/xml names
+//	  default:"v"    value when no source supplied the field (a string, converted as the field's type)
+//	  "-" or no tag  the field is not bound by that source
+//	  A tag name is the whole key: query:"id,omitempty" binds the key "id,omitempty".
+//	  There is no cookie or required tag: read a cookie with Context.Cookie, and put
+//	  required and validation rules in the installed Validator (Context.Validate).
+//
+//	Field types
+//	  string, bool, int*, uint*, float*, time.Duration (as "1s"), any type implementing
+//	  encoding.TextUnmarshaler (time.Time, netip.Addr, uuid.UUID), a pointer to
+//	  any of these, and a slice of them. A slice takes every value of a repeated key
+//	  ("?tag=a&tag=b"; "a,b" is one value), and a scalar the first. A pointer is
+//	  allocated when a value arrives and stays nil otherwise. Anything else
+//	  (map, array, []byte, complex, a struct that is not embedded) is an unsupported
+//	  field type.
+//
+//	Embedded structs
+//	  Fields are bound through an embedded struct, exported or not, and through an
+//	  embedded struct pointer, which is allocated when a field inside it is set.
+//	  This is what encoding/json does. A nil pointer to an unexported struct type
+//	  cannot be set: binding a value into it is an error, as in encoding/json.
+//
+//	Empty values
+//	  A key present with an empty value ("?id=") is absent for every field that is
+//	  not a string: the default applies, no conversion error arises, a pointer
+//	  stays nil, and an empty element of a slice is dropped. A string field keeps
+//	  the empty string. A bool is the exception: a flag written without a value
+//	  ("?debug", "?debug=", "debug=" in a form) is true. A path parameter and a
+//	  header cannot be told from absent when empty, so an empty one is absent for
+//	  a string too.
+//
+//	Precedence and defaults
+//	  When two sources supply a field, Context.BindAll lets the later one win:
+//	  param, then query, then header, then form or body. The default applies only
+//	  when no source supplied the field. A single-source binder applies the
+//	  default when its own source lacks the key, so calling two of them on one
+//	  struct lets the second's default replace the first's value: use BindAll.
+//	  A duplicate key binds its first non-empty value ([]T takes all).
+//
+//	Errors
+//	  A value that does not convert (int "abc", int8 "300", uint "-1", bool
+//	  "maybe", a bad time; a bool takes what strconv.ParseBool does: 1, t, T, TRUE,
+//	  true, True, 0, f, F, FALSE, false, False, not "on" or "yes") is a *BindError inside an HTTPError with status 400, as is a body
+//	  that does not decode, and a form body that does not parse. A binder
+//	  returns the first error and leaves the fields it has already set. An
+//	  unsupported field type, an invalid `default` tag and a v that is not a
+//	  non-nil struct pointer are mistakes in the server's code, not in the request:
+//	  plain errors, answered 500. Returned from a handler, ErrEmptyBody is
+//	  answered 400 as well.
+//
+// A string field set by a source is the request string itself, valid until
+// the handler returns (see the package doc); copy it before anything keeps it.
 func (c *Context) Bind(v any) error {
 	body := c.Body()
 	if len(body) == 0 {
@@ -322,30 +406,48 @@ func (c *Context) Bind(v any) error {
 	ct := c.Header("content-type")
 	switch {
 	case strings.HasPrefix(ct, "application/xml"), strings.HasPrefix(ct, "text/xml"):
-		return xml.Unmarshal(body, v)
+		return decodeError(v, "XML", xml.Unmarshal(body, v))
 	default:
-		return json.Unmarshal(body, v)
+		return decodeError(v, "JSON", json.Unmarshal(body, v))
 	}
 }
 
 // BindJSON deserializes the JSON request body into v.
-// Returns [ErrEmptyBody] if the body is empty.
+// Returns [ErrEmptyBody] if the body is empty. A body that does not decode is
+// an [HTTPError] with status 400 wrapping the encoding/json error, as for
+// [Context.Bind].
 func (c *Context) BindJSON(v any) error {
 	body := c.Body()
 	if len(body) == 0 {
 		return ErrEmptyBody
 	}
-	return json.Unmarshal(body, v)
+	return decodeError(v, "JSON", json.Unmarshal(body, v))
 }
 
 // BindXML deserializes the XML request body into v.
-// Returns [ErrEmptyBody] if the body is empty.
+// Returns [ErrEmptyBody] if the body is empty. A body that does not decode is
+// an [HTTPError] with status 400 wrapping the encoding/xml error, as for
+// [Context.Bind].
 func (c *Context) BindXML(v any) error {
 	body := c.Body()
 	if len(body) == 0 {
 		return ErrEmptyBody
 	}
-	return xml.Unmarshal(body, v)
+	return decodeError(v, "XML", xml.Unmarshal(body, v))
+}
+
+// decodeError turns a failure to decode the request body into a 400: the
+// client sent a body that is not what it declared. A v the decoder cannot fill
+// at all (not a non-nil pointer) is the caller's mistake and stays the plain
+// error, answered 500.
+func decodeError(v any, format string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return err
+	}
+	return NewHTTPError(400, "celeris: invalid "+format+" request body").WithError(err)
 }
 
 // Cookie returns the value of the named cookie from the request, or
@@ -632,10 +734,16 @@ func (c *Context) MultipartForm() (*multipart.Form, error) {
 
 func (c *Context) parseForm() error {
 	if c.formParsed {
-		return nil
+		return c.formErr
 	}
 	c.extended = true
 	c.formParsed = true
+	err := c.parseFormBody()
+	c.formErr = err
+	return err
+}
+
+func (c *Context) parseFormBody() error {
 	ct := c.Header("content-type")
 	mediaType, mparams, _ := mime.ParseMediaType(ct)
 	body := c.Body()

@@ -16,7 +16,9 @@ var ErrNoCookie = errors.New("celeris: named cookie not present")
 var ErrResponseWritten = errors.New("celeris: response already written")
 
 // ErrEmptyBody is returned by Bind, BindJSON, and BindXML when the request
-// body is empty.
+// body is empty. It is returned as itself, so err == ErrEmptyBody holds, and a
+// handler that returns it unchanged is answered 400 by the default error
+// handling.
 var ErrEmptyBody = errors.New("celeris: empty request body")
 
 // ErrInvalidRedirectCode is returned by [Context.Redirect] when the status

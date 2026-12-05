@@ -134,6 +134,7 @@ type Context struct {
 	cookieCached bool
 
 	formParsed    bool
+	formErr       error // the error parseForm returned, kept for the next call
 	formValues    url.Values
 	multipartForm *multipart.Form
 	maxFormSize   int64
@@ -719,6 +720,7 @@ func (c *Context) reset() {
 			c.multipartForm = nil
 		}
 		c.formParsed = false
+		c.formErr = nil
 		c.formValues = nil
 		c.captureBody = false
 		// Retain the capturedBody backing array across pool cycles so the

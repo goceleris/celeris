@@ -727,6 +727,14 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 			_ = s.ResponseWriter.WriteResponse(s, he.Code, hdrs, []byte(he.Message))
 			c.written = true
 		}
+	} else if errors.Is(err, ErrEmptyBody) {
+		// A request that had to carry a body and carried none: the client's
+		// mistake, as a body that does not decode is.
+		c.statusCode = 400
+		if s.ResponseWriter != nil {
+			_ = s.ResponseWriter.WriteResponse(s, 400, hdrs, []byte(ErrEmptyBody.Error()))
+			c.written = true
+		}
 	} else {
 		c.statusCode = 500
 		if s.ResponseWriter != nil {
