@@ -27,21 +27,23 @@ func TestKVReplayStoreEvictionKeepsTheRecordCountBounded(t *testing.T) {
 		}
 	}
 	ks := st.(*kvStore)
+	// The records of an eviction are deleted at the next one, so the KV holds
+	// what the index lists and the last quarter it dropped, no more.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		ks.indexMu.Lock()
-		listed := len(ks.index)
+		listed, lagged := len(ks.index), len(ks.lagged)
 		ks.indexMu.Unlock()
 		keys, err := kv.Scan(context.Background(), "t:events/")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(keys) == listed && listed <= maxIndex {
-			t.Logf("after %d appends: %d records, %d listed in the index", 3*maxIndex, len(keys), listed)
+		if len(keys) == listed+lagged && listed <= maxIndex && lagged <= maxIndex/4 {
+			t.Logf("after %d appends: %d records, %d listed in the index, %d from the last eviction", 3*maxIndex, len(keys), listed, lagged)
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("after %d appends the KV holds %d event records and the index lists %d (cap %d)", 3*maxIndex, len(keys), listed, maxIndex)
+			t.Fatalf("after %d appends the KV holds %d event records, the index lists %d and the last eviction %d (cap %d)", 3*maxIndex, len(keys), listed, lagged, maxIndex)
 		}
 		time.Sleep(time.Millisecond)
 	}

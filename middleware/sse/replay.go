@@ -72,6 +72,11 @@ type ReplayStore interface {
 	// returns are the first ones after lastID, in order: the Broker reads on from
 	// the last of them.
 	//
+	// What Since returns must move past lastID: a read whose last event is lastID
+	// itself (the same page again, or an event at lastID only) is a failed read,
+	// since reading on from it would repeat for ever. An event at lastID that
+	// leads a longer page is dropped (the client has it).
+	//
 	// A store may skip an event it can no longer return (the KV store skips one
 	// whose record has expired by its TTL or been evicted, and returns the rest
 	// with no error): a replay then has a hole in the middle that neither the

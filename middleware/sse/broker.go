@@ -148,7 +148,7 @@ type BrokerConfig struct {
 	//
 	// Slow subscribers. With a replay store, Drop still loses events for a client
 	// that cannot keep up; only Close (the client reconnects and is caught up)
-	// loses nothing. The catch-up is not charged to
+	// loses nothing, within the store's retention. The catch-up is not charged to
 	// [BrokerConfig.SubscriberBuffer], and no policy applies to it: the Drop of
 	// the default policy cannot lose an event that arrives during a catch-up,
 	// because the subscriber is not offered it. Once the subscriber is live it is
@@ -158,9 +158,10 @@ type BrokerConfig struct {
 	// it, although it is in the store). A client whose cost per write is high
 	// keeps up during the catch-up, which writes 64 events at a time, and not live,
 	// where the queue is written one event per write: it loses events under Drop
-	// right after the switch to live, as it would on any live subscription. A store
-	// wants [BrokerPolicyClose] (the client reconnects from the last id it received
-	// and is caught up from the store) or a SubscriberBuffer sized for the burst. With a store, while a policy callback for a subscriber is
+	// right after the switch to live, as it would on any live subscription. A
+	// Broker with a store wants [BrokerPolicyClose] for such a client (it
+	// reconnects from the last id it received and is caught up from the store) or
+	// a SubscriberBuffer sized for the burst. With a store, while a policy callback for a subscriber is
 	// pending, the later events are not offered to that subscriber either, so
 	// that none can overtake the one that did not fit; with Close the client then
 	// never receives an event past the hole, and its reconnect replays it.
@@ -529,6 +530,10 @@ type pagedStore interface {
 // with no id: the next cursor would be empty, which means "no checkpoint".
 var errReplayNoID = errors.New("sse: replay store returned an event with no id")
 
+// errReplayNoProgress is a store whose Since does not move past lastID: what it
+// returned ends at the id it was asked from.
+var errReplayNoProgress = errors.New("sse: replay store did not move past the last-event-id it was asked for")
+
 // errReplayFence is a store that, asked for the events up to the one that was
 // last recorded when a catch-up went live, ends before it.
 var errReplayFence = errors.New("sse: replay store does not hold the last recorded event")
@@ -542,8 +547,19 @@ func (b *Broker) readStore(ctx context.Context, cursor string) (replayPage, erro
 		pg, err = b.pager.sinceLimit(ctx, cursor, replayPageSize)
 	} else {
 		pg.events, err = b.cfg.ReplayStore.Since(ctx, cursor)
-		if n := len(pg.events); n > 0 {
-			pg.last = pg.events[n-1].ID
+		if err == nil && len(pg.events) > 0 {
+			if pg.events[0].ID == cursor {
+				pg.events = pg.events[1:] // a store whose Since includes lastID: the client has it
+			}
+			if n := len(pg.events); n > 0 {
+				pg.last = pg.events[n-1].ID
+			}
+			if pg.last == "" || pg.last == cursor {
+				// The read did not move past the cursor (the same page again, or
+				// only the cursor's own event): reading on from it would write the
+				// same events for ever. It is a failed read.
+				err = errReplayNoProgress
+			}
 		}
 	}
 	if err == nil && len(pg.events) > 0 && pg.events[len(pg.events)-1].ID == "" {

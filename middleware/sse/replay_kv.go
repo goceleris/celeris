@@ -60,12 +60,16 @@ type KVReplayStoreConfig struct {
 // The counter has no TTL (ids keep increasing across a quiet period longer than
 // TTL); the events do, and with a TTL of 0 (the default) they do not expire at
 // all: the index lists the last MaxIndex events (65,536 by default), and when it
-// drops the oldest quarter the store deletes their records (in the background,
-// one Delete per event recorded), so the KV holds about MaxIndex records of this
-// store, not every event ever recorded. A Since that lists an event whose record
-// has expired or been deleted by that eviction skips it and returns the rest with
-// no error, so a replay can have a hole in the middle for a client that was away
-// longer than TTL or that fell out of the index while it was being read (see
+// drops the oldest quarter the store deletes the records of the quarter it
+// dropped before (in the background, one Delete per event recorded; one eviction
+// late, so that a replay reading ids it took from the index is not cut short),
+// so the KV holds up to MaxIndex plus MaxIndex/4 records of this store while it
+// runs, not every event ever recorded. That bound is per process: the index is
+// per process, so records written before a restart are not deleted by this
+// store (with a counter, as with Redis; without one the ids restart at 1 and
+// overwrite them): set TTL to bound them. A Since that lists an event whose record
+// has expired skips it and returns the rest with no error, so a replay can have a
+// hole in the middle for a client that was away longer than TTL (see
 // [ReplayStore.Since]); set TTL longer than the longest absence you want to
 // resume.
 //
@@ -106,6 +110,7 @@ type kvStore struct {
 
 	indexMu sync.Mutex
 	index   []uint64 // ordered seqs the local instance has appended
+	lagged  []uint64 // seqs the last eviction dropped from the index, deleted at the next
 
 	evictMu    sync.Mutex
 	evictQueue []uint64 // seqs dropped from the index, whose records are to be deleted
@@ -169,29 +174,35 @@ func (s *kvStore) Append(ctx context.Context, e Event) (string, error) {
 	// against an aged-out cursor returns ErrLastIDUnknown. The records of the
 	// events dropped are deleted from the KV (evict), or a KV without a TTL
 	// would keep every event ever recorded.
-	var dropped []uint64
+	// The records are deleted one eviction late: the ones dropped now are deleted
+	// at the next eviction, so a reader that took ids from the index before this
+	// drop, and is still reading them, finds their records (it would otherwise
+	// skip the ones the delete reached first). That keeps up to MaxIndex/4 more
+	// records than the index lists.
+	var toDelete []uint64
 	if len(s.index) > s.maxIndex {
 		drop := s.maxIndex / 4
 		if drop < 1 {
 			drop = 1
 		}
-		dropped = append(dropped, s.index[:drop]...)
+		toDelete, s.lagged = s.lagged, append([]uint64(nil), s.index[:drop]...)
 		s.index = append(s.index[:0], s.index[drop:]...)
 	}
 	s.indexMu.Unlock()
-	if len(dropped) > 0 {
-		s.evict(dropped)
+	if len(toDelete) > 0 {
+		s.evict(toDelete)
 	}
 	return id, nil
 }
 
-// evict deletes the records of events the index no longer lists. It is off the
-// publish path: one goroutine at a time takes what has been queued and deletes it
-// record by record (one Delete per event recorded, in steady state, so on a
-// networked KV one more round trip per event, in the background); the Delete
-// errors are ignored, since a record that stays is no worse than before. A
-// reader that took an id from the index before it was dropped and then reads a
-// deleted record skips it, as for a record that expired.
+// evict deletes the records of events the index dropped one eviction ago. It is
+// off the publish path: one goroutine at a time takes what has been queued and
+// deletes it record by record (one Delete per event recorded, in steady state, so
+// on a networked KV one more round trip per event, in the background); the Delete
+// errors are ignored, since a record that stays is no worse than before. A reader
+// that took an id from the index and then reads a deleted record skips it, as for
+// a record that expired; the lag makes that happen only to a reader whose single
+// read spans a whole eviction (MaxIndex/4 appends).
 func (s *kvStore) evict(seqs []uint64) {
 	s.evictMu.Lock()
 	s.evictQueue = append(s.evictQueue, seqs...)
