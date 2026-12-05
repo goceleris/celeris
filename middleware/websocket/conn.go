@@ -229,7 +229,9 @@ func (c *Conn) getWriter() {
 // putWriter returns a borrowed pool writer. No-op when no pool is
 // configured, on the engine path, or when the current bw is not pooled.
 // Must be called under the write lock, after Flush. The per-conn bw is
-// restored to nil so the next getWriter borrows fresh.
+// restored to nil so the next getWriter borrows fresh. A caller that defers
+// putWriter must register it after the deferred unlockWrite, so that it runs
+// before the lock is released.
 func (c *Conn) putWriter() {
 	if c.writePool == nil || c.engine || !c.bwPooled {
 		return
@@ -701,9 +703,9 @@ func (c *Conn) ReadJSON(v any) error {
 // Use this with [Conn.SetPongHandler] to implement keepalive.
 func (c *Conn) WritePing(data []byte) error {
 	c.lockWrite()
+	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	defer c.unlockWrite()
 	if c.closed.Load() {
 		return ErrWriteClosed
 	}
@@ -772,9 +774,9 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 
 func (c *Conn) writePong(data []byte) error {
 	c.lockWrite()
+	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	defer c.unlockWrite()
 	if c.closed.Load() {
 		return ErrWriteClosed
 	}
@@ -787,9 +789,9 @@ func (c *Conn) writePong(data []byte) error {
 
 func (c *Conn) writeCloseFrame(code int, text string) error {
 	c.lockWrite()
+	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	defer c.unlockWrite()
 	c.closeSent.Store(true)
 	err := writeCloseFrame(c.bw, code, text, c.writeHdr[:])
 	if err != nil {
