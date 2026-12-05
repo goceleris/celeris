@@ -200,7 +200,7 @@ func (c *Client) storeCmd(ctx context.Context, cmd string, key string, value []b
 			if err != nil {
 				return err
 			}
-			return translateBinaryStorage(req)
+			return translateBinaryStorage(req, opcode)
 		}
 		req, err := conn.execText(ctx, kindStatusOnly, func(w *protocol.TextWriter) []byte {
 			return w.AppendStorage(cmd, key, 0, exptime(ttl), value, 0, false)
@@ -231,8 +231,7 @@ func (c *Client) SetBytes(ctx context.Context, key string, value []byte, ttl tim
 }
 
 // Add stores value at key only if the key does not already exist. Returns
-// [ErrNotStored] when the key is present. On the binary protocol an existing
-// key currently reports [ErrCASConflict] instead (celeris#1451).
+// [ErrNotStored] when the key is present, on both protocols.
 func (c *Client) Add(ctx context.Context, key string, value any, ttl time.Duration) error {
 	b, err := asBytes(value)
 	if err != nil {
@@ -963,14 +962,22 @@ func translateTextStorage(req *mcRequest) error {
 }
 
 // translateBinaryStorage converts a binary-protocol status code into the
-// appropriate Go-level error for storage commands.
-func translateBinaryStorage(req *mcRequest) error {
+// appropriate Go-level error for storage commands. opcode is the command that
+// was sent: a server answers an ADD of a key that is present with KEY_EXISTS (the
+// binary protocol has no separate not-stored status for it), which is the
+// not-stored answer of Add and so is [ErrNotStored], as on the text protocol.
+// The other storage commands of storeCmd carry no CAS value, so they get no
+// KEY_EXISTS from a server; one that did arrive keeps its CAS meaning.
+func translateBinaryStorage(req *mcRequest, opcode byte) error {
 	switch req.binStatus {
 	case protocol.StatusOK:
 		return nil
 	case protocol.StatusKeyNotFound:
 		return ErrCacheMiss
 	case protocol.StatusKeyExists:
+		if opcode == protocol.OpAdd {
+			return ErrNotStored
+		}
 		return ErrCASConflict
 	case protocol.StatusItemNotStored:
 		return ErrNotStored

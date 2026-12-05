@@ -358,11 +358,15 @@ func TestBinaryAddReplace(t *testing.T) {
 	if err := c.Add(ctx, "k", "v1", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Add(ctx, "k", "v2", 0); !errors.Is(err, ErrCASConflict) {
-		// Binary Add returns StatusKeyExists which we map to ErrCASConflict.
-		// This is an intentional divergence from text; tests just need to
-		// verify it fails.
-		t.Fatalf("expected ErrCASConflict, got %v", err)
+	// A binary ADD of a present key is answered with KEY_EXISTS; Add reports
+	// it as ErrNotStored, as the text protocol does (celeris#1451), and not as a
+	// CAS conflict.
+	err := c.Add(ctx, "k", "v2", 0)
+	if !errors.Is(err, ErrNotStored) {
+		t.Fatalf("expected ErrNotStored, got %v", err)
+	}
+	if errors.Is(err, ErrCASConflict) {
+		t.Fatalf("Add of a present key matches ErrCASConflict: %v", err)
 	}
 	if err := c.Replace(ctx, "missing", "x", 0); !errors.Is(err, ErrCacheMiss) {
 		t.Fatalf("expected ErrCacheMiss, got %v", err)

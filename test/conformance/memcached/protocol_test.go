@@ -50,17 +50,17 @@ func TestProtocol_TextBinary(t *testing.T) {
 				t.Fatalf("GetBytes binary mismatch (%d vs %d bytes)", len(got), len(payload))
 			}
 
-			// --- Add then Add again (miss-semantics error) ---
-			// Text returns ErrNotStored; binary returns ErrCASConflict on
-			// StatusKeyExists. Both are acceptable "duplicate-key" signals.
+			// --- Add then Add again ---
+			// Both protocols report ErrNotStored (the binary ADD is answered
+			// with KEY_EXISTS; celeris#1451), and neither is a CAS conflict.
 			addKey := uniqueKey(t, "proto_add")
 			cleanupKeys(t, c, addKey)
 			if err := c.Add(ctx, addKey, "first", 0); err != nil {
 				t.Fatalf("Add first: %v", err)
 			}
 			err = c.Add(ctx, addKey, "second", 0)
-			if !errors.Is(err, celmc.ErrNotStored) && !errors.Is(err, celmc.ErrCASConflict) {
-				t.Fatalf("Add dup = %v, want ErrNotStored or ErrCASConflict", err)
+			if !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCASConflict) {
+				t.Fatalf("Add dup = %v, want ErrNotStored and not ErrCASConflict", err)
 			}
 
 			// --- Delete idempotency ---
