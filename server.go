@@ -222,7 +222,9 @@ func (s *Server) Pre(middleware ...HandlerFunc) *Server {
 
 // Handle registers a handler for the given HTTP method and path pattern.
 // Use this for non-standard methods (e.g., WebDAV PROPFIND) or when the
-// method is determined at runtime.
+// method is determined at runtime. It panics when the pattern has a parameter
+// at a position where a route of the same method has one under another name;
+// see the Routing section of the package documentation.
 func (s *Server) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return s.handle(method, path, handlers...)
 }
