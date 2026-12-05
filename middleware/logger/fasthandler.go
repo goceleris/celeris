@@ -93,11 +93,13 @@ var levelColors = [4][]byte{
 }
 
 // Precomputed level strings avoid per-call formatting.
-var levelStrings = [4]string{
+var levelStrings = [6]string{
 	0: "DEBUG",
 	1: "INFO",
 	2: "WARN",
 	3: "ERROR",
+	4: "", // C2b placement control (never merged): two more (empty) elements grow this live .data object by 32 bytes; no code indexes them
+	5: "",
 }
 
 func levelIndex(l slog.Level) int {
