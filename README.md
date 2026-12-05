@@ -73,7 +73,7 @@ if err := s.StartWithContext(ctx); err != nil {
 - **Event loops, not a goroutine per connection.** Pinned per-core loops on Linux; `Std` on `net/http` elsewhere.
 - **A familiar API.** Route groups, named parameters, middleware, error-returning handlers, and `celeris.Adapt` to reuse a `net/http` handler.
 - **36 middleware packages in the repository.** Authentication, CORS, sessions, rate limiting, caching, compression, Prometheus and OpenTelemetry ([list](https://goceleris.dev/docs/middleware)).
-- **Database clients.** PostgreSQL, Redis and memcached, in beta, with no CGo ([details](https://goceleris.dev/docs/data-stores)).
+- **Database clients.** PostgreSQL, Redis and memcached, in beta, with no CGo; none of them supports TLS yet, so they cannot connect to a database that requires it (most managed services): use a private network or a local TLS proxy ([#1550](https://github.com/goceleris/celeris/issues/1550), [details](https://goceleris.dev/docs/data-stores)).
 - **Streaming.** WebSocket with a fan-out `Hub`, Server-Sent Events with a `Broker`, `StreamWriter` and `Detach`.
 - **Allocation discipline.** Request contexts are pooled, and the core request paths are held to zero allocations by tests.
 - **Small dependency surface.** The root module depends directly on `golang.org/x/sys` and `golang.org/x/net` only.
@@ -112,7 +112,7 @@ The figures come from a cross-framework benchmark on dedicated x86-64 and arm64 
 
 - **No TLS in the native engines.** celeris has no TLS configuration: the io_uring, epoll and `Adaptive` engines serve cleartext only, `Std` serves HTTPS only from a TLS listener you pass in, and otherwise you terminate TLS in a proxy in front ([#446](https://github.com/goceleris/celeris/issues/446)).
 - **Linux is the production platform.** macOS and Windows run the `Std` engine, for development and testing.
-- **The database clients are beta** (see Status above).
+- **The database clients are beta** (see Status above), and none of them supports TLS yet: PostgreSQL refuses `sslmode=require` and stricter, Redis refuses a `rediss://` address, and memcached has no TLS and no authentication, so they cannot connect to a database or cache that requires TLS (most managed services); use a private network or a local TLS proxy next to the process ([#1550](https://github.com/goceleris/celeris/issues/1550)).
 - **Idle CPU.** An idle server on the native engines (epoll, io_uring and adaptive) uses more CPU than the same server on `net/http` or the `Std` engine.
 - **PostgreSQL reads on a native Pool, amd64.** In paired runs on the amd64 benchmark host, a native Pool read ran at 0.983 of v1.5.11 (range 0.979 to 0.999 over the engine configurations), with a p99 about 4 % higher; the `database/sql` read ran at 1.13 of v1.5.11 (faster) and the range read at 1.015 (pair on main; to be re-read). This is the price of ending a cancelled or timed-out query ([#1447](https://github.com/goceleris/celeris/pull/1447)).
 - **Memcached client on arm64.** On our arm64 host the memcached driver rows run at 0.66 to 0.84 of fasthttp's; this has stood since v1.5.8, it is not new in v1.6.0, and the database clients are beta ([#857](https://github.com/goceleris/celeris/issues/857)).
