@@ -23,6 +23,9 @@ import (
 // proxy middleware read every line as one list, so the address a trusted proxy
 // adds in its own line is the one they walk to, not the first line's.
 //
+// ClientIP is never empty: whatever the row, it is the peer address at the
+// least, on every engine and every path.
+//
 // The peer is 127.0.0.1. Plain HTTP/1.1, the RFC 7540 §3.2 h2c Upgrade request
 // (replayed as HTTP/2 stream 1 from its HTTP/1 lines) and HTTP/2 with prior
 // knowledge are each sent with the lines as separate fields.
@@ -93,10 +96,16 @@ func TestForwardedForLinesOnEveryEngine(t *testing.T) {
 						if !strings.Contains(out, want) {
 							t.Errorf("%s: the handler answered %q, want it to contain %q", mode, out[:min(len(out), 300)], want)
 						}
+						if strings.Contains(out, "IP<>") {
+							t.Errorf("%s: ClientIP is empty in %q: it is the peer address at the least", mode, out[:min(len(out), 300)])
+						}
 					}
 					status, body := h2Get944(t, addr, path, tc.fields, false)
 					if status != "200" || body != want {
 						t.Errorf("h2: status %q body %q, want 200 %q", status, body, want)
+					}
+					if strings.Contains(body, "IP<>") {
+						t.Errorf("h2: ClientIP is empty in %q: it is the peer address at the least", body)
 					}
 				})
 			}
