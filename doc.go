@@ -54,6 +54,11 @@
 // handler and logs a warning; a replaced catch-all takes the new name, so
 // /f/*a followed by /f/*b answers with the parameter "b".
 //
+// A group prefix and the path or sub-group prefix registered under it meet in
+// one slash: with s.Group("/h/"), GET("/x") and GET("x") both register /h/x, as
+// s.Group("/h").GET("/x") does. A path that ends in "/" keeps it, so a
+// group's GET("/") registers /h/.
+//
 // By default handlers run inline on the I/O worker; mark I/O-bound routes with
 // [Route.Async] (or flip the default via [Config.AsyncHandlers]) to dispatch
 // them on a per-connection goroutine. An inline handler must not call
