@@ -121,8 +121,13 @@ func (g *RouteGroup) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods panics before any
+// method is registered, as in [Server.Any].
 func (g *RouteGroup) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		g.server.router.checkRoute(method, joinPath(g.prefix, path))
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = g.handle(method, path, handlers...)
@@ -131,8 +136,7 @@ func (g *RouteGroup) Any(path string, handlers ...HandlerFunc) []*Route {
 }
 
 // Handle registers a handler for the given HTTP method and path pattern. It
-// panics as [Server.Handle] does for a parameter name that conflicts with a
-// route of the same method.
+// panics as [Server.Handle] does for a pattern that cannot be registered.
 func (g *RouteGroup) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return g.handle(method, path, handlers...)
 }

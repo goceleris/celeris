@@ -45,9 +45,12 @@
 // the order the routes were registered in. A request that a more specific route
 // starts to match and does not complete falls back to the next one, so with
 // /users/settings, /users/search and /users/:id registered, /users/se is
-// answered by /users/:id with id "se".
+// answered by /users/:id with id "se". A parameter and a catch-all at one
+// position (/w/:id and /w/*rest) are both kept, whatever their names and the
+// order of registration: the parameter is tried first and the catch-all answers
+// what the parameter's routes do not.
 //
-// Three rules of the path syntax hold in every case:
+// Rules of the path syntax that hold in every case:
 //
 // A parameter whose position already holds a parameter of another name in a
 // route of the same method (/u/:id/:x, then /u/:name/static) panics at
@@ -60,7 +63,19 @@
 // /users/:id does not match.
 //
 // A catch-all value is the rest of the path with its leading slash:
-// /files/*rest answers /files/a/b with "/a/b" and /files/ with "/".
+// /files/*rest answers /files/a/b with "/a/b" and /files/ with "/", and /*all
+// answers / with "/".
+//
+// A pattern with a repeated slash (/h//x, also as a group prefix joined to a
+// path) is refused at registration with a panic that names it, because
+// repeated slashes in a request are collapsed before the lookup and no request
+// could reach it.
+//
+// A catch-all is a whole last segment (/files/*rest): a pattern with one inside
+// a segment (/m/x*mid) is refused at registration with a panic that names it.
+//
+// Server.Any and RouteGroup.Any check every method before they register the
+// first, so a refused pattern registers nothing.
 //
 // Registering a route that already exists (the same method and pattern, or a
 // catch-all at the same position under another name) replaces the earlier

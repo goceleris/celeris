@@ -60,14 +60,15 @@ func FuzzRouterFind(f *testing.F) {
 // trailing slash), then a pattern matches a request when its literal bytes
 // equal the request's, each :name takes the whole next segment (at least one
 // byte) and a *name takes the rest of the path with its leading slash ("/" when
-// the request ends at the prefix); of the patterns that match, the one that has
+// the request ends at the prefix, also at the root: /*all answers "/"); of the patterns that match, the one that has
 // a literal byte where the other has a parameter, and a parameter where the
 // other has a catch-all, wins at their first difference (a pattern that ends
 // there beats one that goes on). That is the precedence the router documents,
-// whatever the order the routes were registered in. A route whose parameter
-// has another name than a parameter of an earlier route of the same method at
-// the same place is refused (refConflict), so every set that registers has one
-// name at each place.
+// whatever the order the routes were registered in. Three kinds of route are
+// refused at registration: a pattern with a repeated slash or with a catch-all
+// inside a segment (refInvalid), and a route whose parameter has another name
+// than a parameter of an earlier route of the same method at the same place
+// (refConflict), so every set that registers has one name at each place.
 
 var diffLiterals = []string{"s", "se", "sea", "set", "search", "settings", "a", "ab", "abc", "users", "files"}
 
@@ -136,13 +137,18 @@ func diffNamedPattern(rng *rand.Rand) string {
 			b.WriteString(diffLiterals[rng.IntN(len(diffLiterals))])
 		}
 	}
-	switch rng.IntN(8) {
+	switch rng.IntN(10) {
 	case 0:
 		b.WriteString("/*c")
 	case 1:
 		b.WriteByte('/')
 	case 2:
 		b.WriteString("*c")
+	case 3:
+		b.WriteString("//" + diffLiterals[rng.IntN(len(diffLiterals))])
+	case 4:
+		b = strings.Builder{}
+		b.WriteString("/*c")
 	}
 	return b.String()
 }
@@ -307,6 +313,17 @@ func refBetter(a, b string) bool {
 	return false
 }
 
+// refInvalid reports whether a pattern is refused whatever the tree holds: it
+// has a repeated slash, or a catch-all that does not follow a slash (a catch-all
+// is a whole last segment).
+func refInvalid(pattern string) bool {
+	if strings.Contains(pattern, "//") {
+		return true
+	}
+	i := strings.IndexByte(pattern, '*')
+	return i > 0 && pattern[i-1] != '/'
+}
+
 // refConflict reports whether two patterns of one method put a parameter at
 // the same place under different names: they have the same bytes up to a ':'
 // in both, and the name that follows differs. ("/u/:id/:x" and "/u/:name/b",
@@ -344,11 +361,7 @@ func refFind(routes []diffRoute, method, path string) (diffRoute, []Param, bool)
 		}
 		var params []Param
 		var ok bool
-		if clean == "/" {
-			ok = rt.pattern == "/"
-		} else {
-			params, ok = refMatch(strings.TrimPrefix(rt.pattern, "/"), strings.TrimPrefix(clean, "/"))
-		}
+		params, ok = refMatch(strings.TrimPrefix(rt.pattern, "/"), strings.TrimPrefix(clean, "/"))
 		if ok && (!found || refBetter(rt.pattern, best.pattern)) {
 			best, bestParams, found = rt, params, true
 		}
@@ -356,15 +369,35 @@ func refFind(routes []diffRoute, method, path string) (diffRoute, []Param, bool)
 	return best, bestParams, found
 }
 
+// recoverMsg runs f and returns the text of its panic, "" when it does not.
+func recoverMsg(f func()) (msg string) {
+	defer func() {
+		if v := recover(); v != nil {
+			msg = fmt.Sprint(v)
+		}
+	}()
+	f()
+	return ""
+}
+
 // diffRegister registers routes in order, as a program would. A route that the
 // reference says conflicts with an earlier one of its method must panic with a
-// message that names both routes, and then leaves the router as it was; any
+// message that names both routes, and then leaves the router as it was; a route
+// that refInvalid says is invalid must panic with a message that names its
+// pattern and the reason, and register nothing; any
 // other route must register. It returns the router and the routes it took.
 func diffRegister(t *testing.T, label string, order []diffRoute) (*router, []diffRoute) {
 	t.Helper()
 	r := newRouter()
 	var taken []diffRoute
 	for _, rt := range order {
+		if refInvalid(rt.pattern) {
+			msg := recoverMsg(func() { r.addRouteWithAsync(rt.method, rt.pattern, []HandlerFunc{noopHandler}, asyncOff) })
+			if !strings.Contains(msg, `"`+rt.pattern+`"`) || !strings.Contains(msg, "repeated slash") && !strings.Contains(msg, "whole last segment") {
+				t.Fatalf("%s: %s %s must be refused with a panic that names the pattern and the reason, got %q", label, rt.method, rt.pattern, msg)
+			}
+			continue
+		}
 		var with []string
 		for _, e := range taken {
 			if e.method == rt.method && refConflict(e.pattern, rt.pattern) {
@@ -375,15 +408,7 @@ func diffRegister(t *testing.T, label string, order []diffRoute) (*router, []dif
 		if rt.async {
 			as = asyncOn
 		}
-		msg := func() (msg string) {
-			defer func() {
-				if v := recover(); v != nil {
-					msg = fmt.Sprint(v)
-				}
-			}()
-			r.addRouteWithAsync(rt.method, rt.pattern, []HandlerFunc{noopHandler}, as)
-			return ""
-		}()
+		msg := recoverMsg(func() { r.addRouteWithAsync(rt.method, rt.pattern, []HandlerFunc{noopHandler}, as) })
 		switch {
 		case len(with) == 0 && msg != "":
 			t.Fatalf("%s: %s %s was refused: %s", label, rt.method, rt.pattern, msg)
@@ -542,7 +567,8 @@ func TestRouterDifferentialParamNames(t *testing.T) {
 func TestRouterDifferentialAllOrders(t *testing.T) {
 	sets := [][]string{
 		{"/users/settings", "/users/search", "/users/:p1", "/users/se", "/users/*c", "/:p0/:p1"},
-		{"/a", "/ab", "/abc/:x", "/a/:b", "/*all", "/ab*rest"},
+		{"/a", "/ab", "/abc/:x", "/a/:b", "/*all", "/ab/*rest"},
+		{"/a", "/a//b", "/b*c", "/*all", "/:id", "/"},
 		{"/files/*rest", "/files/", "/files/a/", "/files/:n", "/files/:n/", "/"},
 		{"/u/:id/:x", "/u/:name/static", "/u/:id/static", "/u/:id", "/u/a"},
 		{"/a:x", "/a:y", "/ab:x", "/a", "/ab"},

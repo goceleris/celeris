@@ -222,9 +222,10 @@ func (s *Server) Pre(middleware ...HandlerFunc) *Server {
 
 // Handle registers a handler for the given HTTP method and path pattern.
 // Use this for non-standard methods (e.g., WebDAV PROPFIND) or when the
-// method is determined at runtime. It panics when the pattern has a parameter
-// at a position where a route of the same method has one under another name;
-// see the Routing section of the package documentation.
+// method is determined at runtime. It panics when the pattern has a repeated
+// slash or a catch-all that is not a whole last segment, or a parameter at a
+// position where a route of the same method has one under another name; see the
+// Routing section of the package documentation.
 func (s *Server) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return s.handle(method, path, handlers...)
 }
@@ -281,8 +282,13 @@ func (s *Server) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods (see
+// [Server.Handle]) panics before any method is registered.
 func (s *Server) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		s.router.checkRoute(method, path)
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = s.handle(method, path, handlers...)
