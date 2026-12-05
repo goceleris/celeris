@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/goceleris/celeris/internal/ctxkit"
 )
@@ -20,6 +21,7 @@ type beforeSendProbe struct {
 	fail    error
 	headers int // c.ResponseHeaders() length seen at the call
 	c       *Context
+	f       func() error // p.fn, held where ctxkit.BeforeSend can point at it
 }
 
 func (p *beforeSendProbe) fn() error {
@@ -30,7 +32,8 @@ func (p *beforeSendProbe) fn() error {
 
 func registerProbe(c *Context) *beforeSendProbe {
 	p := &beforeSendProbe{c: c}
-	ctxkit.BeforeSend(c, p.fn)
+	p.f = p.fn
+	ctxkit.BeforeSend(c, &p.f)
 	return p
 }
 
@@ -155,7 +158,7 @@ func TestBeforeSendClearedOnRelease(t *testing.T) {
 	c := acquireContext(s)
 	p := registerProbe(c)
 	releaseContext(c)
-	if c.beforeSend != nil {
+	if c.beforeSend.Load() != nil {
 		t.Fatal("beforeSend survived the release")
 	}
 	if p.calls != 0 {
@@ -196,7 +199,7 @@ func TestBeforeSendStreamWriterFirstUse(t *testing.T) {
 		t.Fatal("the refused writer should still be unused, so the error can be answered")
 	}
 
-	// A second writer, the store back: the first use runs the function, once.
+	// A second writer, the store back: its first use asks again, once.
 	p.fail = nil
 	sw = c.StreamWriter()
 	if err := sw.WriteHeader(200, nil); err != nil {
@@ -208,8 +211,8 @@ func TestBeforeSendStreamWriterFirstUse(t *testing.T) {
 	if err := sw.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if p.calls != 3 {
-		t.Fatalf("before-send ran %d times, want 3 (two refusals, one success)", p.calls)
+	if p.calls != 2 {
+		t.Fatalf("before-send ran %d times, want 2 (one refusal, which the first writer then kept, and one success)", p.calls)
 	}
 	if len(rec.streamed) != 3 {
 		t.Fatalf("streamed %v", rec.streamed)
@@ -249,7 +252,131 @@ func TestBeforeSendRegistrationDoesNotAllocate(t *testing.T) {
 	c := acquireContext(s)
 	defer releaseContext(c)
 	fn := func() error { return nil }
-	if n := testing.AllocsPerRun(100, func() { c.setBeforeSend(fn) }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() {
+		c.setBeforeSend(&fn)
+		c.beforeSend.Store(nil)
+		c.beforeSendChain = nil
+	}); n != 0 {
 		t.Fatalf("setBeforeSend allocated %v times", n)
+	}
+}
+
+// Registrations compose: they run in registration order, each exactly once; the
+// first error refuses the send and stops the chain, and the next send asks the
+// refused function and those after it again.
+func TestBeforeSendChainOrderOnceAndRefusal(t *testing.T) {
+	boom := errors.New("second down")
+	s, rw := newTestStream("GET", "/")
+	defer s.Release()
+	c := acquireContext(s)
+	defer releaseContext(c)
+
+	var log []string
+	var fail error
+	mk := func(name string, err *error) *func() error {
+		f := func() error {
+			log = append(log, name)
+			if err != nil {
+				return *err
+			}
+			return nil
+		}
+		return &f
+	}
+	ctxkit.BeforeSend(c, mk("a", nil))
+	ctxkit.BeforeSend(c, mk("b", &fail))
+	ctxkit.BeforeSend(c, mk("c", nil))
+	fail = boom
+
+	if err := c.String(200, "x"); !errors.Is(err, boom) {
+		t.Fatalf("String: %v, want the second function's refusal", err)
+	}
+	if got := strings.Join(log, ""); got != "ab" {
+		t.Fatalf("ran %q, want ab (c is not run for a refused send)", got)
+	}
+	if rw.status != 0 {
+		t.Fatal("a refused send wrote")
+	}
+	fail = nil
+	if err := c.String(200, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(log, ""); got != "abbc" {
+		t.Fatalf("ran %q, want abbc (a once, b asked again, c after it)", got)
+	}
+	if rw.status != 200 {
+		t.Fatal("the send did not go out")
+	}
+	// Nothing is pending after the send.
+	if c.beforeSend.Load() != nil || c.beforeSendChain != nil {
+		t.Fatal("a chain survived its send")
+	}
+}
+
+// A function registered after an earlier chain ran starts a new one.
+func TestBeforeSendRegisterAfterRun(t *testing.T) {
+	s, _ := newTestStream("GET", "/")
+	defer s.Release()
+	c := acquireContext(s)
+	defer releaseContext(c)
+	n := 0
+	f := func() error { n++; return nil }
+	ctxkit.BeforeSend(c, &f)
+	ctxkit.BeforeSend(c, &f)
+	if err := c.runBeforeSend(); err != nil || n != 2 {
+		t.Fatalf("first chain: n=%d err=%v", n, err)
+	}
+	ctxkit.BeforeSend(c, &f)
+	ctxkit.BeforeSend(c, &f)
+	if err := c.runBeforeSend(); err != nil || n != 4 {
+		t.Fatalf("second chain: n=%d err=%v", n, err)
+	}
+}
+
+// A StreamWriter whose first use was refused stays refused: a retry with
+// headers captured earlier cannot send what the function refused.
+func TestBeforeSendStreamWriterRefusalIsSticky(t *testing.T) {
+	boom := errors.New("store down")
+	s, _ := newTestStream("GET", "/")
+	defer s.Release()
+	rec := &recordingStreamer835{}
+	s.ResponseWriter = rec
+	c := acquireContext(s)
+	defer releaseContext(c)
+	p := registerProbe(c)
+	p.fail = boom
+
+	sw := c.StreamWriter()
+	if err := sw.WriteHeader(200, nil); !errors.Is(err, boom) {
+		t.Fatalf("first: %v", err)
+	}
+	p.fail = nil // the function would now let a send through
+	if err := sw.WriteHeader(200, nil); !errors.Is(err, boom) {
+		t.Fatalf("retry on the same writer: %v, want the same refusal", err)
+	}
+	if _, err := sw.Write([]byte("a")); !errors.Is(err, boom) {
+		t.Fatalf("Write after the refusal: %v", err)
+	}
+	if err := sw.Flush(); !errors.Is(err, boom) {
+		t.Fatalf("Flush after the refusal: %v", err)
+	}
+	if err := sw.Close(); !errors.Is(err, boom) {
+		t.Fatalf("Close after the refusal: %v", err)
+	}
+	if len(rec.streamed) != 0 {
+		t.Fatalf("a refused writer sent %v", rec.streamed)
+	}
+	// The response is still the handler's to answer.
+	if !c.reclaimUnusedStreamWriter() {
+		t.Fatal("the refused writer should count as unused")
+	}
+}
+
+// A StreamWriter is allocated per streamed response, session or not: it must
+// stay in the 80-byte class it had before the before-send function (no field
+// may be added to it).
+func TestStreamWriterSize(t *testing.T) {
+	if n := unsafe.Sizeof(StreamWriter{}); n > 80 {
+		t.Fatalf("StreamWriter is %d bytes, want at most 80", n)
 	}
 }

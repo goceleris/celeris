@@ -27,7 +27,7 @@ func init() {
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
 	}
-	ctxkit.BeforeSend = func(c any, fn func() error) {
+	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}
 }
@@ -238,8 +238,13 @@ type Context struct {
 	onReleaseBuf [4]func()
 
 	// beforeSend, when set (ctxkit.BeforeSend), runs before the first byte of
-	// the response can leave; see [Context.runBeforeSend].
-	beforeSend func() error
+	// the response can leave; see [Context.runBeforeSend]. Atomic: a
+	// StreamWriter's first use can come from a goroutine of the handler, and a
+	// check made after the Context was released must not race its reset.
+	// beforeSendChain is set only once a second function registers, and is
+	// touched only by the goroutine that registers or runs them.
+	beforeSend      atomic.Pointer[func() error]
+	beforeSendChain *beforeSendChain
 }
 
 var contextPool = sync.Pool{New: func() any {
@@ -755,41 +760,70 @@ func (c *Context) reset() {
 			c.onRelease[i] = nil
 		}
 		c.onRelease = c.onReleaseBuf[:0]
-		c.beforeSend = nil
+		c.beforeSend.Store(nil)
+		c.beforeSendChain = nil
 		c.extended = false
 	}
 }
 
+// beforeSendChain runs the functions registered on a Context in registration
+// order, each exactly once: done counts those that completed.
+type beforeSendChain struct {
+	fns  []*func() error
+	done int
+	run  func() error // the chain as the Context's single pending function
+}
+
+func (h *beforeSendChain) step() error {
+	for h.done < len(h.fns) {
+		if err := (*h.fns[h.done])(); err != nil {
+			return err
+		}
+		h.done++
+	}
+	return nil
+}
+
 // setBeforeSend registers fn to run before the first byte of the response can
-// leave (ctxkit.BeforeSend). A later call replaces it.
-func (c *Context) setBeforeSend(fn func() error) {
+// leave (ctxkit.BeforeSend), after the functions registered earlier. The first
+// registration stores the caller's pointer as it is; the second builds the
+// chain.
+func (c *Context) setBeforeSend(fn *func() error) {
 	c.extended = true
-	c.beforeSend = fn
-	if sw := c.streamWriter; sw != nil {
-		// A copy made here, not &fn: taking fn's address would move the
-		// parameter to the heap on every call, taken branch or not.
-		f := fn
-		sw.pre = &f
+	cur := c.beforeSend.Load()
+	switch {
+	case cur == nil:
+		c.beforeSendChain = nil
+		c.beforeSend.Store(fn)
+	case c.beforeSendChain == nil:
+		h := &beforeSendChain{fns: []*func() error{cur, fn}}
+		h.run = h.step
+		c.beforeSendChain = h
+		c.beforeSend.Store(&h.run)
+	default:
+		c.beforeSendChain.fns = append(c.beforeSendChain.fns, fn)
 	}
 }
 
-// runBeforeSend runs the registered before-send function, once, at the point
-// where a response method is about to hand bytes to the engine and the response
-// headers have not been read yet, so the function can still add or take back a
-// header. The hot callers (Blob, NoContent) test c.beforeSend themselves, so a
-// request that registered none pays one nil test and no call. A
-// function that returns an error stays registered and its error is returned, so
-// the method that called it writes nothing and a later write asks again.
+// runBeforeSend runs the registered before-send functions, at the point where a
+// response method is about to hand bytes to the engine and the response
+// headers have not been read yet, so a function can still add or take back a
+// header. Every caller tests c.beforeSend itself first, so a request that
+// registered none pays one atomic load, a branch and no call. A function that
+// returns an error stays pending, with those after it, and its error is
+// returned, so the method that called it writes nothing and a later write asks
+// again.
 func (c *Context) runBeforeSend() error {
-	fn := c.beforeSend
+	fn := c.beforeSend.Load()
 	if fn == nil {
 		return nil
 	}
-	c.beforeSend = nil
-	if err := fn(); err != nil {
-		c.beforeSend = fn
+	c.beforeSend.Store(nil)
+	if err := (*fn)(); err != nil {
+		c.beforeSend.Store(fn)
 		return err
 	}
+	c.beforeSendChain = nil
 	return nil
 }
 

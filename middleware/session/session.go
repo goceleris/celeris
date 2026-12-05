@@ -179,7 +179,7 @@ func (s *Session) armBeforeSend() {
 		return
 	}
 	s.hooked = true
-	ctxkit.BeforeSend(s.releaseCtx, s.beforeSendF)
+	ctxkit.BeforeSend(s.releaseCtx, &s.beforeSendF)
 }
 
 // beforeSend is the function registered with the Context (ctxkit.BeforeSend).

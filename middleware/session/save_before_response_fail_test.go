@@ -230,3 +230,54 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 		})
 	}
 }
+
+// A handler that captured the response headers (the cookie among them) before
+// a refused StreamWriter send, ignores the refusal and tries again, sends
+// nothing: the writer stays refused, and the error handler answers.
+func TestSessionRefusedStreamWriterStaysRefused(t *testing.T) {
+	engines := matrixEngines()
+	if testing.Short() {
+		engines = engines[:1]
+	}
+	for _, e := range engines {
+		for _, h2 := range []bool{false, true} {
+			if testing.Short() && h2 {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/h2=%v", engineName(e), h2), func(t *testing.T) {
+				st := newLeakStore(time.Millisecond)
+				st.fail.Store(true)
+				cfg := celeris.Config{Engine: e, Workers: 2, Protocol: celeris.HTTP1}
+				if h2 {
+					cfg.Protocol = celeris.H2C
+				}
+				base := startServerWith(t, cfg, func(s *celeris.Server) {
+					s.Use(New(Config{Store: st, ErrorHandler: func(c *celeris.Context, err error) error {
+						return c.String(503, "answered: %v", err)
+					}}))
+					s.GET("/w", func(c *celeris.Context) error {
+						FromContext(c).Set("seen", ".")
+						hdrs := streamHeaders(c) // the cookie is in it
+						sw := c.StreamWriter()
+						_ = sw.WriteHeader(200, hdrs) // refused: the save failed
+						err := sw.WriteHeader(200, hdrs)
+						_, _ = sw.Write([]byte("x"))
+						return err
+					})
+				})
+				resp, err := matrixClient(t, h2).Get(base + "/w")
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != 503 || !strings.HasPrefix(string(body), "answered: store down") {
+					t.Errorf("got %d %q, want the error handler's 503", resp.StatusCode, body)
+				}
+				if sc := resp.Header.Values("Set-Cookie"); len(sc) != 0 {
+					t.Errorf("Set-Cookie %q for an id the store never received", sc)
+				}
+			})
+		}
+	}
+}
