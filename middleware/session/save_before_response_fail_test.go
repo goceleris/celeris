@@ -163,8 +163,8 @@ func TestSessionChangeAfterResponseSavedAfterChain(t *testing.T) {
 	}
 }
 
-// On HTTP/2 a goroutine that uses a StreamWriter for the first time after its
-// handler returned is refused, and the refusal never reaches the session the
+// On HTTP/2 a detached goroutine that uses a StreamWriter for the first time
+// after its handler returned is refused, and the refusal never reaches the session the
 // handler changed, which another request may be using by then (celeris#904).
 // Run with -race.
 func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
@@ -186,7 +186,12 @@ func TestSessionLateStreamWriterAfterHandlerH2(t *testing.T) {
 					if sw == nil {
 						return c.String(500, "no stream writer")
 					}
+					// The valid shape (celeris#904): detach, so the Context
+					// is the goroutine's until it is done, and let the
+					// goroutine's first call come after the handler returned.
+					done := c.Detach()
 					go func() {
+						defer done()
 						time.Sleep(30 * time.Millisecond)
 						errs <- sw.WriteHeader(200, nil)
 					}()
