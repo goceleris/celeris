@@ -444,7 +444,7 @@ func TestReverseProxyBehavioral(t *testing.T) {
 
 	// Run the proxy handler through celeris test infrastructure.
 	chain := []celeris.HandlerFunc{h}
-	rec, err := testutil.RunChain(t, chain, "GET", "/api/test")
+	rec, err := testutil.RunChain(t, chain, "GET", "/api/test", celeristest.WithRemoteAddr("192.0.2.7:51234"))
 	testutil.AssertNoError(t, err)
 
 	mu.Lock()
@@ -455,10 +455,12 @@ func TestReverseProxyBehavioral(t *testing.T) {
 		t.Fatalf("backend path: got %q, want %q", gotPath, "/api/test")
 	}
 
-	// Verify X-Forwarded headers are set (SetXForwarded).
-	// Values may be empty in test context (no real remote addr), but at
-	// minimum the fields should have been populated by SetXForwarded.
-	_ = gotXFwdFor // may be empty when RemoteAddr is unset
+	// SetXForwarded appends the request's RemoteAddr host to X-Forwarded-For;
+	// before celeris#1545 the bridge left RemoteAddr empty and the header was
+	// dropped.
+	if gotXFwdFor != "192.0.2.7" {
+		t.Fatalf("X-Forwarded-For: got %q, want %q", gotXFwdFor, "192.0.2.7")
+	}
 	if gotXFwdHost == "" {
 		t.Log("X-Forwarded-Host not set (may be expected in test context)")
 	}
@@ -547,4 +549,60 @@ func TestReverseProxyErrorHandler(t *testing.T) {
 	}
 	testutil.AssertStatus(t, rec, 502)
 	testutil.AssertBodyContains(t, rec, "proxy error")
+}
+
+// A net/http middleware behind WrapMiddleware sees the connection's peer
+// address in RemoteAddr, exactly, on HTTP/1.1 and HTTP/2, also when a proxy
+// is trusted and ClientIP resolves another address (celeris#1545).
+func TestWrapMiddlewareRequestFields1545(t *testing.T) {
+	const peer = "192.0.2.7:51234"
+	type seen struct {
+		remote, uri, proto string
+		bodyNil            bool
+	}
+	for _, proto := range []string{"1.1", "2"} {
+		for _, trusted := range []bool{false, true} {
+			name := "h" + proto
+			opts := []celeristest.Option{celeristest.WithRemoteAddr(peer), celeristest.WithProtocol(proto)}
+			if trusted {
+				name += "/trusted"
+				opts = append(opts, celeristest.WithTrustedProxies("192.0.2.0/24"), celeristest.WithHeader("x-forwarded-for", "203.0.113.9"))
+			}
+			t.Run(name, func(t *testing.T) {
+				var got seen
+				mw := func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						got = seen{r.RemoteAddr, r.RequestURI, r.Proto, r.Body == nil}
+						next.ServeHTTP(w, r)
+					})
+				}
+				var clientIP string
+				chain := []celeris.HandlerFunc{WrapMiddleware(mw), func(c *celeris.Context) error {
+					clientIP = c.ClientIP()
+					return c.String(200, "ok")
+				}}
+				_, err := testutil.RunChain(t, chain, "GET", "/a/b", append(opts, celeristest.WithQuery("q", "1"))...)
+				testutil.AssertNoError(t, err)
+				if got.remote != peer {
+					t.Errorf("RemoteAddr = %q, want the peer %q", got.remote, peer)
+				}
+				if trusted && clientIP != "203.0.113.9" {
+					t.Errorf("ClientIP = %q, want the forwarded client: the test needs a trusted proxy", clientIP)
+				}
+				if got.uri != "/a/b?q=1" {
+					t.Errorf("RequestURI = %q, want %q", got.uri, "/a/b?q=1")
+				}
+				wantProto := "HTTP/1.1"
+				if proto == "2" {
+					wantProto = "HTTP/2.0"
+				}
+				if got.proto != wantProto {
+					t.Errorf("Proto = %q, want %q", got.proto, wantProto)
+				}
+				if got.bodyNil {
+					t.Error("Body is nil on a request without a body; net/http gives http.NoBody")
+				}
+			})
+		}
+	}
 }
