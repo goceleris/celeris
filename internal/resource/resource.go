@@ -33,10 +33,7 @@ type Resources struct {
 	// raises it to MinWorkers). Zero is also what tells the native engines the
 	// count was not user-set: on a host whose CPUs differ in capacity they then
 	// start at most one pinned loop per non-little CPU, min(GOMAXPROCS,
-	// non-little CPUs) (celeris#1036), and on a host whose CPUs are alike (Linux)
-	// they start the resolved count less a reserve of max(1, count/8) loops
-	// (none for a count of 2 or less) that leaves Ps to the goroutines that are
-	// not loops (celeris#756, #757): the loops started are what the engines
+	// non-little CPUs) (celeris#1036): the loops started are what the engines
 	// report, not Resolve's figure. A count set here is honoured, wrapping over
 	// those CPUs, every loop pinned (io_uring still caps it by RLIMIT_MEMLOCK).
 	Workers int

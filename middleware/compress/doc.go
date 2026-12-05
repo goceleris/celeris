@@ -6,8 +6,10 @@
 // Content-Range counts bytes of the unencoded representation and which is
 // sent as it is. Supported encodings are zstd, brotli
 // ("br"), gzip, and deflate; the default server-side priority is
-// zstd > br > gzip. Deflate is supported but opt-in (add "deflate" to
-// [Config].Encodings) because it is superseded by gzip.
+// gzip > zstd > br, which decides among the encodings the client accepts
+// with the same q-value (a browser's "gzip, deflate, br, zstd" carries none),
+// while a higher q-value the client sets still wins. Deflate is supported but
+// opt-in (add "deflate" to [Config].Encodings) because it is superseded by gzip.
 //
 // [New] returns the middleware; call it with no arguments for defaults
 // (MinLength 256, the default encoding list and excluded content types) or
@@ -20,7 +22,9 @@
 // (LevelDefault, LevelFastest, LevelBest, LevelNone) or an integer in the
 // encoding's valid range. Use [Config].Skip, [Config].SkipPaths,
 // [Config].MinLength, and [Config].ExcludedContentTypes to control what gets
-// compressed.
+// compressed. A [Config] field left at its zero value keeps the default, so
+// a Config that sets only Encodings still has MinLength 256 and the default
+// excluded content types; MinLength 1 compresses every non-empty response.
 //
 // # ETag
 //

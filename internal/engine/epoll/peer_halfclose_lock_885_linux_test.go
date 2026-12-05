@@ -92,7 +92,7 @@ func halfCloseRig885(t *testing.T) (*Loop, *connState, *conn.H1State) {
 	t.Helper()
 	l := newLedgerLoop(t)
 	_, cs := asyncConn(t, l)
-	cs.asyncPromoted = false
+	cs.asyncPromoted.Store(false)
 	cs.writeBuf = append(cs.writeBuf[:0], 'x')
 	return l, cs, cs.h1State
 }

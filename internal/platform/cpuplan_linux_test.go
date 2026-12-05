@@ -200,6 +200,15 @@ func TestPlanSingleCPU(t *testing.T) {
 	eq(t, "three workers", planWorkerCPUs(3, true, h.src()).CPUs, []int{5, 5, 5})
 }
 
+// A default count (Workers not set) on a host of alike CPUs is one loop per
+// CPU: no loops are held back (the reserve of #1301 is removed).
+func TestPlanDefaultIsOneLoopPerCPU(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 4, 8, 16, 32} {
+		h := newFakeHost(t, rng(0, n-1))
+		eq(t, strconv.Itoa(n)+" CPUs", planWorkerCPUs(n, false, h.src()).CPUs, rng(0, n-1))
+	}
+}
+
 func TestPlanMissingOrBrokenCapacityIsHomogeneous(t *testing.T) {
 	// No cpu_capacity files at all.
 	h := newFakeHost(t, rng(0, 3))
@@ -457,19 +466,12 @@ func TestPlanUnrestrictedHomogeneousEqualsTheOldPlan(t *testing.T) {
 					h.nodes = nodes
 				}
 				want := oldDistributeWorkers(workers, ncpu, nodes)
-				// An explicit count is the old plan. A default count is the old
-				// plan for the loops left after the reserve (celeris#756, #757;
-				// the figures are written out here, not taken from the planner).
+				// A homogeneous host ignores whether the count was user-set.
 				for _, explicit := range []bool{false, true} {
-					wantN := workers
-					if !explicit && workers > 2 {
-						wantN -= max(1, workers/8)
-					}
-					wantPlan := want[:wantN]
 					got := planWorkerCPUs(workers, explicit, h.src()).CPUs
-					if !reflect.DeepEqual(got, wantPlan) {
+					if !reflect.DeepEqual(got, want) {
 						t.Errorf("%s, %d CPUs, %d workers (explicit=%v): got %v, old plan %v",
-							name, ncpu, workers, explicit, got, wantPlan)
+							name, ncpu, workers, explicit, got, want)
 					}
 				}
 			}

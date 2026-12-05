@@ -120,7 +120,12 @@ type Config struct {
 	// engines: WriteTimeout, as "no progress for WriteTimeout" (celeris#888
 	// items 38 and 39). A peer that takes none of the bytes the engine has
 	// queued for it for WriteTimeout is closed, whatever it sends meanwhile
-	// and whatever this field says. A peer that reads, however slowly, and a
+	// and whatever this field says. The bytes the engine has queued are the
+	// ones the kernel's send buffer for the connection did not take: a write
+	// the kernel takes is not queued, so a peer that reads nothing is first
+	// noticed when that buffer is full. The buffer grows on its own up to the
+	// maximum of net.ipv4.tcp_wmem (4 MiB by default); the server's
+	// SocketSendBuf fixes its size. A peer that reads, however slowly, and a
 	// connection with nothing queued are not closed; the server's
 	// WriteTimeout -1 sets no such bound.
 	//

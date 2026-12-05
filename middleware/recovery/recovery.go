@@ -137,7 +137,7 @@ func New(config ...Config) celeris.HandlerFunc {
 				// still ours to answer (celeris#835, #888).
 				if c.IsWritten() && !ctxkit.ReclaimUnusedStreamWriter(c) {
 					ls := pl.own()
-					log.LogAttrs(c.Context(), logLevel, "panic after response committed",
+					log.LogAttrs(c.Context(), logLevel.Level(), "panic after response committed",
 						slog.String("request_id", ls.requestID),
 						slog.String("method", ls.method),
 						slog.String("path", ls.path),
@@ -228,46 +228,39 @@ func handleBrokenPipe(c *celeris.Context, r any, pl *panicLog, log *slog.Logger,
 	return fmt.Errorf("%w: %v", ErrBrokenPipe, r)
 }
 
-// logPanic logs the panic with an optional stack trace.
-func logPanic(c *celeris.Context, log *slog.Logger, level slog.Level, pl *panicLog, logStack bool, stackSize int, stackAll bool) {
+// logPanic logs the panic with a stack trace of up to stackSize bytes
+// (applyDefaults guarantees stackSize > 0). The level is read here, per
+// entry, so a *slog.LevelVar set after New takes effect.
+func logPanic(c *celeris.Context, log *slog.Logger, level slog.Leveler, pl *panicLog, logStack bool, stackSize int, stackAll bool) {
 	if !logStack {
 		return
 	}
 	ls := pl.own()
-	if stackSize > 0 {
-		bufPtr := stackPool.Get().(*[]byte)
-		buf := *bufPtr
-		if cap(buf) > 2*stackSize {
-			buf = make([]byte, stackSize)
-		} else if len(buf) < stackSize {
-			buf = make([]byte, stackSize)
-		}
-		n := runtime.Stack(buf[:stackSize], stackAll)
-		log.LogAttrs(c.Context(), level, "panic recovered",
-			slog.String("request_id", ls.requestID),
-			slog.String("method", ls.method),
-			slog.String("path", ls.path),
-			slog.String("error", ls.panicVal),
-			slog.String("stack", string(buf[:n])),
-		)
-		*bufPtr = buf
-		stackPool.Put(bufPtr)
-	} else {
-		log.LogAttrs(c.Context(), level, "panic recovered",
-			slog.String("request_id", ls.requestID),
-			slog.String("method", ls.method),
-			slog.String("path", ls.path),
-			slog.String("error", ls.panicVal),
-		)
+	bufPtr := stackPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) > 2*stackSize {
+		buf = make([]byte, stackSize)
+	} else if len(buf) < stackSize {
+		buf = make([]byte, stackSize)
 	}
+	n := runtime.Stack(buf[:stackSize], stackAll)
+	log.LogAttrs(c.Context(), level.Level(), "panic recovered",
+		slog.String("request_id", ls.requestID),
+		slog.String("method", ls.method),
+		slog.String("path", ls.path),
+		slog.String("error", ls.panicVal),
+		slog.String("stack", string(buf[:n])),
+	)
+	*bufPtr = buf
+	stackPool.Put(bufPtr)
 }
 
 // safeCallHandler calls the error handler, recovering from panics within it.
-func safeCallHandler(c *celeris.Context, handler func(*celeris.Context, any) error, r any, pl *panicLog, log *slog.Logger, level slog.Level) (retErr error) {
+func safeCallHandler(c *celeris.Context, handler func(*celeris.Context, any) error, r any, pl *panicLog, log *slog.Logger, level slog.Leveler) (retErr error) {
 	defer func() {
 		if r2 := recover(); r2 != nil {
 			ls := pl.own()
-			log.LogAttrs(c.Context(), level, "panic in error handler",
+			log.LogAttrs(c.Context(), level.Level(), "panic in error handler",
 				slog.String("request_id", ls.requestID),
 				slog.String("method", ls.method),
 				slog.String("path", ls.path),

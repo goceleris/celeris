@@ -32,44 +32,71 @@
 //
 //   - std: each write of the stream is bounded by WriteTimeout. A write that
 //     has not finished within WriteTimeout fails, so [Client.Send] returns an
-//     error and the stream ends (WriteTimeout -1 sets no such bound). For an
-//     SSE event, which is small, that means the client has stopped reading.
-//     Until then the handler, or the queue's drain goroutine, is parked in
-//     that write, so returning or [ClientPolicyClose] cannot end the stream
-//     sooner. When Shutdown's budget runs out, the writes of the streams still
-//     running fail too.
+//     error and the stream ends (WriteTimeout -1 sets no such bound). A write
+//     blocks only once the kernel's send buffer for the connection is full (it
+//     grows on its own up to the maximum of net.ipv4.tcp_wmem, 4 MiB by
+//     default, and [celeris.Config.SocketSendBuf] does not apply to std), so
+//     for an SSE event, which is small, a client that reads nothing is first
+//     noticed when that buffer is full. Until the write fails, the handler, or
+//     the queue's drain goroutine, is parked in that write, so returning or
+//     [ClientPolicyClose] cannot end the stream sooner. When Shutdown's budget
+//     runs out, the writes of the streams still running fail too.
 //   - epoll, io_uring and adaptive: [Client.Send] does not wait for a client
-//     that reads nothing (the write only queues the event in the engine), so
-//     a write error is not what ends the stream of such a client, and
-//     [ClientPolicyClose] ends it only earlier, when the queue overflows (a
-//     drain goroutine that lags behind the producer). WriteTimeout is the
-//     bound when it does not, as "no progress for WriteTimeout": a client
-//     that takes none of the bytes the engine has queued for it for
-//     WriteTimeout is disconnected, which cancels [Client.Context], and
-//     [Config.OnDisconnect] runs. A client that keeps reading, however slowly
-//     (there is no minimum rate), is not disconnected, and neither is one
-//     with nothing queued for it (WriteTimeout -1 sets no such bound). A
-//     handler that returns (its own bound, or its context) ends the stream
-//     sooner, and so does Shutdown. The disconnect comes between about 3/4
-//     and 5/4 of WriteTimeout after the client last took a byte (its progress
-//     is sampled every quarter of WriteTimeout; a SEND completion restarts the
-//     clock at once), plus the engine's sweep interval (up to about 0.1 s on
-//     epoll, up to 2 s on io_uring; a WriteTimeout shorter than that can
-//     double). This is for HTTP/1.1 streams. An h2c stream is not detached and
-//     this bound does not apply to it; what ends one whose client reads
-//     nothing is HTTP/2 flow control (see HTTP/2 below).
+//     that reads nothing, so a write error is not what ends the stream of such
+//     a client, and [ClientPolicyClose] ends it only earlier, when the queue
+//     overflows (a drain goroutine that lags behind the producer).
+//     WriteTimeout is the bound when it does not, as "no progress for
+//     WriteTimeout": a client that takes none of the bytes the engine has
+//     queued for it for WriteTimeout is disconnected, which cancels
+//     [Client.Context], and [Config.OnDisconnect] runs. The engine queues only
+//     what the kernel's send buffer for the connection did not take, so that
+//     clock starts once the buffer is full, not when the client stops
+//     reading: until then the kernel takes every write, and the server cannot
+//     tell a client that reads nothing from a slow one. The buffer grows on
+//     its own up to the maximum of net.ipv4.tcp_wmem (4 MiB by default), so
+//     for a stream that sends a few events a minute that can take hours.
+//     Setting [celeris.Config.SocketSendBuf] fixes the size of the buffer and
+//     so shortens it; or end streams yourself: return from the handler after a
+//     maximum age (the browser's EventSource reconnects, and with a
+//     [Config.ReplayStore] it resumes from its Last-Event-ID), or have the
+//     page send a request now and then and close the stream of a client that
+//     has not. A client that keeps reading, however slowly (there is no
+//     minimum rate), is not disconnected, and neither is one with nothing
+//     queued for it (WriteTimeout -1 sets no such bound). A handler that
+//     returns (its own bound, or its context) ends the stream sooner, and so
+//     does Shutdown. Once the clock runs, the disconnect comes between about
+//     3/4 and 5/4 of WriteTimeout after the client last took a byte (its
+//     progress is sampled every quarter of WriteTimeout; on io_uring a send
+//     completion that took bytes restarts the clock at once), plus the
+//     engine's sweep interval (up to about 0.1 s on epoll, up to 2 s on
+//     io_uring; a WriteTimeout shorter than that can double). This is for
+//     HTTP/1.1 streams. An h2c stream is not detached and this bound does not
+//     apply to it; what ends one whose client reads nothing is HTTP/2 flow
+//     control (see HTTP/2 below).
 //
-// Over HTTP/2 (h2c), register the SSE route with [celeris.Route.Async]. On
-// epoll, io_uring and Adaptive an HTTP/2 handler runs on the event loop unless
-// its route is async, and the engine sends the response when the handler
-// returns: on a route that is not async the client sees neither the response
-// headers nor any event until the stream ends, and the stream holds its event
-// loop for as long as it lives, so other connections on that loop wait. The
-// server's AsyncHandlers setting does not change this for HTTP/2. On an async
+// Over HTTP/2 (h2c) on epoll, io_uring and Adaptive, register the SSE route with
+// [celeris.Route.Async]. HTTP/2 has no hook that hands a stream to a goroutine,
+// so the stream runs in the goroutine that runs the handler, for as long as it
+// lasts, and on a route that is not async that goroutine is the event loop: the
+// loop would hold every other connection it owns until the stream ended, and the
+// client would see neither the response headers nor any event before then. The
+// middleware therefore refuses such a stream before anything of it is written:
+// the client gets a 500 whose body says to mark the route .Async(), and the
+// server logs one warning per route (not per request) with the same sentence.
+// The server's AsyncHandlers setting does not make a route work for HTTP/2: a
+// route that is not marked is refused every time, with AsyncHandlers on or off,
+// except while the adaptive classifier has promoted it (only with AsyncHandlers
+// on; a promotion lasts a few seconds, and a refusal that takes over 2 ms is
+// itself a slow run that promotes the route) or while the connection is over its
+// outbound budget; in both cases the stream runs on the worker pool and works.
+// The first stream after a promotion has expired is refused again. On an async
 // route the stream runs on the worker pool, the headers and each event go out
-// as the handler writes them, and the loop is free. (Measured on epoll and
+// as the handler writes them, and the loop is free. HTTP/1.1 and the std engine
+// are not affected and need no mark. A hand-over of an HTTP/2 stream to a goroutine, so
+// that no mark is needed, is planned (celeris#1505). (Measured on epoll and
 // Adaptive with a 3 s stream: the first event reached the client after 1 ms on
-// an async route and after 3.06 s on an inline one; std streams either way.)
+// an async route and, before the refusal existed, after 3.06 s on an inline
+// one; std streams either way.)
 // [celeris.StreamWriter.Flush] is no delivery guarantee on HTTP/2, and an
 // async route does not need one: its headers and events are not waiting for a
 // flush.

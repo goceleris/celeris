@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -15,14 +16,135 @@ import (
 )
 
 // A Pool conn in direct mode waits in a socket read that does not look at its
-// context. A context WITH a deadline is enforced through the socket's read
-// deadline; a context without one (cancel-only) is not watched at all, as in
-// v1.5.11. These tests use a backend that sends NOTHING for a statement until a
-// CancelRequest reaches it (no partial reply that would wake the read), and ask
-// that a context whose deadline passes mid-statement ends the call with the
-// context's error; that the conn is reused after a confirmed cancel exchange (and
-// not before the exchange ended); that it is discarded when the exchange is not
-// confirmed; and that a cancel-only context does not interrupt the statement.
+// context. The end of the context is made to wake it: a deadline is the socket's
+// read deadline, and a cancel (with or without a deadline) sets a read deadline
+// of "now" through context.AfterFunc (cancel.go, armCtxWatch). These tests use a
+// backend that sends NOTHING for a statement until a CancelRequest reaches it (no
+// partial reply that would wake the read), and ask that a context that ends
+// mid-statement, by deadline or by cancel, ends the call with the context's error;
+// that the conn is reused after a confirmed cancel exchange (and not before the
+// exchange ended); and that it is discarded when the exchange is not confirmed.
+
+// fakeSessions is what a fake backend needs to treat a CancelRequest as a real one
+// does. Each conn it serves gets a key of its own (open: BackendKeyData), a
+// CancelRequest is routed by the key it carries to that conn alone (deliver), and
+// the conn waits for it on a channel of its own: a statement that waits for a cancel
+// is cancelled by the cancel of its own conn, never by one that was sent for another
+// conn (a conn the client discarded included), and a cancel that reaches the backend
+// before it has read the statement is not lost: it waits in the channel and cancels
+// the statement once the backend waits for one. A shared channel did neither.
+//
+// A backend that drops the cancels that reach it while it is idle, as a real one does
+// (the stale-cancel tests need it), sets dropIdle and marks each conn busy from the
+// moment it has read a statement (setBusy) until the statement's reply is written.
+type fakeSessions struct {
+	mu       sync.Mutex
+	next     int32
+	tokens   map[int32]chan struct{}
+	secret   map[int32]int32
+	busy     map[int32]bool
+	dropIdle bool
+}
+
+// open registers a conn: its key and the channel its cancels arrive on. close it
+// (deferred) when the conn ends.
+func (s *fakeSessions) open() (pid, secret int32, tokens chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tokens == nil {
+		s.tokens = map[int32]chan struct{}{}
+		s.secret = map[int32]int32{}
+		s.busy = map[int32]bool{}
+	}
+	s.next++
+	pid, secret = 100+s.next, 7000+s.next
+	tokens = make(chan struct{}, 16)
+	s.tokens[pid], s.secret[pid] = tokens, secret
+	return pid, secret, tokens
+}
+
+func (s *fakeSessions) close(pid int32) {
+	s.mu.Lock()
+	delete(s.tokens, pid)
+	delete(s.secret, pid)
+	delete(s.busy, pid)
+	s.mu.Unlock()
+}
+
+// setBusy marks the conn as running a statement, or as idle (see dropIdle).
+func (s *fakeSessions) setBusy(pid int32, busy bool) {
+	s.mu.Lock()
+	s.busy[pid] = busy
+	s.mu.Unlock()
+}
+
+// deliver routes a CancelRequest to the conn whose key it carries, and reports
+// whether there was one (a conn that has ended has none).
+func (s *fakeSessions) deliver(pid, secret int32) bool {
+	s.mu.Lock()
+	ch, ok := s.tokens[pid]
+	ok = ok && s.secret[pid] == secret
+	idle := s.dropIdle && !s.busy[pid]
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if idle {
+		return true // a cancel that reaches an idle backend is dropped
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// cancelKey reads the key off the body of a CancelRequest (the 12 bytes after its
+// length: the code, the pid and the secret).
+func cancelKey(body []byte) (pid, secret int32) {
+	return int32(binary.BigEndian.Uint32(body[4:8])), int32(binary.BigEndian.Uint32(body[8:12]))
+}
+
+// pushConn is a conn that can be watched for its peer closing it while the backend
+// waits for a cancel, without losing a byte the peer sends meanwhile.
+type pushConn struct {
+	net.Conn
+	pending []byte
+}
+
+func (p *pushConn) Read(b []byte) (int, error) {
+	if len(p.pending) > 0 {
+		n := copy(b, p.pending)
+		p.pending = p.pending[n:]
+		return n, nil
+	}
+	return p.Conn.Read(b)
+}
+
+// watchClose starts a goroutine that reads one byte of the conn: gone is closed when
+// the read ends because the peer closed the conn (or it failed). stop ends the
+// goroutine and puts back the byte it read, if any; call it before the next read of
+// the conn.
+func (p *pushConn) watchClose() (gone <-chan struct{}, stop func()) {
+	g := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var b [1]byte
+		n, err := p.Conn.Read(b[:])
+		if n > 0 {
+			p.pending = append(p.pending, b[:n]...)
+		}
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			close(g)
+		}
+	}()
+	return g, func() {
+		_ = p.SetReadDeadline(time.Now())
+		<-done
+		_ = p.SetReadDeadline(time.Time{})
+	}
+}
 
 type silentPG struct {
 	addr string
@@ -34,17 +156,27 @@ type silentPG struct {
 	// as two writes this far apart, so the client's read wakes for the first
 	// alone. 0: one write carrying both.
 	splitGap time.Duration
+	// slowSeen receives one value each time the backend has received the statement
+	// "SELECT slow", before it answers it or waits for a cancel: the moment from
+	// which a test knows the statement is in flight. Buffered; a value that finds
+	// it full is dropped.
+	slowSeen chan struct{}
+	// slowGate, when non-nil, replaces slowDelay: the slow statement answers
+	// (CommandComplete, as with slowDelay) when a value is sent on slowGate (one
+	// value per statement), and not before. A test that must have something happen
+	// before the reply sends the value when it has.
+	slowGate chan struct{}
 
 	mu       sync.Mutex
 	log      []string
 	sessions int
-	cancelCh chan struct{}
+	keys     fakeSessions
 	done     chan struct{}
 }
 
 func startSilentPG(t *testing.T, hold time.Duration) *silentPG {
 	t.Helper()
-	f := &silentPG{hold: hold, cancelCh: make(chan struct{}, 16), done: make(chan struct{})}
+	f := &silentPG{hold: hold, slowSeen: make(chan struct{}, 16), done: make(chan struct{})}
 	f.addr = startFakePG(t, f.serve)
 	t.Cleanup(func() { close(f.done) })
 	return f
@@ -79,8 +211,9 @@ func (f *silentPG) sessionCount() int {
 	return f.sessions
 }
 
-func (f *silentPG) serve(c net.Conn) {
-	defer func() { _ = c.Close() }()
+func (f *silentPG) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	c := &pushConn{Conn: conn}
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
 		return
@@ -95,10 +228,7 @@ func (f *silentPG) serve(c net.Conn) {
 	}
 	if n == 16 && int32(binary.BigEndian.Uint32(body[0:4])) == cancelRequestCode {
 		f.record("cancel-request")
-		select {
-		case f.cancelCh <- struct{}{}:
-		default:
-		}
+		f.keys.deliver(cancelKey(body))
 		if f.hold < 0 {
 			<-f.done
 		} else {
@@ -113,7 +243,9 @@ func (f *silentPG) serve(c net.Conn) {
 	f.mu.Lock()
 	f.sessions++
 	f.mu.Unlock()
-	if writeAuthOK(c) != nil || writeBackendKeyData(c, 7, 9) != nil || writeReadyForQuery(c, 'I') != nil {
+	pid, secret, tokens := f.keys.open()
+	defer f.keys.close(pid)
+	if writeAuthOK(c) != nil || writeBackendKeyData(c, pid, secret) != nil || writeReadyForQuery(c, 'I') != nil {
 		return
 	}
 	for {
@@ -126,11 +258,25 @@ func (f *silentPG) serve(c net.Conn) {
 		}
 		q := string(bytes.TrimRight(payload, "\x00"))
 		f.record("query:" + q)
-		if q == "SELECT slow" && f.slowDelay > 0 {
+		if q == "SELECT slow" {
 			select {
-			case <-time.After(f.slowDelay):
-			case <-f.done:
-				return
+			case f.slowSeen <- struct{}{}:
+			default:
+			}
+		}
+		if q == "SELECT slow" && (f.slowDelay > 0 || f.slowGate != nil) {
+			if f.slowGate != nil {
+				select {
+				case <-f.slowGate:
+				case <-f.done:
+					return
+				}
+			} else {
+				select {
+				case <-time.After(f.slowDelay):
+				case <-f.done:
+					return
+				}
 			}
 			if f.splitGap > 0 {
 				_ = writeCommandComplete(c, "SELECT 1")
@@ -140,25 +286,36 @@ func (f *silentPG) serve(c net.Conn) {
 					return
 				}
 				_ = writeReadyForQuery(c, 'I')
+				for len(tokens) > 0 { // as below
+					<-tokens
+				}
 				continue
 			}
 			// One write for the whole reply. Two writes are two TCP segments and
 			// the blocked read may wake for the first alone (always on Windows,
 			// where the portable path has no non-blocking peek; a race elsewhere):
-			// driveDirect looks at the context each time a read returns, so a
-			// cancelled context would then cancel the statement (see
-			// TestDirectPoolLooksAtACancelOnlyContextWhenAReplyByteArrives).
+			// the read would then return for the first part of the reply, and a
+			// context cancelled meanwhile would cancel the statement before the
+			// rest arrived (see TestDirectPoolCancelOfAStatementThatAnswersOnItsOwnDrainsTheReply,
+			// which wants exactly that split).
 			reply := append([]byte{protocol.BackendCommandComplete, 0, 0, 0, 13}, append([]byte("SELECT 1"), 0)...)
 			reply = append(reply, protocol.BackendReadyForQuery, 0, 0, 0, 5, 'I')
 			_, _ = c.Write(reply)
+			for len(tokens) > 0 { // a cancel that reached the backend while the statement answered on its own is spent
+				<-tokens
+			}
 			continue
 		}
 		if q == "SELECT slow" {
+			gone, stop := c.watchClose()
 			select {
-			case <-f.cancelCh:
+			case <-tokens:
+			case <-gone:
+				return
 			case <-f.done:
 				return
 			}
+			stop()
 			_ = writeMsg(c, protocol.BackendErrorResponse, []byte("SERROR\x00VERROR\x00C57014\x00Mcanceling statement due to user request\x00\x00"))
 			_ = writeReadyForQuery(c, 'I')
 			continue
@@ -205,8 +362,8 @@ func runSlow(ctx context.Context, p *Pool, query bool) error {
 	return err
 }
 
-func TestDirectPoolEnforcesAContextDeadlineMidStatement(t *testing.T) {
-	for _, kind := range []string{"deadline"} {
+func TestDirectPoolEnforcesAContextEndingMidStatement(t *testing.T) {
+	for _, kind := range []string{"deadline", "cancel"} {
 		for _, stmt := range []string{"exec", "query"} {
 			t.Run(kind+"/"+stmt, func(t *testing.T) {
 				f := startSilentPG(t, 100*time.Millisecond)
@@ -246,7 +403,7 @@ func TestDirectPoolDiscardsTheConnWhenTheCancelIsNotConfirmed(t *testing.T) {
 	old := cancelExchangeTimeout
 	cancelExchangeTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { cancelExchangeTimeout = old })
-	for _, kind := range []string{"deadline"} {
+	for _, kind := range []string{"deadline", "cancel"} {
 		t.Run(kind, func(t *testing.T) {
 			f := startSilentPG(t, -1)
 			p := openDirectPool(t, f.addr)
@@ -276,42 +433,11 @@ func TestDirectPoolDiscardsTheConnWhenTheCancelIsNotConfirmed(t *testing.T) {
 	}
 }
 
-// A context that can only be cancelled (no deadline: a cancel-only stdlib
-// context, the HTTP/2 request context) is never armed: it does not wake the
-// blocked read, so a statement whose reply arrives whole returns the statement's
-// own result, and no CancelRequest is sent (v1.5.11 behaviour; celeris#1375). The
-// fake answers in one write: see the split-reply test below for a reply that
-// does not arrive whole.
-func TestDirectPoolDoesNotInterruptAStatementForACancelOnlyContext(t *testing.T) {
-	f := startSilentPG(t, 0)
-	f.slowDelay = 300 * time.Millisecond
-	p := openDirectPool(t, f.addr)
-	if _, err := p.ExecContext(context.Background(), "SELECT warm"); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
-	start := time.Now()
-	_, err := p.ExecContext(ctx, "SELECT slow")
-	if err != nil {
-		t.Fatalf("err = %v: the statement was interrupted by a cancel-only context", err)
-	}
-	if el := time.Since(start); el < 250*time.Millisecond {
-		t.Fatalf("returned after %v, before the server answered (300 ms)", el)
-	}
-	if f.index("cancel-request") >= 0 {
-		t.Fatalf("a CancelRequest was sent for a cancel-only context: %v", f.events())
-	}
-}
-
-// What a cancel-only context does NOT get is a wake of the blocked read. It is
-// looked at each time a read returns (driveDirect's loop-top ctx.Err(), the same
-// check as in v1.5.11): when it was cancelled before the reply was complete and a
-// partial reply wakes the read, the statement is cancelled then (CancelRequest,
-// drain, the context's error), and the conn is reused. The reply is split here so
-// that this is the same on every platform: a platform whose read wakes for the
-// first segment of a reply (Windows) sees it without the split.
-func TestDirectPoolLooksAtACancelOnlyContextWhenAReplyByteArrives(t *testing.T) {
+// A statement that answers on its own while its context is cancelled (the reply
+// is split, so the read wakes for its first part alone): the cancel is sent, the
+// drain reads the rest of the reply, the call returns the context's error and the
+// conn is reused. The cancel wakes the read at 50 ms; the reply starts at 100 ms.
+func TestDirectPoolCancelOfAStatementThatAnswersOnItsOwnDrainsTheReply(t *testing.T) {
 	f := startSilentPG(t, 0)
 	f.slowDelay = 100 * time.Millisecond
 	f.splitGap = 150 * time.Millisecond
@@ -321,13 +447,9 @@ func TestDirectPoolLooksAtACancelOnlyContextWhenAReplyByteArrives(t *testing.T) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	start := time.Now()
 	_, err := p.ExecContext(ctx, "SELECT slow")
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled: the first bytes of the reply arrived after the cancel", err)
-	}
-	if el := time.Since(start); el < 90*time.Millisecond {
-		t.Fatalf("returned after %v, before any byte of the reply arrived (100 ms): the context woke the read", el)
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	if f.index("cancel-request") < 0 {
 		t.Fatalf("no CancelRequest was sent: %v", f.events())

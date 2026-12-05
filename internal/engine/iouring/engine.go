@@ -141,11 +141,6 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
 
-	// The idle clock of an h2 conn needs to know whether this host reports the
-	// bytes a peer has acknowledged: ask now, in the background, so that the
-	// answer is there long before a sweep needs it (internal/tcpack).
-	tcpack.Start()
-
 	profile := probe.Probe()
 	if !profile.IOUringTier.Available() {
 		return nil, fmt.Errorf("io_uring not available on this system")
@@ -425,9 +420,8 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// allowed set, and on a big.LITTLE host never a little CPU. The plan sets
 	// the worker count (celeris#1036): on a big.LITTLE host it holds at most
 	// one worker per non-little CPU, fewer than the default GOMAXPROCS, every
-	// one pinned; with Workers unset on a host of alike CPUs it holds the
-	// default less the reserve that leaves Ps to the goroutines that are not
-	// loops (celeris#756, #757).
+	// one pinned; on a host of alike CPUs it holds the workers asked for,
+	// GOMAXPROCS by default.
 	//
 	// RLIMIT_MEMLOCK bounds the plan, not the request. Each worker locks ~12 MB
 	// for its ring + buffers; the systemd / kernel default of 8 MB only fits
@@ -498,6 +492,14 @@ func (e *Engine) Listen(ctx context.Context) error {
 	}
 	// Every worker has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "io_uring", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(workers))
+
+	// Every worker has bound its listener: only now ask the host whether it
+	// reports the bytes a peer has acknowledged (internal/tcpack). The probe
+	// binds an ephemeral loopback port, which must not happen while a worker is
+	// about to bind the caller's port (celeris#1404). Before the address is
+	// published, so that a caller that sees Addr() knows the probe has begun;
+	// the h2 idle clock needs the answer only long after this.
+	tcpack.Start()
 
 	// celeris#639: publish an address a worker recorded before it signalled
 	// ready, never getsockname on a listenFD the worker may have closed since,
@@ -907,8 +909,7 @@ func (e *Engine) NumWorkers() int {
 // WorkerLoop returns the WorkerLoop for worker n. Out-of-range n is
 // reduced modulo NumWorkers so callers can hash a connection / FD across
 // the available pool without first reading NumWorkers — important now
-// that workers can be below NumCPU: capped by RLIMIT_MEMLOCK, or fewer by the
-// default reserve (celeris#756, #757).
+// that workers can be capped below NumCPU by RLIMIT_MEMLOCK.
 // Negative n is mirrored to the positive side first. Panics only when
 // the engine has no workers (i.e. Listen has not yet started).
 func (e *Engine) WorkerLoop(n int) engine.WorkerLoop {

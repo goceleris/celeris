@@ -56,12 +56,12 @@ func (h keepHandler) WithGroup(string) slog.Handler      { return h }
 // and a panic value read from a header are views of the connection's receive
 // buffer, which the engine reuses for the connection's next request.
 //
-// Every place the middleware logs is a route here: a panic (logPanic, with
-// and without the stack), a broken pipe (handleBrokenPipe), an ErrorHandler
-// that panics (safeCallHandler), a panic after the request context was
-// cancelled, and one after the response was committed. Each route gets three
-// requests with the same layout and different values over one keep-alive
-// connection; every kept record must still read its own request.
+// Every place the middleware logs is a route here: a panic (logPanic), a
+// broken pipe (handleBrokenPipe), an ErrorHandler that panics
+// (safeCallHandler), a panic after the request context was cancelled, and
+// one after the response was committed. Each route gets three requests with
+// the same layout and different values over one keep-alive connection; every
+// kept record must still read its own request.
 func TestPanicRecordsSurviveNextRequest(t *testing.T) {
 	methods := []string{"TRACE", "PURGE", "MKCOL"}
 	// rec is one record a request leaves: its message, and whether its
@@ -80,8 +80,6 @@ func TestPanicRecordsSurviveNextRequest(t *testing.T) {
 	panicHeader := func(c *celeris.Context) error { panic(c.Header("x-panic")) }
 	sites := []site{
 		{"stack", func(l *slog.Logger) recovery.Config { return recovery.Config{Logger: l, StackSize: 4096} },
-			panicHeader, []rec{{"panic recovered", true}}},
-		{"nostack", func(l *slog.Logger) recovery.Config { return recovery.Config{Logger: l} }, // StackSize 0
 			panicHeader, []rec{{"panic recovered", true}}},
 		{"brokenpipe", func(l *slog.Logger) recovery.Config { return recovery.Config{Logger: l} },
 			func(*celeris.Context) error { panic(syscall.EPIPE) }, []rec{{"broken pipe", false}}},

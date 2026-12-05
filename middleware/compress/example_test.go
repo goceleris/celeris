@@ -8,7 +8,7 @@ import (
 )
 
 func ExampleNew() {
-	// Default: zstd > brotli > gzip, MinLength 256.
+	// Default: gzip > zstd > brotli, MinLength 256.
 	//   server.Use(compress.New())
 	_ = compress.New()
 }
@@ -23,6 +23,14 @@ func ExampleNew_gzipOnly() {
 func ExampleNew_customMinLength() {
 	_ = compress.New(compress.Config{
 		MinLength: 1024,
+	})
+}
+
+func ExampleNew_compressEverything() {
+	// A Config that leaves MinLength at 0 keeps the default of 256 bytes.
+	// MinLength 1 compresses every non-empty response.
+	_ = compress.New(compress.Config{
+		MinLength: 1,
 	})
 }
 

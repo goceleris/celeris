@@ -3,6 +3,7 @@ package recovery
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -168,7 +169,7 @@ func TestRecoveryLogsMethodAndPath(t *testing.T) {
 		wantStack bool
 	}{
 		{"with stack", "POST", "/test-path", 4096, "method path test", true},
-		{"no stack", "DELETE", "/delete-path", 0, "no stack method path", false},
+		{"zero StackSize keeps the default stack", "DELETE", "/delete-path", 0, "default stack method path", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -189,7 +190,7 @@ func TestRecoveryLogsMethodAndPath(t *testing.T) {
 				t.Fatalf("expected stack trace in log: %s", output)
 			}
 			if !tt.wantStack && strings.Contains(output, "goroutine") {
-				t.Fatalf("expected no stack trace with StackSize=0, got: %s", output)
+				t.Fatalf("expected no stack trace, got: %s", output)
 			}
 		})
 	}
@@ -583,4 +584,143 @@ func TestDefaultErrorHandlerWithoutErrorHandler889(t *testing.T) {
 	testutil.AssertNoError(t, err)
 	testutil.AssertStatus(t, rec, 500)
 	testutil.AssertBodyContains(t, rec, `{"error":"Internal Server Error"}`)
+}
+
+// --- Zero values keep the defaults; explicit values still apply ---
+
+// stackLen runs one panic through a middleware built from cfg and returns
+// the length of the "stack" attribute of the entry it logged.
+func stackLen(t *testing.T, cfg Config) int {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	cfg.Logger = slog.New(slog.NewJSONHandler(buf, nil))
+	chain := []celeris.HandlerFunc{New(cfg), func(_ *celeris.Context) error { panic("stack size") }}
+	_, _ = testutil.RunChain(t, chain, "GET", "/stack-size")
+	var entry struct {
+		Stack string `json:"stack"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("log entry %q: %v", buf.String(), err)
+	}
+	return len(entry.Stack)
+}
+
+func TestStackSizeZeroAndNegativeKeepDefault(t *testing.T) {
+	if got := applyDefaults(Config{}).StackSize; got != defaultStackSize {
+		t.Fatalf("applyDefaults StackSize: got %d, want %d", got, defaultStackSize)
+	}
+	// A stack of this test is far longer than 1 KiB (the chain, the test
+	// runner and the handler), and the default caps it at 4096.
+	for name, cfg := range map[string]Config{
+		"Config{}":         {},
+		"StackSize 0":      {StackSize: 0},
+		"StackSize -1":     {StackSize: -1},
+		"unrelated fields": {StackAll: false, DisableBrokenPipeLog: true},
+	} {
+		if n := stackLen(t, cfg); n < 500 || n > defaultStackSize {
+			t.Fatalf("%s: stack length %d, want between 500 and %d", name, n, defaultStackSize)
+		}
+	}
+}
+
+func TestStackSizeExplicitStillApplies(t *testing.T) {
+	if n := stackLen(t, Config{StackSize: 100}); n == 0 || n > 100 {
+		t.Fatalf("StackSize 100: stack length %d, want 1 to 100", n)
+	}
+	if n := stackLen(t, Config{StackSize: 65536}); n <= defaultStackSize/4 {
+		t.Fatalf("StackSize 65536: stack length %d, want the whole stack", n)
+	}
+}
+
+// levelOf runs one panic through a middleware built from cfg and returns the
+// level of the entry it logged.
+func levelOf(t *testing.T, cfg Config, handler celeris.HandlerFunc) string {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	cfg.Logger = slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug - 8}))
+	chain := []celeris.HandlerFunc{New(cfg), handler}
+	_, _ = testutil.RunChain(t, chain, "GET", "/level")
+	var entry struct {
+		Level string `json:"level"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("log entry %q: %v", buf.String(), err)
+	}
+	return entry.Level
+}
+
+func TestLogLevelNilKeepsError(t *testing.T) {
+	panics := func(_ *celeris.Context) error { panic("level") }
+	if got := applyDefaults(Config{}).LogLevel; got == nil || got.Level() != slog.LevelError {
+		t.Fatalf("applyDefaults LogLevel: got %v, want slog.LevelError", got)
+	}
+	for name, cfg := range map[string]Config{
+		"Config{}":           {},
+		"unrelated fields":   {StackSize: 2048, StackAll: true},
+		"explicit nil level": {LogLevel: nil},
+	} {
+		if got := levelOf(t, cfg, panics); got != "ERROR" {
+			t.Fatalf("%s: level %s, want ERROR", name, got)
+		}
+	}
+}
+
+func TestLogLevelExplicitValues(t *testing.T) {
+	panics := func(_ *celeris.Context) error { panic("level") }
+	for want, lv := range map[string]slog.Leveler{
+		"INFO":  slog.LevelInfo, // the zero slog.Level is a value, not "unset"
+		"WARN":  slog.LevelWarn,
+		"DEBUG": slog.LevelDebug,
+		"ERROR": slog.LevelError,
+	} {
+		if got := levelOf(t, Config{LogLevel: lv}, panics); got != want {
+			t.Fatalf("LogLevel %v: level %s, want %s", lv, got, want)
+		}
+	}
+	var zero slog.Level
+	if got := levelOf(t, Config{LogLevel: zero}, panics); got != "INFO" {
+		t.Fatalf("LogLevel slog.Level(0): level %s, want INFO", got)
+	}
+}
+
+// TestLogLevelVarIsEvaluatedPerEntry: the level is read where it is used,
+// so a LevelVar changed after New applies to the next panic, at every site
+// that logs at the configured level.
+func TestLogLevelVarIsEvaluatedPerEntry(t *testing.T) {
+	var lv slog.LevelVar
+	lv.Set(slog.LevelWarn)
+	buf := &bytes.Buffer{}
+	log := slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	normal := New(Config{Logger: log, LogLevel: &lv})
+	committed := New(Config{Logger: log, LogLevel: &lv, DisableLogStack: true})
+	inHandler := New(Config{Logger: log, LogLevel: &lv, DisableLogStack: true,
+		ErrorHandler: func(*celeris.Context, error) error { panic("handler down") }})
+	run := func(mw, h celeris.HandlerFunc) {
+		buf.Reset()
+		_, _ = testutil.RunChain(t, []celeris.HandlerFunc{mw, h}, "GET", "/var")
+	}
+	panics := func(_ *celeris.Context) error { panic("level var") }
+	writesThenPanics := func(c *celeris.Context) error {
+		_ = c.String(200, "ok")
+		panic("level var")
+	}
+	sites := []struct {
+		name string
+		mw   celeris.HandlerFunc
+		h    celeris.HandlerFunc
+		msg  string
+	}{
+		{"recovered", normal, panics, "panic recovered"},
+		{"response committed", committed, writesThenPanics, "panic after response committed"},
+		{"error handler panics", inHandler, panics, "panic in error handler"},
+	}
+	for _, level := range []slog.Level{slog.LevelWarn, slog.LevelDebug, slog.LevelError} {
+		lv.Set(level)
+		for _, s := range sites {
+			run(s.mw, s.h)
+			if out := buf.String(); !strings.Contains(out, s.msg) || !strings.Contains(out, `"level":"`+level.String()+`"`) {
+				t.Fatalf("%s at %s: got %s", s.name, level, out)
+			}
+		}
+	}
 }

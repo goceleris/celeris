@@ -37,17 +37,25 @@ type Config struct {
 
 	// MinLength is the minimum response body size (in bytes) required for
 	// compression. Responses smaller than this are sent uncompressed.
-	// Default: 256 (when no Config is passed to New).
-	// Set to 0 to compress all non-empty responses regardless of size.
+	// Default: 256. A Config that leaves MinLength at 0 keeps the default,
+	// as a call to New with no Config does. To compress every non-empty
+	// response whatever its size, set MinLength to 1. A negative value
+	// panics.
 	MinLength int
 
 	// Encodings lists the supported encodings in server-side priority order.
+	// Of the encodings the client accepts with the highest q-value, the first
+	// one listed here is used, whatever the order of the client's
+	// Accept-Encoding header: "gzip, deflate, br, zstd" (a browser's, with no
+	// q-values) gets the first of these four that is listed here. A q-value
+	// the client sets still wins: q=0 refuses an encoding, and a higher q
+	// beats a lower one whatever the order here.
 	// Supported values: "zstd", "br", "gzip", "deflate".
-	// Default: ["zstd", "br", "gzip"] (deflate is opt-in only).
+	// Default: ["gzip", "zstd", "br"] (deflate is opt-in only).
 	Encodings []string
 
 	// GzipLevel sets the gzip compression level.
-	// Default: LevelDefault (0 = library default, gzip level 6).
+	// Default: LevelDefault (0 = library default: klauspost/compress level 5, not the stdlib's 6).
 	// Use LevelNone (-1) for store-only (no compression).
 	GzipLevel Level
 
@@ -78,7 +86,7 @@ const defaultBrotliLevel Level = 6
 
 var defaultConfig = Config{
 	MinLength:            256,
-	Encodings:            []string{"zstd", "br", "gzip"},
+	Encodings:            []string{"gzip", "zstd", "br"},
 	GzipLevel:            LevelDefault,
 	BrotliLevel:          LevelDefault,
 	ZstdLevel:            LevelDefault,
@@ -93,8 +101,11 @@ var supportedEncodings = map[string]struct{}{
 }
 
 func applyDefaults(cfg Config) Config {
-	// MinLength: 0 means "compress all non-empty responses" (no threshold).
-	// The default 256 comes from defaultConfig (used when no Config is passed).
+	// MinLength: 0 is unset and keeps the default 256. Compressing every
+	// non-empty response is MinLength 1.
+	if cfg.MinLength == 0 {
+		cfg.MinLength = defaultConfig.MinLength
+	}
 	if len(cfg.Encodings) == 0 {
 		cfg.Encodings = defaultConfig.Encodings
 	}

@@ -38,7 +38,7 @@ func parkReadEnd867(t *testing.T, errs ...error) (l *Loop, cs *connState, fd int
 	cs = &connState{fd: fd, liveIdx: -1}
 	cs.detachMu = &sync.Mutex{}
 	cs.asyncCond.L = &cs.asyncInMu
-	cs.asyncPromoted = true
+	cs.asyncPromoted.Store(true)
 	cs.h1State = conn.NewH1State()
 	var mu sync.Mutex
 	var got []error
