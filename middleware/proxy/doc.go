@@ -18,9 +18,11 @@
 //	}))
 //
 // [Config.TrustedHeaders] selects which headers to inspect (default
-// "x-forwarded-for" and "x-real-ip"); X-Forwarded-For is walked right-to-left
-// to defeat left-side spoofing, while any other listed header is treated as a
-// single-value IP. The Disable* fields use the zero-value-enabled convention:
+// "x-forwarded-for" and "x-real-ip"); X-Forwarded-For is walked right-to-left,
+// and a request that carries several X-Forwarded-For lines is read as one list
+// in the order of the lines, while X-Real-Ip and any other listed header is
+// treated as a single-value IP and used only when it is an address. The
+// Disable* fields use the zero-value-enabled convention:
 // [Config.DisableForwardedProto] and [Config.DisableForwardedHost] both default
 // to false, so a minimal Config processes both headers. Use [Config.SkipPaths]
 // or [Config.Skip] to bypass the middleware. RFC 7239 (Forwarded) is not

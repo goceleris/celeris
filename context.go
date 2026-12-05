@@ -30,6 +30,9 @@ func init() {
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}
+	ctxkit.JoinedHeader = func(c any, key string) string {
+		return c.(*Context).joinedHeader(key)
+	}
 }
 
 // The functions below give the module's test infrastructure (celeristest,
