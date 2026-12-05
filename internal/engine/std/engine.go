@@ -15,6 +15,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 
@@ -95,6 +96,10 @@ type Engine struct {
 		closeCount atomic.Uint64
 	}
 	once sync.Once
+
+	// limiter is the server-wide connection limit (celeris.Config.MaxConns), nil
+	// when the user set none. Listen wraps the listener in a limitListener.
+	limiter *limit.Limiter
 }
 
 // New creates a new StdEngine.
@@ -109,6 +114,9 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		handler: handler,
 		cfg:     cfg,
 		logger:  cfg.Logger,
+		// The adaptive engine never builds a std engine; a standalone one
+		// builds its limiter from the user's MaxConns, nil when there is none.
+		limiter: cfg.ConnLimit(),
 	}
 	e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
 	e.drainCtx, e.drainCancel = context.WithCancelCause(context.Background())
@@ -154,6 +162,7 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 			priorKnowledge: cfg.Protocol != engine.HTTP1,
 			upgrade:        cfg.EnableH2Upgrade,
 			maxBody:        cfg.MaxRequestBodySize,
+			wrapHijack:     e.wrapHijacked,
 			bodyRefused: func() {
 				// What Bridge counts for a request whose body it refuses.
 				e.metrics.reqCount.Add(1)
@@ -247,6 +256,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// Wrap the listener so a transient Accept error doesn't tear the whole
 	// server down (see resilientListener).
 	ln = &resilientListener{Listener: ln, logger: e.logger}
+	if e.limiter != nil {
+		// Outside the resilient listener, so its retries after a transient
+		// error are one slot's. The connections it hands out give their slot
+		// back when closed, a hijacked one when the user closes it.
+		ln = newLimitListener(ln, e.limiter)
+	}
 	e.listener.Store(&ln)
 	e.logger.Info("std engine listening", "addr", ln.Addr().String())
 
@@ -518,7 +533,24 @@ func (e *Engine) connStateHook(conn net.Conn, state http.ConnState) {
 		if e.cfg.OnDisconnect != nil {
 			e.safeCallback(e.cfg.OnDisconnect, conn.RemoteAddr().String())
 		}
+		// The slot of Config.MaxConns, after the hook: a connection net/http
+		// reports closed is over. A hijacked one is not: its slot stays held
+		// until the user closes the wrapper the hijack site put on it
+		// (wrapHijacked), so it is not released here.
+		if state == http.StateClosed && e.limiter != nil {
+			e.limiter.Release()
+		}
 	}
+}
+
+// wrapHijacked wraps a connection net/http has handed over (Hijack), so that
+// closing it gives its slot of Config.MaxConns back. With no limit it returns
+// conn unchanged. Every Hijack of this package goes through it.
+func (e *Engine) wrapHijacked(conn net.Conn) net.Conn {
+	if e == nil || e.limiter == nil {
+		return conn
+	}
+	return limit.WrapConn(conn, e.limiter)
 }
 
 // connectCallback runs OnConnect on a helper goroutine that the hook waits
