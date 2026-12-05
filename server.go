@@ -360,6 +360,9 @@ func (s *Server) OnShutdown(fn func(ctx context.Context)) *Server {
 // not served, and a path to one, or to a symlink that leads to one, is a 404
 // whether or not it exists; the exact segment ".well-known" is served. There is
 // no opt-out here: use middleware/static with Dotfiles: static.DotfilesAllow.
+// A request for a directory (the prefix itself, "/assets/", included) is a 404,
+// whether or not it holds an index.html: Static serves no index file and no
+// listing, which middleware/static does (Config.Index, Config.Browse).
 //
 //	s.Static("/assets", "./public")
 func (s *Server) Static(prefix, root string) *Route {
