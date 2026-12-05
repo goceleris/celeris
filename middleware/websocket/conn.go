@@ -637,6 +637,11 @@ func (c *Conn) WriteMessage(messageType MessageType, data []byte) error {
 	if c.closed.Load() {
 		return ErrWriteClosed
 	}
+	// Tested again under the lock: a NextWriter opened since the check above
+	// has fragments on the wire, and a whole message must not land between them.
+	if c.fragWriting.Load() {
+		return errors.New("websocket: cannot call WriteMessage while NextWriter is active")
+	}
 
 	// Build frame header byte 0.
 	b0 := byte(0x80) | byte(messageType&0x0F) // FIN + opcode
