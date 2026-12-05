@@ -151,6 +151,9 @@ type producer888 struct {
 	// socket fills). From WriteTimeout on the policy is Close, as in the other
 	// producers.
 	dropEarly bool
+	// dropAlways makes a full queue drop the event for the whole run (the
+	// control for a reading client: the stall bound is what it measures).
+	dropAlways bool
 }
 
 func (p producer888) wt() time.Duration {
@@ -200,7 +203,7 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 		HeartbeatInterval: -1,
 		MaxQueueDepth:     4,
 		OnSlowClient: func(c *sse.Client, _ sse.Event) sse.ClientPolicy {
-			if p.dropEarly && time.Since(time.Unix(0, started.Load())) < wt {
+			if p.dropAlways || (p.dropEarly && time.Since(time.Unix(0, started.Load())) < wt) {
 				early.Add(1)
 				return sse.ClientPolicyDrop
 			}
@@ -418,8 +421,11 @@ func TestSlowReadingClientKeepsStream888(t *testing.T) {
 			// The burst fills the socket and queues the rest in the engine;
 			// then 400 KB/s into a client that takes about 100 KB/s: bytes are
 			// queued for it the whole run, and the backlog (a few MB) stays far
-			// below 64 MiB.
-			addr, disconnected, shutdown := serve888(t, cell, producer888{burstBytes: burstFor888(t), settle: 700 * time.Millisecond, trickleBytes: 4 << 10, trickleEvery: 10 * time.Millisecond})
+			// below 64 MiB. dropAlways: a full 4-slot queue (about 40 ms of
+			// delay in the drain goroutine at one event per 10 ms) must not end
+			// the stream through OnSlowClient's ClientPolicyClose, which is not
+			// the limit this control measures; on a starved runner it did.
+			addr, disconnected, shutdown := serve888(t, cell, producer888{burstBytes: burstFor888(t), settle: 700 * time.Millisecond, trickleBytes: 4 << 10, trickleEvery: 10 * time.Millisecond, dropAlways: true})
 			defer shutdown()
 			began := time.Now()
 			conn := dialSmallRcvBuf888(t, addr)
