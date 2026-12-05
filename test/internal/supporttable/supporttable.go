@@ -31,8 +31,10 @@ import (
 )
 
 // Version is the schema version of the files. The documentation site refuses a
-// file with a version it does not know.
-const Version = 1
+// file with a version it does not know. Version 2 adds the release value
+// "by_design" and the gap field "kind" (version 1 had neither): a reader of
+// version 1 would have shown a by-design gap as a gap tracked for v1.6.1.
+const Version = 2
 
 // UpdateEnv is the environment variable that makes Verify rewrite the file.
 const UpdateEnv = "CELERIS_UPDATE_SUPPORT_TABLES"

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "driver": "redis",
   "regenerate": "go test -tags redis -run '^TestSupportTable$' ./test/conformance/redis/",
   "sections": [

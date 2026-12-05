@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "driver": "memcached",
   "regenerate": "go test -tags memcached -run '^TestSupportTable$' ./test/conformance/memcached/",
   "sections": [

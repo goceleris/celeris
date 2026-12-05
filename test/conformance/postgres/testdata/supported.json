@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "driver": "postgres",
   "regenerate": "go test -tags postgres -run '^TestSupportTable$' ./test/conformance/postgres/",
   "sections": [
