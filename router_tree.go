@@ -115,7 +115,7 @@ func insertSorted(children []*node, child *node) []*node {
 }
 
 func insertStatic(parent *node, text string) *node {
-	for _, ch := range parent.children {
+	for i, ch := range parent.children {
 		if ch.nType != static {
 			continue
 		}
@@ -130,21 +130,17 @@ func insertStatic(parent *node, text string) *node {
 			return ch
 		}
 
-		// Need to split existing child.
+		// The new text shares only the start of ch.path: split ch into
+		// [prefix, suffix]. The suffix is ch itself, shortened, and the prefix
+		// is a new node that takes its place in the parent. ch keeps every
+		// field it had (handlers, fullPath, paramKey, async, children), so a
+		// [Route] that holds it still holds the node that has its handlers,
+		// and no field can be left behind by a copy.
 		if cp < len(ch.path) {
-			// Split ch into [prefix, suffix].
-			split := &node{
-				path:     ch.path[cp:],
-				children: ch.children,
-				handlers: ch.handlers,
-				nType:    ch.nType,
-				paramKey: ch.paramKey,
-				fullPath: ch.fullPath,
-			}
-			ch.path = ch.path[:cp]
-			ch.children = []*node{split}
-			ch.handlers = nil
-			ch.fullPath = ""
+			prefix := &node{path: ch.path[:cp], children: []*node{ch}}
+			ch.path = ch.path[cp:]
+			parent.children[i] = prefix
+			ch = prefix
 		}
 
 		if cp == len(text) {
