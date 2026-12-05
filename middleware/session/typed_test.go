@@ -166,17 +166,59 @@ func TestTypedGettersDoNotAllocate(t *testing.T) {
 	_ = sink
 }
 
-// A value that does not fit an int gives 0 on every platform. On a 32-bit int
-// the values below do not fit; on a 64-bit int they do, so the test only
-// checks the 32-bit case there (CI has no 32-bit target; see the PR text).
-func TestGetIntOutOfRange32(t *testing.T) {
-	if strconv.IntSize != 32 {
-		t.Skip("int is 64 bits wide")
+// A value that does not fit an int gives 0 on every platform. The conversion
+// takes the width of int as a parameter, so a 32-bit int is checked here on
+// any platform (CI has no 32-bit target); the platform's own int is checked
+// by TestGetIntConversions.
+func TestToIntBits32(t *testing.T) {
+	cases := []struct {
+		name string
+		v    any
+		want int
+		ok   bool
+	}{
+		{"int64 above", int64(1<<32 + 5), 0, false},
+		{"int64 max", int64(math.MaxInt32), math.MaxInt32, true},
+		{"int64 max+1", int64(math.MaxInt32) + 1, 0, false},
+		{"int64 min", int64(math.MinInt32), math.MinInt32, true},
+		{"int64 min-1", int64(math.MinInt32) - 1, 0, false},
+		{"float64 above", float64(3e9), 0, false},
+		{"float64 2^31", 0x1p31, 0, false},
+		{"float64 below 2^31", 0x1p31 - 1, math.MaxInt32, true},
+		{"float64 -2^31", -0x1p31, math.MinInt32, true},
+		{"float64 -2^31-1", -0x1p31 - 1, 0, false},
+		{"float64 fraction", 1.5, 0, false},
+		{"float32 above", float32(3e9), 0, false},
+		{"json.Number above", json.Number("4294967301"), 0, false},
+		{"json.Number exponent above", json.Number("3e9"), 0, false},
+		{"json.Number fits", json.Number("-2147483648"), math.MinInt32, true},
+		{"uint32 above", uint32(3e9), 0, false},
+		{"uint64 above", uint64(1<<32 + 7), 0, false},
+		{"uint64 max", uint64(math.MaxInt32), math.MaxInt32, true},
+		{"uint64 max+1", uint64(math.MaxInt32) + 1, 0, false},
+		{"named int64 above", namedInt64(1<<32 + 5), 0, false},
+		{"int8", int8(-3), -3, true},
+		{"string", "5", 0, false},
 	}
-	for _, v := range []any{int64(1<<32 + 5), float64(3e9), json.Number("4294967301"), uint64(1<<32 + 7), namedInt64(1<<32 + 5)} {
-		s := &Session{data: map[string]any{"k": v}}
-		if got := s.GetInt("k"); got != 0 {
-			t.Errorf("GetInt(%T %v) = %d, want 0", v, v, got)
+	for _, c := range cases {
+		got, ok := toIntBits(c.v, 32)
+		if got != c.want || ok != c.ok {
+			t.Errorf("%s: toIntBits(%v, 32) = %d, %v; want %d, %v", c.name, c.v, got, ok, c.want, c.ok)
+		}
+	}
+	// The 64-bit bounds through the same code, where int is 64 bits wide.
+	if strconv.IntSize == 64 {
+		if got, ok := toIntBits(float64(1<<53), 64); !ok || int64(got) != 1<<53 {
+			t.Errorf("toIntBits(2^53, 64) = %d, %v", got, ok)
+		}
+		if _, ok := toIntBits(0x1p63, 64); ok {
+			t.Error("toIntBits(2^63, 64) reported ok")
+		}
+		if got, ok := toIntBits(uint64(math.MaxInt64), 64); !ok || got != math.MaxInt {
+			t.Errorf("toIntBits(MaxInt64, 64) = %d, %v", got, ok)
+		}
+		if _, ok := toIntBits(uint64(math.MaxInt64)+1, 64); ok {
+			t.Error("toIntBits(MaxInt64+1, 64) reported ok")
 		}
 	}
 }
