@@ -270,6 +270,7 @@ func startFakeFormatPG(tb testing.TB, s *fakeFormatServer) (host, port string) {
 }
 
 const (
+	oidInet     uint32 = 869
 	oidPoint    uint32 = 600
 	oidMoney    uint32 = 790
 	oidNumArr   uint32 = 1231
@@ -286,6 +287,11 @@ func cellText() fakeCol {
 
 func cellPoint() fakeCol {
 	return fakeCol{name: "i", oid: oidPoint, text: []byte("(1,2)"), bin: []byte{0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0}}
+}
+
+// cellInet is a column of a type with a binary-to-text decoder in the driver.
+func cellInet() fakeCol {
+	return fakeCol{name: "n", oid: oidInet, text: []byte("192.168.1.5/24"), bin: []byte{2, 24, 0, 4, 192, 168, 1, 5}}
 }
 
 func cellMoney() fakeCol {

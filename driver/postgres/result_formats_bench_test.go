@@ -112,3 +112,61 @@ func BenchmarkResultFormatsSQLPreparedCodecs(b *testing.B) {
 func BenchmarkResultFormatsSQLPreparedUncoded(b *testing.B) {
 	benchResultFormatsSQL(b, true, true)
 }
+
+// A column of a type the driver decodes in the stack with the decoders (inet),
+// read as an any (native) and as a string (database/sql), which every tree
+// accepts: main returns the wire bytes, the text-result tree the server's text,
+// the decoders tree the decoded text.
+func fmtBenchDecodedDSN(b *testing.B) string {
+	s := newFakeFormatServer(func(string) []fakeCol {
+		return []fakeCol{cellInt4(), cellText(), cellInet(), cellInt4()}
+	})
+	host, port := startFakeFormatPG(b, s)
+	return "postgres://u@" + net.JoinHostPort(host, port) + "/?sslmode=disable"
+}
+
+func BenchmarkResultFormatsNativeDecoded(b *testing.B) {
+	p, err := Open(fmtBenchDecodedDSN(b), WithMaxOpen(1))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	ctx := context.Background()
+	var n1, n4 int64
+	var s string
+	var v any
+	scan := func() error { return p.QueryRow(ctx, fmtBenchQuery, 1).Scan(&n1, &s, &v, &n4) }
+	if err := scan(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := scan(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkResultFormatsSQLDecoded(b *testing.B) {
+	db, err := sql.Open(DriverName, fmtBenchDecodedDSN(b))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+	var n1, n4 int64
+	var s, u string
+	scan := func() error { return db.QueryRowContext(ctx, fmtBenchQuery, 1).Scan(&n1, &s, &u, &n4) }
+	if err := scan(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := scan(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
