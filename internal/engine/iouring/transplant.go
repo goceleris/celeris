@@ -116,6 +116,11 @@ func (w *Worker) refuseAdopt(fd int, carry engine.Carryover) {
 	if w.closeCount != nil {
 		w.closeCount.Add(1)
 	}
+	if w.limiter != nil {
+		// The connection ends here, and the slot of Config.MaxConns it
+		// carried from the other engine with it.
+		w.releaseConn()
+	}
 	if w.cfg.OnDisconnect != nil {
 		w.cfg.OnDisconnect(carry.RemoteAddr)
 	}
@@ -149,6 +154,11 @@ func (w *Worker) attachAdoptedFD(newFD int, carry engine.Carryover) {
 		w.errs.TransplantAdopt.Add(1)
 		if w.transplantSlotOccupied != nil {
 			w.transplantSlotOccupied.Add(1)
+		}
+		if w.limiter != nil {
+			// The connection is lost to the engine, so is its slot: left held
+			// it would shrink the limit for good.
+			w.releaseConn()
 		}
 		return
 	}

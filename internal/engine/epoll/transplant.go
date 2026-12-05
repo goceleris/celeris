@@ -407,5 +407,8 @@ func (l *Loop) closeDeferredTransplants() {
 		fd := cs.fd
 		_ = unix.Shutdown(fd, unix.SHUT_WR)
 		_ = unix.Close(fd)
+		if l.limiter != nil {
+			l.releaseConn() // the slot it carried (see Loop.shutdown)
+		}
 	}
 }

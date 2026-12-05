@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/limit"
 )
 
 // defaultEngine returns Adaptive on Linux and Std on other platforms.
@@ -141,6 +142,12 @@ type Config struct {
 	// otherwise.
 	EnableH2Upgrade bool
 
+	// ConnLimiter is the server-wide connection limiter (celeris.Config.MaxConns).
+	// Nil asks the engine's constructor to build one from Resources.MaxConns,
+	// which is the user's value only (see ConnLimit); the adaptive engine sets
+	// it before it builds its sub-engines, so that both share one count.
+	ConnLimiter *limit.Limiter
+
 	// h2UpgradeResolved records that EnableH2Upgrade was resolved by the
 	// caller (SetH2Upgrade), so WithDefaults must not apply the Protocol
 	// Auto default to it. Unexported like defaulted: a Config built as a
@@ -169,6 +176,20 @@ type Config struct {
 	// a caller builds as a literal always starts un-normalised and gets
 	// the full default pass; it travels with the value on copy.
 	defaulted bool
+}
+
+// ConnLimit returns the connection limiter of this server: ConnLimiter when
+// one was handed in, else a new one for Resources.MaxConns, or nil when that
+// is 0 (no limit).
+//
+// It reads Resources.MaxConns, which holds the value the user set and nothing
+// else. It must never read Resources.Resolve().MaxConns: Resolve fills in a
+// default of 65536, and an engine that took it would limit every server.
+func (c Config) ConnLimit() *limit.Limiter {
+	if c.ConnLimiter != nil {
+		return c.ConnLimiter
+	}
+	return limit.New(c.Resources.MaxConns)
 }
 
 // maxSocketBusyPoll is the largest SO_BUSY_POLL budget the kernel takes: its
