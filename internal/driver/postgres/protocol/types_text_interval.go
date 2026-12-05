@@ -57,9 +57,10 @@ func decodeIntervalBinaryPre17(src []byte) (driver.Value, error) { return decode
 // PgBouncer forwards its backend's ParameterStatus at client login, so the
 // reading is the backend's version, not the pooler's. A backend that changes
 // version while a connection stays open keeps the old reading on that connection
-// until a new ParameterStatus arrives. A version string with no leading number
-// leaves the PostgreSQL 17 reading (infinity). Only the all-maximum and the
-// all-minimum pattern depend on it.
+// until a new parsable ParameterStatus arrives. A report with no leading number
+// (a pooler's own string) does not change the reading: the previous one stays,
+// and a connection that never had a parsable report reads as PostgreSQL 17
+// (infinity). Only the all-maximum and the all-minimum pattern depend on it.
 var IntervalPre17Codec = &TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinaryPre17, ScanType: reflect.TypeOf("")}
 
 func decodeInterval(src []byte, infinity bool) (driver.Value, error) {
