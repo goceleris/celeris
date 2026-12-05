@@ -1352,6 +1352,7 @@ func tryUpgradeH2C(state *H1State, body, remaining []byte, write func([]byte)) e
 	info.Settings = settings
 	info.Method = state.req.Method
 	info.URI = state.req.Path
+	info.RemoteAddr = state.RemoteAddr
 	info.Headers = appendH2CHeaders(info.Headers[:0], &state.req)
 	info.Body = body
 	info.Remaining = remaining

@@ -742,6 +742,11 @@ func panicText(r any) (msg string) {
 func NewH2StateFromUpgrade(handler stream.Handler, cfg H2Config, write func([]byte), wake *wakefd.WakeFD, info *UpgradeInfo) (*H2State, error) {
 	state := NewH2State(handler, cfg, write, wake)
 
+	// Stream 1 takes its peer address from the manager when it is opened, and
+	// its handler runs inside InjectStreamHeaders below: the address is set
+	// first, or the handler would see a request with no peer.
+	state.SetRemoteAddr(info.RemoteAddr)
+
 	// Apply client's settings from the HTTP2-Settings header. Settings
 	// payload is a sequence of {u16 id, u32 val} pairs (already validated
 	// by h1.DecodeHTTP2Settings to be a multiple of 6 bytes).
