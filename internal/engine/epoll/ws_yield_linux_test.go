@@ -237,8 +237,13 @@ func TestWSYieldSmallFrames(t *testing.T) {
 			for i := range frames {
 				echoOnce(t, c, br, 1+i, 'b')
 			}
-			if got := yields.Load(); got != frames {
-				t.Fatalf("%d frames delivered one by one caused %d yields, want exactly %d", frames, got, frames)
+			// One yield per batch, and a frame sent after the previous echo is a
+			// batch of its own, except when the echo and the next frame are
+			// quick enough to fall into the batch that was still being closed
+			// out: then two frames share one yield. Never more yields than
+			// frames, and nearly one each.
+			if got := yields.Load(); got > frames || got < frames-3 {
+				t.Fatalf("%d frames delivered one by one caused %d yields, want %d (at least %d)", frames, got, frames, frames-3)
 			}
 
 			mid := yields.Load()
@@ -356,7 +361,7 @@ func TestWSYieldAsyncRoute(t *testing.T) {
 	for i := range 10 {
 		echoOnce(t, c2, br2, 1+i, 'i')
 	}
-	if got := yields.Load(); got != 10 {
-		t.Fatalf("10 frames on the inline route caused %d yields, want 10", got)
+	if got := yields.Load(); got > 10 || got < 7 {
+		t.Fatalf("10 frames on the inline route caused %d yields, want 10 (at least 7: two frames may share a batch)", got)
 	}
 }
