@@ -99,12 +99,21 @@ func DefaultBrokerSlowConcurrency() int { return runtime.GOMAXPROCS(0) * 4 }
 // A subscriber's queue fills only when its drain goroutine is held up. On std
 // a write blocks until the client has read, so a slow client fills it and the
 // slow-subscriber policy runs. On epoll, io_uring and Adaptive over HTTP/1.1 a
-// write queues and returns, and the drain does not wait for the client (it is
-// not paced as [Client.Send] is): a subscriber whose client reads more slowly
-// than the broker publishes is cut by the engine at 64 MiB unsent
-// (celeris.ErrStreamRefused) and removed, and the policy runs only for a
-// queue that fills before that. There is no block policy: [Broker.Publish]
-// never waits for a subscriber.
+// write queues and returns, so the drain waits for the client itself: once per
+// megabyte it writes (not per event) it looks at how much of the response is
+// unsent, and when that is more than 4 MiB it waits until the client has read
+// it down to 1 MiB, the marks of [Client.Send]. The queue then fills and the
+// policy runs (the default, no OnSlowSubscriber, is [BrokerPolicyDrop]); what
+// the engine holds for one subscriber is the 4 MiB mark plus the megabyte
+// between two looks and an event or two, not the 64 MiB at which it cuts a
+// stream (celeris.ErrStreamRefused). The wait is in the drain, never in
+// Publish: there is no block policy and [Broker.Publish] never waits for a
+// subscriber. A wait ends when the
+// Client's context is done, the connection ends (WriteTimeout, 60 s by
+// default, closes a peer that took nothing for that long) or the engine cuts
+// the response. Remove and Broker.Close leave a wait in progress: the drain
+// writes out what is queued at the client's pace, as on std. On std and over
+// HTTP/2 the drain adds no wait.
 type Broker struct {
 	cfg BrokerConfig
 
@@ -166,8 +175,9 @@ func NewBroker(cfg BrokerConfig) *Broker {
 }
 
 // Subscribe registers c to receive every subsequent Publish. Spawns a
-// drain goroutine that writes each event as [Client.WritePreparedEvent]
-// does, without waiting for the client on the native engines.
+// drain goroutine that writes each event as [Client.WritePreparedEvent] does
+// and, on the native engines over HTTP/1.1, waits for a client that is behind
+// (see [Broker]).
 // Returns an unsubscribe function the handler MUST defer; calling it
 // twice is safe. It waits for the drain goroutine to finish, except on an event
 // loop thread (a handler the engine runs inline), where it returns once the
@@ -227,6 +237,11 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 // (celeris#926). context.AfterFunc costs nothing per event; a select on
 // the context in this loop measured +36% on the fan-out benchmark.
 //
+// On a paced stream (epoll, io_uring and Adaptive over HTTP/1.1: Client.paced)
+// the loop is drainPaced, which also waits for the client now and then so that
+// the queue fills for a slow client; every other stream runs the loop below
+// unchanged.
+//
 // However the drain exits (a failed write included), it unsubscribes before
 // it is done (deferred calls run last to first): the AfterFunc may still be
 // on its way, and a Client must not reach its pool, once brokerRefs drops,
@@ -237,6 +252,10 @@ func (b *Broker) drain(c *Client, s *brokerSubscriber) {
 	defer b.removeSubscriber(c, s)
 	stop := context.AfterFunc(c.Context(), func() { b.removeSubscriber(c, s) })
 	defer stop()
+	if c.paced && (paceDefaultPolicy || b.cfg.OnSlowSubscriber != nil) {
+		b.drainPaced(c, s)
+		return
+	}
 	for pe := range s.queue {
 		if err := c.writePrepared(pe); err != nil {
 			return
