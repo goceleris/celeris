@@ -472,6 +472,55 @@ func newLoop(id, cpuID int, handler stream.Handler,
 	return l
 }
 
+// registerListenAndWake puts the listen socket in the epoll set and creates the
+// loop's wake eventfd. It reports false after it has closed what the loop made
+// so far and sent the failure on l.ready: the caller returns. With a limit, a
+// loop that reached the limit resumes accepting only when a release wakes it
+// through the eventfd, so a loop that cannot have one does not start; with no
+// limit nothing waits on the eventfd and the loop runs without it. It is a
+// method of its own so that run keeps the number of returns that lets the
+// compiler open-code its defers.
+func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
+	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLET,
+		Fd:     int32(listenFD),
+	}); err != nil {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- fmt.Errorf("loop %d: epoll_ctl listen: %w", l.id, err)
+		return false
+	}
+
+	efd, efdErr := eventfdCreate(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if efdErr != nil {
+		efd = -1
+	}
+	if efd >= 0 {
+		if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
+			Events: unix.EPOLLIN | unix.EPOLLET,
+			Fd:     int32(efd),
+		}); err != nil {
+			_ = unix.Close(efd)
+			efd, efdErr = -1, err
+		}
+	}
+	if efd < 0 && l.limiter != nil {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.limWaiter.Close()
+		l.ready <- fmt.Errorf("loop %d: Config.MaxConns needs the loop's wake eventfd, and it could not be created: %w", l.id, efdErr)
+		return false
+	}
+	// celeris#655: producers hold the handle, never the number, so the
+	// descriptor cannot be written once shutdown has closed it.
+	if !l.wakeFD.Set(efd) && efd >= 0 {
+		_ = unix.Close(efd)
+	}
+	return true
+}
+
 func (l *Loop) run(ctx context.Context) {
 	// Publish the run context for the loop-thread paths that need to build
 	// a connState but are not called from this frame — reclaimTransplant
@@ -525,46 +574,8 @@ func (l *Loop) run(ctx context.Context) {
 	l.listenFD = listenFD
 	l.deferCapable = !l.cfg.DisableDeferAccept
 
-	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLET,
-		Fd:     int32(listenFD),
-	}); err != nil {
-		_ = unix.Close(listenFD)
-		l.listenFD = -1
-		l.closeEpollFD()
-		l.ready <- fmt.Errorf("loop %d: epoll_ctl listen: %w", l.id, err)
+	if !l.registerListenAndWake(epollFD, listenFD) {
 		return
-	}
-
-	efd, efdErr := eventfdCreate(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-	if efdErr != nil {
-		efd = -1
-	}
-	if efd >= 0 {
-		if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
-			Events: unix.EPOLLIN | unix.EPOLLET,
-			Fd:     int32(efd),
-		}); err != nil {
-			_ = unix.Close(efd)
-			efd, efdErr = -1, err
-		}
-	}
-	if efd < 0 && l.limiter != nil {
-		// With a limit, a loop that reached the limit resumes accepting only
-		// when a release wakes it through this eventfd: without it the loop
-		// could neither poll nor be woken, so it does not start. (With no
-		// limit nothing waits on the eventfd, and the loop runs without it.)
-		_ = unix.Close(listenFD)
-		l.listenFD = -1
-		l.closeEpollFD()
-		l.limWaiter.Close()
-		l.ready <- fmt.Errorf("loop %d: Config.MaxConns needs the loop's wake eventfd, and it could not be created: %w", l.id, efdErr)
-		return
-	}
-	// celeris#655: producers hold the handle, never the number, so the
-	// descriptor cannot be written once shutdown has closed it.
-	if !l.wakeFD.Set(efd) && efd >= 0 {
-		_ = unix.Close(efd)
 	}
 
 	// timerfd: forces a look at whether checkTimeouts is due (sweepDue,
