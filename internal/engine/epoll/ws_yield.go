@@ -27,6 +27,10 @@ var testHookWSYield atomic.Pointer[func()]
 // also keeps wsPending to the loop thread. The yield is the loop's, made after
 // the batch, once, and never for a frame a dispatch goroutine delivered.
 //
+// The wrapper keeps the loop for the life of the connection, as the guarded
+// write and the pause and resume callbacks installed beside it do: a detached
+// connection never leaves its loop (transplant refuses it).
+//
 // The read size is the length of the data handed over; the per-connection
 // mark of a big read (engine.WSYieldRead, see engine.WSBigReadDiv) lives in
 // the closure, so connState has no field for it.
