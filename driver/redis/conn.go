@@ -311,13 +311,17 @@ func (c *redisConn) pollBeforeRearm() {
 	}
 }
 
-// unlockWriter ends a use of c.state.writer's buffer and releases writerMu.
-// The buffer is no longer needed once the write has returned (the engine
-// loops copy it, the direct path wrote it synchronously), so a buffer that a
-// big command grew past protocol.MaxRetainedBuf is dropped here, not kept by
-// an idle conn for its whole life. It costs one capacity compare per command.
-func (c *redisConn) unlockWriter() {
-	c.state.writer.Reset()
+// unlockWriterLoop ends a use of c.state.writer's buffer on a path that hands
+// it to an event loop, and releases writerMu. The buffer is no longer needed
+// once the write has returned (the loops copy it), so a buffer that a big
+// command grew past protocol.MaxRetainedBuf is dropped here, not kept by an
+// idle conn for its whole life. The driver's own loop, where a client lands
+// today, took no command of 4 MiB or more before #1362 (it refused it), so a
+// client there has no repeated big command to slow down. The direct path (a net.Conn) does not come here: it takes such
+// commands as it always did and keeps its buffer, so repeating one costs what
+// it did. It costs one capacity compare per command on the loop paths.
+func (c *redisConn) unlockWriterLoop() {
+	c.state.writer.Release()
 	c.writerMu.Unlock()
 }
 
@@ -331,7 +335,7 @@ func (c *redisConn) unlockWriter() {
 //nolint:unparam // returned buffer retained for async callers that reuse it
 func (c *redisConn) writeCommand(args ...string) ([]byte, error) {
 	c.writerMu.Lock()
-	defer c.unlockWriter()
+	defer c.unlockWriterLoop()
 	// A closed conn's number may name another socket by now (celeris#929):
 	// refuse instead of writing to it. This is an early refusal, not a
 	// guard against a Close that lands after the check; a caller that can
@@ -384,7 +388,7 @@ func (c *redisConn) execDirect(ctx context.Context, req *redisRequest, args ...s
 // whole write+read round trip so concurrent writes can't clobber the buffer).
 // Shared by execDirect / exec2 / exec3.
 func (c *redisConn) execDirectBuf(ctx context.Context, req *redisRequest, buf []byte, watch bool) (*redisRequest, error) {
-	defer c.unlockWriter()
+	defer c.writerMu.Unlock()
 	if c.syncBuf == nil {
 		c.syncBuf = make([]byte, 16<<10)
 	}
@@ -580,7 +584,7 @@ func (c *redisConn) exec2(ctx context.Context, a0, a1 string) (*redisRequest, er
 	c.writerMu.Lock()
 	buf := c.state.writer.WriteCommand2(a0, a1)
 	err := c.loop.Write(c.fd, buf)
-	c.unlockWriter()
+	c.unlockWriterLoop()
 	if err != nil {
 		_ = c.closeWithErr(err)
 		return nil, err
@@ -610,7 +614,7 @@ func (c *redisConn) exec3(ctx context.Context, a0, a1, a2 string) (*redisRequest
 	c.writerMu.Lock()
 	buf := c.state.writer.WriteCommand3(a0, a1, a2)
 	err := c.loop.Write(c.fd, buf)
-	c.unlockWriter()
+	c.unlockWriterLoop()
 	if err != nil {
 		_ = c.closeWithErr(err)
 		return nil, err
@@ -672,7 +676,7 @@ func (c *redisConn) pollSync(buf []byte) (bool, error) {
 // endPoll is the deferred half of pollSync and pollSyncMulti: it releases
 // writerMu and, when the poll did not return, closes the conn.
 func (c *redisConn) endPoll(returned *bool) {
-	c.unlockWriter()
+	c.unlockWriterLoop()
 	if !*returned {
 		_ = c.closeWithErr(errSyncAborted)
 	}

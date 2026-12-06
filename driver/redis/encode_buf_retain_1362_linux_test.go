@@ -12,6 +12,7 @@ package redis
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os"
 	"runtime"
 	"strconv"
@@ -110,4 +111,74 @@ func TestIdleConnDoesNotKeepTheEncodeBuffer1362(t *testing.T) {
 			(after-before)>>20, mib, bound>>20)
 	}
 	runtime.KeepAlive(val)
+}
+
+// TestEncodeBufferReleasedOnEveryLoopPath1362 sends a command of 8 MiB on each
+// path of a client on the driver's own loop that encodes into the conn's
+// writer, and checks the writer let the buffer go: the sync round trip
+// (endPoll) and the async one (the writeCommand of the variadic exec, and the
+// exec2 and exec3 branches), each through the command that takes it. One
+// release site put back to a plain unlock fails the case of its path.
+func TestEncodeBufferReleasedOnEveryLoopPath1362(t *testing.T) {
+	const size = 8 << 20
+	val := strings.Repeat("v", size)
+	for _, tc := range []struct {
+		name  string
+		async bool
+		run   func(ctx context.Context, cl *Client) error
+	}{
+		{"sync/exec3", false, func(ctx context.Context, cl *Client) error { return cl.Set(ctx, "k", val, 0) }},
+		{"sync/exec2", false, func(ctx context.Context, cl *Client) error { _, err := cl.Get(ctx, val); return err }},
+		{"sync/exec", false, func(ctx context.Context, cl *Client) error { _, err := cl.Do(ctx, "APPEND", "k", val); return err }},
+		{"async/exec3", true, func(ctx context.Context, cl *Client) error { return cl.Set(ctx, "k", val, 0) }},
+		{"async/exec2", true, func(ctx context.Context, cl *Client) error { _, err := cl.Get(ctx, val); return err }},
+		{"async/writeCommand", true, func(ctx context.Context, cl *Client) error { _, err := cl.Do(ctx, "APPEND", "k", val); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := startFakeRedis(t, func(cmd []string, w *bufio.Writer) {
+				switch strings.ToUpper(cmd[0]) {
+				case "HELLO":
+					handleHELLO(w, 3)
+				case "GET":
+					writeNullBulk(w)
+				default:
+					writeSimple(w, "OK")
+				}
+			})
+			cl, err := NewClient(fake.Addr(), WithPoolSize(1), WithDialTimeout(2*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cl.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			c, err := cl.pool.acquireCmd(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.useDirect {
+				t.Fatal("fixture: the conn is direct; these are the loop paths")
+			}
+			if tc.async {
+				// The conn takes the async branch of exec, exec2 and exec3.
+				c.sync, c.syncBusy, c.useBusy = nil, nil, false
+			} else if c.sync == nil && c.syncBusy == nil {
+				t.Fatal("fixture: the standalone loop gave the conn no sync round trip")
+			}
+			cl.pool.releaseCmd(c)
+
+			if err := tc.run(ctx, cl); err != nil && !errors.Is(err, ErrNil) {
+				t.Fatalf("the command of %d MiB: %v", size>>20, err)
+			}
+			c, err = cl.pool.acquireCmd(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept := cap(c.state.writer.Bytes())
+			cl.pool.releaseCmd(c)
+			if kept > protocol.MaxRetainedBuf {
+				t.Fatalf("after a command of %d MiB the conn's encode buffer has capacity %d bytes; it keeps at most %d", size>>20, kept, protocol.MaxRetainedBuf)
+			}
+		})
+	}
 }

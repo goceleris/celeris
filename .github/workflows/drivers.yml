@@ -505,7 +505,7 @@ jobs:
       - name: memcached 1.6.41 with a 128 MiB item limit
         run: |
           docker run -d --name large-writes-memcached -p 11211:11211 memcached:1.6.41-alpine -m 1024 -I 128m
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if (exec 3<>/dev/tcp/127.0.0.1/11211) 2>/dev/null; then exit 0; fi
             sleep 1
           done
@@ -530,11 +530,13 @@ jobs:
           go test -tags 'memcached largewrite' -count=1 -timeout=1500s -v -run '^TestLargeWrite$' ./test/conformance/memcached/ 2>&1 | tee lw-memcached.log
           grep -q -- '^--- PASS: TestLargeWrite' lw-memcached.log || { echo "::error::memcached large writes: the test did not pass (wrong build tag, or it skipped)"; exit 1; }
           if grep -q -- '--- SKIP' lw-memcached.log; then echo "::error::memcached large writes: a row skipped"; exit 1; fi
-      # The client of a started server that keeps its encode buffer after a 60 MiB
-      # SET, and the tests of the limit itself, on this runner.
-      - name: Write limit and retained memory (driver unit tests)
+      # The write limit of the driver loop and the release of the Redis encode buffer
+      # (unit tests; the Postgres and memcached drivers are covered by the real-server
+      # steps above), run once more on this runner at their full size.
+      - name: Write limit and retained memory (unit tests)
         run: >-
-          go test -count=1 -timeout=900s -v -run '1357|1362' ./driver/redis/ ./driver/postgres/ ./driver/memcached/ ./driver/internal/eventloop/ ./internal/engine/... ./internal/driver/redis/protocol/
+          go test -count=1 -timeout=900s -v -run '1357|1362'
+          ./driver/redis/ ./driver/internal/eventloop/ ./internal/engine/... ./internal/driver/redis/protocol/
 
   # ------------------------------------------------------------------
   # Memcached Cluster — 3-node ketama ring per memcached version.
