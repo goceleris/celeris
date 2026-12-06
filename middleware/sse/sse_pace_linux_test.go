@@ -947,12 +947,18 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 		} {
 			t.Run(eng.String()+"/publish-slow-subscriber-"+sc.name, func(t *testing.T) {
 				var sent atomic.Int64
-				b := sse.NewBroker(sse.BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: sc.cb})
+				var ran atomic.Int64 // callbacks that ran
+				b := sse.NewBroker(sse.BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: func(c *sse.Client, pe *sse.PreparedEvent) sse.BrokerPolicy {
+					ran.Add(1)
+					return sc.cb(c, pe)
+				}})
 				t.Cleanup(b.Close)
+				clientCtx := make(chan context.Context, 1)
 				var subscribed atomic.Bool
 				addr, cli, pokeCh := start(t, sse.Config{Handler: func(c *sse.Client) {
 					u := b.Subscribe(c)
 					defer u()
+					clientCtx <- c.Context()
 					subscribed.Store(true)
 					for i := 1; i <= 4000; i++ {
 						if c.Send(sse.Event{Data: paceBody}) != nil {
@@ -972,6 +978,26 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 				p := doPoke(t, addr, pokeCh)
 				if p.elapsed > time.Second {
 					t.Errorf("4 inline Publishes took %v", p.elapsed)
+				}
+				// The callback ran, and the work handed to the goroutine finished: a
+				// Remove or Close took effect after Publish had returned.
+				waitFor := func(what string, ok func() bool) {
+					t.Helper()
+					for dl := time.Now().Add(10 * time.Second); !ok(); {
+						if time.Now().After(dl) {
+							t.Fatalf("%s did not happen within 10 s of the inline Publishes", what)
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				waitFor("a call of the OnSlowSubscriber callback", func() bool { return ran.Load() > 0 })
+				switch sc.name {
+				case "remove":
+					waitFor("the removal of the subscriber", func() bool { return b.SubscriberCount() == 0 })
+				case "close":
+					waitFor("the removal of the subscriber", func() bool { return b.SubscriberCount() == 0 })
+					ctx := <-clientCtx
+					waitFor("the cancelling of the client's context", func() bool { return ctx.Err() != nil })
 				}
 			})
 		}

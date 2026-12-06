@@ -109,6 +109,10 @@ type Client struct {
 // is waiting and holds the stream, it returns [celeris.ErrWaitOnLoop] at once
 // instead of queueing behind it, so that Send and SendComment never hold a loop
 // for a client. A [Client.Close] or the end of the stream ends a wait at once.
+// The lock a Send holds while it waits is also held across [Config.ReplayStore]'s
+// Append, so on an event loop thread a Send or SendComment spins for the
+// latency of the store, and Close waits for it: that is the store's cost, not a
+// wait for the client, and it was the same before the wait existed.
 //
 // When MaxQueueDepth is positive Send enqueues onto a bounded channel that a per-client goroutine drains; if the
 // queue is full Send dispatches the configured [Config.OnSlowClient] policy.
