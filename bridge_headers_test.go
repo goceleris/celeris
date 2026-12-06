@@ -1,0 +1,197 @@
+package celeris
+
+import (
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// adaptHeaderLines runs a chain of one middleware that sets the headers in
+// before and the adapted handler h, and returns the response's header lines
+// by lowercase name.
+func adaptHeaderLines(t *testing.T, before [][2]string, h http.HandlerFunc) map[string][]string {
+	t.Helper()
+	s, rw := newTestStream("GET", "/h")
+	defer s.Release()
+	c := acquireContext(s)
+	defer releaseContext(c)
+	c.handlers = []HandlerFunc{
+		func(c *Context) error {
+			for _, kv := range before {
+				c.AddHeader(kv[0], kv[1])
+			}
+			return c.Next()
+		},
+		AdaptFunc(h),
+	}
+	if err := c.Next(); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, kv := range rw.headers {
+		got[kv[0]] = append(got[kv[0]], kv[1])
+	}
+	return got
+}
+
+func wantLines(t *testing.T, got map[string][]string, name string, want ...string) {
+	t.Helper()
+	if !slices.Equal(got[name], want) {
+		t.Errorf("%s lines = %q, want %q (all: %q)", name, got[name], want, got)
+	}
+}
+
+// A header the handler sets replaces the one a middleware set earlier; the
+// header the handler did not touch stays.
+func TestAdaptSetReplacesMiddlewareHeader(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"access-control-allow-origin", "*"}, {"x-frame-options", "DENY"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "https://a.example")
+			_, _ = w.Write([]byte("ok"))
+		})
+	wantLines(t, got, "access-control-allow-origin", "https://a.example")
+	wantLines(t, got, "x-frame-options", "DENY")
+}
+
+// The handler's first value replaces and the others are added, the way
+// net/http's Set followed by Add leaves the header.
+func TestAdaptSetThenAddKeepsAllHandlerValues(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"x-multi", "mw"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Multi", "h1")
+			w.Header().Add("X-Multi", "h2")
+		})
+	wantLines(t, got, "x-multi", "h1", "h2")
+}
+
+// A header the handler did not set is not touched, and an adapted handler
+// that sets nothing leaves every middleware header as it was.
+func TestAdaptSetsNothing(t *testing.T) {
+	before := [][2]string{
+		{"access-control-allow-origin", "*"},
+		{"set-cookie", "s=1"},
+		{"vary", "Origin"},
+		{"x-request-id", "abc"},
+	}
+	got := adaptHeaderLines(t, before, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	for _, kv := range before {
+		wantLines(t, got, kv[0], kv[1])
+	}
+	// An empty list for a name is a no-op, not a delete.
+	got = adaptHeaderLines(t, before, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["X-Request-Id"] = nil
+	})
+	wantLines(t, got, "x-request-id", "abc")
+}
+
+// Set-Cookie is appended: a cookie from a middleware (a session) survives the
+// handler's own cookies.
+func TestAdaptSetCookieAppends(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"set-cookie", "sid=1; Path=/"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			http.SetCookie(w, &http.Cookie{Name: "pref", Value: "dark", Path: "/"})
+			w.Header().Add("Set-Cookie", "a=b")
+		})
+	if len(got["set-cookie"]) != 3 || got["set-cookie"][0] != "sid=1; Path=/" {
+		t.Fatalf("set-cookie lines = %q, want the session cookie and both handler cookies", got["set-cookie"])
+	}
+	for _, want := range []string{"pref=dark; Path=/", "a=b"} {
+		if !slices.Contains(got["set-cookie"], want) {
+			t.Errorf("set-cookie lines = %q, missing %q", got["set-cookie"], want)
+		}
+	}
+}
+
+// Every append-only name keeps the middleware's line and gains the handler's.
+func TestAdaptAppendOnlyNames(t *testing.T) {
+	names := []string{"Set-Cookie", "Vary", "Link", "Warning", "WWW-Authenticate",
+		"Proxy-Authenticate", "Via", "Server-Timing"}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			lk := strings.ToLower(name)
+			got := adaptHeaderLines(t, [][2]string{{lk, "mw"}}, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(name, "h1")
+				w.Header().Add(name, "h2")
+			})
+			wantLines(t, got, lk, "mw", "h1", "h2")
+		})
+	}
+}
+
+// A handler that adds two Vary values after a middleware's Vary leaves three
+// lines.
+func TestAdaptVaryAfterMiddlewareVary(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"vary", "Origin"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Add("Vary", "Accept-Encoding")
+			w.Header().Add("Vary", "Accept-Language")
+		})
+	wantLines(t, got, "vary", "Origin", "Accept-Encoding", "Accept-Language")
+}
+
+// Cache-Control is a replaced name: a handler's Set overrides a middleware's
+// default.
+func TestAdaptCacheControlReplaces(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"cache-control", "no-store"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Cache-Control", "max-age=60")
+		})
+	wantLines(t, got, "cache-control", "max-age=60")
+}
+
+// Names are matched in any case. A middleware's lowercase name is replaced by
+// the handler's canonical one, and a handler map holding the same name in two
+// cases (written to the map directly) replaces once and keeps both values,
+// not the last one a map iteration happens to reach.
+func TestAdaptHeaderNameCase(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"x-case", "mw"}, {"x-other", "mw"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["X-Case"] = []string{"canon"}
+			w.Header()["x-case"] = []string{"lower"}
+			w.Header()["X-OTHER"] = []string{"upper"}
+		})
+	if len(got["x-case"]) != 2 || !slices.Contains(got["x-case"], "canon") || !slices.Contains(got["x-case"], "lower") {
+		t.Errorf("x-case lines = %q, want canon and lower and no mw", got["x-case"])
+	}
+	wantLines(t, got, "x-other", "upper")
+}
+
+// Content-Type still comes from the handler through Blob, once.
+func TestAdaptContentTypeOnce(t *testing.T) {
+	got := adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+	})
+	wantLines(t, got, "content-type", "text/plain")
+}
+
+// With no middleware header in the way, the handler's headers all arrive, in
+// the order the first value then the rest.
+func TestAdaptNewHeadersAdded(t *testing.T) {
+	got := adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("X-New", "1")
+		w.Header().Add("X-New", "2")
+		w.Header().Set("X-Single", "s")
+	})
+	wantLines(t, got, "x-new", "1", "2")
+	wantLines(t, got, "x-single", "s")
+}
+
+// A value with CR LF is still stripped on the replace path.
+func TestAdaptSetStripsNewlines(t *testing.T) {
+	got := adaptHeaderLines(t, [][2]string{{"x-a", "mw"}}, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["X-A"] = []string{"a\r\nx-b: 1"}
+	})
+	wantLines(t, got, "x-a", "ax-b: 1")
+	if _, ok := got["x-b"]; ok {
+		t.Errorf("a header line was injected: %q", got)
+	}
+}
