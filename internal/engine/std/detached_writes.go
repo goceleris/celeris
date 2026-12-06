@@ -81,6 +81,22 @@ type detachedWrites struct {
 	mu    sync.Mutex
 	ended bool
 	timer *time.Timer
+
+	// wmu orders the stream's calls into net/http's writer with each other
+	// and with the end of the request. net/http's ResponseWriter does not
+	// allow two calls to overlap, and none at all once ServeHTTP has returned:
+	// HTTP/1 has put the response's buffered writer back in its pool by then
+	// (a Write that does not fit the buffer dereferences nil) and HTTP/2
+	// panics ("Write called after Handler finished"). A handler that detaches
+	// on std and returns while a goroutine still writes (see
+	// Context.EngineSupportsAsyncDetach) must get an error, not a crash:
+	// end sets over under wmu, so a call either completes before the request
+	// is over or is refused with stream.ErrStreamEnded and touches nothing.
+	// A call parked in a socket write holds wmu, and so holds end, until the
+	// write finishes or is cut (the watchdog, the poke and the deadline end
+	// sets all work without wmu).
+	wmu  sync.Mutex
+	over bool
 }
 
 // begin records that a write is starting, and wakes the watchdog if it stood
@@ -183,6 +199,14 @@ func (d *detachedWrites) stop() {
 	}
 }
 
+// markOver refuses every later call of the stream's writer. It waits for a
+// call that is inside net/http's writer.
+func (d *detachedWrites) markOver() {
+	d.wmu.Lock()
+	d.over = true
+	d.wmu.Unlock()
+}
+
 // end is called when the request's ServeHTTP is about to return, with the
 // handler done. The response still has bytes to write (the end of a chunked
 // body, the end of an HTTP/2 stream), and it is the last write net/http makes
@@ -194,6 +218,9 @@ func (d *detachedWrites) stop() {
 // closed stream once more, WriteTimeout later. net/http's server allows that
 // (a duplicate RST_STREAM, which the client ignores).
 func (d *detachedWrites) end() {
+	// Before stop: a write parked in the socket is still bounded by the
+	// watchdog and the poke while end waits for it.
+	d.markOver()
 	d.stop()
 	if d.wt > 0 && !d.closing.Load() && !d.hijacked.Load() {
 		_ = d.rc.SetWriteDeadline(time.Now().Add(d.wt))
@@ -216,25 +243,82 @@ type detachedWriter struct {
 }
 
 func (w *detachedWriter) Write(p []byte) (int, error) {
+	w.d.wmu.Lock()
+	defer w.d.wmu.Unlock()
+	if w.d.over {
+		return 0, stream.ErrStreamEnded
+	}
 	w.d.begin()
 	n, err := w.ResponseWriter.Write(p)
 	w.d.done()
 	return n, err
 }
 
-func (w *detachedWriter) Flush() {
+// Header is net/http's header map while the request is running, and a map
+// nobody reads once it is over.
+func (w *detachedWriter) Header() http.Header {
+	w.d.wmu.Lock()
+	defer w.d.wmu.Unlock()
+	if w.d.over {
+		return http.Header{}
+	}
+	return w.ResponseWriter.Header()
+}
+
+// WriteHeader sends nothing once the request is over.
+func (w *detachedWriter) WriteHeader(status int) {
+	w.d.wmu.Lock()
+	defer w.d.wmu.Unlock()
+	if w.d.over {
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+// streamHeader is stdResponseWriter.WriteHeader for a detached stream.
+func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2]string) error {
+	w.d.wmu.Lock()
+	defer w.d.wmu.Unlock()
+	if w.d.over {
+		return stream.ErrStreamEnded
+	}
+	h := w.ResponseWriter.Header()
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
+	w.ResponseWriter.WriteHeader(status)
+	s.SetHeadersSent()
+	return nil
+}
+
+// flush is Flush with the error: stream.ErrStreamEnded once the request is
+// over.
+func (w *detachedWriter) flush() error {
+	w.d.wmu.Lock()
+	defer w.d.wmu.Unlock()
+	if w.d.over {
+		return stream.ErrStreamEnded
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		w.d.begin()
 		f.Flush()
 		w.d.done()
 	}
+	return nil
 }
+
+func (w *detachedWriter) Flush() { _ = w.flush() }
 
 // Unwrap lets http.NewResponseController reach net/http's writer.
 func (w *detachedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Hijack hands the connection over, and ends the watchdog and the poke for it.
 func (w *detachedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.d.wmu.Lock()
+	defer w.d.wmu.Unlock()
+	if w.d.over {
+		return nil, nil, stream.ErrStreamEnded
+	}
 	h, ok := w.ResponseWriter.(http.Hijacker)
 	if !ok {
 		return nil, nil, stream.ErrHijackNotSupported

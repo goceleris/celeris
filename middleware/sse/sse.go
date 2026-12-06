@@ -3,6 +3,7 @@ package sse
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,12 +144,25 @@ func (c *Client) sendBlocking(e Event) error {
 	return nil
 }
 
-func (c *Client) sendQueued(e Event) error {
+func (c *Client) sendQueued(e Event) (err error) {
+	// The handler's teardown closes the queue after it sets queueClosed. A
+	// Send that passed that check just before, from a goroutine that outlived
+	// the handler, then sends on a closed channel; it gets ErrClientClosed, as
+	// Send documents, instead of ending the process.
+	defer func() {
+		if r := recover(); r != nil {
+			if re, ok := r.(runtime.Error); ok && strings.Contains(re.Error(), "send on closed channel") {
+				err = ErrClientClosed
+				return
+			}
+			panic(r)
+		}
+	}()
 	if c.queueClosed.Load() {
 		return ErrClientClosed
 	}
-	if err := c.ctx.Err(); err != nil {
-		return err
+	if cerr := c.ctx.Err(); cerr != nil {
+		return cerr
 	}
 	// With the default policy a full queue drops the event, which nothing
 	// keeps, so a drop costs no copy (celeris#888). The check is a hint: a
@@ -338,17 +352,36 @@ func acquireClient(ctx context.Context, sw *celeris.StreamWriter, cancel context
 	c.lastEventID = lastEventID
 	c.buf = c.buf[:0]
 	c.closed = false
+	c.queueClosed.Store(false)
 	return c
 }
+
+// releasedCtx is the context of a Client that has been released: done, so a
+// Send, SendComment or WritePreparedEvent that a goroutine makes after the
+// handler returned (a call the documentation forbids) gets an error from its
+// ctx.Err() check, whichever step of the release it meets. A nil context
+// there was a nil pointer dereference.
+var releasedCtx = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
+
+func noCancel() {}
 
 func releaseClient(c *Client) {
 	c.brokerRefs.Wait()
 	c.sw = nil
-	c.ctx = nil
-	c.cancel = nil
+	// A Client released without a Close (a rejected OnConnect) answers
+	// ErrClientClosed too, and never reaches the nil writer.
+	c.closed = true
+	c.ctx = releasedCtx
+	c.cancel = noCancel
 	c.lastEventID = ""
 	c.queue = nil
-	c.queueClosed.Store(false)
+	// Stays set until the Client is acquired again (acquireClient): a Send
+	// from a goroutine that outlived the handler returns ErrClientClosed.
+	c.queueClosed.Store(true)
 	c.drainDone = nil
 	c.onSlowClient = nil
 	c.droppedEvents.Store(0)

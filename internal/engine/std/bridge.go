@@ -175,7 +175,12 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rctx := r.Context()
 	s.OnWSDetachClose = func(fn func()) { context.AfterFunc(rctx, fn) }
 
-	if err := b.handler.HandleStream(rctx, s); err != nil {
+	herr := b.handler.HandleStream(rctx, s)
+	// The handler has returned: a goroutine of a detached stream that still
+	// calls its writer is refused from here on, before the answers below
+	// (and net/http's own) use the response (see detachedWrites.wmu).
+	rw.handlerReturned()
+	if err := herr; err != nil {
 		b.engine.metrics.errs.Handler.Add(1)
 		if !s.GetHeadersSent() {
 			http.Error(w, "handler error", http.StatusInternalServerError)
@@ -245,6 +250,9 @@ func (rw *stdResponseWriter) WriteResponse(s *stream.Stream, status int, headers
 // Streaming support — stdResponseWriter implements stream.Streamer.
 
 func (rw *stdResponseWriter) WriteHeader(s *stream.Stream, status int, headers [][2]string) error {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		return dw.streamHeader(s, status, headers)
+	}
 	h := rw.w.Header()
 	for _, hdr := range headers {
 		h.Add(hdr[0], hdr[1])
@@ -260,6 +268,9 @@ func (rw *stdResponseWriter) Write(_ *stream.Stream, data []byte) error {
 }
 
 func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		return dw.flush()
+	}
 	if f, ok := rw.w.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -321,6 +332,14 @@ func (rw *stdResponseWriter) StreamDetached() {
 		}
 	}
 	rw.w = &detachedWriter{ResponseWriter: rw.w, d: d}
+}
+
+// handlerReturned is called when the handler has returned, before the bridge
+// writes anything of its own.
+func (rw *stdResponseWriter) handlerReturned() {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.d.markOver()
+	}
 }
 
 // streamEnded is called as the request's ServeHTTP returns (see

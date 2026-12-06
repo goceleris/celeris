@@ -1656,6 +1656,10 @@ func (c *Context) SetWSIdleDeadline(ns int64) {
 //     net/http server treats the response as finished and may
 //     close the conn underneath the still-running goroutine.
 //
+// A goroutine that does write on std after the handler returned (a Detach
+// without this check) does not crash the process: on a detached Context its
+// StreamWriter calls return an error and send nothing.
+//
 // Added in celeris v1.4.4 to fix the engine asymmetry that caused
 // goceleris/probatorium#103 to file celeris#273: SSE responses were
 // hanging on native engines because the middleware ran the user
