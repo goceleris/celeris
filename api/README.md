@@ -35,7 +35,7 @@ from the root or pass `-root`: inside a nested module such as
 [`beta.list`](beta.list) names the packages GOVERNANCE.md marks beta
 (Compatibility): `driver/postgres`, `driver/redis`, `driver/memcached` and
 `middleware/websocket`. A test of apidump fails when the list and the
-sentence of GOVERNANCE.md that names them disagree. The files of these
+sentence of GOVERNANCE.md that names them disagree. A second test reads the golden files and finds the supported packages whose exported API names a type of a beta package (a line that holds `github.com/goceleris/celeris/<beta package>.Name`); it fails when they are not exactly the ones the GOVERNANCE.md bullet "A supported identifier whose type is beta" lists. The files of these
 packages stay under the check above, because a stale file would hide the
 change, but a change to them is not refused: the pull request check *Beta API
 changes, reported and not gated* prints their diff against the base commit in
