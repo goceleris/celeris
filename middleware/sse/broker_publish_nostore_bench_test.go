@@ -1,6 +1,7 @@
 package sse
 
 import (
+	"context"
 	"strconv"
 	"testing"
 )
@@ -43,5 +44,21 @@ func BenchmarkBrokerPublishNoStore(b *testing.B) {
 				br.PublishPrepared(pe)
 			}
 		})
+	}
+}
+
+// BenchmarkBrokerSubscribeNoStore is the cost of Subscribe and its unsubscribe
+// on a Broker without a store (allocations are the figure to compare): the same
+// file runs on both trees.
+//
+//	go test ./middleware/sse -run '^$' -bench 'BenchmarkBrokerSubscribeNoStore' -benchmem
+func BenchmarkBrokerSubscribeNoStore(b *testing.B) {
+	br := NewBroker(BrokerConfig{})
+	defer br.Close()
+	c := &Client{ctx: context.Background()}
+	b.ReportAllocs()
+	for b.Loop() {
+		unsub := br.Subscribe(c)
+		unsub()
 	}
 }

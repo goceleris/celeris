@@ -463,7 +463,7 @@ func waitLive(t *testing.T, b *Broker, j *joiner) {
 		b.mu.RLock()
 		s := b.subscribers[c]
 		b.mu.RUnlock()
-		if s != nil && !s.catchingUp.Load() {
+		if s != nil && !s.rs.catchingUp.Load() {
 			return
 		}
 		if time.Now().After(deadline) {

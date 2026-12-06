@@ -32,19 +32,29 @@ func benchStores(b *testing.B) map[string]func() ReplayStore {
 	}
 }
 
+// fullQueueStoreBroker is fullQueueBroker for a Broker with a store: its
+// subscribers carry the replay state every subscriber of such a Broker has.
+func fullQueueStoreBroker(st ReplayStore, n int) *Broker {
+	br := fullQueueBroker(BrokerConfig{ReplayStore: st}, n)
+	for _, s := range br.subscribers {
+		s.rs = &replayState{}
+	}
+	return br
+}
+
 func BenchmarkBrokerPublishStore(b *testing.B) {
 	ev := Event{Data: "x"}
 	for name, mk := range benchStores(b) {
 		for _, n := range []int{0, 100, 1000} {
 			b.Run(name+"/Publish/subs="+strconv.Itoa(n), func(b *testing.B) {
-				br := fullQueueBroker(BrokerConfig{ReplayStore: mk()}, n)
+				br := fullQueueStoreBroker(mk(), n)
 				b.ReportAllocs()
 				for b.Loop() {
 					br.Publish(ev)
 				}
 			})
 			b.Run(name+"/Parallel/subs="+strconv.Itoa(n), func(b *testing.B) {
-				br := fullQueueBroker(BrokerConfig{ReplayStore: mk()}, n)
+				br := fullQueueStoreBroker(mk(), n)
 				b.ReportAllocs()
 				b.RunParallel(func(pb *testing.PB) {
 					for pb.Next() {

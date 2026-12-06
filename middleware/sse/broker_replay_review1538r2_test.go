@@ -90,7 +90,7 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 		b.mu.RLock()
 		s := b.subscribers[c]
 		b.mu.RUnlock()
-		if s != nil && !s.catchingUp.Load() {
+		if s != nil && !s.rs.catchingUp.Load() {
 			live = time.Since(start)
 			break
 		}
@@ -302,7 +302,7 @@ func TestR2CatchUpConvergencePaced(t *testing.T) {
 					b.mu.RLock()
 					s := b.subscribers[c]
 					b.mu.RUnlock()
-					if s != nil && !s.catchingUp.Load() {
+					if s != nil && !s.rs.catchingUp.Load() {
 						live = time.Since(start)
 						break
 					}
