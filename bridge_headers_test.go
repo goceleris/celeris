@@ -270,3 +270,62 @@ func TestAdaptManyReplacedNames(t *testing.T) {
 		wantLines(t, got, kv[0], "h")
 	}
 }
+
+// One Content-Type goes out. The handler's wins over a middleware's; with none
+// from the handler the middleware's is used and no type is detected.
+func TestAdaptOneContentType(t *testing.T) {
+	mw := [][2]string{{"content-type", "text/html"}}
+	got := adaptHeaderLines(t, mw, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok"))
+	})
+	wantLines(t, got, "content-type", "text/plain")
+	got = adaptHeaderLines(t, mw, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("plain words, which would be detected as text/plain"))
+	})
+	wantLines(t, got, "content-type", "text/html")
+	got = adaptHeaderLines(t, mw, func(_ http.ResponseWriter, _ *http.Request) {})
+	wantLines(t, got, "content-type", "text/html")
+}
+
+// A handler's Content-Length is not copied: the one line is the length of the
+// body that goes out, whatever the handler declared.
+func TestAdaptContentLengthNotCopied(t *testing.T) {
+	for _, tc := range []struct{ cl, body, want string }{
+		{"100", "ok", "2"},
+		{"1", "hello", "5"},
+		{"5", "hello", "5"},
+		{"0", "hello", "5"},
+	} {
+		got := adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Length", tc.cl)
+			_, _ = w.Write([]byte(tc.body))
+		})
+		wantLines(t, got, "content-length", tc.want)
+	}
+}
+
+// A 204 or 304 goes out with no body and no Content-Length (Blob would write
+// "content-length: 0"), one Content-Type when there is one, and the handler's
+// other headers.
+func TestAdaptNoBodyStatuses(t *testing.T) {
+	for _, code := range []int{http.StatusNoContent, http.StatusNotModified} {
+		got := adaptHeaderLines(t, [][2]string{{"content-type", "text/html"}}, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Length", "5")
+			w.Header().Set("Etag", `"x"`)
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte("ignored"))
+		})
+		wantLines(t, got, "content-type", "text/plain")
+		wantLines(t, got, "etag", `"x"`)
+		if v, ok := got["content-length"]; ok {
+			t.Errorf("status %d: content-length lines = %q, want none", code, v)
+		}
+		got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })
+		if len(got["content-length"])+len(got["content-type"]) != 0 {
+			t.Errorf("status %d, bare: %q, want no content-length and no content-type", code, got)
+		}
+	}
+}

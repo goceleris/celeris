@@ -22,12 +22,17 @@ import (
 // (Set-Cookie, Vary, Link, Warning, WWW-Authenticate, Proxy-Authenticate, Via,
 // Server-Timing) are always appended, so a cookie or a Vary value set earlier
 // survives. A header the handler did not touch is left as it was.
-// Content-Type is the exception: the handler's value is the response's content
-// type, and a Content-Type a middleware set earlier is not replaced (it goes
-// out as a second line). A handler that sets none gets the type net/http
-// detects from the first 512 bytes of the body (application/octet-stream when
-// the handler set Content-Encoding), and no Content-Type for an empty body. [github.com/goceleris/celeris/middleware/adapters.ReverseProxy]
-// runs through Adapt and follows the same rule.
+//
+// The handler's Content-Length is not copied: the engine sends the length of
+// the body that goes out (the handler's output is buffered). Exactly one
+// Content-Type goes out: the handler's wins over one a middleware set earlier,
+// and with none from the handler the middleware's is used. When no
+// Content-Type exists at all, the type is detected from the first 512 bytes of
+// the body as net/http does (application/octet-stream when the handler set
+// Content-Encoding), and an empty body gets none. A 204 or 304 goes out
+// without a body and without a Content-Length.
+// [github.com/goceleris/celeris/middleware/adapters.ReverseProxy] runs through
+// Adapt and follows the same rule.
 //
 // The adapted handler receives a reconstructed *http.Request
 // with headers, body, and context from the celeris Context. Response body
@@ -50,21 +55,36 @@ func Adapt(h http.Handler) HandlerFunc {
 			code = http.StatusOK
 		}
 		body := rw.body.Bytes()
+		if code == http.StatusNoContent || code == http.StatusNotModified {
+			body = nil // net/http refuses a body here
+		}
+		// One Content-Type goes out. The handler's wins over one a middleware
+		// set earlier; with none from the handler the middleware's is used.
+		// Only when none exists at all does this do what net/http does: detect
+		// the type of a body from its first 512 bytes (octet-stream for an
+		// encoded body, which net/http leaves untyped) and send none for an
+		// empty body. Blob would otherwise write an empty Content-Type line.
 		if contentType == "" {
-			// The handler set no Content-Type. net/http sends none for an empty
-			// body and detects the type from the first 512 bytes of a body, and
-			// so does this (octet-stream for an encoded body, which net/http
-			// leaves untyped); Blob would otherwise write an empty Content-Type line.
-			if len(body) == 0 {
+			if mw := c.respHeader("content-type"); mw != "" {
+				if len(body) == 0 {
+					return c.NoContent(code) // keeps the middleware's line
+				}
+				contentType = mw
+			} else if len(body) == 0 {
 				return c.NoContent(code)
-			}
-			if rw.header.Get("Content-Encoding") != "" {
-				// net/http does not detect the type of an encoded body.
+			} else if rw.header.Get("Content-Encoding") != "" {
 				contentType = "application/octet-stream"
 			} else {
 				contentType = http.DetectContentType(body[:min(len(body), 512)])
 			}
 		}
+		if code == http.StatusNoContent || code == http.StatusNotModified {
+			// Blob would send "content-length: 0" here, which these statuses must
+			// not carry; NoContent sends none.
+			c.SetHeader("content-type", contentType)
+			return c.NoContent(code)
+		}
+		c.delRespHeader("content-type") // Blob writes the type it is given
 		return c.Blob(code, contentType, body)
 	}
 }

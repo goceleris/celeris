@@ -153,14 +153,17 @@ func checkAdaptHdrH2(t *testing.T, addr string) {
 	}
 }
 
-func TestAdaptHeaderReplacesOnTheStdEngine(t *testing.T) {
+// startAdaptStd starts a std-engine server with the routes setup adds and
+// returns its address; the server is shut down with the test.
+func startAdaptStd(t *testing.T, setup func(*celeris.Server)) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
 	s := celeris.New(celeris.Config{Engine: celeris.Std, Addr: addr})
-	adaptHdrRoutes(s)
+	setup(s)
 	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "ok") })
 	done := make(chan error, 1)
 	go func() { done <- s.StartWithListener(ln) }()
@@ -190,6 +193,11 @@ func TestAdaptHeaderReplacesOnTheStdEngine(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	return addr
+}
+
+func TestAdaptHeaderReplacesOnTheStdEngine(t *testing.T) {
+	addr := startAdaptStd(t, adaptHdrRoutes)
 	t.Run("h1", func(t *testing.T) { checkAdaptHdrH1(t, addr) })
 	t.Run("h2", func(t *testing.T) { checkAdaptHdrH2(t, addr) })
 }

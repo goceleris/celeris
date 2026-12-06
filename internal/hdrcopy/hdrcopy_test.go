@@ -39,6 +39,7 @@ func TestCopy(t *testing.T) {
 	h["x-a"] = []string{"3"} // same name in another case
 	h["Set-Cookie\r"] = []string{"u=3"}
 	h["X-Empty"] = nil
+	h.Set("Content-Length", "5")
 	ct := Copy(f, h, true)
 	if ct != "text/plain" {
 		t.Errorf("content type = %q", ct)
@@ -55,17 +56,23 @@ func TestCopy(t *testing.T) {
 	if got := f.get("content-type"); !slices.Equal(got, []string{"text/html"}) {
 		t.Errorf("content-type = %q, want the middleware's only (not copied)", got)
 	}
+	if got := f.get("content-length"); got != nil {
+		t.Errorf("content-length = %q, want none (never copied)", got)
+	}
 	if got := f.get("x-empty"); got != nil {
 		t.Errorf("x-empty = %q, want none", got)
 	}
 
 	// Without takeContentType Content-Type is copied like any name.
 	f = &fake{lines: [][2]string{{"content-type", "text/html"}}}
-	if ct := Copy(f, http.Header{"Content-Type": {"text/plain"}}, false); ct != "" {
+	if ct := Copy(f, http.Header{"Content-Type": {"text/plain"}, "Content-Length": {"5"}}, false); ct != "" {
 		t.Errorf("content type = %q, want empty", ct)
 	}
 	if got := f.get("content-type"); !slices.Equal(got, []string{"text/plain"}) {
 		t.Errorf("content-type = %q, want text/plain", got)
+	}
+	if got := f.get("content-length"); got != nil {
+		t.Errorf("content-length = %q, want none", got)
 	}
 }
 
