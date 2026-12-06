@@ -239,7 +239,13 @@ func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) 
 	for _, ch := range n.children {
 		switch ch.nType {
 		case static:
-			if len(path) >= len(ch.path) && path[:len(ch.path)] == ch.path {
+			// The first byte is compared before the prefix, so a child that does not
+			// start the path costs one byte test and no call to the string compare.
+			// path[0] is in range: len(path) >= len(ch.path) >= 1, as a static
+			// node's path is never empty (insertStatic builds one only from
+			// non-empty text, and a split leaves two non-empty halves);
+			// TestStaticNodePathsAreNeverEmpty holds that.
+			if len(path) >= len(ch.path) && path[0] == ch.path[0] && path[:len(ch.path)] == ch.path {
 				remaining := path[len(ch.path):]
 				if remaining == "" {
 					if ch.handlers != nil {
