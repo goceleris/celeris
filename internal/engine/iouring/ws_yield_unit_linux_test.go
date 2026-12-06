@@ -31,8 +31,15 @@ func TestYieldAfterWSBatch(t *testing.T) {
 }
 
 // The yield gives up the processor: with one processor, a goroutine that is
-// runnable runs before yieldAfterWSBatch returns. Removing the call to
-// runtime.Gosched fails this test (the hook cannot see that).
+// runnable runs while yieldAfterWSBatch is in runtime.Gosched. Removing the
+// call fails this test every time (the hook cannot see that): with one
+// processor and nothing else to wait for, the goroutine cannot run.
+//
+// With the call it can still miss on one try, by the scheduler's own rule: about
+// once in 61 ticks it takes a goroutine from the global queue, where the yielding
+// goroutine has just been put, before the local one, so the yielder resumes first.
+// The yield is tried again, up to 20 times, until the goroutine has run; 20
+// misses in a row do not happen.
 func TestYieldAfterWSBatchGivesUpTheProcessor(t *testing.T) {
 	prev := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
@@ -42,12 +49,17 @@ func TestYieldAfterWSBatchGivesUpTheProcessor(t *testing.T) {
 		ran.Store(true)
 		close(done)
 	}()
-	w := &Worker{wsPending: true}
-	w.yieldAfterWSBatch()
+	w := &Worker{}
+	tries := 0
+	for tries < 20 && !ran.Load() {
+		w.wsPending = true
+		w.yieldAfterWSBatch()
+		tries++
+	}
 	got := ran.Load()
 	<-done
 	if !got {
-		t.Fatal("a goroutine that was runnable did not run during the yield: the worker did not give up its processor")
+		t.Fatalf("a goroutine that was runnable did not run in %d yields: the worker did not give up its processor", tries)
 	}
 }
 
