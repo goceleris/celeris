@@ -38,9 +38,9 @@ func AppendOnly(lk string) bool {
 // one name, so exactly one of them replaces. An empty value list leaves the
 // response's header as it is.
 //
-// Content-Length is never copied: the response writer sends the length of the
-// body it sends, and a copied figure (a handler's idea of the length, or a
-// middleware's) would add a second, possibly different, line.
+// Content-Length and Transfer-Encoding are never copied: the response writer
+// frames the body it sends, and a copied figure or encoding (a handler's idea
+// of the length, "chunked") would add a second, conflicting framing.
 //
 // With takeContentType, Content-Type is not written either: Copy returns its
 // first value for the caller to pass to Context.Blob, which writes the
@@ -52,7 +52,7 @@ func Copy(dst Writer, h http.Header, takeContentType bool) (contentType string) 
 	replaced := buf[:0]
 	for key, values := range h {
 		lk := lowerKey(key)
-		if lk == "content-length" {
+		if lk == "content-length" || lk == "transfer-encoding" {
 			continue
 		}
 		if takeContentType && lk == "content-type" {

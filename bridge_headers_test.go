@@ -12,7 +12,15 @@ import (
 // by lowercase name.
 func adaptHeaderLines(t *testing.T, before [][2]string, h http.HandlerFunc) map[string][]string {
 	t.Helper()
-	s, rw := newTestStream("GET", "/h")
+	got, _ := adaptResponse(t, "GET", before, h)
+	return got
+}
+
+// adaptResponse is adaptHeaderLines for a request of the given method; it also
+// returns the response status.
+func adaptResponse(t *testing.T, method string, before [][2]string, h http.HandlerFunc) (map[string][]string, int) {
+	t.Helper()
+	s, rw := newTestStream(method, "/h")
 	defer s.Release()
 	c := acquireContext(s)
 	defer releaseContext(c)
@@ -32,7 +40,7 @@ func adaptHeaderLines(t *testing.T, before [][2]string, h http.HandlerFunc) map[
 	for _, kv := range rw.headers {
 		got[kv[0]] = append(got[kv[0]], kv[1])
 	}
-	return got
+	return got, rw.status
 }
 
 func wantLines(t *testing.T, got map[string][]string, name string, want ...string) {
@@ -328,4 +336,93 @@ func TestAdaptNoBodyStatuses(t *testing.T) {
 			t.Errorf("status %d, bare: %q, want no content-length and no content-type", code, got)
 		}
 	}
+}
+
+// A HEAD answered by a handler that declares a length and writes no body
+// (http.ServeContent, http.ServeFile, an early return on HEAD) carries the
+// declared length, not the length of the empty body, for 200 and 206 alike.
+func TestAdaptHeadWithDeclaredLength(t *testing.T) {
+	got, status := adaptResponse(t, "HEAD", nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "100")
+	})
+	wantLines(t, got, "content-length", "100")
+	wantLines(t, got, "content-type", "text/plain")
+	if status != http.StatusOK {
+		t.Errorf("status %d, want 200", status)
+	}
+	got, status = adaptResponse(t, "HEAD", [][2]string{{"content-type", "text/html"}}, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.Header().Set("Content-Range", "bytes 10-19/100")
+		w.WriteHeader(http.StatusPartialContent)
+	})
+	wantLines(t, got, "content-length", "10")
+	wantLines(t, got, "content-range", "bytes 10-19/100")
+	wantLines(t, got, "content-type", "text/html") // the middleware's stays: the handler set none
+	if status != http.StatusPartialContent {
+		t.Errorf("status %d, want 206", status)
+	}
+	// A declared length that is not a positive number is ignored, and the
+	// answer carries the length of the (empty) body.
+	for _, cl := range []string{"0", "abc", "-5", "", "99999999999999999999999"} {
+		got, _ = adaptResponse(t, "HEAD", nil, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			if cl != "" {
+				w.Header().Set("Content-Length", cl)
+			}
+		})
+		wantLines(t, got, "content-length", "0")
+	}
+	// A handler that writes the body on HEAD: the length of that body.
+	got, _ = adaptResponse(t, "HEAD", nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("hello"))
+	})
+	wantLines(t, got, "content-length", "5")
+	// GET with a declared length and no body: the empty body's length.
+	got, _ = adaptResponse(t, "GET", nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "100")
+	})
+	wantLines(t, got, "content-length", "0")
+}
+
+// An empty answer with no type says "content-length: 0" (net/http does for a
+// handler that writes nothing; without it the std engine frames it as chunked),
+// except for the statuses that carry no length.
+func TestAdaptEmptyAnswerSaysLengthZero(t *testing.T) {
+	for _, code := range []int{0, http.StatusNotFound, http.StatusAccepted} {
+		got, _ := adaptResponse(t, "GET", nil, func(w http.ResponseWriter, _ *http.Request) {
+			if code != 0 {
+				w.WriteHeader(code)
+			}
+		})
+		wantLines(t, got, "content-length", "0")
+		if _, ok := got["content-type"]; ok {
+			t.Errorf("status %d: content-type lines = %q, want none", code, got["content-type"])
+		}
+	}
+	got, _ := adaptResponse(t, "GET", [][2]string{{"content-type", "text/html"}}, func(http.ResponseWriter, *http.Request) {})
+	wantLines(t, got, "content-length", "0")
+	wantLines(t, got, "content-type", "text/html")
+	for _, code := range []int{http.StatusNoContent, http.StatusResetContent, http.StatusNotModified} {
+		got, _ = adaptResponse(t, "GET", nil, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })
+		if v, ok := got["content-length"]; ok {
+			t.Errorf("status %d: content-length lines = %q, want none", code, v)
+		}
+	}
+}
+
+// Transfer-Encoding is not copied: the engine frames the body it sends.
+func TestAdaptTransferEncodingNotCopied(t *testing.T) {
+	got := adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Transfer-Encoding", "chunked")
+		_, _ = w.Write([]byte("hello"))
+	})
+	if v, ok := got["transfer-encoding"]; ok {
+		t.Errorf("transfer-encoding lines = %q, want none", v)
+	}
+	wantLines(t, got, "content-length", "5")
 }

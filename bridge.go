@@ -58,6 +58,21 @@ func Adapt(h http.Handler) HandlerFunc {
 		if code == http.StatusNoContent || code == http.StatusNotModified {
 			body = nil // net/http refuses a body here
 		}
+		// A HEAD the handler answered with a declared length and no body
+		// (http.ServeContent, http.ServeFile, a handler that returns early on
+		// HEAD): the response carries the length GET would send, as net/http
+		// does, not the length of the empty body Blob would write.
+		if len(body) == 0 && c.method == "HEAD" {
+			if cl := rw.header.Get("Content-Length"); cl != "" {
+				if n, err := strconv.ParseUint(cl, 10, 63); err == nil && n > 0 {
+					if contentType != "" {
+						c.SetHeader("content-type", contentType)
+					}
+					c.SetHeader("content-length", cl)
+					return c.NoContent(code)
+				}
+			}
+		}
 		// One Content-Type goes out. The handler's wins over one a middleware
 		// set earlier; with none from the handler the middleware's is used.
 		// Only when none exists at all does this do what net/http does: detect
@@ -67,11 +82,11 @@ func Adapt(h http.Handler) HandlerFunc {
 		if contentType == "" {
 			if mw := c.respHeader("content-type"); mw != "" {
 				if len(body) == 0 {
-					return c.NoContent(code) // keeps the middleware's line
+					return noContentLength0(c, code) // keeps the middleware's line
 				}
 				contentType = mw
 			} else if len(body) == 0 {
-				return c.NoContent(code)
+				return noContentLength0(c, code)
 			} else if rw.header.Get("Content-Encoding") != "" {
 				contentType = "application/octet-stream"
 			} else {
@@ -87,6 +102,17 @@ func Adapt(h http.Handler) HandlerFunc {
 		c.delRespHeader("content-type") // Blob writes the type it is given
 		return c.Blob(code, contentType, body)
 	}
+}
+
+// noContentLength0 answers an empty body through NoContent, which writes no
+// Content-Type, and says "content-length: 0" when the status allows a body (as
+// net/http does for a handler that writes nothing), so the std engine does not
+// frame the answer as chunked. 204 and 304 carry no length.
+func noContentLength0(c *Context, code int) error {
+	if code >= http.StatusOK && code != http.StatusNoContent && code != http.StatusResetContent && code != http.StatusNotModified {
+		c.SetHeader("content-length", "0")
+	}
+	return c.NoContent(code)
 }
 
 // AdaptFunc wraps a standard net/http handler function. It is a convenience

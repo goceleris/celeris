@@ -40,6 +40,7 @@ func TestCopy(t *testing.T) {
 	h["Set-Cookie\r"] = []string{"u=3"}
 	h["X-Empty"] = nil
 	h.Set("Content-Length", "5")
+	h.Set("Transfer-Encoding", "chunked")
 	ct := Copy(f, h, true)
 	if ct != "text/plain" {
 		t.Errorf("content type = %q", ct)
@@ -58,6 +59,9 @@ func TestCopy(t *testing.T) {
 	}
 	if got := f.get("content-length"); got != nil {
 		t.Errorf("content-length = %q, want none (never copied)", got)
+	}
+	if got := f.get("transfer-encoding"); got != nil {
+		t.Errorf("transfer-encoding = %q, want none (never copied)", got)
 	}
 	if got := f.get("x-empty"); got != nil {
 		t.Errorf("x-empty = %q, want none", got)
