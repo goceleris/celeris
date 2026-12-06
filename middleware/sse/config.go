@@ -126,6 +126,12 @@ type Config struct {
 	// [NewKVReplayStore] with [KVReplayStoreConfig.AsyncAppend] = true
 	// so Append returns immediately and the actual KV.Set fires in
 	// the background.
+	//
+	// A Send holds that lock across Append, so a Send, SendComment or
+	// WritePreparedEvent made from a handler running on an event loop thread
+	// spins for the latency of the store, and [Client.Close] waits for it. That is
+	// not a wait for the client, and it was so before Send learned to wait (see
+	// the package documentation, "Slow clients").
 	ReplayStore ReplayStore
 
 	// OnConnect is called when a new SSE client connects, before Handler.
@@ -141,7 +147,10 @@ type Config struct {
 	// reads from the Context are copies.
 	OnConnect func(c *celeris.Context, client *Client) error
 
-	// OnDisconnect is called after the SSE stream closes.
+	// OnDisconnect is called after the SSE stream closes. For a GET it runs on
+	// the stream's goroutine; for a HEAD request it runs inline on the thread
+	// that runs the route, which on the native engines can be an event loop
+	// thread, so it must not wait.
 	OnDisconnect func(c *celeris.Context, client *Client)
 
 	// Skip defines a function to skip this middleware for certain requests.

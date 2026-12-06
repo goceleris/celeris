@@ -168,12 +168,17 @@
 //     [celeris.ErrWaitOnLoop] at once when another Send of the Client holds the
 //     stream waiting, or, under [ClientPolicyBlock], when the queue is full,
 //     instead of parking the loop. [Client.WritePreparedEvent] does the same as
-//     Send for the lock, and the unsubscribe function of [Broker.Subscribe]
-//     does not wait for its drain goroutine on a loop thread. The stream's own
-//     goroutine, which runs [Config.Handler], is not on a loop thread.
+//     Send for the lock, the unsubscribe function of [Broker.Subscribe]
+//     does not wait for its drain goroutine on a loop thread, and a
+//     [Broker.Publish] that has a slow subscriber and an OnSlowSubscriber
+//     policy hands the callbacks to a goroutine and returns (a removed or
+//     closed subscriber may be registered for a moment longer; see
+//     [Broker.PublishPrepared]). The stream's own goroutine, which runs
+//     [Config.Handler], is not on a loop thread.
 //   - [Broker] subscribers, [Client.WritePreparedEvent] and the heartbeat do
-//     not wait for the client: a subscriber's drain goroutine writes each event as it takes
-//     it, so on epoll, io_uring and adaptive over HTTP/1.1 a
+//     not wait for the client (off a loop thread a [Client.WritePreparedEvent]
+//     still queues behind a Send of the same Client that waits): a subscriber's
+//     drain goroutine writes each event as it takes it, so on epoll, io_uring and adaptive over HTTP/1.1 a
 //     subscriber whose client reads more slowly than the broker publishes is
 //     cut at 64 MiB unsent and removed, and the slow-subscriber policy runs
 //     only for a queue that fills before that. A [Broker] has no block policy:

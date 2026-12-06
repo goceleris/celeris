@@ -60,6 +60,19 @@ type BrokerConfig struct {
 	// opts out (true unbounded) — useful for benchmarks; production
 	// callers should keep the cap on so a misbehaving OnSlowSubscriber
 	// callback cannot fan out into thousands of goroutines.
+	//
+	// The cap is per Publish: at most this many callbacks of one Publish run at
+	// once. A Publish from a handler running on the event loop hands its slow
+	// subscribers to one goroutine and returns, so the goroutines of successive
+	// Publishes are not bounded by it: while callbacks are held (a callback that
+	// writes to its Client is held until the client reads or WriteTimeout, 60 s
+	// by default, ends the wait; with -1 until the client leaves) every inline
+	// Publish that finds a slow subscriber adds one goroutine and up to this many
+	// callbacks. 1,000 such Publishes in a burst gave about 1,032 goroutines at
+	// GOMAXPROCS 8, and a steady 1,000 a second against one stuck subscriber
+	// reaches about 60,000 within the default WriteTimeout (before this, the loop
+	// was held instead). Publish from a goroutine, not from an inline handler,
+	// when that matters.
 	SlowSubscriberConcurrency int
 }
 
@@ -263,7 +276,12 @@ func (b *Broker) Publish(e Event) *PreparedEvent {
 // exception is a call from a handler running on the event loop (a route the
 // engine runs inline): there it returns without waiting, a goroutine settles the
 // slow subscribers, and a removed or closed subscriber may still be registered
-// for a moment after PublishPrepared returns. A callback can write to its Client,
+// for a moment after PublishPrepared returns, which lasts until its callback
+// returns: for a callback that writes to its Client, up to WriteTimeout, or
+// longer while [BrokerConfig.SlowSubscriberConcurrency] callbacks are running. In
+// that time the subscriber can receive later events, callbacks for one subscriber
+// from successive Publishes can overlap and finish out of order, and a callback
+// can run after [Broker.Close] has returned. A callback can write to its Client,
 // and that write can wait for a client that reads slowly, which a loop thread
 // must not do. A call that finds no slow subscriber, or has no policy set, is
 // the same everywhere.
