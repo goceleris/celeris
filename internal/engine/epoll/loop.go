@@ -536,7 +536,7 @@ func (l *Loop) run(ctx context.Context) {
 		return
 	}
 
-	efd, efdErr := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	efd, efdErr := eventfdCreate(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if efdErr != nil {
 		efd = -1
 	}
@@ -546,8 +546,20 @@ func (l *Loop) run(ctx context.Context) {
 			Fd:     int32(efd),
 		}); err != nil {
 			_ = unix.Close(efd)
-			efd = -1
+			efd, efdErr = -1, err
 		}
+	}
+	if efd < 0 && l.limiter != nil {
+		// With a limit, a loop that reached the limit resumes accepting only
+		// when a release wakes it through this eventfd: without it the loop
+		// could neither poll nor be woken, so it does not start. (With no
+		// limit nothing waits on the eventfd, and the loop runs without it.)
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.limWaiter.Close()
+		l.ready <- fmt.Errorf("loop %d: Config.MaxConns needs the loop's wake eventfd, and it could not be created: %w", l.id, efdErr)
+		return
 	}
 	// celeris#655: producers hold the handle, never the number, so the
 	// descriptor cannot be written once shutdown has closed it.
@@ -1297,14 +1309,9 @@ func (l *Loop) reserveConn() bool {
 	if l.limWaiter.Gate() {
 		return true
 	}
-	// A loop with no wake eventfd (its creation failed) cannot be woken by the
-	// release: it does not gate, it stays hot and looks again on every pass
-	// (acceptAll leaves listenHot set), so that the loop's passes carry no test
-	// of the gate. It costs a core only for a loop at the limit whose eventfd
-	// could not be had.
-	if l.wakeFD.FD() >= 0 {
-		l.acceptGated = true
-	}
+	// The release that frees a slot wakes this loop through its eventfd, which
+	// a loop with a limit always has (run refuses to start without it).
+	l.acceptGated = true
 	return false
 }
 
@@ -1325,7 +1332,7 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 	for i := 0; i < acceptAllCap; i++ {
 		// One CAS per accept, only when the user set a limit.
 		if l.limiter != nil && !l.reserveConn() {
-			l.listenHot = !l.acceptGated // hot only when no eventfd can wake the loop
+			l.listenHot = false
 			return acceptGated
 		}
 		newFD, sa, err := unix.Accept4(l.listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
@@ -4958,6 +4965,11 @@ func snapshotH1Deadlines(cs *connState) (snap h1DeadlineSnapshot, ok bool) {
 // timerfdCreate is unix.TimerfdCreate; a test replaces it to fail the creation
 // (celeris#1194). Set before an engine is created and restored after it stops.
 var timerfdCreate = unix.TimerfdCreate
+
+// eventfdCreate makes the loop's wake eventfd at start. A variable only so that
+// a test can make it fail; nothing else writes it, and it is called once per
+// loop, never on a pass.
+var eventfdCreate = unix.Eventfd
 
 // sweepFloor is the least time between two checkTimeouts sweeps that the run
 // loop's iteration gate asks for, and the period of the timerfd that

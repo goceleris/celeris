@@ -109,16 +109,9 @@ func (w *Worker) reserveConn() bool {
 	if w.limWaiter.Gate() {
 		return true
 	}
-	// A worker with no wake eventfd (its creation failed) cannot be woken by
-	// the release: it does not gate, it asks for the next pass to arm the poll
-	// again (acceptRearmPending, which the loop already reads on every pass), so
-	// that the loop's passes carry no test of the gate. It costs a core only
-	// for a worker at the limit whose eventfd could not be had.
-	if w.wakeFD.FD() >= 0 {
-		w.acceptGated = true
-	} else {
-		w.acceptRearmPending = true
-	}
+	// The release that frees a slot wakes this worker through its eventfd, which
+	// a worker with a limit always has (run refuses to start without it).
+	w.acceptGated = true
 	return false
 }
 

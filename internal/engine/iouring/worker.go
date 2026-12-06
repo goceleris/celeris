@@ -47,6 +47,11 @@ import (
 // Must accommodate the maximum number of concurrent connections per worker.
 const fixedFileTableSize = 65536
 
+// eventfdCreate makes the worker's wake eventfd at start. A variable only so
+// that a test can make it fail; nothing else writes it, and it is called once
+// per worker, never on a pass.
+var eventfdCreate = unix.Eventfd
+
 // errPeerClosed is what detached middleware is told when the peer performs an
 // orderly shutdown. It wraps io.EOF because every consumer classifies a clean
 // disconnect with errors.Is(err, io.EOF). Handing them the recv result instead
@@ -1578,9 +1583,19 @@ func (w *Worker) run(ctx context.Context) {
 	// Create eventfd for H2 write queue wakeup. Handler goroutines signal
 	// the eventfd after enqueuing response frames; io_uring POLL_ADD on the
 	// eventfd wakes the ring event-driven, replacing the 100μs polling timeout.
-	efd, efdErr := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	efd, efdErr := eventfdCreate(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if efdErr != nil {
 		efd = -1
+	}
+	if efd < 0 && w.limiter != nil {
+		// With a limit, a worker that reached the limit resumes accepting only
+		// when a release wakes it through this eventfd: without it the worker
+		// could neither poll nor be woken, so it does not start. (With no
+		// limit nothing waits on the eventfd, and the worker runs without it.)
+		w.releaseFailedInit()
+		w.limWaiter.Close()
+		w.ready <- fmt.Errorf("worker %d: Config.MaxConns needs the worker's wake eventfd, and it could not be created: %w", w.id, efdErr)
+		return
 	}
 	// celeris#655: producers hold the handle, never the number, so the
 	// descriptor cannot be written once shutdown has closed it.
