@@ -27,6 +27,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/protocol/detect"
@@ -45,6 +46,11 @@ import (
 // fixedFileTableSize is the number of slots in the fixed file table.
 // Must accommodate the maximum number of concurrent connections per worker.
 const fixedFileTableSize = 65536
+
+// eventfdCreate makes the worker's wake eventfd at start. A variable only so
+// that a test can make it fail; nothing else writes it, and it is called once
+// per worker, never on a pass.
+var eventfdCreate = unix.Eventfd
 
 // errPeerClosed is what detached middleware is told when the peer performs an
 // orderly shutdown. It wraps io.EOF because every consumer classifies a clean
@@ -1010,6 +1016,22 @@ type Worker struct {
 	ringWaitRunStart int64
 	ringWaitRunLast  int64
 	ringWaitRunTick  uint32
+
+	// The server-wide connection limit (celeris.Config.MaxConns), see
+	// conn_limit.go. limiter is nil when the user set none; every limit path
+	// tests it and does nothing else. connLimitRejected is engine-wide, shared
+	// and nil-safe.
+	limiter           *limit.Limiter
+	limWaiter         *limit.Waiter
+	connLimitRejected *atomic.Uint64
+	// acceptGated: the drain found no slot and armed nothing; a release that
+	// frees one wakes the worker (limWaiter). acceptPoll: the op armed on the
+	// listener is the readiness poll of the limited accept, not an accept.
+	// acceptLimitCancel: a cancel of the multishot accept is in flight and its
+	// terminal completion is owed. Worker-thread-only.
+	acceptGated       bool
+	acceptPoll        bool
+	acceptLimitCancel bool
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1349,14 +1371,15 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 	resolved resource.ResolvedResources,
 	cfg resource.Config, reqCount *atomic.Uint64, activeConns *atomic.Int64, errs *errclass.Counters,
 	asyncPromoted *atomic.Uint64, acceptPaused *atomic.Bool,
-	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64) (*Worker, error) { //nolint:unparam // error return used by callers for future fallible init
+	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64,
+	limiter *limit.Limiter) (*Worker, error) { //nolint:unparam // error return used by callers for future fallible init
 
 	// Listen socket creation is deferred to run() (after CPU pinning and NUMA
 	// binding) so that the kernel allocates socket internal buffers on the
 	// worker's NUMA node. This eliminates cross-socket access for accept
 	// queue operations on multi-socket systems.
 
-	return &Worker{
+	w := &Worker{
 		id:            id,
 		cpuID:         cpuID,
 		listenFD:      -1,
@@ -1402,7 +1425,14 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 			RecvBuf:    resolved.SocketRecv,
 			SendBuf:    resolved.SocketSend,
 		},
-	}, nil
+		limiter: limiter,
+	}
+	if w.limiter != nil {
+		// The wake is the worker's eventfd, whose POLL_ADD the loop keeps
+		// armed: a release that frees a slot ends the ring wait.
+		w.limWaiter = w.limiter.NewWaiter(w.wakeFD.Signal)
+	}
+	return w, nil
 }
 
 func (w *Worker) run(ctx context.Context) {
@@ -1553,9 +1583,17 @@ func (w *Worker) run(ctx context.Context) {
 	// Create eventfd for H2 write queue wakeup. Handler goroutines signal
 	// the eventfd after enqueuing response frames; io_uring POLL_ADD on the
 	// eventfd wakes the ring event-driven, replacing the 100μs polling timeout.
-	efd, efdErr := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	efd, efdErr := eventfdCreate(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if efdErr != nil {
 		efd = -1
+	}
+	if efd < 0 && w.limiter != nil {
+		// With a limit, a worker that reached the limit resumes accepting only
+		// when a release wakes it through this eventfd: without it the worker
+		// could neither poll nor be woken, so it does not start. (With no
+		// limit nothing waits on the eventfd, and the worker runs without it.)
+		w.refuseWithoutWake(efdErr)
+		return
 	}
 	// celeris#655: producers hold the handle, never the number, so the
 	// descriptor cannot be written once shutdown has closed it.
@@ -2713,42 +2751,12 @@ func (w *Worker) baseTimeout() time.Duration {
 }
 
 func (w *Worker) handleAccept(ctx context.Context, c *completionEntry, _ int, now int64) {
+	if w.limiter != nil {
+		w.handleAcceptLimited(ctx, c, now)
+		return
+	}
 	if c.Res < 0 {
-		// EINVAL with fixed files: ACCEPT_DIRECT not supported on this kernel.
-		// Disable fixed files and retry with regular multishot accept.
-		if c.Res == -22 && w.fixedFiles {
-			w.logger.Warn("ACCEPT_DIRECT failed (EINVAL), disabling fixed files",
-				"worker", w.id)
-			w.fixedFiles = false
-			if w.listenFD >= 0 {
-				sqe := w.ring.GetSQE()
-				if sqe != nil {
-					prepMultishotAccept(sqe, w.listenFD)
-					setSQEUserData(sqe, encodeUserData(udAccept, w.listenFD))
-				}
-			}
-			return
-		}
-		// Classify by errno rather than folding every failed accept into
-		// one number (celeris#645). The ECANCELED a PauseAccept leaves on
-		// the in-flight multishot lands in ErrorAcceptCancelled, which is
-		// what makes an adaptive switch's accept cost separable from a
-		// sustained accept-side loss. The pause clears w.listenFD before it
-		// handles that completion, so the re-arm below does not fire for
-		// the descriptor being closed (celeris#662).
-		w.errs.AcceptFailed(unix.Errno(-c.Res))
-		// Re-arm accept whenever the kernel is not going to deliver more
-		// CQEs from the current SQE. In single-shot mode !cqeHasMore is
-		// always true (each accept produces exactly one CQE), so this
-		// preserves the old single-shot re-arm. In multishot mode an error
-		// CQE clears F_MORE to signal the multishot was terminated — and
-		// without this re-arm the worker would permanently stop accepting
-		// (the old `!SupportsMultishotAccept()` guard never re-armed in
-		// multishot mode, silently killing accept on a transient ENOMEM /
-		// EMFILE). See celeris v1.5.0 review 2.1.
-		if w.listenFD >= 0 && !cqeHasMore(c.Flags) {
-			w.prepareAccept()
-		}
+		w.handleAcceptError(c)
 		return
 	}
 
@@ -2768,6 +2776,47 @@ func (w *Worker) handleAccept(ctx context.Context, c *completionEntry, _ int, no
 	}
 }
 
+// handleAcceptError handles an accept completion that carries an error. It is
+// the error half of handleAccept, and what handleAcceptLimited falls to for an
+// error of the multishot accept that is not the cancel it asked for.
+func (w *Worker) handleAcceptError(c *completionEntry) {
+	// EINVAL with fixed files: ACCEPT_DIRECT not supported on this kernel.
+	// Disable fixed files and retry with regular multishot accept.
+	if c.Res == -22 && w.fixedFiles {
+		w.logger.Warn("ACCEPT_DIRECT failed (EINVAL), disabling fixed files",
+			"worker", w.id)
+		w.fixedFiles = false
+		if w.listenFD >= 0 {
+			sqe := w.ring.GetSQE()
+			if sqe != nil {
+				prepMultishotAccept(sqe, w.listenFD)
+				setSQEUserData(sqe, encodeUserData(udAccept, w.listenFD))
+			}
+		}
+		return
+	}
+	// Classify by errno rather than folding every failed accept into
+	// one number (celeris#645). The ECANCELED a PauseAccept leaves on
+	// the in-flight multishot lands in ErrorAcceptCancelled, which is
+	// what makes an adaptive switch's accept cost separable from a
+	// sustained accept-side loss. The pause clears w.listenFD before it
+	// handles that completion, so the re-arm below does not fire for
+	// the descriptor being closed (celeris#662).
+	w.errs.AcceptFailed(unix.Errno(-c.Res))
+	// Re-arm accept whenever the kernel is not going to deliver more
+	// CQEs from the current SQE. In single-shot mode !cqeHasMore is
+	// always true (each accept produces exactly one CQE), so this
+	// preserves the old single-shot re-arm. In multishot mode an error
+	// CQE clears F_MORE to signal the multishot was terminated — and
+	// without this re-arm the worker would permanently stop accepting
+	// (the old `!SupportsMultishotAccept()` guard never re-armed in
+	// multishot mode, silently killing accept on a transient ENOMEM /
+	// EMFILE). See celeris v1.5.0 review 2.1.
+	if w.listenFD >= 0 && !cqeHasMore(c.Flags) {
+		w.prepareAccept()
+	}
+}
+
 // onAcceptedFD sets up state for a newly accepted fd — builds connState,
 // registers it with the worker, and arms the first recv.
 func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixedFile bool) {
@@ -2775,6 +2824,9 @@ func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixed
 	if newFD < 0 || newFD >= len(w.conns) {
 		if !isFixedFile {
 			closeFD(newFD)
+		}
+		if w.limiter != nil {
+			w.releaseConn() // the slot the caller took for this connection
 		}
 		w.errs.ConnTableCap.Add(1)
 		return
@@ -3187,8 +3239,16 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 	now := mono.Now()
 	for range len(w.conns) {
+		// At the connection limit nothing is taken: what is queued is reset by
+		// the close, as the drain of a pause does not go past Config.MaxConns.
+		if w.limiter != nil && !w.limiter.TryAcquire() {
+			return
+		}
 		newFD, _, err := unix.Accept4(listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 		if err != nil {
+			if w.limiter != nil {
+				w.releaseConn()
+			}
 			if err == unix.EAGAIN {
 				return
 			}
@@ -3425,6 +3485,16 @@ func (w *Worker) hijackConn(fd int) (net.Conn, error) {
 	f := os.NewFile(uintptr(fd), "tcp")
 	c, err := net.FileConn(f)
 	_ = f.Close()
+	if w.limiter != nil {
+		// The slot of Config.MaxConns stays held while the hijacker has the
+		// connection: the net.Conn gives it back when it is closed. When the
+		// descriptor could not be turned into one the connection is gone.
+		if err != nil {
+			w.releaseConn()
+		} else {
+			c = limit.WrapConn(c, w.limiter)
+		}
+	}
 	return c, err
 }
 
@@ -5789,6 +5859,9 @@ func (w *Worker) finishClose(fd int) {
 	w.connCount--
 	w.activeConns.Add(-1)
 	w.closeCount.Add(1)
+	if w.limiter != nil {
+		w.releaseConn() // the connection's slot of Config.MaxConns
+	}
 
 	if w.cfg.OnDisconnect != nil && cs != nil {
 		w.cfg.OnDisconnect(cs.remoteAddr)
@@ -5931,6 +6004,9 @@ func (w *Worker) finishCloseDetached(fd int, cs *connState) {
 	w.connCount--
 	w.activeConns.Add(-1)
 	w.closeCount.Add(1)
+	if w.limiter != nil {
+		w.releaseConn() // the connection's slot of Config.MaxConns
+	}
 
 	if w.cfg.OnDisconnect != nil {
 		w.cfg.OnDisconnect(cs.remoteAddr)
@@ -6923,10 +6999,36 @@ func (w *Worker) handleH2Wakeup() {
 	var buf [8]byte
 	_, _ = unix.Read(w.wakeFD.FD(), buf[:])
 	w.h2PollArmed = w.prepareH2Poll()
+	// A release took the connection count off the limit and woke this worker:
+	// take what is queued. The release clears the gate before it signals the
+	// eventfd, so the read above leaves nothing unseen. This is the only place
+	// the gate is looked at: a pass that is not a wake reads nothing of it.
+	if w.acceptGated && !w.limWaiter.Gated() {
+		w.wakeFromConnLimit(w.runCtx)
+	}
+}
+
+// refuseWithoutWake ends the start of a worker that has a limit and could not
+// create its wake eventfd: it releases what the worker made so far and sends the
+// failure on w.ready, and the caller returns. A method of its own, not inline in
+// run, so that the error's construction adds nothing to run's stack frame.
+//
+//go:noinline
+func (w *Worker) refuseWithoutWake(efdErr error) {
+	w.releaseFailedInit()
+	w.limWaiter.Close()
+	w.ready <- fmt.Errorf("worker %d: Config.MaxConns needs the worker's wake eventfd, and it could not be created: %w", w.id, efdErr)
 }
 
 // prepareAccept submits an accept SQE using the best available mode.
 func (w *Worker) prepareAccept() {
+	if w.limiter != nil {
+		if w.acceptViaPoll() {
+			w.preparePollAccept()
+			return
+		}
+		w.acceptPoll = false // the op armed below is an accept, not the readiness poll
+	}
 	sqe := w.ring.GetSQE()
 	if sqe == nil {
 		// SQ ring full: remember, the loop retries next iteration once
@@ -8783,6 +8885,11 @@ func (w *Worker) shutdown() {
 		if !cs.fixedFile {
 			closeFD(fd)
 		}
+		if w.limiter != nil {
+			// The slot of Config.MaxConns. At the end of the engine this is
+			// moot; for a worker that stops alone the limiter outlives it.
+			w.releaseConn()
+		}
 		// Do NOT releaseConnState here, detached or not. Conns being torn
 		// down by shutdown almost always have a recv SQE armed on cs.buf,
 		// and the ring is only closed AFTER this loop — recycling cs into
@@ -8814,6 +8921,9 @@ func (w *Worker) shutdown() {
 	// (celeris#662).
 	w.listenFDClosed.Store(true)
 	w.pause.Notify()
+	if w.limWaiter != nil {
+		w.limWaiter.Close()
+	}
 	// celeris#655: Close waits for the signals already in flight and turns
 	// every later one into a no-op, so no producer — including the dispatch
 	// goroutines this function only joins below — can write this descriptor
