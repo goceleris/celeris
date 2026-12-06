@@ -129,6 +129,12 @@ type producer888 struct {
 	// socket fills). From WriteTimeout on the policy is Close, as in the other
 	// producers.
 	dropEarly bool
+	// dropAlways makes a full queue drop the event for the whole run. The
+	// control for a client that reads slowly sets it: with OnSlowClient set the
+	// drain waits for such a client once more than 4 MiB are unsent, so the
+	// 4-slot queue fills and ClientPolicyClose would end the stream, which is
+	// not the limit that control measures (the stall bound).
+	dropAlways bool
 }
 
 func (p producer888) wt() time.Duration {
@@ -176,7 +182,7 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 		HeartbeatInterval: -1,
 		MaxQueueDepth:     4,
 		OnSlowClient: func(*sse.Client, sse.Event) sse.ClientPolicy {
-			if p.dropEarly && time.Since(time.Unix(0, started.Load())) < wt {
+			if p.dropAlways || (p.dropEarly && time.Since(time.Unix(0, started.Load())) < wt) {
 				early.Add(1)
 				return sse.ClientPolicyDrop
 			}
@@ -376,7 +382,7 @@ func TestSlowReadingClientKeepsStream888(t *testing.T) {
 			// then 400 KB/s into a client that takes about 100 KB/s: bytes are
 			// queued for it the whole run, and the backlog (a few MB) stays far
 			// below 64 MiB.
-			addr, disconnected, shutdown := serve888(t, cell, producer888{burstBytes: burstFor888(t), settle: 700 * time.Millisecond, trickleBytes: 4 << 10, trickleEvery: 10 * time.Millisecond})
+			addr, disconnected, shutdown := serve888(t, cell, producer888{burstBytes: burstFor888(t), settle: 700 * time.Millisecond, trickleBytes: 4 << 10, trickleEvery: 10 * time.Millisecond, dropAlways: true})
 			defer shutdown()
 			conn := dialSmallRcvBuf888(t, addr)
 			stop := make(chan struct{})

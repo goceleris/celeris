@@ -76,6 +76,16 @@ func DefaultBrokerSlowConcurrency() int { return runtime.GOMAXPROCS(0) * 4 }
 //
 // Safe for concurrent use from any number of publishers and from any
 // number of Subscribe / unsubscribe call sites.
+//
+// A subscriber's queue fills only when its drain goroutine is held up. On std
+// a write blocks until the client has read, so a slow client fills it and the
+// slow-subscriber policy runs. On epoll, io_uring and Adaptive over HTTP/1.1 a
+// write queues and returns, and the drain does not wait for the client (it is
+// not paced as [Client.Send] is): a subscriber whose client reads more slowly
+// than the broker publishes is cut by the engine at 64 MiB unsent
+// (celeris.ErrStreamRefused) and removed, and the policy runs only for a
+// queue that fills before that. There is no block policy: [Broker.Publish]
+// never waits for a subscriber.
 type Broker struct {
 	cfg BrokerConfig
 
