@@ -295,6 +295,11 @@ type Loop struct {
 	// without flooding under sustained overload.
 	fdCapDrops  uint64
 	fdCapWarned bool
+	// wsPending is set, loop thread only, when a read of this batch was handed
+	// to a WebSocket reader that asked for the yield (wrapWSDelivery), and
+	// cleared by the yield before the loop waits. It sits in the padding after
+	// fdCapWarned: no other field of Loop has moved.
+	wsPending bool
 
 	dirtyHead      *connState // head of intrusive doubly-linked dirty list
 	h2Conns        []int      // FDs of H2 connections (for write queue polling)
@@ -755,6 +760,9 @@ func (l *Loop) runLoop(ctx context.Context) {
 		}
 
 		l.loopSlot.Leave() // not in a batch while it waits
+		if l.wsPending {
+			l.yieldAfterWSBatch()
+		}
 		n, err := unix.EpollWait(l.epollFD, l.events, timeoutMs)
 		if err != nil {
 			if err == unix.EINTR {
@@ -3145,10 +3153,11 @@ func (l *Loop) initProtocol(cs *connState) {
 			// is on the promoted async path.
 			h1 := cs.h1State
 			prevWrite, prevMu, prevPending := cs.writeFn, cs.detachMu, cs.asyncDetachPending
-			var prevRaw func([]byte)
+			var prevRaw, prevDelivery func([]byte)
 			var prevPause, prevResume func()
 			if h1 != nil {
 				prevRaw, prevPause, prevResume = h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv
+				prevDelivery = h1.WSDataDelivery
 			}
 			counted, finished := false, false
 			// unlockDetachMu: this goroutine holds detachMu (the promoted async path) and
@@ -3182,6 +3191,7 @@ func (l *Loop) initProtocol(cs *connState) {
 						h1.UpdateWriteFn(prevWrite)
 						h1.SetWriteErrQuery(cs)
 						h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv = prevRaw, prevPause, prevResume
+						h1.WSDataDelivery = prevDelivery
 					}
 					cs.detachMu = prevMu
 					cs.asyncDetachPending = prevPending
@@ -3480,6 +3490,12 @@ func (l *Loop) initProtocol(cs *connState) {
 				if wasEmpty {
 					l.wakeFD.Signal()
 				}
+			}
+			// A WebSocket upgrade installed its delivery callback before it
+			// detached: wrap it, so that a read it takes can ask for the loop's
+			// yield (wrapWSDelivery). Plain HTTP and SSE have none.
+			if h1 != nil && h1.WSDataDelivery != nil {
+				h1.WSDataDelivery = l.wrapWSDelivery(cs, h1.WSDataDelivery)
 			}
 			// Publish barrier: Store(true) LAST so a worker that observes
 			// Detached.Load()==true is guaranteed (atomic happens-before) to

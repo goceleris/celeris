@@ -880,6 +880,7 @@ type Worker struct {
 	dirtyHead     *connState // head of intrusive doubly-linked dirty list
 	hasBufReturns bool       // set when provided buffers need publishing
 	sendsPending  bool       // true when SEND SQEs are in the SQ ring (guarantees CQE production)
+	wsPending     bool       // a recv of this batch asked for the yield (wrapWSDelivery), cleared by it; worker thread only; in the padding after sendsPending
 	h2Conns       []int      // FDs of H2 connections (for write queue polling)
 	// wakeFD owns the H2 / wakeup eventfd. Producers on other goroutines
 	// (drivers, transplants, detached WS/SSE, the H2 write queue) signal
@@ -1822,6 +1823,9 @@ func (w *Worker) runLoop(ctx context.Context) {
 
 		var cqHead, cqTail uint32
 		w.loopSlot.Leave() // not in a batch while it waits
+		if w.wsPending {
+			w.yieldAfterWSBatch()
+		}
 		if w.sqpoll {
 			// SQPOLL path: kernel thread submits SQEs from the shared ring.
 			// We never call Submit() — just clear the pending counter.
@@ -3640,10 +3644,11 @@ func (w *Worker) initProtocol(cs *connState) {
 			// is on the promoted async path.
 			h1 := cs.h1State
 			prevWrite, prevMu, prevPending := cs.writeFn, cs.detachMu, cs.asyncDetachPending
-			var prevRaw func([]byte)
+			var prevRaw, prevDelivery func([]byte)
 			var prevPause, prevResume func()
 			if h1 != nil {
 				prevRaw, prevPause, prevResume = h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv
+				prevDelivery = h1.WSDataDelivery
 			}
 			counted, finished := false, false
 			// unlockDetachMu: this goroutine holds detachMu (the promoted async path) and
@@ -3677,6 +3682,7 @@ func (w *Worker) initProtocol(cs *connState) {
 						h1.UpdateWriteFn(prevWrite)
 						h1.SetWriteErrQuery(cs)
 						h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv = prevRaw, prevPause, prevResume
+						h1.WSDataDelivery = prevDelivery
 					}
 					cs.detachMu = prevMu
 					cs.asyncDetachPending = prevPending
@@ -3989,6 +3995,12 @@ func (w *Worker) initProtocol(cs *connState) {
 				if wasEmpty {
 					wake.Signal()
 				}
+			}
+			// A WebSocket upgrade installed its delivery callback before it
+			// detached: wrap it, so that a recv it takes can ask for the
+			// worker's yield (wrapWSDelivery). Plain HTTP and SSE have none.
+			if h1 != nil && h1.WSDataDelivery != nil {
+				h1.WSDataDelivery = w.wrapWSDelivery(cs, h1.WSDataDelivery)
 			}
 			// Publish barrier: Store(true) LAST so a worker that observes
 			// Detached.Load()==true is guaranteed (atomic happens-before) to
