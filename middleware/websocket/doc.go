@@ -63,6 +63,12 @@
 // settings are process-global; set them only in a binary that celeris owns.
 // This package does not change them itself.
 //
+// # Status
+//
+// WebSocket (middleware/websocket, including the Hub) is in beta: it is
+// tested and usable, and its API or behaviour may still change in a minor
+// release; the release notes list every such change.
+//
 // # Documentation
 //
 // Full guides and examples: https://goceleris.dev/docs/websocket

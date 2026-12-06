@@ -30,6 +30,26 @@ from the root or pass `-root`: inside a nested module such as
 `VERSION=vX.Y.Z mage PrepRelease` also moves the `const Version` line of
 `celeris.txt`, along with the other release stamps.
 
+## Beta packages
+
+[`beta.list`](beta.list) names the packages GOVERNANCE.md marks beta
+(Compatibility): `driver/postgres`, `driver/redis`, `driver/memcached` and
+`middleware/websocket`. A test of apidump fails when the list and the
+sentence of GOVERNANCE.md that names them disagree. The files of these
+packages stay under the check above, because a stale file would hide the
+change, but a change to them is not refused: the pull request check *Beta API
+changes, reported and not gated* prints their diff against the base commit in
+the log and the job summary, and never fails. For the release notes, run
+
+```bash
+go -C .github/tools run ./apidump -beta-since v1.6.0
+```
+
+from the repository root, with the previous release's tag, to list every
+change to the beta packages since then. Use a tag that already has `api/`
+(v1.6.0 is the first): at an older tag the packages have no golden file, so
+the report prints each file whole as a new one.
+
 ## What is covered
 
 - **Packages:** every package of the root module and of the nested modules
