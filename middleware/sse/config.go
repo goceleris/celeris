@@ -39,6 +39,20 @@ const (
 	// Provided so opt-in users who want backpressure on a single
 	// subscriber without disabling the queue infrastructure for the
 	// rest can do so.
+	//
+	// The queue fills only when the drain goroutine is held up by the
+	// client. On std a write blocks until the client reads, so it fills. On
+	// epoll, io_uring and Adaptive over HTTP/1.1 a write queues and returns;
+	// with [Config.OnSlowClient] set (it is, to return this policy) the drain
+	// waits instead, while more than 4 MiB of the response are unsent, until
+	// the client has read it down to 1 MiB, so the queue fills and Send waits
+	// for room, bounded by [Client.Context] and by the server's WriteTimeout
+	// (60 s unless set; with -1 a client that stays connected and reads
+	// nothing holds Send until it leaves or the context ends). The stream is
+	// then not cut at 64 MiB unsent ([celeris.ErrStreamRefused]). On an event
+	// loop thread, which a handler the engine runs inline on another route
+	// is, a full queue under this policy returns [celeris.ErrWaitOnLoop] at
+	// once instead of waiting.
 	ClientPolicyBlock
 )
 
@@ -74,6 +88,15 @@ type Config struct {
 	// Only consulted when MaxQueueDepth > 0. The hook may inspect c (via
 	// DroppedEvents/QueueDepth) and the dropped Event to drive
 	// observability or escalating policies. Default: [ClientPolicyDrop].
+	//
+	// Setting it also makes the drain goroutine wait for the client on epoll,
+	// io_uring and Adaptive over HTTP/1.1, where a write queues and returns:
+	// while more than 4 MiB of the response are unsent it waits until the client
+	// has read that down to 1 MiB, so a client that reads more slowly than
+	// events are sent fills the queue and the policy runs. Without the hook the
+	// drain does not wait, and such a client is cut by the engine at 64 MiB
+	// unsent. std needs no wait: its writes block until the client reads (see
+	// the package documentation, "Slow clients").
 	OnSlowClient func(c *Client, e Event) ClientPolicy
 
 	// ReplayStore persists events for Last-Event-ID resume. When nil

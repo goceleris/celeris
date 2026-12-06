@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
@@ -37,6 +38,16 @@ type Client struct {
 	buf         []byte
 	mu          sync.Mutex
 	closed      bool
+	// paced is true for a stream the Client paces against the client's reading
+	// (see waitRoom): HTTP/1.1 on the epoll, io_uring and Adaptive engines,
+	// where Write queues and returns. Set before the stream's goroutine starts
+	// the handler, the drain and the heartbeat, and false everywhere else:
+	// std and HTTP/2 wait in Write itself, and before Detach a wait cannot help.
+	// It sits beside closed, in its padding, so no other field moves.
+	paced bool
+	// waiting is true while a paced write holds mu and waits for the client
+	// (see waitRoom and lockContended). Also in the padding.
+	waiting atomic.Bool
 
 	// Queued-send mode (Config.MaxQueueDepth > 0). queue is nil in legacy
 	// blocking mode; a non-nil queue selects the asynchronous drain path.
@@ -80,8 +91,26 @@ type Client struct {
 //     [Client.DroppedEvents] to detect drops.
 //
 // When [Config.MaxQueueDepth] is zero (default), Send writes directly to the
-// wire — historical blocking semantics. When MaxQueueDepth is positive Send
-// enqueues onto a bounded channel that a per-client goroutine drains; if the
+// wire, with the historical blocking semantics. On std that write blocks until the
+// client has read enough. On epoll, io_uring and Adaptive over HTTP/1.1 a write
+// queues and returns, so Send waits itself: before it takes an event it waits,
+// while more than 4 MiB of the response are unsent, until the client has read
+// that down to 1 MiB ([celeris.StreamWriter.WaitDrain]). The wait ends when
+// [Client.Context] is done, when the connection ends (the peer left, the server
+// is shutting down, or the server's WriteTimeout, 60 s unless set, closed a
+// peer that took nothing for that long) or when the engine cut the response;
+// Send then returns that error and the event was not taken. With WriteTimeout
+// -1 a client that stays connected and reads nothing holds Send until it leaves
+// or the context ends. A producer faster than its client is slowed to the
+// client's pace and is not cut at 64 MiB unsent ([celeris.ErrStreamRefused]).
+// A Send from [Config.OnConnect] (the stream is not detached yet) does not
+// wait. Nor does one on an event loop thread (a handler the engine runs inline,
+// on another route): it writes as before, and when another Send of the Client
+// is waiting and holds the stream, it returns [celeris.ErrWaitOnLoop] at once
+// instead of queueing behind it, so that Send and SendComment never hold a loop
+// for a client. A [Client.Close] or the end of the stream ends a wait at once.
+//
+// When MaxQueueDepth is positive Send enqueues onto a bounded channel that a per-client goroutine drains; if the
 // queue is full Send dispatches the configured [Config.OnSlowClient] policy.
 //
 // Send must NOT be called after the user's [Handler] has returned. The
@@ -110,7 +139,11 @@ func (c *Client) Send(e Event) error {
 }
 
 func (c *Client) sendBlocking(e Event) error {
-	c.mu.Lock()
+	if !c.mu.TryLock() {
+		if err := c.lockContended(); err != nil {
+			return err
+		}
+	}
 	defer c.mu.Unlock()
 
 	if c.closed {
@@ -118,6 +151,15 @@ func (c *Client) sendBlocking(e Event) error {
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
+	}
+
+	// On the native engines a write does not wait for the client: wait here,
+	// before the event is taken, so that an error still means it was not.
+	if c.paced {
+		if err := c.waitRoom(); err != nil {
+			c.cancel()
+			return err
+		}
 	}
 
 	// Append under the same lock that serialises the wire write so the
@@ -204,6 +246,13 @@ func (c *Client) sendQueued(e Event) (err error) {
 		if c.queueClosed.Load() {
 			return ErrClientClosed
 		}
+		// An event loop thread must not park on a full queue: the drain that
+		// would make room waits for that very thread to send. A handler the
+		// engine runs inline gets the error at once, as StreamWriter.WaitDrain
+		// gives it, not a stalled loop.
+		if conn.OnLoopThread() {
+			return celeris.ErrWaitOnLoop
+		}
 		select {
 		case c.queue <- e:
 			return nil
@@ -223,6 +272,7 @@ func (c *Client) sendQueued(e Event) (err error) {
 // close, remaining events dropped — the connection is already gone).
 func (c *Client) drain() {
 	defer close(c.drainDone)
+	pace := c.paced && c.onSlowClient != nil
 	// A store other than the bare ring is told which strings are the queue's own
 	// copy (ownedCtx), so a ring behind a wrapper does not copy them again.
 	storeCtx, oc := c.ctx, (*ownedCtx)(nil)
@@ -235,6 +285,21 @@ func (c *Client) drain() {
 		if c.closed {
 			c.mu.Unlock()
 			return
+		}
+		// A queue that drains into an engine that does not wait for the
+		// client never fills, so the policy that owns a full queue (block,
+		// drop, close) would never run: pace the drain, as Send is paced in
+		// blocking mode. Only when OnSlowClient is set: without it a full
+		// queue means drop and nothing waits (as before).
+		if pace {
+			if err := c.waitRoom(); err != nil && c.ctx.Err() == nil {
+				// The connection ended or the engine cut it: not the
+				// handler's return, which cancels c.ctx before it closes the
+				// queue and leaves the queued events to be flushed unpaced.
+				c.mu.Unlock()
+				c.cancel()
+				return
+			}
 		}
 		// Append under the wire-write lock so store order matches the
 		// on-wire order even when Send + drain race. A failing Append
@@ -297,7 +362,11 @@ func (c *Client) SendData(data string) error {
 
 // SendComment sends a comment line. Useful for custom keep-alives.
 func (c *Client) SendComment(text string) error {
-	c.mu.Lock()
+	if !c.mu.TryLock() {
+		if err := c.lockContended(); err != nil {
+			return err
+		}
+	}
 	defer c.mu.Unlock()
 
 	if c.closed {
@@ -321,7 +390,12 @@ func (c *Client) SendComment(text string) error {
 
 // Close closes the SSE stream. Safe to call multiple times.
 func (c *Client) Close() error {
-	c.mu.Lock()
+	if !c.mu.TryLock() {
+		// A Send or the drain holds the lock, maybe waiting for the client to
+		// read (see waitRoom): end that wait before waiting for the lock.
+		c.cancel()
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
@@ -746,6 +820,11 @@ func New(config ...Config) celeris.HandlerFunc {
 		}
 
 		if c.EngineSupportsAsyncDetach() {
+			// The stream has a goroutine of its own and the engine's write
+			// does not wait for the client: pace against its reading (see
+			// waitRoom). Set before the goroutine starts, which starts the
+			// drain, the heartbeat and the handler, the only users.
+			client.paced = true
 			go runStream()
 			return nil
 		}

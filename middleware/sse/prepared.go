@@ -34,7 +34,13 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // the connection and flushed: on the epoll and io_uring engines over
 // HTTP/1.1 a write before the engine has noticed a reset still returns nil, and
 // one after it returns an error, the context error of [Client.Context] or one
-// wrapping net.ErrClosed.
+// wrapping net.ErrClosed. Unlike [Client.Send] it does not wait for a slow
+// client on those engines: the bytes are queued for the connection whatever is
+// already unsent, up to the 64 MiB at which the engine cuts the response
+// (celeris.ErrStreamRefused). It takes the Client's lock as every write does, so
+// while a Send of the same Client waits for the client (blocking mode, or
+// [Config.OnSlowClient] set) it waits for that Send: on the native engines call
+// it from a goroutine, not from a handler that runs on an event loop thread.
 //
 // Always synchronous (writes to the wire under the lock) — bypasses
 // [Config.MaxQueueDepth]. The [Broker] is the layer above this method:
