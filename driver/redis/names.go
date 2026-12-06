@@ -91,6 +91,25 @@ type ServerProvider = eventloop.ServerProvider
 // ErrQueueFull is returned when the event-loop worker that owns a
 // connection has no room left in that connection's outbound queue. The
 // command was not sent. Match it with errors.Is.
+//
+// # Limit on a single write
+//
+// A connection that runs on an event loop on Linux queues at most 64 MiB of
+// outbound bytes. A Redis client is on a loop when it is built without
+// WithEngine (the limit was 4 MiB there in earlier builds), and when it is
+// opened WithEngine on a server that has no route marked Async or UsesDriver
+// and does not set AsyncHandlers, before the server starts or on the Std
+// engine.
+//
+// The limit applies to the encoded frame (a pipeline or transaction counts as
+// one), so a single write above 64 MiB, and a write that does not fit beside
+// bytes still queued, fail with this error. A write that is above the limit by
+// itself returns an error that names it ("write of N bytes exceeds the
+// per-write limit of 64 MiB") and still matches ErrQueueFull; nothing is
+// sent, and the next command works. A connection that does not use an event
+// loop (it writes on a net.Conn) has no such limit. On macOS and Windows the
+// portable loop has no such limit either. The drivers do not split a large
+// write (celeris#1357).
 var ErrQueueFull = engine.ErrQueueFull
 
 // ErrUnknownFD is returned when an event-loop operation refers to a
