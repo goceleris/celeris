@@ -98,7 +98,9 @@ func TestWSPendingSitsInWorkerPadding(t *testing.T) {
 	if got, want := unsafe.Offsetof(w.wsPending), unsafe.Offsetof(w.sendsPending)+1; got != want {
 		t.Fatalf("wsPending is at offset %d, want %d (the byte after sendsPending)", got, want)
 	}
-	if got, want := unsafe.Offsetof(w.h2Conns), unsafe.Offsetof(w.sendsPending)+8; got != want {
+	// h2Conns is a slice, 8-byte aligned: with the flag in the padding it is
+	// where it was, at the next multiple of 8 after sendsPending.
+	if got, want := unsafe.Offsetof(w.h2Conns), (unsafe.Offsetof(w.sendsPending)+1+7)&^7; got != want {
 		t.Fatalf("h2Conns is at offset %d, want %d: a field was added ahead of it; wsPending is to sit in the padding after sendsPending", got, want)
 	}
 }
