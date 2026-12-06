@@ -46,7 +46,9 @@ go -C .github/tools run ./apidump -beta-since v1.6.0
 ```
 
 from the repository root, with the previous release's tag, to list every
-change to the beta packages since then.
+change to the beta packages since then. Use a tag that already has `api/`
+(v1.6.0 is the first): at an older tag the packages have no golden file, so
+the report prints each file whole as a new one.
 
 ## What is covered
 
