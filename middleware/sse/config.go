@@ -97,6 +97,12 @@ type Config struct {
 	// drain does not wait, and such a client is cut by the engine at 64 MiB
 	// unsent. std needs no wait: its writes block until the client reads (see
 	// the package documentation, "Slow clients").
+	//
+	// With a slow-client policy set, a client that falls more than 4 MiB
+	// behind is now handed to the policy; in v1.5.x the policy did not run for
+	// such a client and the stream was cut at 64 MiB unsent. With
+	// [ClientPolicyClose] and a small queue that can be a client reading about
+	// 100 KB/s from a producer that writes faster.
 	OnSlowClient func(c *Client, e Event) ClientPolicy
 
 	// ReplayStore persists events for Last-Event-ID resume. When nil
