@@ -171,13 +171,22 @@
 //     Send for the lock, and the unsubscribe function of [Broker.Subscribe]
 //     does not wait for its drain goroutine on a loop thread. The stream's own
 //     goroutine, which runs [Config.Handler], is not on a loop thread.
-//   - [Broker] subscribers, [Client.WritePreparedEvent] and the heartbeat do
-//     not wait for the client: a subscriber's drain goroutine writes each event as it takes
-//     it, so on epoll, io_uring and adaptive over HTTP/1.1 a
-//     subscriber whose client reads more slowly than the broker publishes is
-//     cut at 64 MiB unsent and removed, and the slow-subscriber policy runs
-//     only for a queue that fills before that. A [Broker] has no block policy:
-//     [Broker.Publish] never waits for a subscriber.
+//   - [Broker] subscribers on epoll, io_uring and adaptive over HTTP/1.1: the
+//     subscriber's own drain goroutine waits for a client that is behind. It
+//     looks at the client's backlog once per megabyte it writes, not per
+//     event, and when more than 4 MiB of the response are unsent it waits
+//     until the client has read that down to 1 MiB. The subscriber's queue
+//     then fills and the [BrokerConfig.OnSlowSubscriber] policy runs
+//     ([BrokerPolicyDrop], which is also the default when no callback is set,
+//     [BrokerPolicyRemove], [BrokerPolicyClose]), so the engine holds a few
+//     MiB for a slow client and not the 64 MiB at which it cuts a stream.
+//     The wait is in the drain: [Broker.Publish] never waits for a subscriber
+//     and a [Broker] has no block policy. The wait ends as the waits of
+//     [Client.Send] do (the context, the connection, the engine's cut), and a
+//     subscriber the policy Remove took out, or a closed [Broker], writes out
+//     what is queued at the client's pace, as on std. On std and over HTTP/2
+//     the drain does not add a wait. [Client.WritePreparedEvent] and the
+//     heartbeat do not wait for the client.
 //   - HTTP/2 (h2c) on epoll, io_uring and adaptive: an event written from the
 //     worker pool, the route marked Async, waits for the peer's flow-control
 //     window in the write itself, bounded by WriteTimeout, and the middleware
