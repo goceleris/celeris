@@ -8,7 +8,6 @@ const BrokerPolicyRemove BrokerPolicy = 1
 const ClientPolicyBlock ClientPolicy = 2
 const ClientPolicyClose ClientPolicy = 1
 const ClientPolicyDrop ClientPolicy = 0
-const DefaultAsyncAppendConcurrency untyped int = 64
 const DefaultBrokerSubscriberBuffer untyped int = 64
 const DefaultHeartbeatInterval time.Duration = 15000000000
 const MaxKVReplayIndex untyped int = 65536
@@ -23,6 +22,7 @@ method (*Broker) CallbackPanics() uint64
 method (*Broker) Close()
 method (*Broker) Publish(Event) *PreparedEvent
 method (*Broker) PublishPrepared(*PreparedEvent)
+method (*Broker) ReplayErrors() uint64
 method (*Broker) Subscribe(*Client) func()
 method (*Broker) SubscriberCount() int
 method (*Client) Close() error
@@ -40,9 +40,10 @@ type Broker struct, not comparable
 type Broker struct, unexported fields
 type BrokerConfig struct
 type BrokerConfig struct, OnSlowSubscriber func(*Client, *PreparedEvent) BrokerPolicy
+type BrokerConfig struct, ReplayStore ReplayStore
 type BrokerConfig struct, SlowSubscriberConcurrency int
 type BrokerConfig struct, SubscriberBuffer int
-type BrokerConfig struct, field order SubscriberBuffer, OnSlowSubscriber, SlowSubscriberConcurrency
+type BrokerConfig struct, field order SubscriberBuffer, OnSlowSubscriber, SlowSubscriberConcurrency, ReplayStore
 type BrokerConfig struct, not comparable
 type BrokerPolicy uint8
 type Client struct
@@ -56,11 +57,10 @@ type Config struct, MaxQueueDepth int
 type Config struct, OnConnect func(*github.com/goceleris/celeris.Context, *Client) error
 type Config struct, OnDisconnect func(*github.com/goceleris/celeris.Context, *Client)
 type Config struct, OnSlowClient func(*Client, Event) ClientPolicy
-type Config struct, ReplayStore ReplayStore
 type Config struct, RetryInterval int
 type Config struct, Skip func(*github.com/goceleris/celeris.Context) bool
 type Config struct, SkipPaths []string
-type Config struct, field order Handler, HeartbeatInterval, RetryInterval, MaxQueueDepth, OnSlowClient, ReplayStore, OnConnect, OnDisconnect, Skip, SkipPaths
+type Config struct, field order Handler, HeartbeatInterval, RetryInterval, MaxQueueDepth, OnSlowClient, OnConnect, OnDisconnect, Skip, SkipPaths
 type Config struct, not comparable
 type Event struct
 type Event struct, Data string
@@ -70,14 +70,12 @@ type Event struct, Retry int
 type Event struct, field order ID, Event, Data, Retry
 type Handler func(*Client)
 type KVReplayStoreConfig struct
-type KVReplayStoreConfig struct, AsyncAppend bool
-type KVReplayStoreConfig struct, AsyncAppendConcurrency int
 type KVReplayStoreConfig struct, CounterKey string
 type KVReplayStoreConfig struct, KV github.com/goceleris/celeris/middleware/store.KV
 type KVReplayStoreConfig struct, MaxIndex int
 type KVReplayStoreConfig struct, Prefix string
 type KVReplayStoreConfig struct, TTL time.Duration
-type KVReplayStoreConfig struct, field order KV, Prefix, TTL, MaxIndex, AsyncAppend, AsyncAppendConcurrency, CounterKey
+type KVReplayStoreConfig struct, field order KV, Prefix, TTL, MaxIndex, CounterKey
 type PreparedEvent struct
 type PreparedEvent struct, not comparable
 type PreparedEvent struct, unexported fields

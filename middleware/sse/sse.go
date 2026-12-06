@@ -2,7 +2,6 @@ package sse
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,11 +47,6 @@ type Client struct {
 	onSlowClient  func(*Client, Event) ClientPolicy
 	droppedEvents atomic.Uint64
 
-	// replayStore, when non-nil, captures every Event Send writes so the
-	// next reconnect can resume via Last-Event-ID. Set per-handler from
-	// [Config.ReplayStore] in [New].
-	replayStore ReplayStore
-
 	// brokerRefs counts a [Broker]'s slow-path goroutines that still use
 	// this Client. A publisher adds to it while the Client is subscribed
 	// (under the broker's lock, so before the handler's unsubscribe can
@@ -92,13 +86,17 @@ type Client struct {
 //
 // e's strings may be another request's strings, as when a handler relays
 // c.Param or c.Query to a connected Client. What Send keeps after it returns
-// is a copy: the event on the queue in queued mode, and the entry of a
-// [NewRingBuffer] replay store (celeris#732). A custom [ReplayStore] is
-// handed that copy in queued mode, but e as given in blocking mode; see
-// [ReplayStore.Append]. In queued mode the copy is made once the event is
-// going to be queued: a Send that finds the queue full under the default
-// policy (no [Config.OnSlowClient]) drops the event without copying it, while
-// with OnSlowClient set the callback is handed the copy, as it can keep it.
+// is a copy: the event on the queue in queued mode (celeris#732). The copy is
+// made once the event is going to be queued: a Send that finds the queue full
+// under the default policy (no [Config.OnSlowClient]) drops the event without
+// copying it, while with OnSlowClient set the callback is handed the copy, as
+// it can keep it.
+//
+// Send writes e to this client only and records it nowhere: it is never in the
+// log of a [BrokerConfig.ReplayStore], and a client that reconnects with a
+// Last-Event-ID is not sent it again. e.ID is written as given. In a handler
+// that also subscribes to a Broker with a ReplayStore, leave e.ID empty, so the
+// stream has one id space, the Broker's; see [BrokerConfig.ReplayStore].
 func (c *Client) Send(e Event) error {
 	if c.queue != nil {
 		return c.sendQueued(e)
@@ -115,20 +113,6 @@ func (c *Client) sendBlocking(e Event) error {
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
-	}
-
-	// Append under the same lock that serialises the wire write so the
-	// store's monotonic ID order matches the on-wire order even with
-	// concurrent Send callers. Failed writes cancel the connection;
-	// the appended event is still in the store and will replay on the
-	// next reconnect — strictly correct (every appended event is
-	// either delivered now OR delivered on reconnect).
-	if c.replayStore != nil {
-		id, err := c.replayStore.Append(c.ctx, e)
-		if err != nil {
-			return err
-		}
-		e.ID = id
 	}
 
 	c.buf = formatEvent(c.buf, &e)
@@ -204,31 +188,11 @@ func (c *Client) sendQueued(e Event) error {
 // close, remaining events dropped — the connection is already gone).
 func (c *Client) drain() {
 	defer close(c.drainDone)
-	// A store other than the bare ring is told which strings are the queue's own
-	// copy (ownedCtx), so a ring behind a wrapper does not copy them again.
-	storeCtx, oc := c.ctx, (*ownedCtx)(nil)
-	if _, bare := c.replayStore.(*ringStore); c.replayStore != nil && !bare {
-		oc = &ownedCtx{Context: c.ctx}
-		storeCtx = oc
-	}
 	for e := range c.queue {
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
 			return
-		}
-		// Append under the wire-write lock so store order matches the
-		// on-wire order even when Send + drain race. A failing Append
-		// proceeds with the wire-write using the user-supplied e.ID —
-		// a transient store hiccup must not kill an otherwise healthy
-		// connection. The next successful Send recovers the order.
-		if c.replayStore != nil {
-			if oc != nil {
-				oc.set(&e)
-			}
-			if id, err := appendQueued(storeCtx, c.replayStore, e); err == nil {
-				e.ID = id
-			}
 		}
 		c.buf = formatEvent(c.buf, &e)
 		_, err := c.sw.Write(c.buf)
@@ -241,17 +205,6 @@ func (c *Client) drain() {
 			return
 		}
 	}
-}
-
-// appendQueued appends an event the drain took off the queue. sendQueued
-// copied it before it queued it, so the ring store keeps it without a
-// second copy; any other store gets it through Append, with a context that
-// tells a ring behind a wrapper which strings are owned (ownedCtx).
-func appendQueued(ctx context.Context, s ReplayStore, e Event) (string, error) {
-	if r, ok := s.(*ringStore); ok {
-		return r.appendOwned(e), nil
-	}
-	return s.Append(ctx, e)
 }
 
 // DroppedEvents returns the cumulative count of events dropped under
@@ -352,7 +305,6 @@ func releaseClient(c *Client) {
 	c.drainDone = nil
 	c.onSlowClient = nil
 	c.droppedEvents.Store(0)
-	c.replayStore = nil
 	if cap(c.buf) <= maxPooledBufSize {
 		clientPool.Put(c)
 	}
@@ -652,44 +604,6 @@ func New(config ...Config) celeris.HandlerFunc {
 			if err != nil {
 				writeErr = err
 				return
-			}
-
-			// Bind the replay store to the client BEFORE the drain goroutine
-			// starts so an event enqueued the instant the handler runs hits
-			// Append on its way to the wire.
-			client.replayStore = cfg.ReplayStore
-
-			// Replay missed events from the previous session, if any.
-			// ErrLastIDUnknown is the documented "fresh start" signal:
-			// silently fall through and let Handler decide; the user's
-			// Handler can still consult client.LastEventID() to react to
-			// the unknown cursor itself.
-			//
-			// Holding client.mu across the entire replay loop is
-			// load-bearing for Last-Event-ID monotonicity: a concurrent
-			// Send (e.g. via a Broker.Publish that fires before the
-			// handler reaches its Subscribe) would otherwise interleave
-			// a newer event mid-replay; if the client disconnects mid-
-			// replay it would record the newer event's ID and skip the
-			// still-pending replay tail on next reconnect.
-			if cfg.ReplayStore != nil && lastEventID != "" {
-				missed, err := cfg.ReplayStore.Since(ctx, lastEventID)
-				if err != nil && !errors.Is(err, ErrLastIDUnknown) {
-					return
-				}
-				client.mu.Lock()
-				for i := range missed {
-					client.buf = formatEvent(client.buf, &missed[i])
-					_, werr := sw.Write(client.buf)
-					if werr == nil {
-						werr = sw.Flush()
-					}
-					if werr != nil {
-						client.mu.Unlock()
-						return
-					}
-				}
-				client.mu.Unlock()
 			}
 
 			// Start per-client drain goroutine when queued-send mode is active.
