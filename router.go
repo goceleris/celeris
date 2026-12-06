@@ -812,21 +812,31 @@ func (r *router) find(method, path string, params *Params) ([]HandlerFunc, strin
 		if root.handlers != nil {
 			return root.handlers, root.fullPath, root.async
 		}
-		// No route "/": a catch-all registered at the root (/*all) answers it, with
-		// the value "/", as /files/*rest answers /files/.
-		for _, gc := range root.children {
-			if gc.nType == catchAll {
-				*params = append(*params, Param{Key: gc.paramKey, Value: "/"})
-				return gc.handlers, gc.fullPath, gc.async
-			}
-		}
-		return nil, "", false
+		return findRootCatchAll(root, params)
 	}
 	if len(path) > 1 && path[0] == '/' {
 		path = path[1:]
 	}
 
 	return search(root, path, params)
+}
+
+// findRootCatchAll answers "/" when the method has no route "/": a catch-all
+// registered at the root (/*all) answers it, with the value "/", as
+// /files/*rest answers /files/. It is kept out of find (and out of line) so
+// that its append to *params costs find no stack frame, spill slot or entry
+// instruction: find keeps the frame and the static-hit path it has without this
+// case.
+//
+//go:noinline
+func findRootCatchAll(root *node, params *Params) ([]HandlerFunc, string, bool) {
+	for _, gc := range root.children {
+		if gc.nType == catchAll {
+			*params = append(*params, Param{Key: gc.paramKey, Value: "/"})
+			return gc.handlers, gc.fullPath, gc.async
+		}
+	}
+	return nil, "", false
 }
 
 // allowedMethods returns the methods the path answers, for the Allow header
