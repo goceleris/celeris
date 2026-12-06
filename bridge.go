@@ -62,13 +62,15 @@ func Adapt(h http.Handler) HandlerFunc {
 		// (http.ServeContent, http.ServeFile, a handler that returns early on
 		// HEAD): the response carries the length GET would send, as net/http
 		// does, not the length of the empty body Blob would write.
-		if len(body) == 0 && c.method == "HEAD" {
+		// 204, 205 and 304 (and 1xx) carry no length, whatever the handler
+		// declared.
+		if len(body) == 0 && c.method == "HEAD" && code >= http.StatusOK && code != http.StatusNoContent && code != http.StatusResetContent && code != http.StatusNotModified {
 			if cl := rw.header.Get("Content-Length"); cl != "" {
 				if n, err := strconv.ParseUint(cl, 10, 63); err == nil && n > 0 {
 					if contentType != "" {
 						c.SetHeader("content-type", contentType)
 					}
-					c.SetHeader("content-length", cl)
+					c.SetHeader("content-length", strconv.FormatUint(n, 10))
 					return c.NoContent(code)
 				}
 			}

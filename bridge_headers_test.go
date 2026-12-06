@@ -373,6 +373,25 @@ func TestAdaptHeadWithDeclaredLength(t *testing.T) {
 		})
 		wantLines(t, got, "content-length", "0")
 	}
+	// A declared length with a leading zero goes out normalised.
+	got, _ = adaptResponse(t, "HEAD", nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "0100")
+	})
+	wantLines(t, got, "content-length", "100")
+	// A declared length is ignored on the statuses that carry none: a HEAD
+	// that declares one and answers 204, 205, 304 or 101 sends no length of
+	// its own (204 and 304: none; 205 and 101: only what the engine frames).
+	for _, code := range []int{http.StatusNoContent, http.StatusResetContent, http.StatusNotModified, http.StatusSwitchingProtocols} {
+		got, _ = adaptResponse(t, "HEAD", nil, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(code)
+		})
+		for _, v := range got["content-length"] {
+			if v == "100" {
+				t.Errorf("HEAD status %d: content-length lines = %q, want the declared 100 ignored", code, got["content-length"])
+			}
+		}
+	}
 	// A handler that writes the body on HEAD: the length of that body.
 	got, _ = adaptResponse(t, "HEAD", nil, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")

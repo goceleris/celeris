@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,14 @@ func adaptWireRoutes(s *celeris.Server) {
 	})
 	a("/empty200", func(_ http.ResponseWriter, _ *http.Request) {})
 	a("/empty404", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	// A handler that declares a length and then answers a status that carries
+	// none: GET and HEAD send no length.
+	for _, code := range []int{http.StatusNoContent, http.StatusNotModified} {
+		a("/h"+strconv.Itoa(code), func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(code)
+		})
+	}
 	a("/te", func(w http.ResponseWriter, _ *http.Request) {
 		typed(w, "")
 		w.Header().Set("Transfer-Encoding", "chunked")
@@ -96,13 +105,11 @@ type wireCase struct {
 	reqHdr       map[string]string
 	status       int
 	hdr          map[string][]string // lowercase name -> lines; nil means none
-	h1hdr        map[string][]string // the same, checked over HTTP/1.1 only
 	body         string
 }
 
-// An empty answer says "content-length: 0" over HTTP/1.1 on every engine (h1hdr;
-// over HTTP/2 the native engines send no length for it, which is legal, so h2
-// does not assert one).
+// An empty answer says "content-length: 0" on every engine, over HTTP/1.1 and
+// HTTP/2 (the std engine would frame it as chunked without it).
 const content100 = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
 
 var wireCases = []wireCase{
@@ -119,7 +126,7 @@ var wireCases = []wireCase{
 	{method: "HEAD", path: "/cl-more", status: 200, hdr: map[string][]string{"content-length": {"5"}, "content-type": {"text/plain"}}, body: ""},
 	{method: "GET", path: "/mw-both", status: 200, hdr: map[string][]string{"content-length": {"2"}, "content-type": {"text/plain"}}, body: "ok"},
 	{method: "GET", path: "/mw-only", status: 200, hdr: map[string][]string{"content-length": {"8"}, "content-type": {"text/html"}}, body: "<b>x</b>"},
-	{method: "GET", path: "/mw-only-empty", status: 200, hdr: map[string][]string{"content-type": {"text/html"}}, h1hdr: map[string][]string{"content-length": {"0"}, "transfer-encoding": nil}},
+	{method: "GET", path: "/mw-only-empty", status: 200, hdr: map[string][]string{"content-type": {"text/html"}, "content-length": {"0"}, "transfer-encoding": nil}},
 	{method: "GET", path: "/mw-204", status: 204, hdr: map[string][]string{"content-length": nil, "content-type": {"text/html"}}, body: ""},
 	{method: "GET", path: "/mw-204-typed", status: 204, hdr: map[string][]string{"content-length": nil, "content-type": {"text/plain"}}, body: ""},
 	// http.ServeContent and a handler that returns early on HEAD: the size GET
@@ -133,8 +140,14 @@ var wireCases = []wireCase{
 	// An empty answer says content-length: 0 over HTTP/1.1 (the std engine
 	// would frame it as chunked otherwise); a handler's Transfer-Encoding is not
 	// copied.
-	{method: "GET", path: "/empty200", status: 200, hdr: map[string][]string{"content-type": nil}, h1hdr: map[string][]string{"content-length": {"0"}, "transfer-encoding": nil}},
-	{method: "GET", path: "/empty404", status: 404, hdr: map[string][]string{"content-type": nil}, h1hdr: map[string][]string{"content-length": {"0"}, "transfer-encoding": nil}},
+	{method: "GET", path: "/empty200", status: 200, hdr: map[string][]string{"content-type": nil, "content-length": {"0"}, "transfer-encoding": nil}},
+	{method: "GET", path: "/empty404", status: 404, hdr: map[string][]string{"content-type": nil, "content-length": {"0"}, "transfer-encoding": nil}},
+	// A declared length is ignored on 204 and 304, for GET and for HEAD (205 and
+	// 101 are covered by the unit test: the engines frame an empty 205 themselves).
+	{method: "GET", path: "/h204", status: 204, hdr: map[string][]string{"content-length": nil}},
+	{method: "HEAD", path: "/h204", status: 204, hdr: map[string][]string{"content-length": nil}},
+	{method: "GET", path: "/h304", status: 304, hdr: map[string][]string{"content-length": nil}},
+	{method: "HEAD", path: "/h304", status: 304, hdr: map[string][]string{"content-length": nil}},
 	{method: "GET", path: "/te", status: 200, hdr: map[string][]string{"content-length": {"5"}, "transfer-encoding": nil}, body: "hello"},
 }
 
@@ -171,11 +184,9 @@ func checkAdaptWireH1(t *testing.T, addr string) {
 			name = strings.ToLower(name)
 			got[name] = append(got[name], strings.TrimSpace(val))
 		}
-		for _, m := range []map[string][]string{w.hdr, w.h1hdr} {
-			for name, want := range m {
-				if !slices.Equal(got[name], want) {
-					t.Errorf("%s: %s lines = %q, want %q\nraw head:\n%s", w.name(), name, got[name], want, head)
-				}
+		for name, want := range w.hdr {
+			if !slices.Equal(got[name], want) {
+				t.Errorf("%s: %s lines = %q, want %q\nraw head:\n%s", w.name(), name, got[name], want, head)
 			}
 		}
 		if w.method != "HEAD" && body != w.body {
