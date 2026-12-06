@@ -30,10 +30,14 @@ func countWSYields(t *testing.T) *atomic.Int64 {
 }
 
 // startWSYieldServer boots an io_uring server with a plain route, a WebSocket
-// echo route (/ws), the same route marked async (/ws-async) and an SSE route,
-// and returns its address. /ws is sync, so the upgrade and every later read
-// run inline on the worker thread, with AsyncHandlers or without. /ws-async
-// promotes its connection to a dispatch goroutine, which then reads it.
+// echo route (/ws) and an SSE route, and returns its address. async is
+// Config.AsyncHandlers, and with it the server also has the same echo route
+// marked async (/ws-async): a route marked async turns the server's async mode
+// on whatever the config says, so the server without it is the one in the
+// default sync mode, where nothing runs on a dispatch goroutine. /ws is not
+// marked async, so its upgrade and every later read run inline on the worker
+// thread in both. /ws-async promotes its connection to a dispatch goroutine,
+// which then reads it.
 func startWSYieldServer(t *testing.T, async bool) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -59,7 +63,11 @@ func startWSYieldServer(t *testing.T, async bool) string {
 		},
 	})
 	srv.GET("/ws", echo)
-	srv.GET("/ws-async", echo).Async()
+	if async {
+		// A route marked async makes the server run in async mode whatever
+		// AsyncHandlers says, so only the async server has it.
+		srv.GET("/ws-async", echo).Async()
+	}
 	srv.GET("/events", sse.New(sse.Config{
 		HeartbeatInterval: -1,
 		Handler: func(client *sse.Client) {
@@ -276,31 +284,50 @@ func TestWSYieldSmallFrames(t *testing.T) {
 // after it yield again. Reads are the kernel's to cut, so the counts have
 // slack; the exact per-read rule is TestWrapWSDeliveryRule.
 func TestWSYieldLargeMessages(t *testing.T) {
-	yields := countWSYields(t)
-	addr := startWSYieldServer(t, true)
-	c, br := wsUpgrade(t, addr, "/ws")
-	const big = 20
-	for range big {
-		echoOnce(t, c, br, 60000, 'L')
-	}
-	if got := yields.Load(); got > big/2 {
-		t.Fatalf("%d messages of 60000 bytes caused %d yields, want none (at most %d for a read the kernel cut small)", big, got, big/2)
-	}
-	before := yields.Load()
-	const small = 10
-	for i := range small {
-		echoOnce(t, c, br, 1+i, 's')
-	}
-	if got := yields.Load() - before; got < small-2 || got > small {
-		t.Fatalf("%d small frames after the large messages caused %d yields, want %d (the first may be skipped)", small, got, small)
+	for _, async := range []bool{false, true} {
+		name := "sync"
+		if async {
+			name = "async-handlers"
+		}
+		t.Run(name, func(t *testing.T) {
+			yields := countWSYields(t)
+			addr := startWSYieldServer(t, async)
+			c, br := wsUpgrade(t, addr, "/ws")
+			const big = 20
+			for range big {
+				echoOnce(t, c, br, 60000, 'L')
+			}
+			if got := yields.Load(); got > big/2 {
+				t.Fatalf("%d messages of 60000 bytes caused %d yields, want none (at most %d for a read the kernel cut small)", big, got, big/2)
+			}
+			before := yields.Load()
+			const small = 10
+			for i := range small {
+				echoOnce(t, c, br, 1+i, 's')
+			}
+			if got := yields.Load() - before; got < small-2 || got > small {
+				t.Fatalf("%d small frames after the large messages caused %d yields, want %d (the first may be skipped)", small, got, small)
+			}
+		})
 	}
 }
 
 // TestWSYieldNotForSSE: a Server-Sent Events stream has no WebSocket reader to
 // hand off to and never yields.
 func TestWSYieldNotForSSE(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		name := "sync"
+		if async {
+			name = "async-handlers"
+		}
+		t.Run(name, func(t *testing.T) { sseNoYield(t, async) })
+	}
+}
+
+func sseNoYield(t *testing.T, async bool) {
+	t.Helper()
 	yields := countWSYields(t)
-	addr := startWSYieldServer(t, false)
+	addr := startWSYieldServer(t, async)
 	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
