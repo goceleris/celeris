@@ -142,10 +142,6 @@ type Engine struct {
 	driverFDs       atomic.Int32  // driver FDs currently registered via the provider
 	cooldownFreezes atomic.Int32  // post-switch cooldown timers currently holding the freeze
 	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
-	// limitDeferLogged: the Info line of a switch deferred at Config.MaxConns
-	// was written for the episode in progress (one line per episode, not one per
-	// recommendation). Cleared once a switch finds headroom.
-	limitDeferLogged atomic.Bool
 
 	// listenWait counts what performSwitch's wait for the incoming engine's
 	// listener did (celeris#683, listenwait.go).
@@ -183,6 +179,11 @@ type Engine struct {
 	// holds the same pointer), so that a switch can neither reset nor double the
 	// count. Nil when the user set no limit.
 	limiter *limit.Limiter
+
+	// limitDeferLogged: the Info line of a switch deferred at Config.MaxConns
+	// was written for the episode in progress (one line per episode, not one per
+	// recommendation). Cleared once a switch finds headroom.
+	limitDeferLogged atomic.Bool
 }
 
 // ioUringViable reports whether io_uring is worth running at all on this host:

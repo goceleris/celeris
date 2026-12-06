@@ -93,13 +93,14 @@ type h2cHandler struct {
 	// maxBody is Config.MaxRequestBodySize, which bounds the body of an
 	// upgrade request as it bounds every other (celeris#976); 0 = unlimited.
 	maxBody int64
-	// wrapHijack puts the connection's slot of Config.MaxConns on a connection this
-	// handler hijacks (Engine.wrapHijacked); nil is the identity.
-	wrapHijack func(net.Conn) net.Conn
 	// bodyRefused counts an upgrade request refused for its body as Bridge
 	// counts a body it refuses: a request and a request-body error (may be
 	// nil).
 	bodyRefused func()
+	// wrapHijack puts the connection's slot of Config.MaxConns on a connection
+	// this handler hijacks (Engine.wrapHijacked); nil is the identity, and it is
+	// nil with no limit set. Last, so that no older field moves.
+	wrapHijack func(net.Conn) net.Conn
 }
 
 func (h *h2cHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

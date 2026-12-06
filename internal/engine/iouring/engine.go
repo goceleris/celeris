@@ -107,10 +107,6 @@ type Engine struct {
 		// every worker publishes as a delta so the sum is what the engine
 		// still holds against a drain.
 		sweep sweepCounters
-		// connLimitRejected counts accepts closed at once for want of a slot
-		// of Config.MaxConns (EngineMetrics.ConnLimitRejected). Last, so that no
-		// older counter of this struct moves.
-		connLimitRejected atomic.Uint64
 	}
 	// asyncRoutes is cached from the handler's HasAsyncRoutes/route count
 	// at construction so Metrics() doesn't pay the type-assertion per
@@ -142,6 +138,11 @@ type Engine struct {
 	// nil when the user set none. It is held here and handed to every worker,
 	// and it is not part of cfg: see resource.Config.ConnLimit.
 	limiter *limit.Limiter
+
+	// connLimitRejected counts accepts closed at once for want of a slot of
+	// Config.MaxConns (EngineMetrics.ConnLimitRejected). Kept outside metrics,
+	// last in the struct, so that no older field of Engine moves.
+	connLimitRejected atomic.Uint64
 }
 
 // New creates a new io_uring engine.
@@ -609,7 +610,7 @@ func (e *Engine) createWorkers(tier TierStrategy, cpus []int,
 		w.closeMissingConnState = &e.metrics.closeMissingConnState
 		w.transplantHandoffRefused = &e.metrics.transplantHandoffRefused
 		w.transplantAdoptRefused = &e.metrics.transplantAdoptRefused
-		w.connLimitRejected = &e.metrics.connLimitRejected
+		w.connLimitRejected = &e.connLimitRejected
 		w.handoffLoss = &e.metrics.handoffLoss // celeris#657 witnesses
 		w.sweepCnt = &e.metrics.sweep          // celeris#657 P9 sweep witnesses
 		w.asyncCancelFlags = e.asyncCancelFlags
@@ -719,7 +720,7 @@ func (e *Engine) Metrics() engine.EngineMetrics {
 		TransplantAdoptSlotOccupied: e.metrics.transplantSlotOccupied.Load(),
 		TransplantHandoffRefused:    e.metrics.transplantHandoffRefused.Load(),
 		TransplantAdoptRefused:      e.metrics.transplantAdoptRefused.Load(),
-		ConnLimitRejected:           e.metrics.connLimitRejected.Load(),
+		ConnLimitRejected:           e.connLimitRejected.Load(),
 		CloseMissingConnState:       e.metrics.closeMissingConnState.Load(),
 
 		StaleRecvDataClosed:       e.metrics.handoffLoss.staleRecvDataClosed.Load(),
