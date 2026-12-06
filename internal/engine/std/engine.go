@@ -156,19 +156,24 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		// carry the same waiver. Keep the literal on one line so the waiver
 		// covers it.
 		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
-		httpHandler = &h2cHandler{
+		h2c := &h2cHandler{
 			next:           bridge,
 			h2s:            h2s,
 			priorKnowledge: cfg.Protocol != engine.HTTP1,
 			upgrade:        cfg.EnableH2Upgrade,
 			maxBody:        cfg.MaxRequestBodySize,
-			wrapHijack:     e.wrapHijacked,
 			bodyRefused: func() {
 				// What Bridge counts for a request whose body it refuses.
 				e.metrics.reqCount.Add(1)
 				e.metrics.errs.RequestBody.Add(1)
 			},
 		}
+		if e.limiter != nil {
+			// Only with a limit is there a slot to carry onto a hijacked
+			// connection; with none the handler never calls a wrapper.
+			h2c.wrapHijack = e.wrapHijacked
+		}
+		httpHandler = h2c
 	}
 
 	e.server = &http.Server{

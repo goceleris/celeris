@@ -411,7 +411,8 @@ func newLoop(id, cpuID int, handler stream.Handler,
 	resolved resource.ResolvedResources,
 	cfg resource.Config, reqCount *atomic.Uint64, activeConns *atomic.Int64, errs *errclass.Counters,
 	asyncPromoted *atomic.Uint64, acceptPaused *atomic.Bool,
-	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64) *Loop {
+	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64,
+	limiter *limit.Limiter) *Loop {
 
 	l := &Loop{
 		id:           id,
@@ -460,7 +461,7 @@ func newLoop(id, cpuID int, handler stream.Handler,
 			Logger:               cfg.Logger,
 		},
 		async:   cfg.AsyncHandlers,
-		limiter: cfg.ConnLimiter,
+		limiter: limiter,
 	}
 	if l.limiter != nil {
 		// The wake is the loop's eventfd (a handle: a no-op once shutdown has
@@ -701,11 +702,6 @@ func (l *Loop) run(ctx context.Context) {
 		if l.listenHot {
 			timeoutMs = 0
 		}
-		// Gated by the connection limit with no wake eventfd (its creation
-		// failed): the release cannot end this wait, so look again soon.
-		if l.acceptGated && l.wakeFD.FD() < 0 && (timeoutMs < 0 || timeoutMs > gatedPollMs) {
-			timeoutMs = gatedPollMs
-		}
 		// Waiting out HTTP/2 pool handlers at shutdown (celeris#759): a
 		// handler that ends without a write the loop hears of must not
 		// leave the loop blocked.
@@ -761,6 +757,17 @@ func (l *Loop) run(ctx context.Context) {
 			if efd := l.wakeFD.FD(); fd == efd && efd >= 0 {
 				var buf [8]byte
 				_, _ = unix.Read(efd, buf[:])
+				// A release took the connection count off the limit and woke this
+				// loop: re-drain the accept queue, which the edge-triggered listen
+				// socket will not report again for connections that were already
+				// queued when the loop gated. The release clears the gate before
+				// it signals the eventfd, so the read above leaves nothing
+				// unseen. This is the only place the gate is looked at: a pass
+				// that is not a wake reads nothing of it. Only a wake costs the
+				// byte test.
+				if l.acceptGated && !l.limWaiter.Gated() {
+					l.endGate()
+				}
 				continue
 			}
 
@@ -892,16 +899,6 @@ func (l *Loop) run(ctx context.Context) {
 		// for an unrelated fd (or timed out at 0ms with no event), so re-drain
 		// explicitly here rather than relying on a listen-fd event. acceptAll
 		// clears or re-sets listenHot based on whether the backlog drained.
-		// A release took the connection count off the limit and woke this
-		// loop (or the gate is stale): re-drain the accept queue, which the
-		// edge-triggered listen socket will not report again for connections
-		// that were already queued when the loop gated.
-		if l.acceptGated && !l.limWaiter.Gated() {
-			l.acceptGated = false
-			if l.listenFD >= 0 {
-				l.listenHot = true
-			}
-		}
 		if l.listenHot && l.listenFD >= 0 {
 			l.acceptAll(ctx, mono.Now())
 		}
@@ -1260,11 +1257,6 @@ func (l *Loop) notifyDetachedPeerClosed(cs *connState) {
 // for a fresh SYN edge.
 const acceptAllCap = 1024
 
-// gatedPollMs is how often a loop gated by the connection limit looks for a
-// freed slot when it has no wake eventfd to be woken by (a loop whose eventfd
-// could not be created; the wake is the normal way out of the gate).
-const gatedPollMs = 5
-
 // acceptRetry reports whether an accept4 failure is a transient one that
 // acceptAll retries in place: an aborted SYN (ECONNABORTED, a peer that reset
 // before accept) or an interrupted syscall (EINTR). The aborted SYN lands in
@@ -1305,8 +1297,24 @@ func (l *Loop) reserveConn() bool {
 	if l.limWaiter.Gate() {
 		return true
 	}
-	l.acceptGated = true
+	// A loop with no wake eventfd (its creation failed) cannot be woken by the
+	// release: it does not gate, it stays hot and looks again on every pass
+	// (acceptAll leaves listenHot set), so that the loop's passes carry no test
+	// of the gate. It costs a core only for a loop at the limit whose eventfd
+	// could not be had.
+	if l.wakeFD.FD() >= 0 {
+		l.acceptGated = true
+	}
 	return false
+}
+
+// endGate runs on the wake of a gated loop whose gate a release has cleared:
+// the loop re-drains its accept queue on the pass that follows.
+func (l *Loop) endGate() {
+	l.acceptGated = false
+	if l.listenFD >= 0 {
+		l.listenHot = true
+	}
 }
 
 // releaseConn gives back a slot taken by reserveConn or held by a connection
@@ -1317,7 +1325,7 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 	for i := 0; i < acceptAllCap; i++ {
 		// One CAS per accept, only when the user set a limit.
 		if l.limiter != nil && !l.reserveConn() {
-			l.listenHot = false
+			l.listenHot = !l.acceptGated // hot only when no eventfd can wake the loop
 			return acceptGated
 		}
 		newFD, sa, err := unix.Accept4(l.listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)

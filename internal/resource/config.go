@@ -142,12 +142,6 @@ type Config struct {
 	// otherwise.
 	EnableH2Upgrade bool
 
-	// ConnLimiter is the server-wide connection limiter (celeris.Config.MaxConns).
-	// Nil asks the engine's constructor to build one from Resources.MaxConns,
-	// which is the user's value only (see ConnLimit); the adaptive engine sets
-	// it before it builds its sub-engines, so that both share one count.
-	ConnLimiter *limit.Limiter
-
 	// h2UpgradeResolved records that EnableH2Upgrade was resolved by the
 	// caller (SetH2Upgrade), so WithDefaults must not apply the Protocol
 	// Auto default to it. Unexported like defaulted: a Config built as a
@@ -178,9 +172,14 @@ type Config struct {
 	defaulted bool
 }
 
-// ConnLimit returns the connection limiter of this server: ConnLimiter when
-// one was handed in, else a new one for Resources.MaxConns, or nil when that
-// is 0 (no limit).
+// ConnLimit returns a new connection limiter for Resources.MaxConns, or nil
+// when that is 0 (no limit).
+//
+// The limiter is not a field of Config. Config is embedded by value in the hot
+// per-loop structs (epoll.Loop, iouring.Worker), and a field here moves every
+// field after it in them. Each engine holds the limiter it built (or, on the
+// adaptive engine, the one both sub-engines share) and hands it to its loops
+// and workers as an argument.
 //
 // It reads Resources.MaxConns, which holds the value the user set and nothing
 // else. It must never read Resources.Resolve().MaxConns: Resolve fills in a
@@ -191,9 +190,6 @@ type Config struct {
 // going through Start still gets no limiter, never a limit of -1 that would
 // refuse every connection.
 func (c Config) ConnLimit() *limit.Limiter {
-	if c.ConnLimiter != nil {
-		return c.ConnLimiter
-	}
 	return limit.New(c.Resources.MaxConns)
 }
 

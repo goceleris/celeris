@@ -1366,7 +1366,8 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 	resolved resource.ResolvedResources,
 	cfg resource.Config, reqCount *atomic.Uint64, activeConns *atomic.Int64, errs *errclass.Counters,
 	asyncPromoted *atomic.Uint64, acceptPaused *atomic.Bool,
-	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64) (*Worker, error) { //nolint:unparam // error return used by callers for future fallible init
+	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64,
+	limiter *limit.Limiter) (*Worker, error) { //nolint:unparam // error return used by callers for future fallible init
 
 	// Listen socket creation is deferred to run() (after CPU pinning and NUMA
 	// binding) so that the kernel allocates socket internal buffers on the
@@ -1419,7 +1420,7 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 			RecvBuf:    resolved.SocketRecv,
 			SendBuf:    resolved.SocketSend,
 		},
-		limiter: cfg.ConnLimiter,
+		limiter: limiter,
 	}
 	if w.limiter != nil {
 		// The wake is the worker's eventfd, whose POLL_ADD the loop keeps
@@ -1780,9 +1781,6 @@ func (w *Worker) run(ctx context.Context) {
 		// A previous accept re-arm that hit a full SQ ring is retried here,
 		// before this iteration's submit, so it rides the same syscall.
 		w.rearmAcceptIfPending()
-		if w.acceptGated && !w.limWaiter.Gated() {
-			w.wakeFromConnLimit(ctx)
-		}
 		w.rearmH2PollIfPending()
 		// celeris#657 P10 (A2w): keep the wake eventfd's POLL_ADD armed in
 		// EVERY mode, not only for H2/h2c/driver/Detach work. Without it
@@ -1960,7 +1958,7 @@ func (w *Worker) run(ctx context.Context) {
 						w.handleClose(fd)
 					}
 				case udH2Wakeup:
-					w.handleH2Wakeup()
+					w.handleH2Wakeup(ctx)
 				case udSweepTick:
 					w.handleSweepTick(entry.Res)
 				case udHeaderTimer:
@@ -2423,7 +2421,7 @@ func (w *Worker) processCQE(ctx context.Context, c *completionEntry, now int64) 
 	case udAccept:
 		w.handleAccept(ctx, c, fd, now)
 	case udH2Wakeup:
-		w.handleH2Wakeup()
+		w.handleH2Wakeup(ctx)
 	case udSweepTick:
 		w.handleSweepTick(c.Res)
 	case udHeaderTimer:
@@ -2678,11 +2676,6 @@ func (w *Worker) adaptiveTimeout() time.Duration {
 	if (w.draining || w.h2DrainStart != 0) && d > h2PoolDrainPoll {
 		d = h2PoolDrainPoll
 	}
-	if w.acceptGated && w.wakeFD.FD() < 0 && d > gatedPoll {
-		// Gated by the connection limit with no wake eventfd: a release
-		// cannot end this wait, so look again soon.
-		d = gatedPoll
-	}
 	if w.lingerUntil != 0 {
 		return capToDeadline(d, w.lingerUntil)
 	}
@@ -2745,45 +2738,12 @@ func (w *Worker) baseTimeout() time.Duration {
 }
 
 func (w *Worker) handleAccept(ctx context.Context, c *completionEntry, _ int, now int64) {
-	if w.limiter != nil && w.handleAcceptLimited(ctx, c, now) {
+	if w.limiter != nil {
+		w.handleAcceptLimited(ctx, c, now)
 		return
 	}
 	if c.Res < 0 {
-		// EINVAL with fixed files: ACCEPT_DIRECT not supported on this kernel.
-		// Disable fixed files and retry with regular multishot accept.
-		if c.Res == -22 && w.fixedFiles {
-			w.logger.Warn("ACCEPT_DIRECT failed (EINVAL), disabling fixed files",
-				"worker", w.id)
-			w.fixedFiles = false
-			if w.listenFD >= 0 {
-				sqe := w.ring.GetSQE()
-				if sqe != nil {
-					prepMultishotAccept(sqe, w.listenFD)
-					setSQEUserData(sqe, encodeUserData(udAccept, w.listenFD))
-				}
-			}
-			return
-		}
-		// Classify by errno rather than folding every failed accept into
-		// one number (celeris#645). The ECANCELED a PauseAccept leaves on
-		// the in-flight multishot lands in ErrorAcceptCancelled, which is
-		// what makes an adaptive switch's accept cost separable from a
-		// sustained accept-side loss. The pause clears w.listenFD before it
-		// handles that completion, so the re-arm below does not fire for
-		// the descriptor being closed (celeris#662).
-		w.errs.AcceptFailed(unix.Errno(-c.Res))
-		// Re-arm accept whenever the kernel is not going to deliver more
-		// CQEs from the current SQE. In single-shot mode !cqeHasMore is
-		// always true (each accept produces exactly one CQE), so this
-		// preserves the old single-shot re-arm. In multishot mode an error
-		// CQE clears F_MORE to signal the multishot was terminated — and
-		// without this re-arm the worker would permanently stop accepting
-		// (the old `!SupportsMultishotAccept()` guard never re-armed in
-		// multishot mode, silently killing accept on a transient ENOMEM /
-		// EMFILE). See celeris v1.5.0 review 2.1.
-		if w.listenFD >= 0 && !cqeHasMore(c.Flags) {
-			w.prepareAccept()
-		}
+		w.handleAcceptError(c)
 		return
 	}
 
@@ -2799,6 +2759,47 @@ func (w *Worker) handleAccept(ctx context.Context, c *completionEntry, _ int, no
 	// terminated under HTTP/1 Connection:close churn pressure, killing
 	// accept throughput on that worker until the engine restarted.
 	if !cqeHasMore(c.Flags) && w.listenFD >= 0 {
+		w.prepareAccept()
+	}
+}
+
+// handleAcceptError handles an accept completion that carries an error. It is
+// the error half of handleAccept, and what handleAcceptLimited falls to for an
+// error of the multishot accept that is not the cancel it asked for.
+func (w *Worker) handleAcceptError(c *completionEntry) {
+	// EINVAL with fixed files: ACCEPT_DIRECT not supported on this kernel.
+	// Disable fixed files and retry with regular multishot accept.
+	if c.Res == -22 && w.fixedFiles {
+		w.logger.Warn("ACCEPT_DIRECT failed (EINVAL), disabling fixed files",
+			"worker", w.id)
+		w.fixedFiles = false
+		if w.listenFD >= 0 {
+			sqe := w.ring.GetSQE()
+			if sqe != nil {
+				prepMultishotAccept(sqe, w.listenFD)
+				setSQEUserData(sqe, encodeUserData(udAccept, w.listenFD))
+			}
+		}
+		return
+	}
+	// Classify by errno rather than folding every failed accept into
+	// one number (celeris#645). The ECANCELED a PauseAccept leaves on
+	// the in-flight multishot lands in ErrorAcceptCancelled, which is
+	// what makes an adaptive switch's accept cost separable from a
+	// sustained accept-side loss. The pause clears w.listenFD before it
+	// handles that completion, so the re-arm below does not fire for
+	// the descriptor being closed (celeris#662).
+	w.errs.AcceptFailed(unix.Errno(-c.Res))
+	// Re-arm accept whenever the kernel is not going to deliver more
+	// CQEs from the current SQE. In single-shot mode !cqeHasMore is
+	// always true (each accept produces exactly one CQE), so this
+	// preserves the old single-shot re-arm. In multishot mode an error
+	// CQE clears F_MORE to signal the multishot was terminated — and
+	// without this re-arm the worker would permanently stop accepting
+	// (the old `!SupportsMultishotAccept()` guard never re-armed in
+	// multishot mode, silently killing accept on a transient ENOMEM /
+	// EMFILE). See celeris v1.5.0 review 2.1.
+	if w.listenFD >= 0 && !cqeHasMore(c.Flags) {
 		w.prepareAccept()
 	}
 }
@@ -6981,19 +6982,28 @@ func (w *Worker) rearmH2PollIfPending() {
 
 // handleH2Wakeup drains the eventfd counter and re-arms the poll.
 // The actual H2 write queue drain happens in the existing bottom-of-loop pass.
-func (w *Worker) handleH2Wakeup() {
+func (w *Worker) handleH2Wakeup(ctx context.Context) {
 	var buf [8]byte
 	_, _ = unix.Read(w.wakeFD.FD(), buf[:])
 	w.h2PollArmed = w.prepareH2Poll()
+	// A release took the connection count off the limit and woke this worker:
+	// take what is queued. The release clears the gate before it signals the
+	// eventfd, so the read above leaves nothing unseen. This is the only place
+	// the gate is looked at: a pass that is not a wake reads nothing of it.
+	if w.acceptGated && !w.limWaiter.Gated() {
+		w.wakeFromConnLimit(ctx)
+	}
 }
 
 // prepareAccept submits an accept SQE using the best available mode.
 func (w *Worker) prepareAccept() {
-	if w.limiter != nil && w.acceptViaPoll() {
-		w.preparePollAccept()
-		return
+	if w.limiter != nil {
+		if w.acceptViaPoll() {
+			w.preparePollAccept()
+			return
+		}
+		w.acceptPoll = false // the op armed below is an accept, not the readiness poll
 	}
-	w.acceptPoll = false
 	sqe := w.ring.GetSQE()
 	if sqe == nil {
 		// SQ ring full: remember, the loop retries next iteration once

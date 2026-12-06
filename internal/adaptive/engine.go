@@ -177,6 +177,12 @@ type Engine struct {
 	// are closed in a switch (DisableDeferAccept). nil on the pre-bound-listener
 	// path, after releasePortHold, and when New could not bind the address.
 	portHold atomic.Pointer[os.File]
+
+	// limiter is the one server-wide connection limiter of Config.MaxConns,
+	// handed to both sub-engines (the standby is built later by a closure that
+	// holds the same pointer), so that a switch can neither reset nor double the
+	// count. Nil when the user set no limit.
+	limiter *limit.Limiter
 }
 
 // ioUringViable reports whether io_uring is worth running at all on this host:
@@ -349,10 +355,10 @@ func chooseStartEngine(p engine.CapabilityProfile, cfg resource.Config) engine.E
 func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) (*Engine, error) {
 	cfg = cfg.WithDefaults()
 	// The one server-wide connection limiter of Config.MaxConns, handed to both
-	// sub-engines (the standby is built later from standbyCfg, a copy of this
-	// cfg), so that a switch can neither reset nor double the count. Nil when
-	// the user set no limit.
-	cfg.ConnLimiter = cfg.ConnLimit()
+	// sub-engines (the standby is built later by a closure that holds the same
+	// pointer), so that a switch can neither reset nor double the count. Nil
+	// when the user set no limit.
+	lim := cfg.ConnLimit()
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
@@ -457,14 +463,14 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// does not take cpuMon (iouring.New has no such parameter); cpuMon already
 	// feeds the shared sampler via newLiveSampler above.
 	buildEpoll := func(c resource.Config) (engine.Engine, error) {
-		eng, err := epoll.New(c, handler)
+		eng, err := epoll.NewWithLimiter(c, handler, lim)
 		if err != nil {
 			return nil, fmt.Errorf("epoll sub-engine: %w", err)
 		}
 		return eng, nil
 	}
 	buildIOUring := func(c resource.Config) (engine.Engine, error) {
-		eng, err := iouring.New(c, handler)
+		eng, err := iouring.NewWithLimiter(c, handler, lim)
 		if err != nil {
 			return nil, fmt.Errorf("io_uring sub-engine: %w", err)
 		}
@@ -478,6 +484,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		handler:   handler,
 		logger:    logger,
 		startType: startType,
+		limiter:   lim,
 	}
 
 	var startEngine engine.Engine
@@ -928,7 +935,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// listeners are closed then and nobody waits in a queue, and never for a
 	// fault-driven fallback, which may reset clients queued for a slot rather
 	// than keep the server on an engine that is erroring.
-	if lim := e.cfg.ConnLimiter; lim != nil && lim.Headroom() == 0 && !e.userPaused && !fault {
+	if lim := e.limiter; lim != nil && lim.Headroom() == 0 && !e.userPaused && !fault {
 		e.switchRejected.Add(1)
 		if e.limitDeferLogged.CompareAndSwap(false, true) {
 			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot could be reset",
@@ -1744,7 +1751,7 @@ func (e *Engine) ActiveEngine() engine.Engine {
 
 // ConnLimiter returns the server-wide connection limiter of Config.MaxConns
 // that both sub-engines share, nil when the user set none.
-func (e *Engine) ConnLimiter() *limit.Limiter { return e.cfg.ConnLimiter }
+func (e *Engine) ConnLimiter() *limit.Limiter { return e.limiter }
 
 // ForceSwitch triggers an immediate engine switch (for testing).
 func (e *Engine) ForceSwitch() {

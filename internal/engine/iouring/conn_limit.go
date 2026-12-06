@@ -4,7 +4,6 @@ package iouring
 
 import (
 	"context"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -14,7 +13,7 @@ import (
 
 // ConnLimiter returns the server-wide connection limiter of Config.MaxConns,
 // nil when the user set none.
-func (e *Engine) ConnLimiter() *limit.Limiter { return e.cfg.ConnLimiter }
+func (e *Engine) ConnLimiter() *limit.Limiter { return e.limiter }
 
 // The server-wide connection limit (celeris.Config.MaxConns) on io_uring.
 //
@@ -64,10 +63,6 @@ var connLimitBurst int64 = 4096
 // an accept a descriptor, and the shutdown's drain must never close the former.
 const acceptPollGen = 1
 
-// gatedPoll is how often a worker gated by the connection limit looks for a
-// freed slot when it has no wake eventfd to be woken by.
-const gatedPoll = 5 * time.Millisecond
-
 // acceptDrainCap bounds one run of drainAcceptLimited, as acceptAllCap bounds
 // epoll's: the poll is level-triggered, so what is left is reported at once.
 const acceptDrainCap = 1024
@@ -114,7 +109,16 @@ func (w *Worker) reserveConn() bool {
 	if w.limWaiter.Gate() {
 		return true
 	}
-	w.acceptGated = true
+	// A worker with no wake eventfd (its creation failed) cannot be woken by
+	// the release: it does not gate, it asks for the next pass to arm the poll
+	// again (acceptRearmPending, which the loop already reads on every pass), so
+	// that the loop's passes carry no test of the gate. It costs a core only
+	// for a worker at the limit whose eventfd could not be had.
+	if w.wakeFD.FD() >= 0 {
+		w.acceptGated = true
+	} else {
+		w.acceptRearmPending = true
+	}
 	return false
 }
 
@@ -122,15 +126,15 @@ func (w *Worker) reserveConn() bool {
 func (w *Worker) releaseConn() { w.limiter.Release() }
 
 // handleAcceptLimited handles an accept-op completion of a worker with a
-// limiter, and reports whether it handled it (false: the ordinary handling of
-// handleAccept applies, which is the error path of a multishot accept).
-func (w *Worker) handleAcceptLimited(ctx context.Context, c *completionEntry, now int64) bool {
+// limiter. The error of a multishot accept that is not the cancel it asked for
+// is the ordinary handling (handleAcceptError).
+func (w *Worker) handleAcceptLimited(ctx context.Context, c *completionEntry, now int64) {
 	if decodeGen(c.UserData) == acceptPollGen {
 		// The readiness poll. It is single-shot: this completion ends it. A
 		// poll completion that finds none armed (one left by a listener that
 		// was closed before its cancel was reaped) is ignored.
 		if !w.acceptPoll {
-			return true
+			return
 		}
 		w.acceptPoll = false
 		if c.Res < 0 {
@@ -140,12 +144,12 @@ func (w *Worker) handleAcceptLimited(ctx context.Context, c *completionEntry, no
 			if w.listenFD >= 0 {
 				w.prepareAccept()
 			}
-			return true
+			return
 		}
 		if w.listenFD >= 0 {
 			w.drainAcceptLimited(ctx, now)
 		}
-		return true
+		return
 	}
 
 	more := cqeHasMore(c.Flags)
@@ -158,12 +162,13 @@ func (w *Worker) handleAcceptLimited(ctx context.Context, c *completionEntry, no
 			if w.listenFD >= 0 && !more {
 				w.prepareAccept()
 			}
-			return true
+			return
 		}
 		if !more {
 			w.acceptLimitCancel = false
 		}
-		return false
+		w.handleAcceptError(c)
+		return
 	}
 
 	newFD := int(c.Res)
@@ -191,7 +196,6 @@ func (w *Worker) handleAcceptLimited(ctx context.Context, c *completionEntry, no
 	case w.listenFD >= 0 && w.limiter.Headroom() <= w.limitMargin():
 		w.cancelMultishotForLimit()
 	}
-	return true
 }
 
 // cancelMultishotForLimit asks the kernel to end the multishot accept, so that
@@ -240,8 +244,8 @@ func (w *Worker) drainAcceptLimited(ctx context.Context, now int64) {
 	}
 }
 
-// wakeFromConnLimit runs at the top of the loop once a release has woken the
-// gated worker: it takes what is queued, as epoll's loop does. Worker thread.
+// wakeFromConnLimit runs on the wake eventfd's completion (handleH2Wakeup) once
+// a release has woken the gated worker: it takes what is queued, as epoll's loop does. Worker thread.
 func (w *Worker) wakeFromConnLimit(ctx context.Context) {
 	w.acceptGated = false
 	if w.listenFD < 0 || w.acceptPoll {

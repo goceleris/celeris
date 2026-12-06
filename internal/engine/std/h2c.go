@@ -93,7 +93,7 @@ type h2cHandler struct {
 	// maxBody is Config.MaxRequestBodySize, which bounds the body of an
 	// upgrade request as it bounds every other (celeris#976); 0 = unlimited.
 	maxBody int64
-	// wrap puts the connection's slot of Config.MaxConns on a connection this
+	// wrapHijack puts the connection's slot of Config.MaxConns on a connection this
 	// handler hijacks (Engine.wrapHijacked); nil is the identity.
 	wrapHijack func(net.Conn) net.Conn
 	// bodyRefused counts an upgrade request refused for its body as Bridge
@@ -105,7 +105,7 @@ type h2cHandler struct {
 func (h *h2cHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Prior knowledge (RFC 7540 3.4).
 	if h.priorKnowledge && r.Method == "PRI" && len(r.Header) == 0 && r.URL.Path == "*" && r.Proto == "HTTP/2.0" {
-		conn, err := h2cPriorKnowledge(w, h.wrap)
+		conn, err := h2cPriorKnowledge(w, h.wrapHijack)
 		if err != nil {
 			return
 		}
@@ -137,7 +137,7 @@ func (h *h2cHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ServeHTTP with 101 and serves the connection as HTTP/2, the request as its
 // stream 1.
 func (h *h2cHandler) serveUpgrade(w http.ResponseWriter, r *http.Request, settings []byte) {
-	conn, err := h2cUpgrade(w, r, h.maxBody, h.wrap)
+	conn, err := h2cUpgrade(w, r, h.maxBody, h.wrapHijack)
 	if err != nil {
 		if errors.Is(err, errH2CUpgradeBodyTooLarge) {
 			// The connection is not taken over: refuse as Bridge does
@@ -176,14 +176,6 @@ func (h *h2cHandler) serveUpgrade(w http.ResponseWriter, r *http.Request, settin
 	})
 }
 
-// wrap applies wrapHijack.
-func (h *h2cHandler) wrap(c net.Conn) net.Conn {
-	if h.wrapHijack == nil {
-		return c
-	}
-	return h.wrapHijack(c)
-}
-
 // h2cPriorKnowledge hijacks the connection and checks the rest of the client
 // preface, the part of it net/http read as the request "PRI * HTTP/2.0"; the
 // returned conn gives ServeConn that part back, as it expects it first.
@@ -192,7 +184,9 @@ func h2cPriorKnowledge(w http.ResponseWriter, wrap func(net.Conn) net.Conn) (net
 	if err != nil {
 		return nil, err
 	}
-	conn = wrap(conn)
+	if wrap != nil {
+		conn = wrap(conn)
+	}
 	const expectedBody = "SM\r\n\r\n"
 	buf := make([]byte, len(expectedBody))
 	n, err := io.ReadFull(rw, buf)
@@ -256,7 +250,9 @@ func h2cUpgrade(w http.ResponseWriter, r *http.Request, maxBody int64, wrap func
 	if err != nil {
 		return nil, err
 	}
-	conn = wrap(conn)
+	if wrap != nil {
+		conn = wrap(conn)
+	}
 	_, _ = rw.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Upgrade: h2c\r\n\r\n"))

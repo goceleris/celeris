@@ -15,7 +15,8 @@ func mockPairWithLimit(t *testing.T, lim *limit.Limiter) (*Engine, *mockEngine, 
 	t.Helper()
 	primary := newMockEngine(engine.Epoll)
 	secondary := newMockEngine(engine.IOUring)
-	e := newFromEngines(primary, secondary, newSyntheticSampler(), resource.Config{Protocol: engine.HTTP1, ConnLimiter: lim})
+	e := newFromEngines(primary, secondary, newSyntheticSampler(), resource.Config{Protocol: engine.HTTP1})
+	e.limiter = lim
 	e.ctrl.cooldown = 0
 	_ = secondary.PauseAccept()
 	secondary.pauseCalls.Store(0)
@@ -77,7 +78,8 @@ func TestFaultDrivenFallbackIsNotDeferredAtTheLimit(t *testing.T) {
 	lim.TryAcquire()
 	sampler := newSyntheticSampler()
 	e := newFromEngines(newMockEngine(engine.IOUring), newMockEngine(engine.Epoll), sampler,
-		resource.Config{Protocol: engine.HTTP1, ConnLimiter: lim})
+		resource.Config{Protocol: engine.HTTP1})
+	e.limiter = lim
 	e.ctrl.cooldown = 0
 	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 64, ErrorRate: 0.5})
 	before := e.SwitchRejectedCount()
@@ -95,7 +97,8 @@ func TestFaultDrivenFallbackIsNotDeferredAtTheLimit(t *testing.T) {
 	lim2.TryAcquire()
 	sampler2 := newSyntheticSampler()
 	e2 := newFromEngines(newMockEngine(engine.Epoll), newMockEngine(engine.IOUring), sampler2,
-		resource.Config{Protocol: engine.HTTP1, ConnLimiter: lim2})
+		resource.Config{Protocol: engine.HTTP1})
+	e2.limiter = lim2
 	e2.ctrl.cooldown = 0
 	e2.ctrl.connSwitchEnabled = true
 	sampler2.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 4096})

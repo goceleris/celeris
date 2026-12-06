@@ -15,6 +15,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -100,6 +101,11 @@ type Engine struct {
 	// (conn.H1State.Shutdown): from then on each HTTP/1 response carries
 	// Connection: close and ends its conn (celeris#884, celeris#885).
 	shutdownBegun atomic.Bool
+
+	// limiter is the server-wide connection limit (celeris.Config.MaxConns),
+	// nil when the user set none. It is held here and handed to every loop,
+	// and it is not part of cfg: see resource.Config.ConnLimit.
+	limiter *limit.Limiter
 }
 
 // portHoldHook is called by Listen with the address a port 0 was resolved
@@ -109,18 +115,22 @@ var portHoldHook func(addr string)
 
 // New creates a new epoll engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
+	return NewWithLimiter(cfg, handler, cfg.ConnLimit())
+}
+
+// NewWithLimiter is New with the server-wide connection limiter of
+// Config.MaxConns given: the adaptive engine hands in the one limiter both its
+// sub-engines share. A nil limiter is no limit.
+func NewWithLimiter(cfg resource.Config, handler stream.Handler, lim *limit.Limiter) (*Engine, error) {
 	cfg = cfg.WithDefaults()
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
 
-	// The server-wide limit of Config.MaxConns: the adaptive engine hands in
-	// the one limiter both its sub-engines share, a standalone engine builds
-	// its own, and with no MaxConns set there is none (nil).
-	cfg.ConnLimiter = cfg.ConnLimit()
 	e := &Engine{
 		cfg:     cfg,
 		handler: handler,
+		limiter: lim,
 	}
 	// Snapshot the static AsyncRoutes count (#300 G3).
 	if r, ok := handler.(interface{ AsyncRouteCount() int }); ok {
@@ -186,7 +196,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 			&e.metrics.reqCount, &e.metrics.activeConns, &e.metrics.errs,
 			&e.metrics.asyncPromoted, &e.acceptPaused,
 			&e.metrics.acceptCount, &e.metrics.closeCount,
-			&e.metrics.bytesRead, &e.metrics.bytesWritten)
+			&e.metrics.bytesRead, &e.metrics.bytesWritten, e.limiter)
 		// #383 transplant ledger (celeris#624). Assigned after
 		// construction, like io_uring's, rather than widening newLoop.
 		l.transplantAdopted = &e.metrics.transplantAdopted

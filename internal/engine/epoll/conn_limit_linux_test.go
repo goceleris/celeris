@@ -38,8 +38,7 @@ func TestEngineLimiterIsTheUsersMaxConnsOnly(t *testing.T) {
 	}
 	// The adaptive engine hands in the limiter both sub-engines share.
 	shared := limit.New(3)
-	cfg.ConnLimiter = shared
-	e, err = New(cfg, nil)
+	e, err = NewWithLimiter(cfg, nil, shared)
 	if err != nil {
 		t.Fatal(err)
 	}
