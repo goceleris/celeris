@@ -42,10 +42,11 @@ changes, reported and not gated* prints their diff against the base commit in
 the log and the job summary, and never fails. For the release notes, run
 
 ```bash
-go -C .github/tools run ./apidump -beta-since v1.6.0
+go -C .github/tools run ./apidump -beta-since <previous-release-tag>
 ```
 
-from the repository root, with the previous release's tag, to list every
+from the repository root, with the previous release's tag (for example v1.6.0
+once it is released, when preparing the release after it), to list every
 change to the beta packages since then. Use a tag that already has `api/`
 (v1.6.0 is the first): at an older tag the packages have no golden file, so
 the report prints each file whole as a new one.
