@@ -249,6 +249,17 @@ func releaseCapture(rec *responseCapture) {
 // The proxy sets X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto
 // headers automatically via httputil.ProxyRequest.SetXForwarded.
 //
+// A header the backend sends replaces a header of the same name that a celeris
+// middleware set earlier, the rule [celeris.Adapt] follows (Set-Cookie, Vary,
+// Link, Warning, WWW-Authenticate, Proxy-Authenticate, Via and Server-Timing
+// are appended instead). To keep the middleware's value, remove the backend's
+// header in [WithModifyResponse]:
+//
+//	adapters.WithModifyResponse(func(r *http.Response) error {
+//		r.Header.Del("Access-Control-Allow-Origin")
+//		return nil
+//	})
+//
 // Panics if target is nil.
 func ReverseProxy(target *url.URL, opts ...Option) celeris.HandlerFunc {
 	if target == nil {
