@@ -3,6 +3,9 @@
 package epoll
 
 import (
+	"net"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -12,7 +15,7 @@ import (
 // The yield runs the hook, clears the flag and returns; one batch yields once.
 func TestYieldAfterWSBatch(t *testing.T) {
 	var n int
-	f := func() { n++ }
+	f := func(net.Addr) { n++ }
 	testHookWSYield.Store(&f)
 	t.Cleanup(func() { testHookWSYield.Store(nil) })
 	l := &Loop{wsPending: true}
@@ -22,6 +25,27 @@ func TestYieldAfterWSBatch(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("one delivered batch: %d yields, want 1", n)
+	}
+}
+
+// The yield gives up the processor: with one processor, a goroutine that is
+// runnable runs before yieldAfterWSBatch returns. Removing the call to
+// runtime.Gosched fails this test (the hook cannot see that).
+func TestYieldAfterWSBatchGivesUpTheProcessor(t *testing.T) {
+	prev := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	var ran atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		ran.Store(true)
+		close(done)
+	}()
+	l := &Loop{wsPending: true}
+	l.yieldAfterWSBatch()
+	got := ran.Load()
+	<-done
+	if !got {
+		t.Fatal("a goroutine that was runnable did not run during the yield: the loop did not give up its processor")
 	}
 }
 

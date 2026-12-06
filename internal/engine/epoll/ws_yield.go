@@ -3,17 +3,21 @@
 package epoll
 
 import (
+	"net"
 	"runtime"
 	"sync/atomic"
 
 	"github.com/goceleris/celeris/internal/engine"
 )
 
-// testHookWSYield, when set, runs at every yield, on the loop's goroutine just
-// before runtime.Gosched. A test seam: a load and a nil test per yield, in
-// production nil. It is not a counter every loop shares: that would be a
+// testHookWSYield, when set, runs at every yield, on the loop's goroutine
+// just before runtime.Gosched, with the address the loop listens on, so that
+// a test counts the yields of its own server and no other. A test seam: a load
+// and a nil test per yield, in production nil. It counts the decision to
+// yield; TestYieldAfterWSBatchGivesUpTheProcessor pins the call to
+// runtime.Gosched. It is not a counter every loop shares: that would be a
 // locked add on one cache line from every loop, once per yield.
-var testHookWSYield atomic.Pointer[func()]
+var testHookWSYield atomic.Pointer[func(listenAddr net.Addr)]
 
 // wrapWSDelivery wraps the WebSocket delivery callback of the connection cs,
 // which the upgrade installed before the connection detached, so that a read
@@ -59,7 +63,7 @@ func (l *Loop) wrapWSDelivery(cs *connState, deliver func([]byte)) func([]byte) 
 func (l *Loop) yieldAfterWSBatch() {
 	l.wsPending = false
 	if h := testHookWSYield.Load(); h != nil {
-		(*h)()
+		(*h)(l.listenAddr)
 	}
 	runtime.Gosched()
 }

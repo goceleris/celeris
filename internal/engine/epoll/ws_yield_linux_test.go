@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,13 +21,46 @@ import (
 	"github.com/goceleris/celeris/middleware/websocket"
 )
 
-// countWSYields counts the yields the loops make until the test ends.
-func countWSYields(t *testing.T) *atomic.Int64 {
+// yieldCount counts the yields of the loops that listen on one address: the
+// test's own server, whatever else the test binary has started.
+type yieldCount struct {
+	addr atomic.Pointer[string]
+	n    atomic.Int64
+}
+
+// countWSYields installs the test hook for the rest of the test. The count
+// starts when the server's address is given to own.
+func countWSYields(t *testing.T) *yieldCount {
 	t.Helper()
-	var n atomic.Int64
-	epoll.SetTestHookWSYield(func() { n.Add(1) })
+	c := &yieldCount{}
+	epoll.SetTestHookWSYield(func(a net.Addr) {
+		if p := c.addr.Load(); p != nil && a != nil && a.String() == *p {
+			c.n.Add(1)
+		}
+	})
 	t.Cleanup(func() { epoll.SetTestHookWSYield(nil) })
-	return &n
+	return c
+}
+
+func (c *yieldCount) own(addr string) { c.addr.Store(&addr) }
+
+func (c *yieldCount) Load() int64 { return c.n.Load() }
+
+// await waits until the count has reached want, and fails with what it saw if
+// it has not within 10 seconds. A frame's echo is written by the reader's own
+// goroutine, so the client can have it before the loop has made the yield
+// that ends the frame's batch: a count read at the moment the echo arrives can
+// be one short, and the yield that is late lands in the window after it. A wait
+// for the count, not a sleep, makes the window start where the yield is done.
+func (c *yieldCount) await(t *testing.T, want int64, what string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for c.n.Load() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: the count is %d after 10 s, want %d", what, c.n.Load(), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // startWSYieldServer boots an epoll server with a plain route, a WebSocket
@@ -38,7 +72,7 @@ func countWSYields(t *testing.T) *atomic.Int64 {
 // marked async, so its upgrade and every later read run inline on the loop
 // thread in both. /ws-async promotes its connection to a dispatch goroutine,
 // which then reads it.
-func startWSYieldServer(t *testing.T, async bool) string {
+func startWSYieldServer(t *testing.T, async bool, yc *yieldCount) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -100,6 +134,7 @@ func startWSYieldServer(t *testing.T, async bool) string {
 			t.Log("server goroutine did not exit within 5s")
 		}
 	})
+	yc.own(addr)
 	return addr
 }
 
@@ -211,12 +246,12 @@ func plainGets(t *testing.T, addr string, n int) {
 }
 
 // TestWSYieldSmallFrames: plain HTTP and the upgrade request itself cause no
-// yield; each WebSocket frame the loop hands to the reader, sent after the
-// previous echo came back so that each is a batch of its own, causes exactly
-// one; plain HTTP afterwards still none; and every frame of a burst written at
-// once is echoed (the loop makes progress). The config is the bench's
-// (Protocol HTTP1, the WebSocket route sync, with and without AsyncHandlers):
-// the route is not async, so the connection is served inline either way.
+// yield; each WebSocket frame the loop hands to the reader, sent when the
+// yield of the previous one is counted so that each is a batch of its own,
+// causes exactly one yield; plain HTTP afterwards causes none; and every frame
+// of a burst written at once is echoed (the loop makes progress). The config
+// is the bench's (Protocol HTTP1, the WebSocket route sync): with and without
+// AsyncHandlers, the route is not async, so the connection is served inline.
 func TestWSYieldSmallFrames(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		name := "sync"
@@ -225,7 +260,7 @@ func TestWSYieldSmallFrames(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			yields := countWSYields(t)
-			addr := startWSYieldServer(t, async)
+			addr := startWSYieldServer(t, async, yields)
 
 			plainGets(t, addr, 50)
 			c, br := wsUpgrade(t, addr, "/ws")
@@ -236,20 +271,15 @@ func TestWSYieldSmallFrames(t *testing.T) {
 			const frames = 40
 			for i := range frames {
 				echoOnce(t, c, br, 1+i, 'b')
+				yields.await(t, int64(i+1), fmt.Sprintf("after the echo of frame %d of %d", i+1, frames))
 			}
-			// One yield per batch, and a frame sent after the previous echo is a
-			// batch of its own, except when the echo and the next frame are
-			// quick enough to fall into the batch that was still being closed
-			// out: then two frames share one yield. Never more yields than
-			// frames, and nearly one each.
-			if got := yields.Load(); got > frames || got < frames-3 {
-				t.Fatalf("%d frames delivered one by one caused %d yields, want %d (at least %d)", frames, got, frames, frames-3)
+			if got := yields.Load(); got != frames {
+				t.Fatalf("%d frames delivered one by one caused %d yields, want exactly %d", frames, got, frames)
 			}
 
-			mid := yields.Load()
 			plainGets(t, addr, 50)
-			if d := yields.Load() - mid; d != 0 {
-				t.Fatalf("plain HTTP after WebSocket traffic caused %d yields, want 0", d)
+			if got := yields.Load(); got != frames {
+				t.Fatalf("plain HTTP after WebSocket traffic: %d yields in all, want %d (the %d frames only)", got, frames, frames)
 			}
 
 			var burst []byte
@@ -262,17 +292,18 @@ func TestWSYieldSmallFrames(t *testing.T) {
 			}
 			for i := range n {
 				if got, want := readEcho(t, br), strings.Repeat("c", 1+i%100); got != want {
-					t.Fatalf("burst echo %d: %q, want %q", i, got, want)
+					t.Fatalf("burst echo %d of %d: %q, want %q", i, n, got, want)
 				}
 			}
 		})
 	}
 }
 
-// TestWSYieldLargeMessages: a message of many reads (60000 bytes, eight reads
-// of the default 8 KiB buffer) does not yield for them, and the small frames
-// after it yield again. Reads are the kernel's to cut, so the counts have
-// slack; the exact per-read rule is TestWrapWSDeliveryRule.
+// TestWSYieldLargeMessages: a message of many reads (60000 bytes, seven reads
+// of the default 8 KiB buffer and a tail) does not yield for the reads of half
+// a buffer or more, and the small frames after it yield again. Reads are the
+// kernel's to cut, and a read under half a buffer does yield, so the counts
+// have slack; the exact per-read rule is TestWrapWSDeliveryRule.
 func TestWSYieldLargeMessages(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		name := "sync"
@@ -281,22 +312,26 @@ func TestWSYieldLargeMessages(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			yields := countWSYields(t)
-			addr := startWSYieldServer(t, async)
+			addr := startWSYieldServer(t, async, yields)
 			c, br := wsUpgrade(t, addr, "/ws")
 			const big = 20
 			for range big {
 				echoOnce(t, c, br, 60000, 'L')
 			}
-			if got := yields.Load(); got > big/2 {
-				t.Fatalf("%d messages of 60000 bytes caused %d yields, want none (at most %d for a read the kernel cut small)", big, got, big/2)
+			// One yield may still be due for the last read of the last message.
+			if got := yields.Load(); got > big/2+1 {
+				t.Fatalf("%d messages of 60000 bytes caused %d yields, want none (at most %d for reads the kernel cut small)", big, got, big/2+1)
 			}
 			before := yields.Load()
 			const small = 10
 			for i := range small {
 				echoOnce(t, c, br, 1+i, 's')
 			}
-			if got := yields.Load() - before; got < small-2 || got > small {
-				t.Fatalf("%d small frames after the large messages caused %d yields, want %d (the first may be skipped)", small, got, small)
+			// The first small frame may be the tail's successor and not yield,
+			// and a yield of the large phase may land in the count.
+			yields.await(t, before+small-2, fmt.Sprintf("after %d small frames that followed %d large messages (count before them %d)", small, big, before))
+			if got := yields.Load() - before; got > small+1 {
+				t.Fatalf("%d small frames after the large messages caused %d yields, want %d", small, got, small)
 			}
 		})
 	}
@@ -317,7 +352,7 @@ func TestWSYieldNotForSSE(t *testing.T) {
 func sseNoYield(t *testing.T, async bool) {
 	t.Helper()
 	yields := countWSYields(t)
-	addr := startWSYieldServer(t, async)
+	addr := startWSYieldServer(t, async, yields)
 	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -342,26 +377,29 @@ func sseNoYield(t *testing.T, async bool) {
 }
 
 // TestWSYieldAsyncRoute: a WebSocket route marked async promotes its
-// connection to a dispatch goroutine, which delivers the frames, not the loop.
-// The yield is the loop's, made after a batch in which the loop itself
-// delivered a frame, so such a connection does not yield, and its frames are
-// echoed all the same. The same server's sync route, on a connection of the
-// same loop, still yields.
+// connection to a dispatch goroutine, which delivers the frames, not the
+// loop. The yield is the loop's, made after a batch in which the loop
+// itself delivered a frame, so such a connection does not yield, and its frames
+// are echoed all the same. The same server's sync route, on a connection of the
+// same loop, still yields once per frame.
 func TestWSYieldAsyncRoute(t *testing.T) {
 	yields := countWSYields(t)
-	addr := startWSYieldServer(t, true)
+	addr := startWSYieldServer(t, true, yields)
 	c, br := wsUpgrade(t, addr, "/ws-async")
-	for i := range 30 {
+	const frames = 30
+	for i := range frames {
 		echoOnce(t, c, br, 1+i, 'a')
 	}
 	if got := yields.Load(); got != 0 {
-		t.Fatalf("30 frames on an async route caused %d yields, want 0", got)
+		t.Fatalf("%d frames on an async route caused %d yields, want 0", frames, got)
 	}
 	c2, br2 := wsUpgrade(t, addr, "/ws")
-	for i := range 10 {
+	const inline = 10
+	for i := range inline {
 		echoOnce(t, c2, br2, 1+i, 'i')
+		yields.await(t, int64(i+1), fmt.Sprintf("after the echo of frame %d of %d on the inline route", i+1, inline))
 	}
-	if got := yields.Load(); got > 10 || got < 7 {
-		t.Fatalf("10 frames on the inline route caused %d yields, want 10 (at least 7: two frames may share a batch)", got)
+	if got := yields.Load(); got != inline {
+		t.Fatalf("%d frames on the inline route caused %d yields, want exactly %d", inline, got, inline)
 	}
 }
