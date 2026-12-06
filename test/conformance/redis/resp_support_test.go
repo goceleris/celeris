@@ -168,12 +168,9 @@ func rtSupportHelperRows() []supporttable.Row {
 
 func rtSupportBehaviourRows() []supporttable.Row {
 	mib := func(n int) string { return fmt.Sprintf("%d MiB", n>>20) }
-	maxOK, minBad := 0, 1<<62
+	maxOK := 0
 	for _, n := range rtBulkSizes {
 		maxOK = max(maxOK, n)
-	}
-	for _, n := range rtBulkSizesOverLinuxCap {
-		minBad = min(minBad, n)
 	}
 	ok := supporttable.NewCollector("large-values", fmt.Sprintf("Values up to %s, and values that contain CRLF, $, + or any byte", mib(maxOK)), "the same bytes back")
 	for _, d := range []string{"Set", "SetBytes", "Get", "GetBytes", "Do"} {
@@ -181,7 +178,7 @@ func rtSupportBehaviourRows() []supporttable.Row {
 	}
 	okRow := ok.Row()
 	okRow.Covers = []string{"TestRESPLargeAndBinaryBulk"}
-	big := supporttable.NewCollector("huge-values", fmt.Sprintf("Values of %s and more", mib(minBad)), "")
+	big := supporttable.NewCollector("huge-values", "Values above 64 MiB", "")
 	for _, d := range []string{"Set", "SetBytes"} {
 		big.Cell(d, "linux", "R3")
 	}
@@ -203,8 +200,8 @@ func rtSupportBehaviourRows() []supporttable.Row {
 // TestSupportTable fails for an entry no row refers to, so drop an entry when its
 // classification leaves the matrix.
 var rtGaps = []supporttable.Gap{
-	{ID: "R3", Release: supporttable.V161, Kind: supporttable.KindError, Fix: "#1362", Issue: "#1357",
-		Summary: "On Linux, a single value of 4 MiB or more (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument) cannot be written in these cases: a client opened without `WithEngine`; a client opened with `WithEngine` on a server that has no route marked `Async` or `UsesDriver` and does not set `AsyncHandlers`, when it is opened before the server starts (any engine) or after it starts on the Std engine. It works with `WithEngine` when the server has an `Async` or `UsesDriver` route or sets `AsyncHandlers` (any engine, opened before or after Start), and with `WithEngine` opened after Start on epoll, io_uring and adaptive. macOS and Windows do not have this limit. The limit stays through v1.6.0; raising it is planned for v1.6.1.",
-		Error:   "celeris/engine: worker write queue full",
-		Match:   "worker write queue full"},
+	{ID: "R3", Release: supporttable.V161, Kind: supporttable.KindError, Fix: "#1357", Issue: "#1357",
+		Summary: "On Linux, a single value above 64 MiB (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument) cannot be written by a client on a driver event loop: a client opened without `WithEngine`, and one opened with `WithEngine` on a server that has no route marked `Async` or `UsesDriver` and does not set `AsyncHandlers`, before the server starts (any engine) or after it starts on the Std engine. The error names the limit and the client stays usable (the connection is closed, and the pool dials a new one). A client that writes on a net.Conn has no limit: `WithEngine` on a server with an `Async` or `UsesDriver` route or `AsyncHandlers`, and `WithEngine` opened after Start on epoll, io_uring and adaptive. Values of up to 63 MiB work on every path. macOS and Windows do not have this limit. Splitting a large write is planned for v1.6.1.",
+		Error:   "celeris/engine: write of N bytes exceeds the per-write limit of 64 MiB",
+		Match:   "exceeds the per-write limit of 64 MiB"},
 }

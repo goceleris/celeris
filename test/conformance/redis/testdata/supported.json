@@ -322,7 +322,7 @@
       "rows": [
         {
           "id": "large-values",
-          "label": "Values up to 3 MiB, and values that contain CRLF, $, + or any byte",
+          "label": "Values up to 17 MiB, and values that contain CRLF, $, + or any byte",
           "returns": "the same bytes back",
           "works": [
             "Set",
@@ -337,7 +337,7 @@
         },
         {
           "id": "huge-values",
-          "label": "Values of 4 MiB and more",
+          "label": "Values above 64 MiB",
           "works": [],
           "fails": [
             {
@@ -417,10 +417,10 @@
     {
       "id": "R3",
       "release": "v1.6.1",
-      "summary": "On Linux, a single value of 4 MiB or more (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument) cannot be written in these cases: a client opened without `WithEngine`; a client opened with `WithEngine` on a server that has no route marked `Async` or `UsesDriver` and does not set `AsyncHandlers`, when it is opened before the server starts (any engine) or after it starts on the Std engine. It works with `WithEngine` when the server has an `Async` or `UsesDriver` route or sets `AsyncHandlers` (any engine, opened before or after Start), and with `WithEngine` opened after Start on epoll, io_uring and adaptive. macOS and Windows do not have this limit. The limit stays through v1.6.0; raising it is planned for v1.6.1.",
+      "summary": "On Linux, a single value above 64 MiB (`SET`, `RPUSH`, `HSET` and the other commands that carry one large argument) cannot be written by a client on a driver event loop: a client opened without `WithEngine`, and one opened with `WithEngine` on a server that has no route marked `Async` or `UsesDriver` and does not set `AsyncHandlers`, before the server starts (any engine) or after it starts on the Std engine. The error names the limit and the client stays usable (the connection is closed, and the pool dials a new one). A client that writes on a net.Conn has no limit: `WithEngine` on a server with an `Async` or `UsesDriver` route or `AsyncHandlers`, and `WithEngine` opened after Start on epoll, io_uring and adaptive. Values of up to 63 MiB work on every path. macOS and Windows do not have this limit. Splitting a large write is planned for v1.6.1.",
       "kind": "error",
-      "error": "celeris/engine: worker write queue full",
-      "fix": "#1362",
+      "error": "celeris/engine: write of N bytes exceeds the per-write limit of 64 MiB",
+      "fix": "#1357",
       "issue": "#1357"
     }
   ]

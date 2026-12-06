@@ -13,34 +13,32 @@ import (
 
 	"github.com/goceleris/celeris"
 	celredis "github.com/goceleris/celeris/driver/redis"
-	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // TestRESPLargeWriteBySituation runs a 5 MiB SET in every situation of the R3
-// case table, on a server the test starts itself. On Linux a single write of
-// 4 MiB or more fails with "worker write queue full" unless the client runs on
-// the event loops of a started server's engine, or on a server that has an
-// Async or UsesDriver route or sets AsyncHandlers:
+// case table, on a server the test starts itself. Before the driver loop's cap
+// was raised from 4 MiB to 64 MiB (#1362) a single write of 4 MiB or more failed
+// with "worker write queue full" unless the client ran on the event loops of a
+// started server's engine, or on a server that has an Async or UsesDriver route
+// or sets AsyncHandlers; it works in every situation now:
 //
-//	no WithEngine                                      fails (TestRESPLargeAndBinaryBulk)
+//	no WithEngine                                      TestRESPLargeAndBinaryBulk
 //	WithEngine, a route marked Async or UsesDriver,
-//	  or AsyncHandlers true                            works, opened before or after Start
-//	WithEngine, none of those, opened AFTER Start      works on epoll and adaptive, fails on std
-//	WithEngine, none of those, opened BEFORE Start     fails
+//	  or AsyncHandlers true                            opened before or after Start
+//	WithEngine, none of those, opened AFTER Start      on std, epoll and adaptive
+//	WithEngine, none of those, opened BEFORE Start     on std, epoll and adaptive
 //
-// The failing situations are classified R3 (a classified cell must fail with
-// the engine's queue error, and the run fails when one starts to work); the
-// working ones are ordinary cells. io_uring behaves as epoll in the case table
-// the situations come from (measured on main, a 5 MiB Set over std, epoll,
-// io_uring and adaptive); it is not run here, because a server that cannot
-// start an io_uring engine (a host with the syscall disabled) would fail the
-// suite, so its rows are recorded in the gap, not tested. The cases do not
-// depend on CELERIS_CONFORMANCE_ENGINE, so they run only when it is unset.
+// What is left of R3 is a write above 64 MiB on the paths that use the driver
+// loop, which TestLargeWrite (the largewrite tag) runs in every situation at 5,
+// 32, 63 and 65 MiB, and TestRESPLargeAndBinaryBulk runs standalone. io_uring is
+// not run here, because a server that cannot start an io_uring engine (a host
+// with the syscall disabled) would fail the suite; TestLargeWrite runs it. The
+// cases do not depend on CELERIS_CONFORMANCE_ENGINE, so they run only when it is
+// unset.
 func TestRESPLargeWriteBySituation(t *testing.T) {
 	if engineProvider() != nil {
 		return
 	}
-	known := rtKnownBugRunner(t, connectClient(t))
 	const size = 5 << 20
 	payload := bytes.Repeat([]byte("0123456789abcdef\r\n"), size/18+1)[:size]
 
@@ -54,9 +52,6 @@ func TestRESPLargeWriteBySituation(t *testing.T) {
 	for _, e := range engines {
 		for _, route := range routes {
 			for _, after := range []bool{false, true} {
-				// Fails: nothing marks the server as driver-aware, and the client
-				// opened before Start, or after Start on the std engine.
-				fails := route == "no-route" && (!after || !e.native)
 				order := "before-start"
 				if after {
 					order = "after-start"
@@ -126,23 +121,16 @@ func TestRESPLargeWriteBySituation(t *testing.T) {
 					k := uniqueKey(t, "r3")
 					cleanupKeys(t, c, k)
 					ctx := ctxWithTimeout(t, 60*time.Second)
-					roundTrip := func(t supporttable.T) {
-						if err := c.SetBytes(ctx, k, payload, 0); err != nil {
-							supporttable.Err(t, err, "SetBytes of %d bytes: %v", size, err)
-						}
-						got, err := c.GetBytes(ctx, k)
-						if err != nil {
-							supporttable.Err(t, err, "GetBytes: %v", err)
-						}
-						if !bytes.Equal(got, payload) {
-							t.Fatalf("GetBytes: %d bytes back, want %d", len(got), size)
-						}
+					if err := c.SetBytes(ctx, k, payload, 0); err != nil {
+						t.Fatalf("SetBytes of %d bytes: %v", size, err)
 					}
-					if fails {
-						known.Run(t, rtBugR3, rtKnownBugs, roundTrip)
-						return
+					got, err := c.GetBytes(ctx, k)
+					if err != nil {
+						t.Fatalf("GetBytes: %v", err)
 					}
-					roundTrip(t)
+					if !bytes.Equal(got, payload) {
+						t.Fatalf("GetBytes: %d bytes back, want %d", len(got), size)
+					}
 				})
 			}
 		}

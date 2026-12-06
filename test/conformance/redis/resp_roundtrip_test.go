@@ -229,17 +229,21 @@ func TestRESPReplyTypes(t *testing.T) {
 }
 
 // rtBulkSizes are the bulk value sizes TestRESPLargeAndBinaryBulk always runs.
-var rtBulkSizes = []int{1<<20 - 1, 1 << 20, 1<<20 + 1, 3<<20 + 13}
+// The two largest were the sizes of R3 (a SET of 4 MiB or more failed on Linux
+// when the client ran on the driver's own loop, whose cap was 4 MiB) before the
+// cap was raised to 64 MiB (#1362). TestRESPLargeWriteBySituation and, with the
+// largewrite tag, TestLargeWrite run the larger sizes on every path.
+var rtBulkSizes = []int{1<<20 - 1, 1 << 20, 1<<20 + 1, 3<<20 + 13, 4<<20 + 13, 17 << 20}
 
-// rtBulkSizesOverLinuxCap are the sizes that fail today (R3): on Linux the
-// standalone event loop (a client opened without WithEngine) caps one outbound
-// write at 4 MiB (driver/internal/eventloop maxPendingBytes), so a SET of a
-// value of 4 MiB or more fails with ErrQueueFull; Redis takes 512 MiB.
+// rtBulkSizesOverLoopLimit are the sizes that fail today (R3): on Linux a client
+// on a driver event loop (one opened without WithEngine, standalone) queues at
+// most 64 MiB of outbound bytes (engine.DriverWriteLimit), so a SET of a value
+// above it fails with ErrQueueFull, and an error that names the limit; Redis
+// takes 512 MiB. A client that writes on a net.Conn has no such limit.
 // TestRESPLargeAndBinaryBulk runs them on Linux, standalone, and requires them
-// to fail (supporttable.RunKnownBug), so the day the cap
-// is lifted the run fails until R3 is dropped from rtGaps and the table is
-// regenerated.
-var rtBulkSizesOverLinuxCap = []int{4<<20 + 13, 17 << 20}
+// to fail (supporttable.RunKnownBug), so the day writes are chunked (#1357) the
+// run fails until R3 is dropped from rtGaps and the table is regenerated.
+var rtBulkSizesOverLoopLimit = []int{65 << 20}
 
 // rtServerVersion is the version the server reports: "7.4.8", or "valkey 9.0.3"
 // for a Valkey server, which reports redis_version 7.2.4 for compatibility.
@@ -280,8 +284,8 @@ func rtKnownBugRunner(t *testing.T, c *celredis.Client) *supporttable.KnownBugs 
 	return supporttable.NewKnownBugs(t, rtServerVersion(t, c), rtClassifiedOn, rtFlaky, rtGaps)
 }
 
-// rtBugR3 is the classification of the sizes over the Linux cap.
-const rtBugR3 = "R3 a single value of 4 MiB or more cannot be written on Linux (the worker write queue is full)"
+// rtBugR3 is the classification of the sizes over the limit of the driver loop.
+const rtBugR3 = "R3 a single value above 64 MiB cannot be written on Linux on a path that uses the driver loop (the write exceeds the per-write limit)"
 
 // TestRESPLargeAndBinaryBulk: a bulk reply larger than the reader's 1 MiB
 // inline limit is copied out of the buffer, and CRLF, '$' and '+' inside a
@@ -301,16 +305,16 @@ func TestRESPLargeAndBinaryBulk(t *testing.T) {
 		payloads := map[string][]byte{"all_bytes_and_framing": framing}
 		sizes := append([]int{}, rtBulkSizes...)
 		over := map[string]bool{}
-		// The cap is the standalone loop's: a client opened on a server's engine
-		// (CELERIS_CONFORMANCE_ENGINE) writes these sizes, and macOS and Windows
-		// have no cap.
+		// The limit is the standalone loop's: a client opened on a server's engine
+		// (CELERIS_CONFORMANCE_ENGINE) may write these sizes, and macOS and Windows
+		// have no limit.
 		if runtime.GOOS == "linux" && engineProvider() == nil {
-			sizes = append(sizes, rtBulkSizesOverLinuxCap...)
+			sizes = append(sizes, rtBulkSizesOverLoopLimit...)
 		}
 		for _, n := range sizes {
 			name := "size_" + strconv.Itoa(n)
 			payloads[name] = bytes.Repeat([]byte("0123456789abcdef\r\n"), n/18+1)[:n]
-			over[name] = slices.Contains(rtBulkSizesOverLinuxCap, n)
+			over[name] = slices.Contains(rtBulkSizesOverLoopLimit, n)
 		}
 		for name, p := range payloads {
 			t.Run(name, func(t *testing.T) {
