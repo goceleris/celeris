@@ -644,7 +644,10 @@ func (c *Context) NoContent(code int) error {
 	return nil
 }
 
-// SetHeader sets a response header, replacing any existing value for the key.
+// SetHeader sets a response header, replacing any existing value for the key:
+// exactly one value is left, in the place of the first one, and the values
+// that [Context.AddHeader] added after it are dropped. Use AddHeader for a
+// header that is sent more than once (set-cookie).
 // Keys are lowercased for HTTP/2 compliance (RFC 7540 §8.1.2).
 // CRLF characters are stripped to prevent header injection.
 func (c *Context) SetHeader(key, value string) {
@@ -669,14 +672,50 @@ func (c *Context) SetHeader(key, value string) {
 	for i, h := range c.respHeaders {
 		if h[0] == k {
 			c.respHeaders[i][1] = v
+			if c.respMulti {
+				c.dropRespHeaders(i+1, k)
+			}
 			return
 		}
 	}
 	c.respHeaders = append(c.respHeaders, [2]string{k, v})
 }
 
+// dropRespHeaders removes every entry of k from respHeaders[from:], in place
+// and without allocating. The slots the list shrinks out of are cleared, so
+// reset (which clears up to len) leaves no stale header pointing into a
+// request buffer. It first scans without writing, so a list that holds no
+// duplicate is left untouched.
+//
+// Not inlined, on purpose: it runs only when respMulti says a duplicate may
+// exist, and inlined it would give SetHeader a larger frame on the path of a
+// key that is set once.
+//
+//go:noinline
+func (c *Context) dropRespHeaders(from int, k string) {
+	hs := c.respHeaders
+	// Read-only scan to the first entry to drop.
+	j := from
+	for j < len(hs) && hs[j][0] != k {
+		j++
+	}
+	if j == len(hs) {
+		return
+	}
+	for r := j + 1; r < len(hs); r++ {
+		if hs[r][0] != k {
+			hs[j] = hs[r]
+			j++
+		}
+	}
+	clear(hs[j:])
+	c.respHeaders = hs[:j]
+}
+
 // SetHeaderTrust replaces an existing header with the same key (or
-// appends a new one if absent) without sanitizing key or value. The
+// appends a new one if absent) without sanitizing key or value. Like
+// [Context.SetHeader] it leaves exactly one value for the key: the first
+// match takes the value and any later match is dropped. The
 // caller MUST guarantee:
 //
 //   - key is lowercase ASCII (no characters in [A-Z]) and contains no
@@ -693,13 +732,29 @@ func (c *Context) SetHeader(key, value string) {
 // validated input (e.g. request-id middleware writing a generated UUID
 // under a config-validated header name).
 func (c *Context) SetHeaderTrust(key, value string) {
-	for i, h := range c.respHeaders {
-		if h[0] == key {
-			c.respHeaders[i][1] = value
+	h := c.respHeaders
+	for i := range h {
+		if h[i][0] == key {
+			h[i][1] = value
+			if !c.respMulti {
+				return
+			}
+			// A duplicate may exist (see Context.respMulti): drop the later
+			// entries. Written out here, with no call, so the function stays
+			// inlinable into its callers (inline cost under 80).
+			w := i + 1
+			for _, e := range h[w:] {
+				if e[0] != key {
+					h[w] = e
+					w++
+				}
+			}
+			clear(h[w:])
+			c.respHeaders = h[:w]
 			return
 		}
 	}
-	c.respHeaders = append(c.respHeaders, [2]string{key, value})
+	c.respHeaders = append(h, [2]string{key, value})
 }
 
 // AppendRespHeader appends a response header without sanitization or
@@ -719,6 +774,7 @@ func (c *Context) SetHeaderTrust(key, value string) {
 // Use [Context.SetHeader] when any of these invariants might not hold
 // — it is the safe default.
 func (c *Context) AppendRespHeader(key, value string) {
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{key, value})
 }
 
@@ -742,6 +798,7 @@ func (c *Context) AddHeader(key, value string) {
 			break
 		}
 	}
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{k, v})
 }
 
@@ -754,6 +811,7 @@ func (c *Context) varyOn(name string) {
 			return
 		}
 	}
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{"vary", name})
 }
 
@@ -808,6 +866,7 @@ func (c *Context) ResponseHeaders() [][2]string {
 // to replay stored responses. The provided headers are copied; the caller
 // retains ownership of the slice.
 func (c *Context) SetResponseHeaders(headers [][2]string) {
+	c.respMulti = true
 	if len(headers) <= len(c.respHdrBuf) {
 		copy(c.respHdrBuf[:len(headers)], headers)
 		c.respHeaders = c.respHdrBuf[:len(headers)]
@@ -1271,17 +1330,12 @@ func (c *Context) FileFromFS(name string, fsys fs.FS) error {
 	return c.Blob(200, contentType, data)
 }
 
-// delRespHeader removes the response header key (lowercase, as SetHeader
-// stores it) if it is set.
+// delRespHeader removes every value of the response header key (lowercase, as
+// SetHeader stores it), if it is set.
 func (c *Context) delRespHeader(key string) {
-	for i, h := range c.respHeaders {
-		if h[0] == key {
-			last := len(c.respHeaders) - 1
-			copy(c.respHeaders[i:], c.respHeaders[i+1:])
-			// The slot past the new end is cleared, so reset (which clears up to
-			// len) leaves no stale header pointing into a request buffer.
-			c.respHeaders[last] = [2]string{}
-			c.respHeaders = c.respHeaders[:last]
+	for i := range c.respHeaders {
+		if c.respHeaders[i][0] == key {
+			c.dropRespHeaders(i, key)
 			return
 		}
 	}

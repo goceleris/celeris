@@ -129,6 +129,14 @@ type Context struct {
 	written     bool
 	aborted     bool
 	hijacked    bool // a Hijack succeeded: Detach leaves the connection to the caller
+	// respMulti: respHeaders may hold two entries with the same key. Set by
+	// every method that appends an entry without looking for its key
+	// (AddHeader, AppendRespHeader, varyOn) and by SetResponseHeaders; cleared
+	// by reset. SetHeader and SetHeaderTrust never add a second entry for a
+	// key, so while it is false a set that found its key has nothing more to
+	// look for and returns. It sits in the padding after the three bools:
+	// Context keeps its size and every field its offset.
+	respMulti bool
 
 	queryCache  url.Values
 	queryCached bool
@@ -701,6 +709,7 @@ func (c *Context) reset() {
 	c.written = false
 	c.aborted = false
 	c.hijacked = false
+	c.respMulti = false
 	c.bytesWritten = 0
 	c.maxFormSize = 0
 	c.requestID = ""
