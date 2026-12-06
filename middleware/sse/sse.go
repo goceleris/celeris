@@ -681,9 +681,11 @@ func New(config ...Config) celeris.HandlerFunc {
 				releaseClient(client)
 				// Ask the engine to reap the connection now that the
 				// stream is over. After Detach the native engines apply
-				// none of their configured timeouts to this conn
-				// (checkTimeouts honours only IdleDeadlineNs on Detached
-				// conns) and never serve another request on it, so without
+				// neither ReadTimeout nor IdleTimeout to this conn (checkTimeouts
+				// honours only IdleDeadlineNs for them on Detached conns; the
+				// write timeout applies as "no progress for WriteTimeout", see
+				// the package documentation) and never serve another request on
+				// it, so without
 				// this a finished SSE conn stays open, holding its fd and
 				// connState, until the peer happens to close. This is not
 				// what protects the stream from bytes the peer sends on the

@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/goceleris/celeris/internal/conn"
 )
 
 // BrokerPolicy controls what happens to a slow subscriber whose
@@ -149,7 +151,10 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // Subscribe registers c to receive every subsequent Publish. Spawns a
 // drain goroutine that calls [Client.WritePreparedEvent] for each event.
 // Returns an unsubscribe function the handler MUST defer; calling it
-// twice is safe.
+// twice is safe. It waits for the drain goroutine to finish, except on an event
+// loop thread (a handler the engine runs inline), where it returns once the
+// subscriber is removed: the drain can be waiting behind a [Client.Send] of c
+// that waits for its client.
 //
 // Subscribing a Client to a Broker that has already been Close()'d is a
 // no-op — the returned unsubscribe is also a no-op.
@@ -179,7 +184,14 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 	return func() {
 		once.Do(func() {
 			b.removeSubscriber(c, s)
-			<-s.done
+			// The drain may be queued behind a Send of c that waits for the
+			// client (c.mu is held across the wait), which an event loop thread
+			// must not wait for: there the join is skipped. The drain exits on
+			// its own, and releaseClient waits for it (brokerRefs) before c
+			// goes back to its pool.
+			if !conn.OnLoopThread() {
+				<-s.done
+			}
 		})
 	}
 }
@@ -207,7 +219,7 @@ func (b *Broker) drain(c *Client, s *brokerSubscriber) {
 	stop := context.AfterFunc(c.Context(), func() { b.removeSubscriber(c, s) })
 	defer stop()
 	for pe := range s.queue {
-		if err := c.WritePreparedEvent(pe); err != nil {
+		if err := c.writePrepared(pe); err != nil {
 			return
 		}
 	}

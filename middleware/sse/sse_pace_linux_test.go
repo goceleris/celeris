@@ -713,7 +713,8 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 		elapsed time.Duration
 	}
 	for _, eng := range paceEngines() {
-		start := func(t *testing.T, cfg sse.Config) (addr string, cli chan *paceWatch, pokeCh chan poke) {
+		sendPoke := func(c *sse.Client) error { return c.Send(sse.Event{Data: "poke"}) }
+		start := func(t *testing.T, cfg sse.Config, pokeFn func(*sse.Client) error) (addr string, cli chan *paceWatch, pokeCh chan poke) {
 			sse.SetPace(t, 256<<10, 64<<10)
 			cli = make(chan *paceWatch, 1)
 			pokeCh = make(chan poke, 1)
@@ -735,10 +736,11 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 
 			addr, _, _ = paceServer(t, celeris.Config{Engine: eng, AsyncHandlers: false}, func(s *celeris.Server) {
 				s.GET("/events", sse.New(cfg))
+				s.GET("/ping", func(c *celeris.Context) error { return c.String(200, "pong") })
 				// not Async: runs inline on the event loop of its connection
 				s.GET("/poke", func(c *celeris.Context) error {
 					began := time.Now()
-					err := cl.Load().Send(sse.Event{Data: "poke"})
+					err := pokeFn(cl.Load())
 					pokeCh <- poke{err, time.Since(began)}
 					closeDone.Do(func() { close(pokeDone) })
 					return c.String(200, "ok")
@@ -747,22 +749,44 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 			t.Cleanup(func() { closeDone.Do(func() { close(pokeDone) }) }) // a test that failed before the poke
 			return addr, cli, pokeCh
 		}
+		// doPoke calls /poke, which runs the inline handler on the loop of its
+		// connection, and then /ping on the same connection (so on the same loop):
+		// the loop must answer it.
 		doPoke := func(t *testing.T, addr string, ch chan poke) poke {
 			t.Helper()
+			pinged := make(chan error, 1)
 			go func() {
 				c := &http.Client{Timeout: 20 * time.Second}
-				if resp, err := c.Get("http://" + addr + "/poke"); err == nil {
+				resp, err := c.Get("http://" + addr + "/poke")
+				if err != nil {
+					pinged <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				c.Timeout = 3 * time.Second
+				resp, err = c.Get("http://" + addr + "/ping")
+				if err == nil {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 				}
+				pinged <- err
 			}()
+			var p poke
 			select {
-			case p := <-ch:
-				return p
+			case p = <-ch:
 			case <-time.After(20 * time.Second):
 				t.Fatal("the inline handler did not finish: the loop is held")
 			}
-			return poke{}
+			select {
+			case err := <-pinged:
+				if err != nil {
+					t.Errorf("the loop did not answer after the inline handler: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("no answer to /ping after the inline handler")
+			}
+			return p
 		}
 		t.Run(eng.String()+"/send-while-waiting", func(t *testing.T) {
 			var sent atomic.Int64
@@ -773,7 +797,7 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 					}
 					sent.Add(1)
 				}
-			}})
+			}}, sendPoke)
 			paceRawStuckClient(t, addr)
 			w := <-cli
 			paceWaitStuck(t, &sent, func() bool { return w.unsent.Load() > 256<<10 })
@@ -790,7 +814,7 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 				// one event far over the mark and the kernel's buffers, then nothing
 				_ = c.Send(sse.Event{Data: strings.Repeat("y", 16<<20)})
 				<-c.Context().Done()
-			}})
+			}}, sendPoke)
 			paceRawStuckClient(t, addr)
 			w := <-cli
 			for dl := time.Now().Add(20 * time.Second); w.unsent.Load() <= 256<<10; {
@@ -820,7 +844,7 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 						sent.Add(1)
 					}
 				},
-			})
+			}, sendPoke)
 			paceRawStuckClient(t, addr)
 			w := <-cli
 			paceWaitStuck(t, &sent, func() bool { return w.depth.Load() == 2 })
@@ -830,6 +854,63 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 			}
 			if p.elapsed > time.Second {
 				t.Errorf("the inline Send took %v", p.elapsed)
+			}
+		})
+		// Every exported call that takes the Client's write lock is refused or
+		// does not wait on a loop thread: WritePreparedEvent (refused, as Send
+		// is) and the unsubscribe function of Broker.Subscribe, whose join of
+		// the drain goroutine (queued behind the Send that waits) is skipped.
+		t.Run(eng.String()+"/writeprepared-while-waiting", func(t *testing.T) {
+			var sent atomic.Int64
+			pe := sse.NewPreparedEvent(sse.Event{Data: "poke"})
+			addr, cli, pokeCh := start(t, sse.Config{Handler: func(c *sse.Client) {
+				for i := 1; i <= 4000; i++ {
+					if c.Send(sse.Event{Data: paceBody}) != nil {
+						return
+					}
+					sent.Add(1)
+				}
+			}}, func(c *sse.Client) error { return c.WritePreparedEvent(pe) })
+			paceRawStuckClient(t, addr)
+			w := <-cli
+			paceWaitStuck(t, &sent, func() bool { return w.unsent.Load() > 256<<10 })
+			p := doPoke(t, addr, pokeCh)
+			if !errors.Is(p.err, celeris.ErrWaitOnLoop) {
+				t.Errorf("the inline WritePreparedEvent returned %v, want ErrWaitOnLoop", p.err)
+			}
+			if p.elapsed > time.Second {
+				t.Errorf("the inline WritePreparedEvent took %v", p.elapsed)
+			}
+		})
+		t.Run(eng.String()+"/unsubscribe-while-drain-waits", func(t *testing.T) {
+			var sent atomic.Int64
+			b := sse.NewBroker(sse.BrokerConfig{})
+			t.Cleanup(b.Close)
+			var unsub atomic.Pointer[func()]
+			addr, cli, pokeCh := start(t, sse.Config{Handler: func(c *sse.Client) {
+				u := b.Subscribe(c)
+				unsub.Store(&u)
+				for i := 1; i <= 4000; i++ {
+					if c.Send(sse.Event{Data: paceBody}) != nil {
+						break
+					}
+					sent.Add(1)
+				}
+				u()
+			}}, func(*sse.Client) error {
+				(*unsub.Load())()
+				return nil
+			})
+			paceRawStuckClient(t, addr)
+			w := <-cli
+			paceWaitStuck(t, &sent, func() bool { return w.unsent.Load() > 256<<10 && unsub.Load() != nil })
+			// an event for the subscriber: its drain takes it and queues for the
+			// Client's lock, which the Send that waits holds
+			b.Publish(sse.Event{Data: "queued behind the wait"})
+			time.Sleep(300 * time.Millisecond)
+			p := doPoke(t, addr, pokeCh)
+			if p.elapsed > time.Second {
+				t.Errorf("the inline unsubscribe took %v", p.elapsed)
 			}
 		})
 	}
