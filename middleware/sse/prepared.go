@@ -41,7 +41,8 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // while a Send of the same Client waits for the client (blocking mode, or
 // [Config.OnSlowClient] set) it waits for that Send. On an event loop thread (a
 // handler the engine runs inline) it does not: it returns celeris.ErrWaitOnLoop
-// at once when the lock is held by a Send that waits, as [Client.Send] does. Call
+// at once when the lock is held by a Send, or the queued drain, that waits, as
+// [Client.Send] does. Call
 // it from a goroutine to fan an event out to Clients that can wait.
 //
 // Always synchronous (writes to the wire under the lock) — bypasses

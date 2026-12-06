@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"strconv"
 	"strings"
@@ -734,7 +735,7 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 				<-pokeDone
 			}
 
-			addr, _, _ = paceServer(t, celeris.Config{Engine: eng, AsyncHandlers: false}, func(s *celeris.Server) {
+			addr, _, _ = paceServer(t, celeris.Config{Engine: eng, AsyncHandlers: false, WriteTimeout: 3 * time.Second}, func(s *celeris.Server) {
 				s.GET("/events", sse.New(cfg))
 				s.GET("/ping", func(c *celeris.Context) error { return c.String(200, "pong") })
 				// not Async: runs inline on the event loop of its connection
@@ -765,10 +766,18 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 				c.Timeout = 3 * time.Second
-				resp, err = c.Get("http://" + addr + "/ping")
+				reused := false
+				req, _ := http.NewRequest("GET", "http://"+addr+"/ping", nil)
+				req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+					GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused },
+				}))
+				resp, err = c.Do(req)
 				if err == nil {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
+					if !reused {
+						err = errors.New("the /ping did not reuse the connection of /poke, so it did not test the same loop")
+					}
 				}
 				pinged <- err
 			}()
@@ -913,6 +922,59 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 				t.Errorf("the inline unsubscribe took %v", p.elapsed)
 			}
 		})
+
+		// Broker.Publish from an inline handler waits for every OnSlowSubscriber
+		// callback; the callbacks run on goroutines and a callback that writes to
+		// its Client queues behind the Send that waits, which is what fills the
+		// subscriber's queue in the first place. On a loop thread Publish must
+		// not wait for them.
+		type slowCb struct {
+			name string
+			cb   func(*sse.Client, *sse.PreparedEvent) sse.BrokerPolicy
+		}
+		for _, sc := range []slowCb{
+			{"send-comment", func(c *sse.Client, _ *sse.PreparedEvent) sse.BrokerPolicy {
+				_ = c.SendComment("lagging")
+				return sse.BrokerPolicyDrop
+			}},
+			{"send-event", func(c *sse.Client, _ *sse.PreparedEvent) sse.BrokerPolicy {
+				_ = c.Send(sse.Event{Data: "lagging"})
+				return sse.BrokerPolicyDrop
+			}},
+			{"nothing", func(*sse.Client, *sse.PreparedEvent) sse.BrokerPolicy { return sse.BrokerPolicyDrop }},
+			{"remove", func(*sse.Client, *sse.PreparedEvent) sse.BrokerPolicy { return sse.BrokerPolicyRemove }},
+			{"close", func(*sse.Client, *sse.PreparedEvent) sse.BrokerPolicy { return sse.BrokerPolicyClose }},
+		} {
+			t.Run(eng.String()+"/publish-slow-subscriber-"+sc.name, func(t *testing.T) {
+				var sent atomic.Int64
+				b := sse.NewBroker(sse.BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: sc.cb})
+				t.Cleanup(b.Close)
+				var subscribed atomic.Bool
+				addr, cli, pokeCh := start(t, sse.Config{Handler: func(c *sse.Client) {
+					u := b.Subscribe(c)
+					defer u()
+					subscribed.Store(true)
+					for i := 1; i <= 4000; i++ {
+						if c.Send(sse.Event{Data: paceBody}) != nil {
+							return
+						}
+						sent.Add(1)
+					}
+				}}, func(*sse.Client) error {
+					for range 4 {
+						b.Publish(sse.Event{Data: "p"})
+					}
+					return nil
+				})
+				paceRawStuckClient(t, addr)
+				w := <-cli
+				paceWaitStuck(t, &sent, func() bool { return w.unsent.Load() > 256<<10 && subscribed.Load() })
+				p := doPoke(t, addr, pokeCh)
+				if p.elapsed > time.Second {
+					t.Errorf("4 inline Publishes took %v", p.elapsed)
+				}
+			})
+		}
 	}
 }
 
