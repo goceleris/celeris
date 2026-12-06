@@ -1,0 +1,78 @@
+//go:build linux
+
+package iouring
+
+import (
+	"runtime"
+	"sync/atomic"
+
+	"github.com/goceleris/celeris/internal/engine"
+)
+
+// testHookWSYield, when set, runs at every yield, on the worker's goroutine
+// just before runtime.Gosched. A test seam: a load and a nil test per yield,
+// in production nil. It is not a counter every worker shares: that would be a
+// locked add on one cache line from every worker, once per yield.
+var testHookWSYield atomic.Pointer[func()]
+
+// wrapWSDelivery wraps the WebSocket delivery callback of the connection cs,
+// which the upgrade installed before the connection detached, so that a recv
+// it takes can ask for the worker's yield (yieldAfterWSBatch). The wrapper
+// delivers first, so the reader is already woken when the flag is set.
+//
+// It runs where the callback runs: on the worker thread, inside ProcessH1, for
+// a connection the worker serves inline. A connection promoted to its dispatch
+// goroutine (a route marked async) is fed by that goroutine; the wrapper
+// leaves Worker state alone for it, so such a connection never yields, which
+// also keeps wsPending to the worker thread. The yield is the worker's, made
+// after the batch, once, and never for a frame a dispatch goroutine delivered.
+//
+// The read size is the length of the data handed over, one recv; the
+// per-connection mark of a big read (engine.WSYieldRead, see
+// engine.WSBigReadDiv) lives in the closure, so connState has no field for it.
+// The size is measured against Config.BufferSize, which is the size of both
+// the per-connection recv buffer and a provided buffer of the ring.
+func (w *Worker) wrapWSDelivery(cs *connState, deliver func([]byte)) func([]byte) {
+	var rd engine.WSYieldRead
+	return func(data []byte) {
+		deliver(data)
+		if cs.asyncPromoted.Load() {
+			return
+		}
+		if rd.Note(len(data), w.resolved.BufferSize) {
+			w.wsPending = true
+		}
+	}
+}
+
+// yieldAfterWSBatch is the worker's one runtime.Gosched, made just before it
+// waits again, when a recv of the batch that ended was handed to a WebSocket
+// reader that asked for it (wrapWSDelivery). The worker goroutine is locked to
+// its thread, so Gosched stops the thread and hands the processor, with the
+// reader just woken in its run-next slot, to another thread at once; the
+// worker resumes when a processor takes it from the global queue. Worker
+// thread only.
+//
+// The SQEs the batch queued (the re-arm of the recv, and a SEND when the
+// reply was staged) are submitted first, with their own io_uring_enter, so
+// the yield never holds anything back: the combined submit-and-wait the loop
+// makes next would otherwise run after it. That is the one extra syscall a
+// yielding batch costs, and the wait that follows is then the timed one
+// (nothing is pending). A submit that fails skips the yield and leaves the
+// error to the wait below, which meets it again. SQPOLL needs no submit: the
+// kernel thread takes the SQEs.
+//
+// The flag is cleared here, so one batch yields at most once, and a batch with
+// no such recv never sets it.
+func (w *Worker) yieldAfterWSBatch() {
+	w.wsPending = false
+	if !w.sqpoll && w.ring != nil && w.ring.Pending() > 0 {
+		if _, err := w.ring.Submit(); err != nil {
+			return
+		}
+	}
+	if h := testHookWSYield.Load(); h != nil {
+		(*h)()
+	}
+	runtime.Gosched()
+}
