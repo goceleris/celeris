@@ -108,10 +108,10 @@ type wireCase struct {
 	body         string
 }
 
-// An empty answer says "content-length: 0" on every engine, over HTTP/1.1 and
-// HTTP/2 (the std engine would frame it as chunked without it).
 const content100 = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
 
+// wireCases: an empty answer says "content-length: 0" on every engine, over
+// HTTP/1.1 and HTTP/2 (the std engine would frame it as chunked without it).
 var wireCases = []wireCase{
 	{method: "GET", path: "/cl-fewer", status: 200, hdr: map[string][]string{"content-length": {"2"}, "content-type": {"text/plain"}}, body: "ok"},
 	{method: "GET", path: "/cl-more", status: 200, hdr: map[string][]string{"content-length": {"5"}, "content-type": {"text/plain"}}, body: "hello"},
@@ -137,9 +137,9 @@ var wireCases = []wireCase{
 	{method: "GET", path: "/sc", reqHdr: map[string]string{"Range": "bytes=10-19"}, status: 206, hdr: map[string][]string{"content-length": {"10"}, "content-range": {"bytes 10-19/100"}}, body: "0123456789"},
 	{method: "HEAD", path: "/early", status: 200, hdr: map[string][]string{"content-length": {"7"}, "content-type": {"text/plain"}}},
 	{method: "GET", path: "/early", status: 200, hdr: map[string][]string{"content-length": {"7"}}, body: "seven!!"},
-	// An empty answer says content-length: 0 over HTTP/1.1 (the std engine
-	// would frame it as chunked otherwise); a handler's Transfer-Encoding is not
-	// copied.
+	// An empty answer says content-length: 0 over HTTP/1.1 and HTTP/2 (the std
+	// engine would frame it as chunked otherwise); a handler's Transfer-Encoding
+	// is not copied.
 	{method: "GET", path: "/empty200", status: 200, hdr: map[string][]string{"content-type": nil, "content-length": {"0"}, "transfer-encoding": nil}},
 	{method: "GET", path: "/empty404", status: 404, hdr: map[string][]string{"content-type": nil, "content-length": {"0"}, "transfer-encoding": nil}},
 	// A declared length is ignored on 204 and 304, for GET and for HEAD (205 and

@@ -30,7 +30,9 @@ import (
 // Content-Type exists at all, the type is detected from the first 512 bytes of
 // the body as net/http does (application/octet-stream when the handler set
 // Content-Encoding), and an empty body gets none. A 204 or 304 goes out
-// without a body and without a Content-Length.
+// without a body and without a Content-Length. A HEAD answered with an empty
+// body keeps the length the handler declared, as net/http does, except on a
+// 204, 205, 304 or 1xx status, which carry none.
 // [github.com/goceleris/celeris/middleware/adapters.ReverseProxy] runs through
 // Adapt and follows the same rule.
 //
