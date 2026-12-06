@@ -47,6 +47,10 @@ type BrokerConfig struct {
 	// websocket.HubConfig.OnSlowConn defaults to Close instead — a
 	// dropped WS frame would corrupt the message-boundary contract,
 	// so the safer default is to evict the bad peer.
+	//
+	// From a handler running on the event loop a removed or closed subscriber
+	// may still be registered for a moment after Publish returns (see
+	// [Broker.PublishPrepared]).
 	OnSlowSubscriber func(c *Client, pe *PreparedEvent) BrokerPolicy
 
 	// SlowSubscriberConcurrency caps the number of in-flight per-
@@ -149,12 +153,14 @@ func NewBroker(cfg BrokerConfig) *Broker {
 }
 
 // Subscribe registers c to receive every subsequent Publish. Spawns a
-// drain goroutine that calls [Client.WritePreparedEvent] for each event.
+// drain goroutine that writes each event as [Client.WritePreparedEvent]
+// does, without waiting for the client on the native engines.
 // Returns an unsubscribe function the handler MUST defer; calling it
 // twice is safe. It waits for the drain goroutine to finish, except on an event
 // loop thread (a handler the engine runs inline), where it returns once the
 // subscriber is removed: the drain can be waiting behind a [Client.Send] of c
-// that waits for its client.
+// that waits for its client, and events already queued for the subscriber, up
+// to [BrokerConfig.SubscriberBuffer], can still reach the wire after it returns.
 //
 // Subscribing a Client to a Broker that has already been Close()'d is a
 // no-op — the returned unsubscribe is also a no-op.
@@ -253,7 +259,14 @@ func (b *Broker) Publish(e Event) *PreparedEvent {
 // rather than the sum across subscribers. PublishPrepared waits for
 // every callback and its policy's unregistration before returning, so
 // when it returns a subscriber the policy removed or closed is no longer
-// registered, and under [BrokerPolicyClose] its context is cancelled.
+// registered, and under [BrokerPolicyClose] its context is cancelled. The
+// exception is a call from a handler running on the event loop (a route the
+// engine runs inline): there it returns without waiting, a goroutine settles the
+// slow subscribers, and a removed or closed subscriber may still be registered
+// for a moment after PublishPrepared returns. A callback can write to its Client,
+// and that write can wait for a client that reads slowly, which a loop thread
+// must not do. A call that finds no slow subscriber, or has no policy set, is
+// the same everywhere.
 //
 // It does not wait for the slow subscriber's client (celeris#926). That
 // client is slow because its writes block: under [BrokerPolicyRemove]
@@ -307,6 +320,23 @@ func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 		return
 	}
 
+	// From a handler the engine runs inline (an event loop thread) the rest does
+	// not run here: it waits for every OnSlowSubscriber callback, which can write
+	// to its Client and so wait for a client that reads slowly, and a loop thread
+	// must not wait for that. One goroutine settles the slow subscribers and
+	// Publish returns. The test is made only here, for a Publish that has a slow
+	// subscriber and a policy; every other Publish returns above.
+	if conn.OnLoopThread() {
+		go b.settleSlow(policy, pe, slowClients, slowStates)
+		return
+	}
+	b.settleSlow(policy, pe, slowClients, slowStates)
+}
+
+// settleSlow applies the slow-subscriber policy to the subscribers whose queue
+// was full at a Publish and waits for the callbacks and their unregistrations:
+// the tail of [Broker.PublishPrepared].
+func (b *Broker) settleSlow(policy func(*Client, *PreparedEvent) BrokerPolicy, pe *PreparedEvent, slowClients []*Client, slowStates []*brokerSubscriber) {
 	// Concurrency cap is materialised once on the Broker (see NewBroker).
 	// Re-aliased here so the loop body reads sema, not b.slowSema.
 	sema := b.slowSema
