@@ -195,3 +195,78 @@ func TestAdaptSetStripsNewlines(t *testing.T) {
 		t.Errorf("a header line was injected: %q", got)
 	}
 }
+
+// A handler that sets no Content-Type sends no empty Content-Type line: a body
+// gets the type net/http detects from its first 512 bytes, an empty body none.
+func TestAdaptNoContentType(t *testing.T) {
+	got := adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html><body>hi</body></html>"))
+	})
+	wantLines(t, got, "content-type", "text/html; charset=utf-8")
+	got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("plain words"))
+	})
+	wantLines(t, got, "content-type", "text/plain; charset=utf-8")
+	got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte{0x00, 0x01, 0x02, 0xff})
+	})
+	wantLines(t, got, "content-type", "application/octet-stream")
+	// An empty value counts as none.
+	got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "")
+		_, _ = w.Write([]byte("x"))
+	})
+	wantLines(t, got, "content-type", "text/plain; charset=utf-8")
+	// An encoded body is not detected.
+	got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write([]byte("<html>"))
+	})
+	wantLines(t, got, "content-type", "application/octet-stream")
+	// No body: no Content-Type line, in any status.
+	for _, code := range []int{0, http.StatusNoContent, http.StatusNotFound} {
+		got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+			if code != 0 {
+				w.WriteHeader(code)
+			}
+		})
+		if v, ok := got["content-type"]; ok {
+			t.Errorf("status %d, no body: content-type lines = %q, want none", code, v)
+		}
+	}
+	// A type the handler set is used as it is.
+	got = adaptHeaderLines(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("<html>"))
+	})
+	wantLines(t, got, "content-type", "application/json")
+}
+
+// A handler key that carries CR, LF or NUL is classified by the name the
+// response stores, so "Set-Cookie\r" appends to the cookies like "Set-Cookie".
+func TestAdaptHeaderKeyWithControlBytes(t *testing.T) {
+	got := adaptHeaderLines(t,
+		[][2]string{{"set-cookie", "sid=1"}, {"vary", "Origin"}},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["Set-Cookie\r"] = []string{"x=1"}
+			w.Header()["Vary\n"] = []string{"Accept"}
+		})
+	wantLines(t, got, "set-cookie", "sid=1", "x=1")
+	wantLines(t, got, "vary", "Origin", "Accept")
+}
+
+// More distinct replaced names than the fixed list holds still replace once.
+func TestAdaptManyReplacedNames(t *testing.T) {
+	var before [][2]string
+	for i := range 12 {
+		before = append(before, [2]string{"x-n" + string(rune('a'+i)), "mw"})
+	}
+	got := adaptHeaderLines(t, before, func(w http.ResponseWriter, _ *http.Request) {
+		for i := range 12 {
+			w.Header().Set("X-N"+string(rune('a'+i)), "h")
+		}
+	})
+	for _, kv := range before {
+		wantLines(t, got, kv[0], "h")
+	}
+}

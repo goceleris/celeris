@@ -1,0 +1,92 @@
+// Package hdrcopy copies the header map a net/http handler or middleware left
+// into a celeris response, with the replace-first-then-add rule. It is shared
+// by celeris.Adapt and middleware/adapters, so both put the same header on the
+// wire for the same net/http header map.
+package hdrcopy
+
+import (
+	"net/http"
+	"slices"
+	"strings"
+)
+
+// Writer is the part of *celeris.Context the copy uses.
+type Writer interface {
+	SetHeader(key, value string)
+	AddHeader(key, value string)
+}
+
+// AppendOnly reports whether the lowercase header name lk carries several
+// lines by design, so a value in the net/http header map is appended to the
+// lines on the response instead of replacing them: a net/http handler cannot
+// tell Add from Set once it has run, and dropping a cookie or a Vary value a
+// middleware set would be worse than a repeated line.
+func AppendOnly(lk string) bool {
+	switch lk {
+	case "set-cookie", "vary", "link", "warning", "www-authenticate",
+		"proxy-authenticate", "via", "server-timing":
+		return true
+	}
+	return false
+}
+
+// Copy writes the header map h to dst. For each name the first value replaces
+// what dst holds (as the handler's Header().Set does) and the others are added,
+// except for append-only names (see [AppendOnly]), whose values are all added.
+// Names are compared after lowercasing and after CR, LF and NUL are stripped
+// (the form the response stores), and names that differ only in case count as
+// one name, so exactly one of them replaces. An empty value list leaves the
+// response's header as it is.
+//
+// With takeContentType, Content-Type is not written: Copy returns its first
+// value for the caller to pass to Context.Blob, which writes the response's
+// content type itself. Otherwise Content-Type is copied like any other name and
+// the result is empty.
+func Copy(dst Writer, h http.Header, takeContentType bool) (contentType string) {
+	var buf [8]string
+	replaced := buf[:0]
+	for key, values := range h {
+		lk := lowerKey(key)
+		if takeContentType && lk == "content-type" {
+			if len(values) > 0 {
+				contentType = values[0]
+			}
+			continue // Blob sets content-type from its parameter
+		}
+		if len(values) > 0 && !AppendOnly(lk) && !slices.Contains(replaced, lk) {
+			dst.SetHeader(lk, values[0])
+			replaced = append(replaced, lk)
+			values = values[1:]
+		}
+		for _, v := range values {
+			dst.AddHeader(lk, v)
+		}
+	}
+	return contentType
+}
+
+// lowerKey lowercases s and strips CR, LF and NUL, without allocating when s
+// is already lowercase and clean.
+func lowerKey(s string) string {
+	upper := false
+	for i := range len(s) {
+		c := s[i]
+		if c == '\r' || c == '\n' || c == 0 {
+			return strings.ToLower(strings.Map(dropCtl, s))
+		}
+		if c >= 'A' && c <= 'Z' {
+			upper = true
+		}
+	}
+	if upper {
+		return strings.ToLower(s)
+	}
+	return s
+}
+
+func dropCtl(r rune) rune {
+	if r == '\r' || r == '\n' || r == 0 {
+		return -1
+	}
+	return r
+}

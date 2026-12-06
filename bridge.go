@@ -5,9 +5,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/goceleris/celeris/internal/hdrcopy"
 )
 
 // Adapt wraps a standard net/http Handler so it can be used as a celeris
@@ -15,11 +16,18 @@ import (
 //
 // A header the handler sets replaces the one a celeris middleware set earlier
 // under the same name (CORS's Access-Control-Allow-Origin, a request ID), and
-// further values the handler holds for the name are added, as net/http's
-// Header.Set and Header.Add do. Headers that carry several lines by design
+// further values the handler holds for the name are added. The handler's map
+// does not say whether a value came from Set or Add, so an Add on such a name
+// replaces too. Headers that carry several lines by design
 // (Set-Cookie, Vary, Link, Warning, WWW-Authenticate, Proxy-Authenticate, Via,
 // Server-Timing) are always appended, so a cookie or a Vary value set earlier
 // survives. A header the handler did not touch is left as it was.
+// Content-Type is the exception: the handler's value is the response's content
+// type, and a Content-Type a middleware set earlier is not replaced (it goes
+// out as a second line). A handler that sets none gets the type net/http
+// detects from the first 512 bytes of the body (application/octet-stream when
+// the handler set Content-Encoding), and no Content-Type for an empty body. [github.com/goceleris/celeris/middleware/adapters.ReverseProxy]
+// runs through Adapt and follows the same rule.
 //
 // The adapted handler receives a reconstructed *http.Request
 // with headers, body, and context from the celeris Context. Response body
@@ -35,58 +43,30 @@ func Adapt(h http.Handler) HandlerFunc {
 
 		h.ServeHTTP(rw, req)
 
-		contentType := copyHandlerHeaders(c, rw.header)
+		contentType := hdrcopy.Copy(c, rw.header, true)
 
 		code := rw.code
 		if code == 0 {
 			code = http.StatusOK
 		}
-		return c.Blob(code, contentType, rw.body.Bytes())
-	}
-}
-
-// appendOnlyHeader reports whether the lowercase header name lk carries several
-// lines by design, so a value the handler holds is appended to the lines on the
-// response instead of replacing them: a net/http handler cannot tell Add from
-// Set once it has run, and dropping a cookie or a Vary value a middleware set
-// would be worse than a repeated line.
-func appendOnlyHeader(lk string) bool {
-	switch lk {
-	case "set-cookie", "vary", "link", "warning", "www-authenticate",
-		"proxy-authenticate", "via", "server-timing":
-		return true
-	}
-	return false
-}
-
-// copyHandlerHeaders writes the header map a net/http handler left to the
-// response and returns the handler's Content-Type, which the caller passes to
-// Blob. For each name the first value replaces what the response holds (as the
-// handler's Header().Set does) and the others are added, except for
-// append-only names (see appendOnlyHeader). Names that differ only in case
-// count as one name, so exactly one of them replaces. An empty list leaves the
-// response's header as it is.
-func copyHandlerHeaders(c *Context, h http.Header) (contentType string) {
-	var buf [8]string
-	replaced := buf[:0]
-	for key, values := range h {
-		lk := strings.ToLower(key)
-		if lk == "content-type" {
-			if len(values) > 0 {
-				contentType = values[0]
+		body := rw.body.Bytes()
+		if contentType == "" {
+			// The handler set no Content-Type. net/http sends none for an empty
+			// body and detects the type from the first 512 bytes of a body, and
+			// so does this (octet-stream for an encoded body, which net/http
+			// leaves untyped); Blob would otherwise write an empty Content-Type line.
+			if len(body) == 0 {
+				return c.NoContent(code)
 			}
-			continue // skip: Blob sets content-type from the parameter
+			if rw.header.Get("Content-Encoding") != "" {
+				// net/http does not detect the type of an encoded body.
+				contentType = "application/octet-stream"
+			} else {
+				contentType = http.DetectContentType(body[:min(len(body), 512)])
+			}
 		}
-		if len(values) > 0 && !appendOnlyHeader(lk) && !slices.Contains(replaced, lk) {
-			c.SetHeader(lk, values[0])
-			replaced = append(replaced, lk)
-			values = values[1:]
-		}
-		for _, v := range values {
-			c.AddHeader(lk, v)
-		}
+		return c.Blob(code, contentType, body)
 	}
-	return contentType
 }
 
 // AdaptFunc wraps a standard net/http handler function. It is a convenience

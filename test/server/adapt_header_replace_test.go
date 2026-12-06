@@ -46,6 +46,9 @@ func adaptHdrRoutes(s *celeris.Server) {
 		w.Header().Add("Vary", "Accept-Encoding")
 		w.Header().Add("Vary", "Accept-Language")
 	}))
+	s.GET("/empty", celeris.AdaptFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
 	s.GET("/none", celeris.AdaptFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -73,6 +76,13 @@ var wantAdaptHdr = map[string]map[string][]string{
 		"set-cookie":                  {"sid=1; Path=/"},
 		"x-mw":                        {"m"},
 		"vary":                        {"Origin"},
+		"content-type":                {"text/plain; charset=utf-8"},
+		"content-length":              {"2"},
+	},
+	// No body and no Content-Type: no Content-Type line, not an empty one.
+	"/empty": {
+		"access-control-allow-origin": {adaptHdrOrigin},
+		"content-type":                nil,
 	},
 }
 

@@ -36,9 +36,10 @@ var benchBeforeCORS = [][2]string{
 	{"x-content-type-options", "nosniff"},
 }
 
-// The handler sets no header: the copy loop has nothing to do.
+// The handler sets only its Content-Type: the copy loop has nothing else to do.
 func BenchmarkAdaptHeadersNone(b *testing.B) {
 	benchAdaptHeaders(b, benchBeforeCORS, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte("ok"))
 	})
 }
@@ -49,6 +50,7 @@ func BenchmarkAdaptHeadersSetThree(b *testing.B) {
 		w.Header().Set("Access-Control-Allow-Origin", "https://b.example")
 		w.Header().Set("X-Handler", "1")
 		w.Header().Add("Set-Cookie", "pref=dark")
+		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte("ok"))
 	})
 }
@@ -59,6 +61,15 @@ func BenchmarkAdaptHeadersSetThreeFresh(b *testing.B) {
 		w.Header().Set("X-A", "1")
 		w.Header().Set("X-B", "2")
 		w.Header().Set("X-C", "3")
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok"))
+	})
+}
+
+// The handler sets no Content-Type: the body's type is detected from its first
+// bytes, as net/http does. The cost is paid only by handlers that set none.
+func BenchmarkAdaptHeadersNoType(b *testing.B) {
+	benchAdaptHeaders(b, benchBeforeCORS, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})
 }
