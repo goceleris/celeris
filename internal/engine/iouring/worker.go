@@ -1958,7 +1958,7 @@ func (w *Worker) run(ctx context.Context) {
 						w.handleClose(fd)
 					}
 				case udH2Wakeup:
-					w.handleH2Wakeup(ctx)
+					w.handleH2Wakeup()
 				case udSweepTick:
 					w.handleSweepTick(entry.Res)
 				case udHeaderTimer:
@@ -2421,7 +2421,7 @@ func (w *Worker) processCQE(ctx context.Context, c *completionEntry, now int64) 
 	case udAccept:
 		w.handleAccept(ctx, c, fd, now)
 	case udH2Wakeup:
-		w.handleH2Wakeup(ctx)
+		w.handleH2Wakeup()
 	case udSweepTick:
 		w.handleSweepTick(c.Res)
 	case udHeaderTimer:
@@ -6982,7 +6982,7 @@ func (w *Worker) rearmH2PollIfPending() {
 
 // handleH2Wakeup drains the eventfd counter and re-arms the poll.
 // The actual H2 write queue drain happens in the existing bottom-of-loop pass.
-func (w *Worker) handleH2Wakeup(ctx context.Context) {
+func (w *Worker) handleH2Wakeup() {
 	var buf [8]byte
 	_, _ = unix.Read(w.wakeFD.FD(), buf[:])
 	w.h2PollArmed = w.prepareH2Poll()
@@ -6991,7 +6991,7 @@ func (w *Worker) handleH2Wakeup(ctx context.Context) {
 	// eventfd, so the read above leaves nothing unseen. This is the only place
 	// the gate is looked at: a pass that is not a wake reads nothing of it.
 	if w.acceptGated && !w.limWaiter.Gated() {
-		w.wakeFromConnLimit(ctx)
+		w.wakeFromConnLimit(w.runCtx)
 	}
 }
 
