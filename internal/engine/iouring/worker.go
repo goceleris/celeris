@@ -1592,9 +1592,7 @@ func (w *Worker) run(ctx context.Context) {
 		// when a release wakes it through this eventfd: without it the worker
 		// could neither poll nor be woken, so it does not start. (With no
 		// limit nothing waits on the eventfd, and the worker runs without it.)
-		w.releaseFailedInit()
-		w.limWaiter.Close()
-		w.ready <- fmt.Errorf("worker %d: Config.MaxConns needs the worker's wake eventfd, and it could not be created: %w", w.id, efdErr)
+		w.refuseWithoutWake(efdErr)
 		return
 	}
 	// celeris#655: producers hold the handle, never the number, so the
@@ -7008,6 +7006,18 @@ func (w *Worker) handleH2Wakeup() {
 	if w.acceptGated && !w.limWaiter.Gated() {
 		w.wakeFromConnLimit(w.runCtx)
 	}
+}
+
+// refuseWithoutWake ends the start of a worker that has a limit and could not
+// create its wake eventfd: it releases what the worker made so far and sends the
+// failure on w.ready, and the caller returns. A method of its own, not inline in
+// run, so that the error's construction adds nothing to run's stack frame.
+//
+//go:noinline
+func (w *Worker) refuseWithoutWake(efdErr error) {
+	w.releaseFailedInit()
+	w.limWaiter.Close()
+	w.ready <- fmt.Errorf("worker %d: Config.MaxConns needs the worker's wake eventfd, and it could not be created: %w", w.id, efdErr)
 }
 
 // prepareAccept submits an accept SQE using the best available mode.

@@ -771,8 +771,9 @@ type Config struct {
 	// its engines. 0, the default, is no limit; a negative value is a
 	// configuration error refused when the server starts (celeris#1530).
 	// Config.MaxConns now limits open connections server-wide; in v1.5.x it was
-	// accepted and ignored. A limit needs the engine's wake eventfd; if it
-	// cannot be created Start returns an error.
+	// accepted and ignored. On epoll, io_uring and the adaptive engine a
+	// limit needs the engine's wake eventfd; if it cannot be created Start
+	// returns an error (std has none).
 	//
 	// What a client sees at the limit: the connection waits in the kernel's
 	// accept queue until a slot frees, and when that queue is full the kernel

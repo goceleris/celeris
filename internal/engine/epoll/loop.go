@@ -466,7 +466,8 @@ func newLoop(id, cpuID int, handler stream.Handler,
 	if l.limiter != nil {
 		// The wake is the loop's eventfd (a handle: a no-op once shutdown has
 		// closed the descriptor). The loop sees it as one more wake and reads
-		// the waiter's state (see the post-batch check in run).
+		// the waiter's state (see the wake eventfd's event in run, which ends the
+		// gate).
 		l.limWaiter = l.limiter.NewWaiter(l.wakeFD.Signal)
 	}
 	return l
