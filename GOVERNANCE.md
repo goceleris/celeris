@@ -167,8 +167,11 @@ and the `middleware/...` packages (the four nested modules `compress`,
   driver/memcached and middleware/websocket. A package leaves beta in a
   minor release, and from then on it follows the promise above.
 - **A supported identifier whose type is beta** follows the beta level: today
-  that is the redis, memcached and postgres stores under session, ratelimit
-  and csrf, jwtcache and jwtmccache, where they take a driver's type.
+  that is `middleware/csrf/memcachedstore`, `middleware/csrf/redisstore`,
+  `middleware/jwt/jwtcache`, `middleware/jwt/jwtmccache`,
+  `middleware/ratelimit/memcachedstore`, `middleware/ratelimit/redisstore`,
+  `middleware/session/memcachedstore`, `middleware/session/postgresstore` and
+  `middleware/session/redisstore`, where they take a beta package's type.
 - **Not covered:**
   - Every package with an `internal` element in its import path:
     `internal/**`, `driver/internal/**`, `middleware/internal/**` and
