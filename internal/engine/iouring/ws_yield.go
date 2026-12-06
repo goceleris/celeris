@@ -3,6 +3,7 @@
 package iouring
 
 import (
+	"net"
 	"runtime"
 	"sync/atomic"
 
@@ -10,10 +11,13 @@ import (
 )
 
 // testHookWSYield, when set, runs at every yield, on the worker's goroutine
-// just before runtime.Gosched. A test seam: a load and a nil test per yield,
-// in production nil. It is not a counter every worker shares: that would be a
+// just before runtime.Gosched, with the address the worker listens on, so that
+// a test counts the yields of its own server and no other. A test seam: a load
+// and a nil test per yield, in production nil. It counts the decision to
+// yield; TestYieldAfterWSBatchGivesUpTheProcessor pins the call to
+// runtime.Gosched. It is not a counter every worker shares: that would be a
 // locked add on one cache line from every worker, once per yield.
-var testHookWSYield atomic.Pointer[func()]
+var testHookWSYield atomic.Pointer[func(listenAddr net.Addr)]
 
 // wrapWSDelivery wraps the WebSocket delivery callback of the connection cs,
 // which the upgrade installed before the connection detached, so that a recv
@@ -76,7 +80,7 @@ func (w *Worker) yieldAfterWSBatch() {
 		}
 	}
 	if h := testHookWSYield.Load(); h != nil {
-		(*h)()
+		(*h)(w.listenAddr)
 	}
 	runtime.Gosched()
 }

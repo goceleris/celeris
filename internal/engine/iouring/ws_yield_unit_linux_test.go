@@ -3,6 +3,9 @@
 package iouring
 
 import (
+	"net"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -14,7 +17,7 @@ import (
 // is skipped here, and is exercised by the engine test.)
 func TestYieldAfterWSBatch(t *testing.T) {
 	var n int
-	f := func() { n++ }
+	f := func(net.Addr) { n++ }
 	testHookWSYield.Store(&f)
 	t.Cleanup(func() { testHookWSYield.Store(nil) })
 	l := &Worker{wsPending: true}
@@ -24,6 +27,27 @@ func TestYieldAfterWSBatch(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("one delivered batch: %d yields, want 1", n)
+	}
+}
+
+// The yield gives up the processor: with one processor, a goroutine that is
+// runnable runs before yieldAfterWSBatch returns. Removing the call to
+// runtime.Gosched fails this test (the hook cannot see that).
+func TestYieldAfterWSBatchGivesUpTheProcessor(t *testing.T) {
+	prev := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	var ran atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		ran.Store(true)
+		close(done)
+	}()
+	w := &Worker{wsPending: true}
+	w.yieldAfterWSBatch()
+	got := ran.Load()
+	<-done
+	if !got {
+		t.Fatal("a goroutine that was runnable did not run during the yield: the worker did not give up its processor")
 	}
 }
 
@@ -98,9 +122,11 @@ func TestWSPendingSitsInWorkerPadding(t *testing.T) {
 	if got, want := unsafe.Offsetof(w.wsPending), unsafe.Offsetof(w.sendsPending)+1; got != want {
 		t.Fatalf("wsPending is at offset %d, want %d (the byte after sendsPending)", got, want)
 	}
-	// h2Conns is a slice, 8-byte aligned: with the flag in the padding it is
-	// where it was, at the next multiple of 8 after sendsPending.
-	if got, want := unsafe.Offsetof(w.h2Conns), (unsafe.Offsetof(w.sendsPending)+1+7)&^7; got != want {
+	// h2Conns is a slice, 8-byte aligned, and sendsPending sits at offset 1 of
+	// its word: with the flag in the padding h2Conns is 7 bytes after
+	// sendsPending. A bool inserted ahead of sendsPending moves it to offset 2
+	// of the word and this fails; the flag alone cannot move h2Conns.
+	if got, want := unsafe.Offsetof(w.h2Conns), unsafe.Offsetof(w.sendsPending)+7; got != want {
 		t.Fatalf("h2Conns is at offset %d, want %d: a field was added ahead of it; wsPending is to sit in the padding after sendsPending", got, want)
 	}
 }

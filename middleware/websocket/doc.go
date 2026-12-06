@@ -44,9 +44,9 @@
 // returns 0 in healthy operation. On the native engines, an event loop that
 // has just handed a small frame to a connection's reader gives up its
 // processor once before it waits for the next event, so the reader runs at
-// once; reads that are part of a large message do not do this, and a
-// connection whose handler runs on a dispatch goroutine (an async route) is
-// not affected. It has no setting.
+// once. Reads of half a read buffer or more, in which large messages arrive,
+// do not do this, and a connection whose handler runs on a dispatch goroutine
+// (an async route) is not affected. It has no setting.
 //
 // For broadcasting one message to many connections, register each [*Conn]
 // with a [Hub] and publish via [Hub.Broadcast], [Hub.BroadcastFilter], or
