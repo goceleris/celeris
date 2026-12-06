@@ -135,3 +135,31 @@ func TestRootCatchAllAnswersTheRoot(t *testing.T) {
 		t.Error("RouteAsync does not see the async root catch-all at /")
 	}
 }
+
+// findRootCatchAll is the out-of-line half of find's answer for "/": it
+// appends the catch-all parameter only when the root has a catch-all child,
+// and leaves params as they were when it has none.
+func TestFindRootCatchAllContract(t *testing.T) {
+	r := routeSet("/*all", "/a")
+	root := r.trees[methodIndex("GET")]
+	params := Params{{Key: "keep", Value: "1"}}
+	handlers, fp, _ := findRootCatchAll(root, &params)
+	if handlers == nil || fp != "/*all" {
+		t.Fatalf("findRootCatchAll = %v %q, want the /*all route", handlers != nil, fp)
+	}
+	if len(params) != 2 || params[0] != (Param{Key: "keep", Value: "1"}) || params[1] != (Param{Key: "all", Value: "/"}) {
+		t.Errorf("params = %v, want keep=1 then all=/", params)
+	}
+
+	for _, patterns := range [][]string{{"/a", "/:id"}, {"/a/*rest"}, {"/a"}} {
+		r = routeSet(patterns...)
+		root = r.trees[methodIndex("GET")]
+		params = Params{{Key: "keep", Value: "1"}}
+		if handlers, fp, async := findRootCatchAll(root, &params); handlers != nil || fp != "" || async || len(params) != 1 {
+			t.Errorf("routes %v: findRootCatchAll = %v %q %v params %v, want no route and params unchanged", patterns, handlers != nil, fp, async, params)
+		}
+		if got, _ := lookup(r, "/"); got != "" {
+			t.Errorf("routes %v: GET / reached %q, want no route", patterns, got)
+		}
+	}
+}
