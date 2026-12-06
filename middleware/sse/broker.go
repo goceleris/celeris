@@ -319,12 +319,15 @@ type brokerSettings struct {
 type brokerSubscriber struct {
 	queue chan *PreparedEvent
 	done  chan struct{}
-	// closeOnce guards close(queue). Multiple paths may try to close
-	// it: removeSubscriber called from a slow-disconnect goroutine,
-	// the unsubscribe closure returned by Subscribe, and Broker.Close
-	// during shutdown. sync.Once collapses them into a single safe
-	// close — close-of-closed-channel is a runtime panic.
-	closeOnce sync.Once
+	// closing guards close(queue): the first closeQueue sets it and closes, a
+	// later one returns at once (close-of-closed-channel is a runtime panic).
+	// Every path that closes the queue (removeSubscriber, from a slow-disconnect
+	// goroutine, the drain's exit or the unsubscribe closure, and Broker.Close)
+	// first deletes the subscriber from the map under mu, and only the one that
+	// found it there goes on, so in practice one caller reaches closeQueue; no
+	// caller relies on a second one waiting for the first to finish, as a
+	// sync.Once makes it (a CAS flag keeps the record at 32 bytes with rs).
+	closing atomic.Bool
 
 	// rs is the replay state of a subscriber of a Broker with a store, nil
 	// otherwise (the last field: a Broker without a store never reads it).
@@ -374,13 +377,14 @@ type replayState struct {
 // closeQueue closes s.queue exactly once, regardless of how many
 // callers reach this method.
 func (s *brokerSubscriber) closeQueue() {
-	s.closeOnce.Do(func() {
-		if rs := s.rs; rs != nil && rs.stopCh != nil {
-			rs.stopped.Store(true)
-			close(rs.stopCh)
-		}
-		close(s.queue)
-	})
+	if !s.closing.CompareAndSwap(false, true) {
+		return
+	}
+	if rs := s.rs; rs != nil && rs.stopCh != nil {
+		rs.stopped.Store(true)
+		close(rs.stopCh)
+	}
+	close(s.queue)
 }
 
 // NewBroker constructs a Broker with the provided config.

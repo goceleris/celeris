@@ -32,9 +32,8 @@ var (
 
 	_ [0]byte  = [unsafe.Offsetof(zeroSubscriber.queue)]byte{}
 	_ [8]byte  = [unsafe.Offsetof(zeroSubscriber.done)]byte{}
-	_ [16]byte = [unsafe.Offsetof(zeroSubscriber.closeOnce)]byte{}
-	_ [32]byte = [unsafe.Offsetof(zeroSubscriber.rs)]byte{} // the only new field, the last
-	_ [40]byte = [unsafe.Sizeof(zeroSubscriber)]byte{}      // main: 32; the pointer is the difference
+	_ [24]byte = [unsafe.Offsetof(zeroSubscriber.rs)]byte{} // the only new field, the last; it takes the place of main's sync.Once
+	_ [32]byte = [unsafe.Sizeof(zeroSubscriber)]byte{}      // main's size: one allocation of the same size class
 )
 
 func TestBrokerLayoutHotFields(t *testing.T) {
@@ -46,7 +45,7 @@ func TestBrokerLayoutHotFields(t *testing.T) {
 		unsafe.Sizeof(zeroBroker), unsafe.Offsetof(zeroBroker.cfg), unsafe.Offsetof(zeroBroker.mu), unsafe.Offsetof(zeroBroker.subscribers),
 		unsafe.Offsetof(zeroBroker.closed), unsafe.Offsetof(zeroBroker.hasStore), unsafe.Offsetof(zeroBroker.slowSema),
 		unsafe.Offsetof(zeroBroker.callbackPanics), unsafe.Offsetof(zeroBroker.store))
-	t.Logf("brokerSubscriber %d bytes (main 32): queue %d, done %d, closeOnce %d, rs %d",
+	t.Logf("brokerSubscriber %d bytes (main 32): queue %d, done %d, closing %d, rs %d",
 		unsafe.Sizeof(zeroSubscriber), unsafe.Offsetof(zeroSubscriber.queue), unsafe.Offsetof(zeroSubscriber.done),
-		unsafe.Offsetof(zeroSubscriber.closeOnce), unsafe.Offsetof(zeroSubscriber.rs))
+		unsafe.Offsetof(zeroSubscriber.closing), unsafe.Offsetof(zeroSubscriber.rs))
 }
