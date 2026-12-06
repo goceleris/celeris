@@ -34,7 +34,16 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // the connection and flushed: on the epoll and io_uring engines over
 // HTTP/1.1 a write before the engine has noticed a reset still returns nil, and
 // one after it returns an error, the context error of [Client.Context] or one
-// wrapping net.ErrClosed.
+// wrapping net.ErrClosed. Unlike [Client.Send] it does not wait for a slow
+// client on those engines: the bytes are queued for the connection whatever is
+// already unsent, up to the 64 MiB at which the engine cuts the response
+// (celeris.ErrStreamRefused). It takes the Client's lock as every write does, so
+// while a Send of the same Client waits for the client (blocking mode, or
+// [Config.OnSlowClient] set) it waits for that Send. On an event loop thread (a
+// handler the engine runs inline) it does not: it returns celeris.ErrWaitOnLoop
+// at once when the lock is held by a Send, or the queued drain, that waits, as
+// [Client.Send] does. Call
+// it from a goroutine to fan an event out to Clients that can wait.
 //
 // Always synchronous (writes to the wire under the lock) — bypasses
 // [Config.MaxQueueDepth]. The [Broker] is the layer above this method:
@@ -43,8 +52,43 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // that calls WritePreparedEvent — adding another layer of buffering at
 // this level would be redundant.
 func (c *Client) WritePreparedEvent(pe *PreparedEvent) error {
+	if !c.mu.TryLock() {
+		if err := c.lockContended(); err != nil {
+			return err
+		}
+	}
+	defer c.mu.Unlock()
+	return c.writePreparedHeld(pe)
+}
+
+// writePrepared is WritePreparedEvent for the Broker's drain goroutine: the same
+// write, with the plain lock, no event loop thread guard and no extra step per
+// event (the drain is never on a loop thread, and the fan-out path is held to
+// the cost it had before the guard existed).
+func (c *Client) writePrepared(pe *PreparedEvent) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.closed {
+		return ErrClientClosed
+	}
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+
+	if _, err := c.sw.Write(pe.bytes); err != nil {
+		c.cancel()
+		return err
+	}
+	if err := c.sw.Flush(); err != nil {
+		c.cancel()
+		return err
+	}
+	return nil
+}
+
+// writePreparedHeld is the write of WritePreparedEvent, with c.mu held.
+func (c *Client) writePreparedHeld(pe *PreparedEvent) error {
 
 	if c.closed {
 		return ErrClientClosed
