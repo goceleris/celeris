@@ -134,16 +134,16 @@ func (p *restartProc1589) wait(word string, d time.Duration) (string, bool) {
 
 // restartCounts1589 is what the clients saw in one round.
 type restartCounts1589 struct {
-	mu                  sync.Mutex
-	okOld, okNew        int
-	refused             int // new connection refused
-	newReset, newEOF    int // new connection accepted by the kernel, request never answered: RST / EOF
-	kaReset, kaEOF      int // request sent on a kept-alive connection, never answered: RST / EOF
-	kaClosedByServer    int // a response said Connection: close (the client reconnects; not a failure)
-	other               int
-	failAt              []string // kind@ms relative to the old process's SIGTERM
-	term                atomic.Int64
-	firstOther          string
+	mu               sync.Mutex
+	okOld, okNew     int
+	refused          int // new connection refused
+	newReset, newEOF int // new connection accepted by the kernel, request never answered: RST / EOF
+	kaReset, kaEOF   int // request sent on a kept-alive connection, never answered: RST / EOF
+	kaClosedByServer int // a response said Connection: close (the client reconnects; not a failure)
+	other            int
+	failAt           []string // kind@ms relative to the old process's SIGTERM
+	term             atomic.Int64
+	firstOther       string
 }
 
 func (c *restartCounts1589) fail(kind string) {
