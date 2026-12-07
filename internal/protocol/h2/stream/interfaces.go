@@ -252,3 +252,14 @@ type UseStreamer interface {
 	WriteUse(stream *Stream, gen uint64, data []byte) error
 	CloseUse(stream *Stream, gen uint64) error
 }
+
+// DrainStreamer is a Streamer that can say how much of the response it holds
+// unsent and wait for it to go out (StreamWriter.Unsent, StreamWriter.WaitDrain).
+// A writer without it holds nothing the writer must wait for: the std engine's
+// Write blocks in the kernel itself, and a test recorder keeps no queue. gen
+// is the use token of a UseStreamer (HTTP/2), 0 on HTTP/1.
+type DrainStreamer interface {
+	Streamer
+	UnsentUse(stream *Stream, gen uint64) int
+	WaitDrainUse(ctx context.Context, stream *Stream, gen uint64, maxUnsent int) error
+}

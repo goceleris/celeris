@@ -23,3 +23,6 @@ TestMultishotRingSurvivesHijacks tier base has no multishot recv
 
 # Its probe (keptProbeIOUring) calls io_uring usable only at the high tier: "no usable io_uring".
 TestServerAsyncRouteDetachThenGoexitOnIOUring no usable io_uring at the base tier
+
+# Its io_uring leg needs the high tier (wdSkipUnlessIOUring): "no usable io_uring". The io_uring arms of the other TestWaitDrain tests are covered by the pattern above.
+TestWaitDrainAdaptiveSwitchMidStream no usable io_uring at the base tier

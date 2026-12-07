@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "driver": "memcached",
   "regenerate": "go test -tags memcached -run '^TestSupportTable$' ./test/conformance/memcached/",
   "sections": [
@@ -38,15 +38,8 @@
           "id": "gets-empty",
           "label": "Gets on an empty value",
           "returns": "an `Item` with the value, the flags and the CAS token",
-          "works": [],
-          "fails": [
-            {
-              "dest": "Gets",
-              "gap": "M1",
-              "scope": [
-                "binary"
-              ]
-            }
+          "works": [
+            "Gets"
           ],
           "covers": [
             "TestRoundTripValues"
@@ -90,13 +83,15 @@
         {
           "id": "missing-key",
           "label": "A key that is not there",
-          "returns": "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
+          "returns": "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Replace`, `ReplaceBytes`, `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
           "works": [
             "Get",
             "GetBytes",
             "Gets",
             "Touch",
             "Delete",
+            "Replace",
+            "ReplaceBytes",
             "Append",
             "Prepend",
             "CAS",
@@ -146,12 +141,5 @@
       ]
     }
   ],
-  "gaps": [
-    {
-      "id": "M1",
-      "release": "v1.6.0",
-      "summary": "With the binary protocol, `Gets` on an item whose value is empty reports a cache miss, and the item's flags and CAS token are lost, so it cannot be updated with `CAS`. The text protocol is correct.",
-      "error": "celeris-memcached: cache miss"
-    }
-  ]
+  "gaps": []
 }

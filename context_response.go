@@ -2,6 +2,7 @@ package celeris
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -559,6 +560,11 @@ func (c *Context) Blob(code int, contentType string, data []byte) error {
 		c.buffered = true
 		return nil
 	}
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
+	}
 	c.statusCode = code
 	c.written = true
 	c.bytesWritten = len(data)
@@ -634,6 +640,11 @@ func (c *Context) NoContent(code int) error {
 		c.statusCode = code
 		c.buffered = true
 		return nil
+	}
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
 	}
 	c.statusCode = code
 	c.written = true
@@ -843,6 +854,13 @@ func (c *Context) Redirect(code int, url string) error {
 		// NoContent's answer (ErrResponseWritten, ErrDetached), without the
 		// header: a detached Context's goroutine must not touch respHeaders.
 		return c.NoContent(code)
+	}
+	// Before the header is set: a refused send leaves no Location behind for
+	// the answer that replaces this one.
+	if c.beforeSend.Load() != nil && !c.written && !c.detached && c.bufferDepth == 0 {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
 	}
 	c.SetHeader("location", url)
 	return c.NoContent(code)
@@ -1112,6 +1130,11 @@ func (c *Context) trySendFile(f *os.File, status int, contentType string, offset
 	// Build the header slice: content-type first, then the user headers
 	// already accumulated on the Context. content-length is injected by
 	// the responder. Mirrors c.Blob's header ordering minus content-length.
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return true, err
+		}
+	}
 	headers := make([][2]string, 0, len(c.respHeaders)+1)
 	headers = append(headers, [2]string{"content-type", contentType})
 	headers = append(headers, c.respHeaders...)
@@ -1531,6 +1554,11 @@ func (c *Context) Hijack() (net.Conn, error) {
 	if !ok {
 		return nil, ErrHijackNotSupported
 	}
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return nil, err
+		}
+	}
 	// Before the engine lets go of the connection, and so of its receive
 	// buffer (celeris#733).
 	c.cloneRequestValues()
@@ -1564,6 +1592,17 @@ func (c *Context) Hijack() (net.Conn, error) {
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	if c.stream.OnWSUpgrade == nil {
 		return false
+	}
+	// The upgrade answer is written by the caller, past this Context's response
+	// methods. A refused send reads as "not supported": the caller falls back
+	// to Hijack, which asks the function again. What the function answers the
+	// second time is its own business: the session's lets a send through after
+	// it refused one, so that the error handler's answer is not refused too,
+	// and a WebSocket opened behind a failing session store carries no cookie.
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return false
+		}
 	}
 	c.stream.OnWSUpgrade(delivery)
 	return true
@@ -1970,18 +2009,46 @@ type StreamWriter struct {
 	// call returns it and touches nothing (celeris#904).
 	refused      error
 	bytesWritten atomic.Int64
-	// used is the owning Context's streamUsed, shared by every StreamWriter
-	// taken on the request. Set by the first WriteHeader, Write, Flush or
-	// Close: from then on the response may be on the wire (celeris#835).
-	used *atomic.Bool
+	// ctx is the Context the writer was taken from: its streamUsed is shared by
+	// every StreamWriter taken on the request, set by the first WriteHeader,
+	// Write, Flush or Close (from then on the response may be on the wire,
+	// celeris#835), and its before-send functions run at that first use
+	// (ctxkit.BeforeSend). A pointer to the Context, not a field of its own:
+	// StreamWriter stays in its 80-byte allocation class for every streamed
+	// response, and stays comparable.
+	ctx *Context
 }
 
 // markUsed records that this request's response may have reached the wire.
-// A load first, so a stream of writes does not store on every chunk.
-func (sw *StreamWriter) markUsed() {
-	if !sw.used.Load() {
-		sw.used.Store(true)
+// A load first, so a stream of writes does not store on every chunk. The first
+// use runs the Context's before-send functions; one that refuses leaves the
+// writer unused (the error is still answered, celeris#835) and refused for good:
+// every later call on it returns the same error and sends nothing.
+func (sw *StreamWriter) markUsed() error {
+	c := sw.ctx
+	if !c.streamUsed.Load() {
+		// On HTTP/2 a first call that arrives once the stream has ended is
+		// refused: this check comes first, whether or not a function is
+		// pending, or the store of the used flag below would mark the next
+		// request's writer as used and skip its before-send functions
+		// (celeris#904). A call that lands after the Context is reused but
+		// before the stream has ended is not refused; it is the invalid shape
+		// of a call after the request ended without Detach, which is invalid
+		// on every engine.
+		if sw.use != nil {
+			if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
+				return stream.ErrStreamEnded
+			}
+		}
+		if c.beforeSend.Load() != nil {
+			if err := c.runBeforeSend(); err != nil {
+				sw.refused = err
+				return err
+			}
+		}
+		c.streamUsed.Store(true)
 	}
+	return nil
 }
 
 // WriteHeader sends the status line and headers. Must be called once before Write.
@@ -1989,7 +2056,9 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	if sw.use != nil {
 		return sw.use.WriteHeaderUse(sw.stream, sw.gen, status, headers)
 	}
@@ -2027,7 +2096,9 @@ func (sw *StreamWriter) Write(data []byte) (int, error) {
 	if sw.refused != nil {
 		return 0, sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return 0, err
+	}
 	var err error
 	if sw.use != nil {
 		err = sw.use.WriteUse(sw.stream, sw.gen, data)
@@ -2047,6 +2118,124 @@ func (sw *StreamWriter) BytesWritten() int64 {
 	return sw.bytesWritten.Load()
 }
 
+// Unsent reports how many bytes of the response the engine has accepted from
+// [StreamWriter.Write] and has not yet handed to the kernel (HTTP/2: not yet
+// sent for the peer's flow-control windows). It is a read: it takes no part in
+// sending and returns at once, on any goroutine and on the event loop too. It
+// answers for every engine and protocol (see [StreamWriter.WaitDrain] for the
+// table). A loop that polls it on the event loop thread to wait would spin that
+// loop while nothing sends the bytes: wait with [StreamWriter.WaitDrain] from a
+// goroutine instead.
+//
+// On HTTP/1.1 on epoll, io_uring and Adaptive the figure is what the 64 MiB
+// limit of [ErrStreamRefused] is measured against: a writer that keeps Unsent
+// well under it is never refused (before [Context.Detach] nothing is sent, so
+// it can only grow: write less than the limit, or Detach). It counts a
+// response still queued from earlier on the same connection, and under
+// io_uring a SEND_ZC's buffer until the kernel has released it.
+func (sw *StreamWriter) Unsent() int {
+	if sw.refused != nil {
+		return 0
+	}
+	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
+		return d.UnsentUse(sw.stream, sw.gen)
+	}
+	return 0
+}
+
+// WaitDrain blocks the calling goroutine until [StreamWriter.Unsent] is at
+// most maxUnsent, the connection ends, or ctx is done. It is how a handler
+// that produces a response faster than the client reads it (an export, a
+// large download, a feed) paces itself on the epoll, io_uring and Adaptive
+// engines, where [StreamWriter.Write] queues and returns: write a chunk or a
+// few, then WaitDrain(ctx, low) once Unsent passes a high mark. The default
+// Write never waits (a Hub fan-out or a broker must not stall on one slow
+// client), so a writer that never calls WaitDrain is cut at the 64 MiB limit
+// of [ErrStreamRefused] as before.
+//
+//	for chunk := range chunks {
+//		if _, err := sw.Write(chunk); err != nil {
+//			return err
+//		}
+//		if sw.Unsent() > 8<<20 {
+//			if err := sw.WaitDrain(ctx, 1<<20); err != nil {
+//				return err // the client left, the response was cut, or ctx ended
+//			}
+//		}
+//	}
+//
+// The same code is right on every engine and protocol; what each does is:
+//
+//	engine and protocol              Unsent                       WaitDrain
+//	std (HTTP/1.1, HTTP/2)           0 (Write blocks in the       nil at once
+//	                                 kernel itself)
+//	epoll, io_uring, Adaptive,       bytes staged (nothing is     ErrWaitBeforeDetach at
+//	HTTP/1.1, before Detach          sent until the handler       once
+//	                                 returns)
+//	same, after Detach, from a       bytes queued for the         waits (below)
+//	goroutine                        kernel
+//	same, after Detach, on the       bytes queued for the         ErrWaitOnLoop at once
+//	event loop (an inline handler)   kernel (a read)
+//	same, after Hijack               0                            ErrWaitBeforeDetach at
+//	                                                              once
+//	HTTP/2, route marked Async       bytes buffered for the       nil at once (Write
+//	                                 peer's window, normally 0    already waited for the
+//	                                                              window)
+//	HTTP/2, route not Async          bytes buffered for the       ErrWaitOnLoop at once
+//	                                 peer's window (the buffer
+//	                                 is not capped)
+//	HTTP/2, after the handler        0                            an error at once (the
+//	returned                                                      stream has ended)
+//
+// Where WaitDrain waits (a detached HTTP/1.1 connection) it returns nil once
+// Unsent is at most maxUnsent (a negative maxUnsent is 0), an error wrapping
+// [net.ErrClosed] if the connection ends first (the peer left, the server shut
+// down, the write timeout closed a stalled peer), [ErrStreamRefused] if the
+// engine cut the response at its limit, or ctx's error. It returns nil at once
+// when Unsent is already at most maxUnsent. On a detached connection called on
+// an event loop it returns [ErrWaitOnLoop] at once, whether or not anything is
+// unsent, so a handler that waits on the loop fails the first time it runs and
+// not only under a slow client (before Detach it returns
+// [ErrWaitBeforeDetach], on any thread). A handler that streams a large
+// response and waits must run on a goroutine: mark the route [Route.Async]
+// (it then also waits on HTTP/2) or [Context.Detach] and write from a
+// goroutine (HTTP/1.1).
+//
+// How soon it returns: the wait looks at the connection from time to time, it is
+// not woken by the engine, so that the engine's send paths carry nothing for it.
+// The interval follows the drain: it estimates how fast the client takes bytes
+// and sleeps about as long as the queue needs to come down to the mark, never
+// less than 50 microseconds and never more than 50 milliseconds. A queue that
+// reaches the mark, and a connection that ends, are noticed within that
+// ceiling of 50 ms (usually within a small fraction of the time the drain
+// takes); ctx ends the wait at once. Once a wait has settled at the ceiling it
+// costs the engine 20 short looks a second, however slow its client is; each
+// wait starts with a few quick looks (about ten in its first 100 milliseconds)
+// before it has seen the client drain.
+//
+// A wait is ended by the connection and by ctx, nothing else. The server's
+// WriteTimeout (60 s unless set) closes a detached connection whose peer takes
+// nothing for that long, which ends the wait. With WriteTimeout -1 that check
+// is off, and a peer that stays connected and never reads holds the goroutine
+// until the connection ends (the peer closes it, or the server shuts down) or
+// ctx is done. Pass a ctx with a deadline, or keep a WriteTimeout, for any wait
+// on a client you do not control. A sleeping wait holds no lock of the
+// connection: the engine keeps sending to the client and other connections are
+// not affected.
+//
+// A connection that never calls WaitDrain pays nothing for it: nothing is
+// allocated for it, and no engine path does anything on its account. Calls on
+// one StreamWriter must not be concurrent, as for its other methods.
+func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
+	if sw.refused != nil {
+		return sw.refused
+	}
+	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
+		return d.WaitDrainUse(ctx, sw.stream, sw.gen, maxUnsent)
+	}
+	return nil
+}
+
 // Flush asks the engine to send buffered data to the network. It is a request,
 // not a guarantee, and on HTTP/1.1 on epoll, io_uring and Adaptive (the Linux
 // default, which runs on the first two) it sends nothing: what reaches the
@@ -2063,7 +2252,9 @@ func (sw *StreamWriter) BytesWritten() int64 {
 // never ends. A response that needs more than that has to Detach. After Detach
 // each Write is handed to the connection at once (the calling goroutine
 // usually tries the send, and the engine finishes what the socket does not
-// take). The std engine flushes through [net/http.Flusher]. To deliver bytes
+// take). Flush does not wait for the client: to pace a writer against a slow
+// client, see [StreamWriter.Unsent] and [StreamWriter.WaitDrain]. The std
+// engine flushes through [net/http.Flusher]. To deliver bytes
 // while the handler is still running, Detach it (see
 // [Context.EngineSupportsAsyncDetach]).
 //
@@ -2083,7 +2274,9 @@ func (sw *StreamWriter) Flush() error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	return sw.streamer.Flush(sw.stream)
 }
 
@@ -2093,7 +2286,9 @@ func (sw *StreamWriter) Close() error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	if sw.use != nil {
 		return sw.use.CloseUse(sw.stream, sw.gen)
 	}
@@ -2167,12 +2362,18 @@ func (c *Context) StreamWriter() *StreamWriter {
 	if c.bufferDepth > 0 {
 		return nil
 	}
+	// A writer whose first use was refused (ctxkit.BeforeSend) is still the
+	// response's writer, and stays refused: asking again hands it back, so
+	// a second writer cannot send what the first was refused.
+	if sw := c.streamWriter; sw != nil && sw.refused != nil {
+		return sw
+	}
 	if c.stream == nil {
 		// A Context used after it was released (done() was called, or a
 		// handler kept a Context it never detached). Not a streaming engine's
 		// answer (nil): a refusal, so a goroutine that writes through it gets
 		// an error rather than a nil pointer.
-		return &StreamWriter{refused: stream.ErrStreamEnded, used: &c.streamUsed}
+		return &StreamWriter{refused: stream.ErrStreamEnded, ctx: c}
 	}
 	var rw stream.ResponseWriter
 	var gen uint64
@@ -2190,7 +2391,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 		// against the release's reset, so it cannot see the next use's.
 		var live bool
 		if rw, live = c.stream.UseResponseWriter(c.detachGen); !live {
-			return &StreamWriter{refused: stream.ErrStreamEnded, used: &c.streamUsed}
+			return &StreamWriter{refused: stream.ErrStreamEnded, ctx: c}
 		}
 		gen = c.detachGen
 	}
@@ -2209,7 +2410,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// as its own (BytesWritten).
 	c.extended = true
 	c.written = true
-	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed}
+	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
 	}
