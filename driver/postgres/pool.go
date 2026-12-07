@@ -109,7 +109,8 @@ func WithEngine(sp ServerProvider) Option {
 // refuses with SQLSTATE 53300 while the pool has at least one open makes the
 // call wait the same way (see [Pool], "Connection limit of the server"). A
 // negative n means no cap; the pool then does not wait, and a refusal is
-// returned to the call.
+// returned to the call. To wait at the server's limit instead, set a cap at or
+// under the server's connection limit: the pool then waits as described above.
 func WithMaxOpen(n int) Option { return func(o *options) { o.cfg.MaxOpen = n } }
 
 // WithMaxIdlePerWorker bounds each worker's idle list. Default: 2.
@@ -148,7 +149,20 @@ func WithMaxResultBytes(n int) Option {
 	return func(o *options) { o.maxResultBytes, o.maxResultSet = n, true }
 }
 
-// WithHealthCheck sets the background sweep interval. Zero disables it.
+// healthCheckPeriod is the sweep interval Open uses for the value d given to
+// [WithHealthCheck]: zero means the default; a negative value is kept, and the
+// pool starts no sweep for it.
+func healthCheckPeriod(d time.Duration) time.Duration {
+	if d == 0 {
+		return defaultHealthCheckPeriod
+	}
+	return d
+}
+
+// WithHealthCheck sets the background sweep interval. Zero (the value when the
+// option is not given) means the default of 30 s; a negative value disables the
+// sweep (and a call waiting at the server's connection limit then notices
+// [Pool.Close] within 2 s rather than at once).
 func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.HealthCheck = d } }
 
 // Pool is an alternative to database/sql.DB that keeps connections pinned to
@@ -347,9 +361,7 @@ func Open(dsnStr string, opts ...Option) (*Pool, error) {
 	if o.cfg.MaxIdleTime == 0 {
 		o.cfg.MaxIdleTime = defaultMaxIdleTime
 	}
-	if o.cfg.HealthCheck == 0 {
-		o.cfg.HealthCheck = defaultHealthCheckPeriod
-	}
+	o.cfg.HealthCheck = healthCheckPeriod(o.cfg.HealthCheck)
 
 	asyncCfg := async.PoolConfig{
 		MaxOpen:          o.cfg.MaxOpen,
