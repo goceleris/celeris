@@ -415,6 +415,16 @@ func startSecond(t *testing.T, r *stallRun, ringWait time.Duration) (cancel func
 func TestShutdownTimeoutSecondStart(t *testing.T) {
 	for _, cell := range stallCells {
 		t.Run(cell.name, func(t *testing.T) {
+			// One start and stop of the engine first, so that what the process
+			// keeps for the life of the engine type (a ring probe's descriptor,
+			// a cached capability) is in the baseline.
+			warm := startStall(t, cell, stallHold, func(s *celeris.Server, ctx context.Context) error { return s.StartWithContext(ctx) })
+			warm.cancel()
+			if err := warm.waitReturn(); err != nil {
+				t.Fatalf("warm-up Start returned %v", err)
+			}
+			warm.releaseHandler()
+			time.Sleep(300 * time.Millisecond)
 			baseFDs := openFDs(t)
 			baseGoroutines := runtime.NumGoroutine()
 			r := startStall(t, cell, stallHold, func(s *celeris.Server, ctx context.Context) error { return s.StartWithContext(ctx) })
@@ -472,13 +482,13 @@ func TestShutdownTimeoutSecondStart(t *testing.T) {
 			var fds, gs int
 			for {
 				fds, gs = openFDs(t), runtime.NumGoroutine()
-				if fds <= baseFDs+2 || time.Now().After(deadline) {
+				if fds <= baseFDs || time.Now().After(deadline) {
 					break
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
 			t.Logf("%s: descriptors %d -> %d, goroutines %d -> %d", cell.name, baseFDs, fds, baseGoroutines, gs)
-			if fds > baseFDs+2 {
+			if fds > baseFDs {
 				t.Errorf("descriptors did not return to the baseline: %d, was %d", fds, baseFDs)
 			}
 		})
@@ -541,8 +551,8 @@ func TestShutdownTimeoutLateWrite(t *testing.T) {
 			close(stop)
 			wg.Wait()
 			got := <-res
-			t.Logf("%s: the late write returned %v; the client of the abandoned request got %+v; second server answered %d, wrong %d",
-				cell.name, r.lateWrite(), got, okCount.Load(), wrong.Load())
+			t.Logf("%s: the late write returned %v; the client of the abandoned request got status %d body %q err %v; second server answered %d, wrong %d",
+				cell.name, r.lateWrite(), got.status, got.body, got.err, okCount.Load(), wrong.Load())
 			if wrong.Load() > 0 {
 				t.Errorf("%d answers of the second server were not its own", wrong.Load())
 			}

@@ -624,8 +624,9 @@ func (s *Server) cancelListen() {
 // down the connections still open, and the Start* call that the server was
 // started with returns after the hooks, with the handler still running. A
 // handler that outlives the shutdown keeps its [Context], request and response
-// (nothing recycles them under it), a write it makes on a native engine is an
-// error or is discarded and never reaches another connection, and what the
+// (nothing recycles them under it), a write it makes on a native engine is
+// discarded (the response method returns nil) and never reaches another
+// connection, and what the
 // hooks released is gone: see [Config.ShutdownTimeout]. Because it
 // waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:

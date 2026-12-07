@@ -615,8 +615,11 @@ type Config struct {
 	//     been shut down by the engine at the deadline (the descriptor stays
 	//     allocated to the engine until the handler has returned and the engine
 	//     has closed it, so it is never reused under the handler): the client
-	//     sees the end of the stream, and what the handler writes is an error
-	//     or is discarded, and never reaches the client or another connection.
+	//     sees the end of the stream, and what the handler writes is discarded
+	//     (a response method such as [Context.String] only buffers the
+	//     response and returns nil; the engine finds the connection shut down
+	//     when the handler returns and closes it), and it never reaches the
+	//     client or another connection.
 	//     std leaves the connection as net/http does, open: a handler that
 	//     writes after the deadline reaches its client if the client is still
 	//     connected. Hijacked connections are the application's on every
@@ -625,9 +628,9 @@ type Config struct {
 	//     again at once, by a plain bind or by a second Server.
 	//   - the OnShutdown hooks have already run, so what they released (a
 	//     database pool, say) is gone: a handler that uses it gets errors.
-	//   - a late write is, on the native engines, an error or is discarded, and
-	//     on every engine never a crash and never bytes in another request's
-	//     response.
+	//   - a late write is, on the native engines, discarded without an error to
+	//     the handler, and on every engine never a crash and never bytes in
+	//     another request's response.
 	//
 	// [Server.Shutdown] with a ctx that has a deadline does the same at that
 	// deadline. Set the timeout above the time the longest request you want to
