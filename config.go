@@ -631,9 +631,14 @@ type Config struct {
 
 	// MaxConcurrentStreams limits simultaneous H2 streams per connection (default 100).
 	MaxConcurrentStreams uint32
-	// MaxFrameSize is the max H2 frame payload size (default 16384, range 16384-16777215).
+	// MaxFrameSize is the max H2 frame payload size, advertised as
+	// SETTINGS_MAX_FRAME_SIZE (default 1 MiB, range 16384-16777215). The
+	// HTTP/2 protocol default of 16384 is what a peer that sends no SETTINGS
+	// is assumed to use.
 	MaxFrameSize uint32
-	// InitialWindowSize is the H2 initial stream window size (default 65535).
+	// InitialWindowSize is the H2 initial stream window size, advertised as
+	// SETTINGS_INITIAL_WINDOW_SIZE (default 1 MiB). The HTTP/2 protocol
+	// default of 65535 is what a peer that sends no SETTINGS is assumed to use.
 	InitialWindowSize uint32
 	// MaxHeaderBytes is the max header block size (default 16 MB, min 4096).
 	// Only the std engine applies it (net/http's Server.MaxHeaderBytes).
