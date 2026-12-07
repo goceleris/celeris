@@ -157,10 +157,15 @@ func detachAfterWriter(t *testing.T, eng celeris.EngineType, proto celeris.Proto
 		defer func() { _ = conn.Close() }()
 		_, _ = conn.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 		br := bufio.NewReader(conn)
-		_, _ = br.ReadString('\n')
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(3 * time.Second) // reads nothing for 3 s
 		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-		got, rerr = io.Copy(io.Discard, br)
+		// the body only: what the handler wrote, not the chunk framing, and no
+		// wait for a connection that the engine keeps open
+		got, rerr = io.CopyN(io.Discard, resp.Body, int64(chunks<<20))
 	} else {
 		tr := &http.Transport{}
 		tr.Protocols = new(http.Protocols)
