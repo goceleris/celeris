@@ -28,10 +28,12 @@ import (
 //	          Pool.Rows.Scan has a raw-bytes fast path database/sql never takes)
 //	protocol  simple  (no arguments, text-format result columns)
 //	          ext     (arguments, auto-cached prepared statement, binary
-//	                   result columns)
+//	                   result columns, except text for a built-in type the
+//	                   driver has no binary decoder for)
 //	          nocache (arguments, auto_cache_statements=false: the unnamed
-//	                   statement path)
-//	          prep    (database/sql only: db.Prepare, the explicit statement)
+//	                   statement path, binary result columns for every type)
+//	          prep    (database/sql only: db.Prepare, the explicit statement;
+//	                   result columns as on ext)
 //	dest      any (the driver's own value), the natural Go type, string,
 //	          []byte, and a sql.Null* scanner for the NULL rows.
 //
@@ -336,8 +338,13 @@ func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	switch c.kind {
 	case "nocodec":
 		// No codec is registered for the type, and the driver asks for binary
-		// result columns on every extended query, so the wire bytes come back.
-		if !bin || dest == "null" {
+		// result columns on the unnamed statement (nocache), so the wire bytes
+		// come back there. A named statement (the auto-cached query, ext, and
+		// db.Prepare, prep) asks for a built-in type of this kind in text
+		// (rtCachedText), so those cells read the text and are not classified.
+		// An array of a user-created enum is not built in: it stays binary on
+		// every path with arguments.
+		if !bin || dest == "null" || rtCachedText(c, proto) {
 			break
 		}
 		switch {
@@ -363,15 +370,28 @@ func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	return ""
 }
 
+// rtCachedText reports whether a cell reads a column the driver asks for in
+// text on a query with arguments: a built-in type it has no binary decoder for
+// (kind nocodec; the user-created enum[] is not built in and stays binary),
+// read through a named statement, the auto-cached query (ext) or db.Prepare
+// (prep). The server sends that column's text form, so the cell expects the
+// text like any other. The unnamed statement (nocache) asks for every column
+// in binary.
+func rtCachedText(c *rtCase, proto string) bool {
+	return c.kind == "nocodec" && c.typ != "%ENUM%[]" && (proto == "ext" || proto == "prep")
+}
+
 // rtDesign classifies a cell whose behaviour is a decision, not a defect (B1):
 // on the native Pool, a *[]byte keeps the bytes as the server sent them, which
 // is the binary wire form for a column the driver asked for in binary (every
-// column of a query with arguments), as in v1.5.11; the text comes from a
-// *string or a typed destination. The same holds for a *any of a type the
-// driver has no decoder for. The cell does not expect the text: it asserts the
-// decision (rtWireBytes), on every server version.
+// column of a query with arguments, except the text columns of rtCachedText),
+// as in v1.5.11; the text comes from a *string or a typed destination. The same
+// holds for a *any of a type the driver has no decoder for, when the column
+// came in binary. The cell does not expect the text: it asserts the decision
+// (rtWireBytes), on every server version. A cell of rtCachedText holds the
+// text the server sent, so it is an ordinary cell.
 func rtDesign(c *rtCase, api, proto, dest string) string {
-	if api != "pool" || proto == "simple" {
+	if api != "pool" || proto == "simple" || rtCachedText(c, proto) {
 		return ""
 	}
 	switch {

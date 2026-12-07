@@ -1,0 +1,602 @@
+{
+  "version": 1,
+  "rule": "On the cached path (a query with arguments) and for a prepared statement, a column of one of these built-in types, for which the driver has no binary decoder, comes back as the server's text. Every other type, extension and user-defined types included, comes back in the binary form it always had. With auto_cache_statements=false every type is binary.",
+  "regenerate": "CELERIS_UPDATE_TYPE_LISTS=1 go test -run '^TestTextResultTypesList$' ./driver/postgres/",
+  "types": [
+    {
+      "oid": 22,
+      "name": "int2vector",
+      "array": false
+    },
+    {
+      "oid": 24,
+      "name": "regproc",
+      "array": false
+    },
+    {
+      "oid": 26,
+      "name": "oid",
+      "array": false
+    },
+    {
+      "oid": 27,
+      "name": "tid",
+      "array": false
+    },
+    {
+      "oid": 28,
+      "name": "xid",
+      "array": false
+    },
+    {
+      "oid": 29,
+      "name": "cid",
+      "array": false
+    },
+    {
+      "oid": 30,
+      "name": "oidvector",
+      "array": false
+    },
+    {
+      "oid": 143,
+      "name": "xml[]",
+      "array": true
+    },
+    {
+      "oid": 271,
+      "name": "xid8[]",
+      "array": true
+    },
+    {
+      "oid": 600,
+      "name": "point",
+      "array": false
+    },
+    {
+      "oid": 601,
+      "name": "lseg",
+      "array": false
+    },
+    {
+      "oid": 602,
+      "name": "path",
+      "array": false
+    },
+    {
+      "oid": 603,
+      "name": "box",
+      "array": false
+    },
+    {
+      "oid": 604,
+      "name": "polygon",
+      "array": false
+    },
+    {
+      "oid": 628,
+      "name": "line",
+      "array": false
+    },
+    {
+      "oid": 629,
+      "name": "line[]",
+      "array": true
+    },
+    {
+      "oid": 650,
+      "name": "cidr",
+      "array": false
+    },
+    {
+      "oid": 651,
+      "name": "cidr[]",
+      "array": true
+    },
+    {
+      "oid": 718,
+      "name": "circle",
+      "array": false
+    },
+    {
+      "oid": 719,
+      "name": "circle[]",
+      "array": true
+    },
+    {
+      "oid": 774,
+      "name": "macaddr8",
+      "array": false
+    },
+    {
+      "oid": 775,
+      "name": "macaddr8[]",
+      "array": true
+    },
+    {
+      "oid": 790,
+      "name": "money",
+      "array": false
+    },
+    {
+      "oid": 791,
+      "name": "money[]",
+      "array": true
+    },
+    {
+      "oid": 829,
+      "name": "macaddr",
+      "array": false
+    },
+    {
+      "oid": 869,
+      "name": "inet",
+      "array": false
+    },
+    {
+      "oid": 1002,
+      "name": "char[]",
+      "array": true
+    },
+    {
+      "oid": 1003,
+      "name": "name[]",
+      "array": true
+    },
+    {
+      "oid": 1006,
+      "name": "int2vector[]",
+      "array": true
+    },
+    {
+      "oid": 1008,
+      "name": "regproc[]",
+      "array": true
+    },
+    {
+      "oid": 1010,
+      "name": "tid[]",
+      "array": true
+    },
+    {
+      "oid": 1011,
+      "name": "xid[]",
+      "array": true
+    },
+    {
+      "oid": 1012,
+      "name": "cid[]",
+      "array": true
+    },
+    {
+      "oid": 1013,
+      "name": "oidvector[]",
+      "array": true
+    },
+    {
+      "oid": 1014,
+      "name": "bpchar[]",
+      "array": true
+    },
+    {
+      "oid": 1017,
+      "name": "point[]",
+      "array": true
+    },
+    {
+      "oid": 1018,
+      "name": "lseg[]",
+      "array": true
+    },
+    {
+      "oid": 1019,
+      "name": "path[]",
+      "array": true
+    },
+    {
+      "oid": 1020,
+      "name": "box[]",
+      "array": true
+    },
+    {
+      "oid": 1027,
+      "name": "polygon[]",
+      "array": true
+    },
+    {
+      "oid": 1028,
+      "name": "oid[]",
+      "array": true
+    },
+    {
+      "oid": 1034,
+      "name": "aclitem[]",
+      "array": true
+    },
+    {
+      "oid": 1040,
+      "name": "macaddr[]",
+      "array": true
+    },
+    {
+      "oid": 1041,
+      "name": "inet[]",
+      "array": true
+    },
+    {
+      "oid": 1083,
+      "name": "time",
+      "array": false
+    },
+    {
+      "oid": 1115,
+      "name": "timestamp[]",
+      "array": true
+    },
+    {
+      "oid": 1182,
+      "name": "date[]",
+      "array": true
+    },
+    {
+      "oid": 1183,
+      "name": "time[]",
+      "array": true
+    },
+    {
+      "oid": 1185,
+      "name": "timestamptz[]",
+      "array": true
+    },
+    {
+      "oid": 1186,
+      "name": "interval",
+      "array": false
+    },
+    {
+      "oid": 1187,
+      "name": "interval[]",
+      "array": true
+    },
+    {
+      "oid": 1231,
+      "name": "numeric[]",
+      "array": true
+    },
+    {
+      "oid": 1266,
+      "name": "timetz",
+      "array": false
+    },
+    {
+      "oid": 1270,
+      "name": "timetz[]",
+      "array": true
+    },
+    {
+      "oid": 1560,
+      "name": "bit",
+      "array": false
+    },
+    {
+      "oid": 1561,
+      "name": "bit[]",
+      "array": true
+    },
+    {
+      "oid": 1562,
+      "name": "varbit",
+      "array": false
+    },
+    {
+      "oid": 1563,
+      "name": "varbit[]",
+      "array": true
+    },
+    {
+      "oid": 2201,
+      "name": "refcursor[]",
+      "array": true
+    },
+    {
+      "oid": 2202,
+      "name": "regprocedure",
+      "array": false
+    },
+    {
+      "oid": 2203,
+      "name": "regoper",
+      "array": false
+    },
+    {
+      "oid": 2204,
+      "name": "regoperator",
+      "array": false
+    },
+    {
+      "oid": 2205,
+      "name": "regclass",
+      "array": false
+    },
+    {
+      "oid": 2206,
+      "name": "regtype",
+      "array": false
+    },
+    {
+      "oid": 2207,
+      "name": "regprocedure[]",
+      "array": true
+    },
+    {
+      "oid": 2208,
+      "name": "regoper[]",
+      "array": true
+    },
+    {
+      "oid": 2209,
+      "name": "regoperator[]",
+      "array": true
+    },
+    {
+      "oid": 2210,
+      "name": "regclass[]",
+      "array": true
+    },
+    {
+      "oid": 2211,
+      "name": "regtype[]",
+      "array": true
+    },
+    {
+      "oid": 2249,
+      "name": "record",
+      "array": false
+    },
+    {
+      "oid": 2287,
+      "name": "record[]",
+      "array": true
+    },
+    {
+      "oid": 2949,
+      "name": "txid_snapshot[]",
+      "array": true
+    },
+    {
+      "oid": 2970,
+      "name": "txid_snapshot",
+      "array": false
+    },
+    {
+      "oid": 3220,
+      "name": "pg_lsn",
+      "array": false
+    },
+    {
+      "oid": 3221,
+      "name": "pg_lsn[]",
+      "array": true
+    },
+    {
+      "oid": 3614,
+      "name": "tsvector",
+      "array": false
+    },
+    {
+      "oid": 3615,
+      "name": "tsquery",
+      "array": false
+    },
+    {
+      "oid": 3643,
+      "name": "tsvector[]",
+      "array": true
+    },
+    {
+      "oid": 3644,
+      "name": "gtsvector[]",
+      "array": true
+    },
+    {
+      "oid": 3645,
+      "name": "tsquery[]",
+      "array": true
+    },
+    {
+      "oid": 3734,
+      "name": "regconfig",
+      "array": false
+    },
+    {
+      "oid": 3735,
+      "name": "regconfig[]",
+      "array": true
+    },
+    {
+      "oid": 3769,
+      "name": "regdictionary",
+      "array": false
+    },
+    {
+      "oid": 3770,
+      "name": "regdictionary[]",
+      "array": true
+    },
+    {
+      "oid": 3904,
+      "name": "int4range",
+      "array": false
+    },
+    {
+      "oid": 3905,
+      "name": "int4range[]",
+      "array": true
+    },
+    {
+      "oid": 3906,
+      "name": "numrange",
+      "array": false
+    },
+    {
+      "oid": 3907,
+      "name": "numrange[]",
+      "array": true
+    },
+    {
+      "oid": 3908,
+      "name": "tsrange",
+      "array": false
+    },
+    {
+      "oid": 3909,
+      "name": "tsrange[]",
+      "array": true
+    },
+    {
+      "oid": 3910,
+      "name": "tstzrange",
+      "array": false
+    },
+    {
+      "oid": 3911,
+      "name": "tstzrange[]",
+      "array": true
+    },
+    {
+      "oid": 3912,
+      "name": "daterange",
+      "array": false
+    },
+    {
+      "oid": 3913,
+      "name": "daterange[]",
+      "array": true
+    },
+    {
+      "oid": 3926,
+      "name": "int8range",
+      "array": false
+    },
+    {
+      "oid": 3927,
+      "name": "int8range[]",
+      "array": true
+    },
+    {
+      "oid": 4089,
+      "name": "regnamespace",
+      "array": false
+    },
+    {
+      "oid": 4090,
+      "name": "regnamespace[]",
+      "array": true
+    },
+    {
+      "oid": 4096,
+      "name": "regrole",
+      "array": false
+    },
+    {
+      "oid": 4097,
+      "name": "regrole[]",
+      "array": true
+    },
+    {
+      "oid": 4191,
+      "name": "regcollation",
+      "array": false
+    },
+    {
+      "oid": 4192,
+      "name": "regcollation[]",
+      "array": true
+    },
+    {
+      "oid": 4451,
+      "name": "int4multirange",
+      "array": false
+    },
+    {
+      "oid": 4532,
+      "name": "nummultirange",
+      "array": false
+    },
+    {
+      "oid": 4533,
+      "name": "tsmultirange",
+      "array": false
+    },
+    {
+      "oid": 4534,
+      "name": "tstzmultirange",
+      "array": false
+    },
+    {
+      "oid": 4535,
+      "name": "datemultirange",
+      "array": false
+    },
+    {
+      "oid": 4536,
+      "name": "int8multirange",
+      "array": false
+    },
+    {
+      "oid": 4600,
+      "name": "pg_brin_bloom_summary",
+      "array": false
+    },
+    {
+      "oid": 4601,
+      "name": "pg_brin_minmax_multi_summary",
+      "array": false
+    },
+    {
+      "oid": 5038,
+      "name": "pg_snapshot",
+      "array": false
+    },
+    {
+      "oid": 5039,
+      "name": "pg_snapshot[]",
+      "array": true
+    },
+    {
+      "oid": 5069,
+      "name": "xid8",
+      "array": false
+    },
+    {
+      "oid": 6150,
+      "name": "int4multirange[]",
+      "array": true
+    },
+    {
+      "oid": 6151,
+      "name": "nummultirange[]",
+      "array": true
+    },
+    {
+      "oid": 6152,
+      "name": "tsmultirange[]",
+      "array": true
+    },
+    {
+      "oid": 6153,
+      "name": "tstzmultirange[]",
+      "array": true
+    },
+    {
+      "oid": 6155,
+      "name": "datemultirange[]",
+      "array": true
+    },
+    {
+      "oid": 6157,
+      "name": "int8multirange[]",
+      "array": true
+    }
+  ]
+}
