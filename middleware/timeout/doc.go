@@ -20,7 +20,10 @@
 // Cooperative mode (default, Preemptive: false): the handler runs in the
 // request goroutine with the context deadline set. Handlers must observe
 // c.Context().Done() to respect the cancellation. No goroutine or buffer
-// overhead.
+// overhead. A handler that ignores the deadline, writes its response after the
+// deadline has passed, and returns, has already sent that response: the client
+// gets it and not the error response, and the middleware cannot replace it.
+// Use Preemptive mode when a handler may not watch the context.
 //
 // Preemptive mode (Preemptive: true): the handler runs in a spawned goroutine
 // with the response buffered. When the deadline expires the middleware waits
