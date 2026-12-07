@@ -287,11 +287,6 @@ type Pool struct {
 // ErrPoolClosed is returned from Pool methods after Close has been called.
 var ErrPoolClosed = errors.New("celeris-postgres: pool is closed")
 
-// The inner pool's closed error matches ErrPoolClosed with errors.Is: a call
-// that passed the Pool's own closed check just before Close set the flag gets
-// the inner pool's error from its Acquire.
-func init() { async.AliasClosedError(ErrPoolClosed) }
-
 // Open opens a worker-affinity pool. The DSN is parsed once here; connect
 // errors surface on the first Acquire.
 func Open(dsnStr string, opts ...Option) (*Pool, error) {
@@ -574,7 +569,7 @@ func (p *Pool) acquire(ctx context.Context) (*pgConn, error) {
 		}
 		c, err := p.inner.Acquire(ctx, hint)
 		if err != nil {
-			return nil, err
+			return nil, innerAcquireErr(err)
 		}
 		if !c.closed.Load() {
 			return c, nil
@@ -1812,4 +1807,22 @@ func infinityText(raw []byte, oid uint32, binaryFmt bool) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// innerAcquireErr is the inner pool's Acquire error as a caller of the Pool
+// sees it: the inner pool's closed error becomes ErrPoolClosed, so that a call
+// that passed the Pool's own closed check just before Close set the flag can
+// still be matched with errors.Is(err, ErrPoolClosed); every other error is
+// returned as it is. It is kept out of line (go:noinline) on purpose: inlined
+// into acquire, its errors.Is call made acquire's frame 16 bytes larger and
+// moved every stack offset of the success path; as a call on the error branch
+// it leaves acquire's success path, frame and offsets as they were. Do not
+// remove the pragma in a cleanup.
+//
+//go:noinline
+func innerAcquireErr(err error) error {
+	if errors.Is(err, async.ErrPoolClosed) {
+		return ErrPoolClosed
+	}
+	return err
 }
