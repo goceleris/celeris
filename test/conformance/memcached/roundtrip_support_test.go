@@ -84,8 +84,8 @@ func mcSupportRows() []supporttable.Row {
 			Returns: "`uint64`; `Incr` wraps from the largest value to 0, `Decr` stops at 0; a value that is not a number is the server's error; a missing key is `ErrCacheMiss`",
 			Works:   []string{"Incr", "Decr"}, Covers: []string{"TestRoundTripCounters"}},
 		{ID: "missing-key", Label: "A key that is not there",
-			Returns: "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
-			Works:   []string{"Get", "GetBytes", "Gets", "Touch", "Delete", "Append", "Prepend", "CAS", "GetMulti"}, Covers: []string{"TestRoundTripMissingKey"}},
+			Returns: "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Replace`, `ReplaceBytes`, `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
+			Works:   []string{"Get", "GetBytes", "Gets", "Touch", "Delete", "Replace", "ReplaceBytes", "Append", "Prepend", "CAS", "GetMulti"}, Covers: []string{"TestRoundTripMissingKey"}},
 		{ID: "flags-cas", Label: "Item flags (0 to 4294967295) and CAS tokens",
 			Returns: "`Item.Flags` and `Item.CAS`; every store gives a new token; `CAS` with an old token is `ErrCASConflict`. The client cannot set flags itself; it reads what another client stored",
 			Works:   []string{"Gets", "Get", "GetMulti", "CAS"}, Covers: []string{"TestRoundTripFlagsAndCAS"}},
@@ -101,9 +101,6 @@ func mcSupportRows() []supporttable.Row {
 
 // mcGaps is the one hand-maintained part of the table; see rtGaps in the
 // postgres and redis packages. TestSupportTable fails for an entry no row
-// refers to, so drop an entry when its classification leaves mcKnownBug.
-var mcGaps = []supporttable.Gap{
-	{ID: "M1", Release: supporttable.V160,
-		Summary: "With the binary protocol, `Gets` on an item whose value is empty reports a cache miss, and the item's flags and CAS token are lost, so it cannot be updated with `CAS`. The text protocol is correct.",
-		Error:   "celeris-memcached: cache miss"},
-}
+// refers to, so drop an entry when its classification leaves mcKnownBug. There
+// is none today (M1 was fixed by #1354).
+var mcGaps = []supporttable.Gap{}

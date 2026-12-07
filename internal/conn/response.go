@@ -2,6 +2,7 @@ package conn
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -802,6 +803,14 @@ func (a *h2InlineResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 	return a.queue.CloseUse(s, gen)
 }
 
+func (a *h2InlineResponseAdapter) UnsentUse(s *stream.Stream, gen uint64) int {
+	return a.queue.UnsentUse(s, gen)
+}
+
+func (a *h2InlineResponseAdapter) WaitDrainUse(ctx context.Context, s *stream.Stream, gen uint64, maxUnsent int) error {
+	return a.queue.WaitDrainUse(ctx, s, gen, maxUnsent)
+}
+
 // ResetStream queues the RST_STREAM behind the stream's own frames, which an
 // inline handler's streamed response sends through the queue (stream.Resetter).
 func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCode) {
@@ -1315,6 +1324,26 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	return a.askWriteErr(0)
 }
 
+// UnsentUse implements stream.DrainStreamer: the response bytes the engine
+// holds unsent, which the engine's write-error query reports (0 when none is
+// installed, as with a test recorder).
+func (a *h1ResponseAdapter) UnsentUse(_ *stream.Stream, _ uint64) int {
+	if q, ok := a.writeErr.(DrainQuery); ok {
+		return q.Unsent()
+	}
+	return 0
+}
+
+// WaitDrainUse implements stream.DrainStreamer: it waits as the engine's query
+// does, ErrWaitBeforeDetach before Detach, ErrWaitOnLoop on an event loop,
+// and returns nil at once when no query is installed.
+func (a *h1ResponseAdapter) WaitDrainUse(ctx context.Context, _ *stream.Stream, _ uint64, maxUnsent int) error {
+	if q, ok := a.writeErr.(DrainQuery); ok {
+		return q.WaitDrain(ctx, maxUnsent)
+	}
+	return nil
+}
+
 // askWriteErr is what a streaming call returns from the engine's query
 // (H1State.SetWriteErrQuery) about to stage n bytes (0: after the write hook
 // ran, or to ask the state only), kept for the rest of the response. With no
@@ -1644,6 +1673,31 @@ func (a *h2ResponseAdapter) WriteUse(s *stream.Stream, gen uint64, data []byte) 
 	return nil
 }
 
+// UnsentUse implements stream.DrainStreamer: the DATA the stream holds
+// buffered for the peer's windows. A handler on the worker pool has none (its
+// Write waits for the windows); an inline one has what the windows refused.
+func (a *h2ResponseAdapter) UnsentUse(s *stream.Stream, gen uint64) int {
+	n, _, _ := s.OutboundStateUse(gen)
+	return n
+}
+
+// WaitDrainUse implements stream.DrainStreamer. On the worker pool a Write
+// already waited for the peer's windows, so there is nothing to wait for and it
+// returns nil at once. A handler that is not on the pool (a route not marked
+// Async, run inline on the event loop, or a goroutine it started) cannot wait:
+// ErrWaitOnLoop at once, with what the windows refused buffered on the stream.
+// A stream whose use is over returns stream.ErrStreamEnded.
+func (a *h2ResponseAdapter) WaitDrainUse(_ context.Context, s *stream.Stream, gen uint64, _ int) error {
+	_, onPool, err := s.OutboundStateUse(gen)
+	if err != nil {
+		return err
+	}
+	if !onPool {
+		return ErrWaitOnLoop
+	}
+	return nil
+}
+
 func (a *h2ResponseAdapter) Flush(_ *stream.Stream) error {
 	return nil // write queue data is drained by event loop
 }
@@ -1697,7 +1751,10 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 }
 
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
+var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
+var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)
+var _ stream.DrainStreamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2ResponseAdapter)(nil)
 
 func writeErrorResponse(write func([]byte), status int, message string) {

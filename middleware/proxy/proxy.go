@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // New creates a proxy middleware that extracts real client IP, scheme, and host
@@ -66,7 +67,7 @@ func New(config ...Config) celeris.HandlerFunc {
 
 		var clientIP string
 		if hasXFF {
-			if xff := c.Header("x-forwarded-for"); xff != "" {
+			if xff := ctxkit.JoinedHeader(c, "x-forwarded-for"); xff != "" {
 				clientIP = walkXFF(xff, trustedNets)
 			}
 		}
