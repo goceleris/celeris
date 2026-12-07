@@ -309,22 +309,22 @@ func flushedBatches885(t *testing.T, fn string) map[string]batchFlush885 {
 // fourth batch flushed by one of them only, or one fed to another counter by
 // the shutdown copy, fails here; the reflection test above sees only the copy.
 func TestRunLoopAndFlushBatchedCountersFlushTheSameBatches885(t *testing.T) {
-	inRun := flushedBatches885(t, "run")
+	inRun := flushedBatches885(t, "runLoop")
 	inFlush := flushedBatches885(t, "flushBatchedCounters")
 	fields := batchFields885(t)
-	t.Logf("celeris885 batches: Loop fields %v; run flushes %v; flushBatchedCounters flushes %v", fields, inRun, inFlush)
+	t.Logf("celeris885 batches: Loop fields %v; runLoop flushes %v; flushBatchedCounters flushes %v", fields, inRun, inFlush)
 	if !maps.Equal(inRun, inFlush) {
-		t.Errorf("(*Loop).run flushes %v but flushBatchedCounters flushes %v (batch -> counter, zeroed): a batch added to one is missing from the other", inRun, inFlush)
+		t.Errorf("(*Loop).runLoop flushes %v but flushBatchedCounters flushes %v (batch -> counter, zeroed): a batch added to one is missing from the other", inRun, inFlush)
 	}
 	got := slices.Sorted(maps.Keys(inRun))
 	want := slices.Clone(fields)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
-		t.Errorf("(*Loop).run names the batches %v but the Loop has the batch fields %v: a batch that no flush covers", got, want)
+		t.Errorf("(*Loop).runLoop names the batches %v but the Loop has the batch fields %v: a batch that no flush covers", got, want)
 	}
 	for name, f := range inRun {
 		if f.counter == "" || !f.zeroed {
-			t.Errorf("(*Loop).run does not both add %s to a counter and zero it: %+v", name, f)
+			t.Errorf("(*Loop).runLoop does not both add %s to a counter and zero it: %+v", name, f)
 		}
 	}
 }
