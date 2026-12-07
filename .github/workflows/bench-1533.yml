@@ -1,0 +1,26 @@
+# Hosted amd64 router benchmark for #1533 (four arms). Runs only on a push to its own throwaway branch; never on main, never on a pull request.
+name: Router lookups for #1533 (hosted amd64, four arms)
+
+on:
+  push:
+    branches: [ab/bench-1533-hosted-20261207]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: router lookups, 4 arms, 12 rounds
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Build four arms and run interleaved rounds
+        shell: bash
+        run: bash .github/bench1533/run.sh
