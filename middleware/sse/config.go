@@ -52,7 +52,11 @@ const (
 	// then not cut at 64 MiB unsent ([celeris.ErrStreamRefused]). On an event
 	// loop thread, which a handler the engine runs inline on another route
 	// is, a full queue under this policy returns [celeris.ErrWaitOnLoop] at
-	// once instead of waiting.
+	// once instead of waiting. Before the stream has written its headers (a
+	// Send from [Config.OnConnect], or from any goroutine before the start)
+	// nothing drains the queue and the start cannot come while OnConnect runs:
+	// a full queue then returns [celeris.ErrWaitBeforeDetach] at once, the
+	// event not taken and not counted (celeris#1595).
 	ClientPolicyBlock
 )
 
@@ -148,22 +152,47 @@ type Config struct {
 	//
 	// The Client can be written to from OnConnect, and subscribed to a [Broker]
 	// there, on every engine: nothing reaches the connection before the
-	// stream's status line and headers. Until the stream has written them,
-	// which is after OnConnect returns, the Client holds what it is given (a
-	// [Client.Send], [Client.SendComment] or [Client.WritePreparedEvent], from
-	// OnConnect or from any goroutine, and the events of a Broker it joined),
-	// and writes it right after them: after the retry line and the events
-	// replayed for Last-Event-ID, in the order it was given. An event a Send
-	// gives it then is appended to [Config.ReplayStore] at that point, so its
-	// ID follows the replayed ones. Such a Send does not wait and returns nil
-	// once the event is held; the event is not written if the stream does not
-	// start (OnConnect rejects the request, or the Client is closed first; a
-	// Client closed in OnConnect gets the headers and the end of the response,
-	// and Handler does not run). What is held stays in memory until then. A
-	// HEAD response has no body: what was held is dropped. Before v1.6.0 such a
-	// write reached the connection ahead of the headers: on epoll, io_uring and
-	// adaptive as a body chunk before the status line, on std after net/http's
-	// own status line with content-type text/plain (celeris#1595).
+	// stream's status line and headers (celeris#1595). Until the stream has
+	// written them, which is after OnConnect returns, the Client is the slowest
+	// client its policy allows for: what it is given (from OnConnect or from any
+	// goroutine) waits as it would for a client that reads nothing, within the
+	// same bound, and past the bound the same policy acts, with the same
+	// counters and callbacks. Nothing waits before the start, which cannot come
+	// while OnConnect runs: where the policy would make a sender wait, the
+	// sender fails at once with [celeris.ErrWaitBeforeDetach] instead (the
+	// event is not taken and not counted, as when [celeris.ErrWaitOnLoop]
+	// refuses a wait on an event loop thread). By kind:
+	//
+	//   - a [Broker]'s events: the subscriber's drain waits for the start, so
+	//     its queue ([BrokerConfig.SubscriberBuffer]) fills and
+	//     [BrokerConfig.OnSlowSubscriber] runs (by default Drop, counted in
+	//     [Broker.DroppedEvents]). What the queue holds is written after the
+	//     headers, in publish order.
+	//   - [Client.Send] with [Config.MaxQueueDepth]: the event goes to the
+	//     queue, which is drained only from the start, so [Config.OnSlowClient]
+	//     runs as for a client that reads nothing (by default Drop, counted in
+	//     [Client.DroppedEvents]); [ClientPolicyBlock] fails as said above.
+	//   - [Client.Send] in blocking mode: the event is held, and Send returns
+	//     nil, until more than 4 MiB are held, the mark at which a blocking Send
+	//     waits for its client; then Send fails as said above.
+	//   - [Client.SendComment] and [Client.WritePreparedEvent], which never wait
+	//     for the client: they have no bound of their own, so they are held up
+	//     to the 64 MiB at which the epoll and io_uring engines cut a response.
+	//     The write that would pass it returns [celeris.ErrStreamRefused] and
+	//     ends the stream (the Client is closed).
+	//
+	// What is held or queued is written right after the headers: after the
+	// retry line and the events replayed for Last-Event-ID, then what direct
+	// writes held, in the order given, then the queues. An event a Send gave is
+	// appended to [Config.ReplayStore] when it is written, so its ID follows
+	// the replayed ones. Nothing is written if the stream does not start
+	// (OnConnect rejects the request, or the Client is closed first; a Client
+	// closed in OnConnect gets the headers and the end of the response, and
+	// Handler does not run). A HEAD response has no body: what was held is
+	// dropped. Before v1.6.0 such a write reached the connection ahead of the
+	// headers: on epoll, io_uring and adaptive as a body chunk before the
+	// status line, on std after net/http's own status line with content-type
+	// text/plain.
 	OnConnect func(c *celeris.Context, client *Client) error
 
 	// OnDisconnect is called after the SSE stream closes. For a GET it runs on

@@ -141,8 +141,9 @@ func (b *Broker) drainPaced(c *Client, s *brokerSubscriber) {
 func (c *Client) waitForClient() bool {
 	c.mu.Lock()
 	if c.state != clientOpen {
-		// Before the start nothing is sent, so there is nothing to wait for:
-		// the drain goes on, and its writes are held (celeris#1595).
+		// Before the start nothing is sent, so there is nothing to look at:
+		// the drain goes on, and its next write waits for the start
+		// (awaitStart, celeris#1595).
 		ok := c.state == clientStarting
 		c.mu.Unlock()
 		return ok

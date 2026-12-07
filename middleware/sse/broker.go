@@ -219,10 +219,11 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // client's pace, so the unsubscribe can last until the client has read it, until
 // WriteTimeout ends it (60 s by default; unbounded with WriteTimeout -1) or until
 // the context ends. A Client may be subscribed from [Config.OnConnect], on
-// every engine: the events published before its stream has written its
-// headers are held by the Client and written right after them, in publish
-// order, and nothing reaches the connection before them (see
-// [Config.OnConnect]). On the loop thread the drain can be waiting behind a
+// every engine: nothing reaches the connection before its stream has written
+// its headers. Until then the drain waits, as for a client that reads
+// nothing: the subscriber's queue fills and the slow-subscriber policy runs,
+// and what the queue holds is written right after the headers, in publish
+// order (see [Config.OnConnect]). On the loop thread the drain can be waiting behind a
 // [Client.Send] of c
 // that waits for its client, and events already queued for the subscriber, up
 // to [BrokerConfig.SubscriberBuffer], can still reach the wire after it returns.

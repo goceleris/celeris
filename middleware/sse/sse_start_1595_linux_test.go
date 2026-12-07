@@ -281,8 +281,8 @@ func TestStartBrokerSubscribedFirstInHandler1595(t *testing.T) {
 
 // TestStartSendFromOnConnect1595: Send and SendComment from OnConnect, no
 // Broker, in blocking mode and in queued mode (MaxQueueDepth). The Send returns
-// nil (the event is held), and the events follow the headers in order, before
-// the Handler's own.
+// nil (the event is held, or queued), and the events follow the headers in
+// order, before the Handler's own.
 func TestStartSendFromOnConnect1595(t *testing.T) {
 	for _, queued := range []bool{false, true} {
 		for _, row := range startRows() {
@@ -324,8 +324,16 @@ func TestStartSendFromOnConnect1595(t *testing.T) {
 						comment = i
 					}
 				}
-				if comment < 0 || comment > len(r.body)-2 || r.body[comment-1] != "data: early1" {
-					t.Errorf("the comment is not between early1 and early2: %q", r.body)
+				// Blocking mode holds the Sends and the comment in one list, in the
+				// order given; queued mode queues the Sends, and the queue is
+				// written after what direct writes held, so the comment comes first.
+				switch {
+				case comment < 0:
+					t.Errorf("the comment did not arrive: %q", r.body)
+				case !queued && (comment == 0 || comment > len(r.body)-2 || r.body[comment-1] != "data: early1"):
+					t.Errorf("blocking mode: the comment is not between early1 and early2: %q", r.body)
+				case queued && comment != 0:
+					t.Errorf("queued mode: the comment is not first (held writes before the queue): %q", r.body)
 				}
 			})
 		}

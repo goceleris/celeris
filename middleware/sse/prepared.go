@@ -48,6 +48,10 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // held by a Send, or the queued drain, that waits, as [Client.Send] does. Call
 // it from a goroutine to fan an event out to Clients that can wait.
 //
+// Before the stream has written its headers it is held, up to 64 MiB, and
+// written right after them; the write that would pass that returns
+// [celeris.ErrStreamRefused] and ends the stream (see [Config.OnConnect]).
+//
 // Always synchronous (writes to the wire under the lock) — bypasses
 // [Config.MaxQueueDepth]. The [Broker] is the layer above this method:
 // it provides its own per-subscriber queue (sized by
@@ -73,7 +77,11 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 	defer c.mu.Unlock()
 
 	if c.state != clientOpen {
-		return c.holdPrepared(pe)
+		// Before the start the drain waits for it (celeris#1595), and then
+		// writes as below.
+		if err := c.awaitStart(); err != nil {
+			return err
+		}
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
