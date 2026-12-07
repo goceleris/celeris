@@ -639,6 +639,8 @@ type Config struct {
 	// InitialWindowSize is the H2 initial stream window size, advertised as
 	// SETTINGS_INITIAL_WINDOW_SIZE (default 1 MiB). The HTTP/2 protocol
 	// default of 65535 is what a peer that sends no SETTINGS is assumed to use.
+	// The value is the per-stream window on every engine; on std the
+	// connection-level window has no field and stays net/http's default.
 	InitialWindowSize uint32
 	// MaxHeaderBytes is the max header block size (default 16 MB, min 4096).
 	// Only the std engine applies it (net/http's Server.MaxHeaderBytes).

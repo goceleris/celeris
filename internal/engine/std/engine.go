@@ -147,7 +147,17 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		// still the only type the h2c front end can serve with, so the two
 		// carry the same waiver. Keep the literal on one line so the waiver
 		// covers it.
-		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
+		//
+		// MaxReadFrameSize is the SETTINGS_MAX_FRAME_SIZE the server advertises
+		// and MaxUploadBufferPerStream is its SETTINGS_INITIAL_WINDOW_SIZE, so
+		// Config.MaxFrameSize and Config.InitialWindowSize reach the peer as
+		// they do on the native engines. A zero Config resolves both to 1 MiB,
+		// which is also what x/net advertises when they are left unset, so the
+		// default is unchanged. The connection-level window
+		// (MaxUploadBufferPerConnection) has no Config field and stays x/net's
+		// default. InitialWindowSize is at most 2^31-1 (resource.Config.Validate),
+		// so the int32 conversion holds.
+		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize, MaxUploadBufferPerStream: int32(cfg.InitialWindowSize)} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
 		httpHandler = &h2cHandler{
 			next:           bridge,
 			h2s:            h2s,
