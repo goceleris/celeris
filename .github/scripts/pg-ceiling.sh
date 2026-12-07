@@ -47,7 +47,8 @@ cat "$log"
   TestCeilingGrowsWhenARoleLimitIsRaised \
   TestCeilingGrowsWhenAnotherClientLeaves \
   TestCeilingNothingObtainableReturnsTheError \
-  TestCeilingContextEndsWhileWaiting || status=1
+  TestCeilingContextEndsWhileWaiting \
+  TestCeilingCloseReturnsErrPoolClosed || status=1
 skipped=$("$here"/skip-count.sh "$log")
 echo "pool at the server's connection limit: SKIP lines $skipped (want 0)"
 [ "$skipped" -eq 0 ] || status=1

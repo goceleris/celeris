@@ -54,7 +54,8 @@ const (
 // pool runs a health check (HealthCheck > 0): one goroutine per ceiling waits
 // on it and releases the ceiling at once (closeLocked). Without a health check
 // the probe timer sees the pool closed at its next run (within
-// ceilingProbeMax). Either way the waiters return ErrPoolClosed, and the
+// ceilingProbeMax). Either way the waiters return the pool's closed error
+// (closedErr: the one WaitAtRefusal was given, or ErrPoolClosed), and the
 // callers queued in Acquire behind the held tokens get in and return it too
 // (dialAtCeiling checks p.closed before it dials).
 
@@ -74,6 +75,12 @@ type ceiling[C Conn] struct {
 	armed    bool          // the probe timer is pending
 	closed   bool
 	timer    *time.Timer
+
+	// closedErr is what a dial returns once the pool is closed: the driver's
+	// own sentinel, so that its callers can match it with errors.Is. It is
+	// set once, before the pool is used (the last field, so that the others
+	// keep their offsets).
+	closedErr error
 }
 
 // WaitAtRefusal makes the pool wait at the server's connection limit: a dial
@@ -84,24 +91,33 @@ type ceiling[C Conn] struct {
 // room (see ceiling.go). With none, the error is returned. It
 // does nothing on a pool without MaxOpen (no semaphore to wait on): the error
 // is returned there. Call it once, before the pool is used.
-func WaitAtRefusal[C Conn](p *Pool[C], refused func(error) bool) {
-	waitAtRefusal(p, refused)
+//
+// closedErr is the error a dial returns once the pool is closed, to a caller
+// that waits at the ceiling or that was queued in Acquire when Close ran (nil
+// means ErrPoolClosed). Such a caller does not dial: a driver passes its own
+// sentinel so that the error matches it with errors.Is.
+func WaitAtRefusal[C Conn](p *Pool[C], refused func(error) bool, closedErr error) {
+	waitAtRefusal(p, refused, closedErr)
 }
 
 // waitAtRefusal is WaitAtRefusal; it returns the ceiling (nil when it did
 // nothing) for the tests.
-func waitAtRefusal[C Conn](p *Pool[C], refused func(error) bool) *ceiling[C] {
+func waitAtRefusal[C Conn](p *Pool[C], refused func(error) bool, closedErr error) *ceiling[C] {
 	if refused == nil || p.sem == nil {
 		return nil
 	}
+	if closedErr == nil {
+		closedErr = ErrPoolClosed
+	}
 	c := &ceiling[C]{
-		p:        p,
-		refused:  refused,
-		dial:     p.dial,
-		done:     make(chan struct{}),
-		wakeOne:  make(chan struct{}, 1),
-		wakeAll:  make(chan struct{}),
-		interval: ceilingProbeFirst,
+		p:         p,
+		refused:   refused,
+		closedErr: closedErr,
+		dial:      p.dial,
+		done:      make(chan struct{}),
+		wakeOne:   make(chan struct{}, 1),
+		wakeAll:   make(chan struct{}),
+		interval:  ceilingProbeFirst,
 	}
 	p.dial = c.dialAtCeiling
 	if p.hcStop != nil {
@@ -123,7 +139,7 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 	var zero C
 	p := c.p
 	if p.closed.Load() {
-		return zero, ErrPoolClosed
+		return zero, c.closedErr
 	}
 	for {
 		conn, err := c.dial(ctx, workerID)
@@ -170,7 +186,7 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 		case <-c.done:
 			c.leave(p, true)
 			atomic.AddInt64(&p.openCount, 1)
-			return zero, ErrPoolClosed
+			return zero, c.closedErr
 		case <-ctx.Done():
 			c.leave(p, true)
 			atomic.AddInt64(&p.openCount, 1)
@@ -178,7 +194,7 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 		}
 		if p.closed.Load() {
 			atomic.AddInt64(&p.openCount, 1)
-			return zero, ErrPoolClosed
+			return zero, c.closedErr
 		}
 		// A slot: a released connection, or a dial when there is none (one
 		// closed instead of coming back, or a probe made room).
@@ -387,7 +403,7 @@ func (c *ceiling[C]) probe(p *Pool[C]) {
 }
 
 // closeLocked, once the pool is closed: no more probes, the unowned held
-// tokens are released and every waiter is woken (each returns ErrPoolClosed,
+// tokens are released and every waiter is woken (each returns closedErr,
 // its own token becoming the slot Acquire releases).
 func (c *ceiling[C]) closeLocked() {
 	if c.closed {

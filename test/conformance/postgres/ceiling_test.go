@@ -486,3 +486,66 @@ func TestCeilingContextEndsWhileWaiting(t *testing.T) {
 	}
 	t.Logf("returned after %v (context 1 s): %v", el.Round(time.Millisecond), err)
 }
+
+// TestCeilingCloseReturnsErrPoolClosed: a call waiting for a connection when
+// the Pool closes gets ErrPoolClosed (errors.Is), whether it waits at the
+// server's limit (a role's CONNECTION LIMIT 1, MaxOpen 4) or at MaxOpen (1, on
+// a role with no limit), and it opens no connection: once the call holding
+// the only connection ends, no session of the role is left on the server.
+func TestCeilingCloseReturnsErrPoolClosed(t *testing.T) {
+	dsn := ceilingDSN(t)
+	a := ceilingAdmin(t, dsn)
+	for _, arm := range []struct {
+		name, role     string
+		limit, maxOpen int
+	}{
+		{"waiting at the server's limit", "celeris_ceiling_e", 1, 4},
+		{"queued at MaxOpen", "celeris_ceiling_f", -1, 1},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			ceilingRole(t, a, arm.role, arm.limit)
+			p, err := postgres.Open(dsnAs(t, dsn, arm.role, "ceiling"), postgres.WithMaxOpen(arm.maxOpen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bg, cancelBG := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancelBG()
+			tx, err := p.BeginTx(bg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitc := make(chan error, 1)
+			go func() {
+				_, err := p.ExecContext(bg, "SELECT 1")
+				waitc <- err
+			}()
+			time.Sleep(500 * time.Millisecond)
+			closed := time.Now()
+			_ = p.Close()
+			if arm.maxOpen == 1 {
+				// Queued at MaxOpen: its turn comes when the transaction's
+				// connection comes back.
+				time.Sleep(200 * time.Millisecond)
+				_ = tx.Rollback()
+			}
+			var werr error
+			select {
+			case werr = <-waitc:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the waiting call did not return within 10 s of Close")
+			}
+			el := time.Since(closed)
+			if !errors.Is(werr, postgres.ErrPoolClosed) {
+				t.Fatalf("waiting call err = %v, want postgres.ErrPoolClosed", werr)
+			}
+			if arm.maxOpen != 1 {
+				if el > time.Second {
+					t.Fatalf("the call waiting at the server's limit returned %v after Close, want at once (the health check runs)", el)
+				}
+				_ = tx.Rollback()
+			}
+			t.Logf("waiting call returned %v after Close: %v", el.Round(time.Millisecond), werr)
+			waitNoSessions(t, a, "usename", arm.role)
+		})
+	}
+}

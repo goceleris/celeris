@@ -109,8 +109,9 @@ func WithEngine(sp ServerProvider) Option {
 // refuses with SQLSTATE 53300 while the pool has at least one open makes the
 // call wait the same way (see [Pool], "Connection limit of the server"). A
 // negative n means no cap; the pool then does not wait, and a refusal is
-// returned to the call. To wait at the server's limit instead, set a cap at or
-// under the server's connection limit: the pool then waits as described above.
+// returned to the call. A pool meant to wait at the server's limit needs a
+// cap; any positive cap makes it wait as described above, and a cap at or under
+// the server's connection limit also keeps it from asking for more.
 func WithMaxOpen(n int) Option { return func(o *options) { o.cfg.MaxOpen = n } }
 
 // WithMaxIdlePerWorker bounds each worker's idle list. Default: 2.
@@ -215,7 +216,10 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // While calls wait at the server's limit, the pool asks the server for a new
 // connection after 100 ms and then at intervals that double up to 2 s, so a
 // pool held at the limit makes about one refused connection every 2 s, and
-// each refusal is a line in the server's log. With no connection open or being
+// each refusal is a line in the server's log. That holds while the waiting
+// calls keep waiting: a call whose context ends while it waits gives its turn
+// back and lets the next queued call try once more, so each such call adds one
+// refused connection. With no connection open or being
 // opened, the server's error is returned to the call at once, as before.
 // MaxOpen does not change. When the Pool is closed, a call waiting at the
 // ceiling returns at once while the health check runs (the default); with the
@@ -380,7 +384,7 @@ func Open(dsnStr string, opts ...Option) (*Pool, error) {
 		cfg:         o.cfg,
 	}
 	p.inner = async.NewPool[*pgConn](asyncCfg, p.dial)
-	async.WaitAtRefusal(p.inner, isConnLimitRefusal)
+	async.WaitAtRefusal(p.inner, isConnLimitRefusal, ErrPoolClosed)
 	return p, nil
 }
 
@@ -471,7 +475,13 @@ func (p *Pool) dial(ctx context.Context, workerID int) (*pgConn, error) {
 
 // Close closes the pool and releases the event loop if it was owned. Safe to
 // call concurrently with Acquire — Acquire returns ErrPoolClosed once Close
-// has set the closed flag.
+// has set the closed flag. A call that is waiting for a connection when Close
+// runs returns ErrPoolClosed too, and opens no new connection: a call waiting
+// at MaxOpen when a connection comes back, a call waiting at the server's
+// connection limit at once (within 2 s when a negative [WithHealthCheck] turned
+// the health check off). Before v1.6.0 such a call opened a new connection
+// after Close and ran its query. A call that already holds a connection
+// finishes, and the connection is closed when it comes back.
 func (p *Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil

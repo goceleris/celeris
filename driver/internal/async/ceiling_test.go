@@ -67,7 +67,7 @@ func (s *limitServer) dial(ctx context.Context, w int) (*limitConn, error) {
 func newCeilingPool(t *testing.T, srv *limitServer, maxOpen, workers int) *Pool[*limitConn] {
 	t.Helper()
 	p := NewPool[*limitConn](PoolConfig{NumWorkers: workers, MaxOpen: maxOpen}, srv.dial)
-	ceilings.Store(p, waitAtRefusal(p, isErrLimit))
+	ceilings.Store(p, waitAtRefusal(p, isErrLimit, nil))
 	t.Cleanup(func() { _ = p.Close() })
 	return p
 }
@@ -407,7 +407,7 @@ func TestCeilingCloseReleasesTheWaiter(t *testing.T) {
 	srv := &limitServer{}
 	srv.limit.Store(1)
 	p := NewPool[*limitConn](PoolConfig{NumWorkers: 1, MaxOpen: 4}, srv.dial)
-	waitAtRefusal(p, isErrLimit)
+	waitAtRefusal(p, isErrLimit, nil)
 	a, err := p.Acquire(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -448,7 +448,7 @@ func TestCeilingOtherDialErrorsAreReturned(t *testing.T) {
 		}
 		return newFake(w), nil
 	})
-	waitAtRefusal(p, func(err error) bool { return errors.Is(err, errLimit) })
+	waitAtRefusal(p, func(err error) bool { return errors.Is(err, errLimit) }, nil)
 	defer func() { _ = p.Close() }()
 	a, err := p.Acquire(context.Background(), 0)
 	if err != nil {
@@ -470,7 +470,7 @@ func TestCeilingNeedsMaxOpen(t *testing.T) {
 	srv.limit.Store(1)
 	p := NewPool[*limitConn](PoolConfig{NumWorkers: 1}, srv.dial)
 	defer func() { _ = p.Close() }()
-	if waitAtRefusal(p, isErrLimit) != nil {
+	if waitAtRefusal(p, isErrLimit, nil) != nil {
 		t.Fatal("WaitAtRefusal took effect on a pool without MaxOpen")
 	}
 	a, err := p.Acquire(context.Background(), 0)
@@ -589,7 +589,7 @@ func TestCeilingCloseReleasesEveryCallerAtOnce(t *testing.T) {
 	srv := &limitServer{}
 	srv.limit.Store(1)
 	p := NewPool[*limitConn](PoolConfig{NumWorkers: 1, MaxOpen: 4, HealthCheck: time.Hour}, srv.dial)
-	waitAtRefusal(p, isErrLimit)
+	waitAtRefusal(p, isErrLimit, nil)
 	a, err := p.Acquire(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -637,5 +637,75 @@ func TestCeilingCloseReleasesEveryCallerAtOnce(t *testing.T) {
 	p.Release(a)
 	if got := len(p.sem); got != 0 {
 		t.Fatalf("len(sem) = %d after Close and the last release, want 0", got)
+	}
+}
+
+// TestCeilingCloseReturnsTheDriversError: the error WaitAtRefusal is given is
+// what a caller gets once the pool is closed, both a caller waiting at the
+// ceiling and a caller queued in Acquire at MaxOpen when a connection comes
+// back after Close; neither dials (a driver's callers match its own sentinel
+// with errors.Is, not async.ErrPoolClosed).
+func TestCeilingCloseReturnsTheDriversError(t *testing.T) {
+	errDriverClosed := errors.New("driver: pool is closed")
+	for _, tc := range []struct {
+		name           string
+		limit, maxOpen int
+	}{
+		{"waiting at the ceiling", 1, 4},
+		{"queued at MaxOpen", 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &limitServer{}
+			srv.limit.Store(int64(tc.limit))
+			p := NewPool[*limitConn](PoolConfig{NumWorkers: 1, MaxOpen: tc.maxOpen, HealthCheck: time.Hour}, srv.dial)
+			waitAtRefusal(p, isErrLimit, errDriverClosed)
+			a, err := p.Acquire(context.Background(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errc := make(chan error, 1)
+			go func() {
+				_, err := p.Acquire(context.Background(), 0)
+				errc <- err
+			}()
+			if tc.limit < tc.maxOpen {
+				deadline := time.Now().Add(5 * time.Second)
+				for srv.refusals.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			dials := srv.dials.Load()
+			_ = p.Close()
+			if tc.limit >= tc.maxOpen {
+				// Queued at MaxOpen: its turn comes when a returns.
+				select {
+				case err := <-errc:
+					t.Fatalf("queued caller returned before a connection came back: %v", err)
+				case <-time.After(20 * time.Millisecond):
+				}
+				p.Release(a)
+			}
+			select {
+			case err := <-errc:
+				if !errors.Is(err, errDriverClosed) {
+					t.Fatalf("caller err = %v, want the driver's closed error", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the caller was not released after Close")
+			}
+			if d := srv.dials.Load() - dials; d != 0 {
+				t.Fatalf("%d dials after Close", d)
+			}
+			if tc.limit < tc.maxOpen {
+				p.Release(a)
+			}
+			if got := len(p.sem); got != 0 {
+				t.Fatalf("len(sem) = %d after Close and the last release, want 0", got)
+			}
+			if got := srv.live.Load(); got != 0 {
+				t.Fatalf("%d connections still open on the server after Close and the last release", got)
+			}
+		})
 	}
 }
