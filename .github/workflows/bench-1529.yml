@@ -30,3 +30,29 @@ jobs:
         env:
           GOTOOLCHAIN: local
         run: bash .github/bench1529/run.sh
+
+  tests:
+    name: router tests at the PR head ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ba70be6f376377523f1ce6aa854531d5b18ca4d7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: The router tests of #1529 and the differential at 3,000 seeds (no -short)
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          git log --oneline -1
+          go test -count=1 -v -run '^(TestRouterDifferential|TestSearch.*|TestGroupPrefix.*|TestSecondCatchAll.*|TestCatchAll.*|TestParamSiblings.*|TestSibling.*|TestRoute.*|TestSplitKeepsWalkOrder)$' . 2>&1 | grep -E '^(=== RUN|--- |PASS|FAIL|ok)' | grep -v '=== RUN' 
+          go test -count=1 -race -run '^(TestRouterDifferential|TestSearch.*|TestSibling.*|TestRoute.*)$' .
+          go test -count=1 -run 'Router|Route|Group|Search|CatchAll|Param|Static|Sibling|Split|Allowed|HEAD|OPTIONS' .
