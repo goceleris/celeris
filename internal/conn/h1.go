@@ -452,16 +452,30 @@ func (s *H1State) CurrentRoute() (method, path string) {
 }
 
 // UpdateWriteFn replaces the response adapter's write function. Called by
-// OnDetach to route StreamWriter writes through the mutex-guarded writeFn.
+// OnDetach to route StreamWriter writes through the mutex-guarded writeFn. It
+// keeps the write-error query; an engine that also swaps that, as Detach does,
+// uses SwapStreamHooks, which does both in one step.
 func (s *H1State) UpdateWriteFn(fn func([]byte)) {
-	s.rw.write = fn
-	// The stream is detached from here on: its writer lives as long as the
-	// connection, so it keeps a small chunk scratch at most (a broadcast of one
-	// large event must not pin a large buffer on every connection).
-	s.rw.scratchDetached = true
-	if cap(s.rw.chunkBuf) > chunkScratchKeep {
-		s.rw.chunkBuf = nil
-	}
+	s.rw.swapStream(fn, s.rw.writeErr, true)
+}
+
+// SwapStreamHooks is what an engine's OnDetach does to the response adapter
+// (detached true): it installs write, the detached write hook, and q, the
+// detached write-error query, with the chunk scratch trimmed, in one step that
+// excludes a StreamWriter call in flight. A goroutine that took the StreamWriter
+// and was already inside WriteHeader, Write, Flush or Close when the handler
+// called Detach finishes that call on the old hook, and Detach waits for it; every
+// later call takes the new hook and the new query. detached false is the
+// roll-back of a Detach that panicked (the engine puts the old hook and query
+// back and the adapter is an ordinary connection's again).
+//
+// The wait ends because what a call holds the swap off for cannot park: before
+// Detach a call runs the adapter's own code, the engine's write hook (an append to
+// the send buffer; on epoll also a read of the staged sendfile's file) and the
+// engine's non-detached query (a few loads), and no lock, channel or socket call
+// is on that path. The calls are not counted after the swap.
+func (s *H1State) SwapStreamHooks(write func([]byte), q WriteErrQuery, detached bool) {
+	s.rw.swapStream(write, q, detached)
 }
 
 // WriteErrQuery is the engine's write-error query for an HTTP/1 streaming
@@ -485,8 +499,10 @@ type WriteErrQuery interface {
 // HTTP/2 writer). WriteHeader, Write and Close ask it with the size of what
 // they are about to stage, before they stage it, and every call asks it again
 // after the hook; the call returns what it reports and the adapter drops the
-// rest of that response's writes. Detach swaps in
-// the detached query with the write hook (UpdateWriteFn). nil removes it.
+// rest of that response's writes. nil removes it. It is for the engine's setup of
+// a connection, before a handler runs: Detach swaps the query in with the write
+// hook, in one step that excludes a StreamWriter call in flight
+// (SwapStreamHooks).
 func (s *H1State) SetWriteErrQuery(q WriteErrQuery) {
 	s.rw.writeErr = q
 }

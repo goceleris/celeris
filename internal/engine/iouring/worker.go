@@ -3654,14 +3654,15 @@ func (w *Worker) initProtocol(cs *connState) {
 				// promoted path closes the conn instead (the deferred hook below).
 				// Assignments only, under no lock: this goroutine owns the conn's
 				// state here, as it did when the hook installed it (#889 item 34).
+				// The adapter's part waits for a StreamWriter call in flight on the
+				// old side (SwapStreamHooks).
 				defer func() {
 					if finished {
 						return
 					}
 					cs.writeFn = prevWrite
 					if h1 != nil {
-						h1.UpdateWriteFn(prevWrite)
-						h1.SetWriteErrQuery(cs)
+						h1.SwapStreamHooks(prevWrite, cs, false)
 						h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv = prevRaw, prevPause, prevResume
 					}
 					cs.detachMu = prevMu
@@ -3884,8 +3885,11 @@ func (w *Worker) initProtocol(cs *connState) {
 			cs.writeFn = guarded
 			// Also update the response adapter so StreamWriter writes
 			// go through the guarded path (not the stale pre-Detach writeFn).
-			cs.h1State.UpdateWriteFn(guarded)
-			cs.h1State.SetWriteErrQuery(&detachedStreamErr{cs: cs, mu: mu})
+			// One step that waits for a StreamWriter call already in flight on the
+			// old hook (a goroutine the handler started before Detach, #1577) and
+			// switches the hook and the query together: a call that found the new
+			// hook with the old query would read the engine's state with no lock.
+			cs.h1State.SwapStreamHooks(guarded, &detachedStreamErr{cs: cs, mu: mu}, true)
 			if unlockDetachMu {
 				if f := detachPreFlagHook.Load(); f != nil {
 					(*f)() // test seam, celeris#844 item 2 (before the flag)

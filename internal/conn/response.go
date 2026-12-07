@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,7 +231,12 @@ type h1ResponseAdapter struct {
 	// chunkScratchKeep (scratchDetached).
 	chunkBuf        []byte
 	scratchDetached bool
-	hijackFn        func() (net.Conn, error)
+	// gate orders a StreamWriter call (WriteHeader, Write, Flush, Close) that is
+	// in flight against the swap of the write hook, the error query and the chunk
+	// scratch that Context.Detach makes (swapStream). It sits in what was
+	// padding, so no other field moves (see enterStream).
+	gate     atomic.Uint32
+	hijackFn func() (net.Conn, error)
 	hijacked        bool
 	respBuf         []byte // per-connection reusable response buffer, avoids sync.Pool per request
 }
@@ -1285,6 +1291,13 @@ func statusText(code int) string {
 // h1 streaming support — h1ResponseAdapter implements stream.Streamer.
 
 func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
+	return a.streamHeader(status, headers)
+}
+
+func (a *h1ResponseAdapter) streamHeader(status int, headers [][2]string) error {
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
@@ -1359,6 +1372,116 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 	return nil
 }
 
+// The stream gate: what makes "take the StreamWriter, start a goroutine that
+// writes, then Detach" safe on the native HTTP/1 engines.
+//
+// Context.Detach swaps four things on the adapter (swapStream): the write hook,
+// the write-error query, the chunk scratch and the flag that shrinks it. A
+// goroutine that is inside WriteHeader, Write, Flush or Close then reads them.
+// Before Detach the write hook only appends to the connection's send buffer
+// and holds no lock; after it the hook is the engine's guarded one, which
+// locks detachMu. A stale hook that kept running beside the guarded one would
+// append to the same buffer unlocked, so the swap has to exclude a call in
+// flight, not only make the reads atomic.
+//
+// gate counts the calls that run on the hook's pre-Detach side (gateCount) and
+// carries two flags. gateClosing: a swap has begun, no new call enters the
+// pre-Detach side, and the swap waits for the calls inside to leave. gateSwapped:
+// the swap is done and the adapter is detached; a call neither counts nor locks,
+// it reads fields that nothing writes any more, ordered by the load that saw the
+// flag. A call that finds the gate closing waits for the swap to end and then
+// takes the new side, so a write that races with Detach goes through the old
+// hook (and finishes before the swap) or through the new one, never both.
+//
+// The gate is one word in the padding after scratchDetached: a sync.Mutex is
+// two words and would move the fields behind it, H1State's among them.
+const (
+	gateCount   = 1<<30 - 1
+	gateClosing = 1 << 30
+	gateSwapped = 1 << 31
+)
+
+// enterStream reports whether the call is counted: it runs on the pre-Detach
+// side and must be ended with leaveStream (deferred, so that a panic out of
+// the hook cannot leave the count up, which a swap would wait on for good).
+// False: the adapter is detached, there is nothing to leave.
+func (a *h1ResponseAdapter) enterStream() bool {
+	if a.gate.Load()&gateSwapped != 0 {
+		return false
+	}
+	if a.gate.Add(1)&gateClosing == 0 {
+		return true
+	}
+	return a.enterStreamSlow()
+}
+
+// enterStreamSlow: a swap has closed the gate. The count taken is given back (a
+// swap that is waiting for the calls inside must not wait for this one), and the
+// call waits for the swap to end: for the detached side, or, if the swap was the
+// roll-back of a Detach that panicked, for the gate to open again.
+func (a *h1ResponseAdapter) enterStreamSlow() bool {
+	a.gate.Add(^uint32(0))
+	for n := 0; ; n++ {
+		g := a.gate.Load()
+		if g&gateSwapped != 0 {
+			return false
+		}
+		if g&gateClosing == 0 {
+			if a.gate.Add(1)&gateClosing == 0 {
+				return true
+			}
+			a.gate.Add(^uint32(0))
+		}
+		gateWait(n)
+	}
+}
+
+func (a *h1ResponseAdapter) leaveStream() {
+	a.gate.Add(^uint32(0))
+}
+
+// gateWait is the pause of the loops above and of swapStream between two looks
+// at the gate: it gives the goroutine that is being waited for the processor
+// (GOMAXPROCS may be 1), and after a while sleeps, so that waiting for a long
+// append (one chunk of a large Write is copied twice) does not burn a core.
+func gateWait(n int) {
+	if n < 64 {
+		runtime.Gosched()
+		return
+	}
+	time.Sleep(20 * time.Microsecond)
+}
+
+// swapStream is the switch Context.Detach makes (detached: the Detach; not: the
+// roll-back of one that panicked, which opens the gate again). It closes the gate,
+// waits for the calls inside to leave, switches the four things in one step, and
+// publishes the result. The calls it waits for run only the pre-Detach hook
+// and the pre-Detach query, and neither can park (see the gate's comment and
+// H1State.SwapStreamHooks), so the wait ends. A call that was already on the
+// detached side (gateSwapped) is not counted and not waited for: the roll-back
+// of a Detach that panicked, with a goroutine already writing through the
+// detached hook, is the one case this does not order.
+func (a *h1ResponseAdapter) swapStream(write func([]byte), q WriteErrQuery, detached bool) {
+	a.gate.Or(gateClosing)
+	for n := 0; a.gate.Load()&gateCount != 0; n++ {
+		gateWait(n)
+	}
+	a.write = write
+	a.writeErr = q
+	// The stream is detached from here on: its writer lives as long as the
+	// connection, so it keeps a small chunk scratch at most (a broadcast of one
+	// large event must not pin a large buffer on every connection).
+	a.scratchDetached = true
+	if cap(a.chunkBuf) > chunkScratchKeep {
+		a.chunkBuf = nil
+	}
+	if detached {
+		a.gate.Or(gateSwapped)
+	} else {
+		a.gate.Store(0)
+	}
+}
+
 // maxChunkScratch bounds a connection's chunk scratch buffer: a chunk that
 // needs more is framed in a buffer of its own, as a chunk always was.
 const maxChunkScratch = 64 << 10
@@ -1382,6 +1505,13 @@ func (a *h1ResponseAdapter) headResponse() bool {
 }
 
 func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
+	return a.streamChunk(data)
+}
+
+func (a *h1ResponseAdapter) streamChunk(data []byte) error {
 	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
 	// the header block (transfer-encoding: chunked says what a GET would
 	// get); a chunk here would be read as the start of the next response
@@ -1403,7 +1533,7 @@ func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
 	// A chunk of more than 1 GiB goes out as several, so that the size of the
 	// buffer that frames one cannot overflow.
 	for len(data) > maxChunkData {
-		if err := a.Write(nil, data[:maxChunkData]); err != nil {
+		if err := a.streamChunk(data[:maxChunkData]); err != nil {
 			return err
 		}
 		data = data[maxChunkData:]
@@ -1492,6 +1622,9 @@ func (a *h1ResponseAdapter) streamComplete() bool {
 // which a Flush cannot change, see StreamWriter.Flush). It reports what the
 // engine says of the connection, as Write does.
 func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
 	if a.werr != nil {
 		return a.werr
 	}
@@ -1499,6 +1632,9 @@ func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
 }
 
 func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
 	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
