@@ -1,6 +1,7 @@
 package celeris
 
 import (
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -250,7 +251,8 @@ type Config struct {
 	WorkloadHint WorkloadHint
 
 	// ReadTimeout is the max duration for reading the entire request.
-	// Zero uses the default (60s). Set to -1 for no timeout.
+	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
+	// is refused when the server starts.
 	//
 	// On the native engines (epoll, io_uring, adaptive) it is measured from the
 	// connection's last read (on io_uring also from the start and the completion
@@ -321,7 +323,8 @@ type Config struct {
 	// is the canonical slow-loris defence: clients that drip headers one
 	// byte at a time get killed in seconds instead of holding a worker
 	// + listener-backlog slot for the full ReadTimeout window. Zero uses
-	// the default (10s); -1 disables.
+	// the default (10s); -1 disables. A value below -1 is refused when the
+	// server starts.
 	//
 	// The std engine wires this to http.Server.ReadHeaderTimeout; the
 	// iouring/epoll engines enforce the same budget inside their H1
@@ -352,7 +355,8 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	// WriteTimeout is the max duration for writing the response; what it
 	// bounds differs by engine, as the paragraphs below set out.
-	// Zero uses the default (60s). Set to -1 for no timeout.
+	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
+	// is refused when the server starts.
 	//
 	// A detached stream (see [Context.Detach]; the SSE middleware detaches)
 	// is not cut at ReadTimeout or WriteTimeout as a whole on any engine, so
@@ -577,7 +581,8 @@ type Config struct {
 	// WriteTimeout finite when handlers share locks across response writes.
 	WriteTimeout time.Duration
 	// IdleTimeout is the max duration a keep-alive connection may be idle.
-	// Zero uses the default (600s). Set to -1 for no timeout. On an HTTP/2
+	// Zero uses the default (600s). Set to -1 for no timeout. A value below -1
+	// is refused when the server starts. On an HTTP/2
 	// connection it runs from the last stream activity while no stream is open
 	// (PING, SETTINGS and WINDOW_UPDATE frames do not move it) and is not
 	// applied while a stream the server owes an answer for is open; see
@@ -604,7 +609,8 @@ type Config struct {
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing
-	// (default 32 MB). Set to -1 to disable the limit. It applies to a body
+	// (default 32 MB). Set to -1 to disable the limit; a value below -1 is
+	// refused when the server starts. It applies to a body
 	// the engine has already accepted, so it is also bounded by
 	// [Config.MaxRequestBodySize] (default 4 MiB): a multipart body over that
 	// is refused before the handler runs.
@@ -612,7 +618,8 @@ type Config struct {
 
 	// MaxRequestBodySize is the maximum allowed request body size in bytes
 	// across all protocols (H1, H2, bridge). 0 uses the default (4 MiB; it
-	// was 100 MB before v1.6.0). Set to -1 to disable the limit (unlimited).
+	// was 100 MB before v1.6.0). Set to -1 to disable the limit (unlimited); a
+	// value below -1 is refused when the server starts.
 	//
 	// The engine buffers the whole body in memory before the handler runs, so
 	// the limit times the number of requests in flight is what clients can
@@ -666,13 +673,16 @@ type Config struct {
 	// churn only; keep-alive traffic, where one accept is amortised over
 	// many requests, does not see it.
 	DisableDeferAccept bool
-	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default).
+	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default;
+	// a negative value is refused when the server starts).
 	BufferSize int
-	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default).
+	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default; a
+	// negative value is refused when the server starts).
 	// The std engine ignores it, and so do the native engines in the
 	// unsupported io_uring fixed-files mode.
 	SocketRecvBuf int
-	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default).
+	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default; a
+	// negative value is refused when the server starts).
 	// With a value set, the kernel stops growing the send buffer of the
 	// connection on its own (on Linux it doubles the value, and net.core.wmem_max
 	// caps it); with 0 the buffer grows on its own up to the maximum of
@@ -758,7 +768,8 @@ type Config struct {
 	// for your own traffic and NIC, and keep the NIC's interrupt vectors off the
 	// CPUs that run loops when you do.
 	SocketBusyPoll time.Duration
-	// MaxConns is the max simultaneous connections per worker (0 = unlimited);
+	// MaxConns is the max simultaneous connections per worker (0 = unlimited; a
+	// negative value is refused when the server starts);
 	// the server-wide limit is MaxConns times the loops started, see [Config.Workers].
 	MaxConns int
 
@@ -1055,6 +1066,18 @@ type EngineInfo struct {
 	Metrics EngineMetrics
 }
 
+// validateOwnFields checks the fields the engines never see, because
+// toResourceConfig does not carry them. MaxFormSize is read by the request
+// context: -1 is unlimited and 0 the default, and a value below -1 is refused,
+// as the timeouts below -1 are by [resource.Config.Validate].
+func (c Config) validateOwnFields() []error {
+	var errs []error
+	if c.MaxFormSize < -1 {
+		errs = append(errs, fmt.Errorf("maxFormSize must be >= -1, got %d", c.MaxFormSize))
+	}
+	return errs
+}
+
 func (c Config) toResourceConfig() resource.Config {
 	rc := resource.Config{
 		Addr:                 c.Addr,
@@ -1073,23 +1096,14 @@ func (c Config) toResourceConfig() resource.Config {
 		Logger:               c.Logger,
 	}
 
-	if c.Workers > 0 {
-		rc.Resources.Workers = c.Workers
-	}
-	if c.BufferSize > 0 {
-		rc.Resources.BufferSize = c.BufferSize
-	}
-	if c.SocketRecvBuf > 0 {
-		rc.Resources.SocketRecv = c.SocketRecvBuf
-	}
-	if c.SocketSendBuf > 0 {
-		rc.Resources.SocketSend = c.SocketSendBuf
-	}
-	// Not behind a "> 0" guard, so that Validate sees a negative budget.
+	// Not behind a "> 0" guard, so that Validate sees a negative value: a
+	// guard dropped it here and the field read as unset (the default).
+	rc.Resources.Workers = c.Workers
+	rc.Resources.BufferSize = c.BufferSize
+	rc.Resources.SocketRecv = c.SocketRecvBuf
+	rc.Resources.SocketSend = c.SocketSendBuf
 	rc.Resources.SocketBusyPoll = c.SocketBusyPoll
-	if c.MaxConns > 0 {
-		rc.Resources.MaxConns = c.MaxConns
-	}
+	rc.Resources.MaxConns = c.MaxConns
 	rc.Resources.MemoryLimitBytes = c.MemoryLimitBytes
 	// Not behind a "> 0" guard, so that Validate sees a negative target.
 	rc.Resources.GCPercent = c.GCPercent
