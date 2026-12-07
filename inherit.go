@@ -16,27 +16,38 @@ import (
 // listener is never started costs a few bytes.
 var inherited struct {
 	mu  sync.Mutex
-	set map[net.Listener]struct{}
+	set map[*net.TCPListener]struct{}
 }
 
 func recordInherited(ln net.Listener) {
+	tl, ok := ln.(*net.TCPListener)
+	if !ok {
+		return
+	}
 	inherited.mu.Lock()
 	defer inherited.mu.Unlock()
 	if inherited.set == nil {
-		inherited.set = make(map[net.Listener]struct{})
+		inherited.set = make(map[*net.TCPListener]struct{})
 	}
-	inherited.set[ln] = struct{}{}
+	inherited.set[tl] = struct{}{}
 }
 
 // takeInherited reports whether ln came from InheritListener and has not been
-// started on yet, and removes it from the set.
+// started on yet, and removes it from the set. Only a *net.TCPListener can be
+// in it (what InheritListener returns); any other listener type, a wrapper
+// included, is not, and a key of an interface type would panic on a
+// dynamic type that is not comparable.
 func takeInherited(ln net.Listener) bool {
-	inherited.mu.Lock()
-	defer inherited.mu.Unlock()
-	if _, ok := inherited.set[ln]; !ok {
+	tl, ok := ln.(*net.TCPListener)
+	if !ok {
 		return false
 	}
-	delete(inherited.set, ln)
+	inherited.mu.Lock()
+	defer inherited.mu.Unlock()
+	if _, ok := inherited.set[tl]; !ok {
+		return false
+	}
+	delete(inherited.set, tl)
 	return true
 }
 

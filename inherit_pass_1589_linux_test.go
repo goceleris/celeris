@@ -107,11 +107,11 @@ func TestInheritedListenerSharesTheAddress1589(t *testing.T) {
 				checkRefused1589(t, e, addr, err)
 			})
 
+			// A listening socket on another port inside a wrapper whose Addr()
+			// names the old server's address: not what InheritListener returns,
+			// so never in the record, and refused like any other listener.
 			t.Run("another-address-is-refused", func(t *testing.T) {
 				addr, _ := oldPair1589(t, e)
-				// A listening socket on another port, recorded as inherited, whose
-				// Addr() names the old server's address: the descriptor is not
-				// bound where the server will bind.
 				other, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)
@@ -121,9 +121,8 @@ func TestInheritedListenerSharesTheAddress1589(t *testing.T) {
 				lying := &addrLie1589{TCPListener: other.(*net.TCPListener), addr: ta}
 				recordInherited(lying)
 				if sharedByHandOff(lying) {
-					t.Fatal("a listener bound elsewhere passed as a hand-off on " + addr)
+					t.Fatal("a wrapper bound elsewhere passed as a hand-off on " + addr)
 				}
-				recordInherited(lying)
 				rb, err := start1589(t, e, "new", Config{}, lying)
 				if rb != nil {
 					rb.stop(t)
