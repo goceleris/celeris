@@ -116,7 +116,11 @@ type Server struct {
 	// io_uring the drain runs in Listen, which returns only after its
 	// workers have closed their connections and joined async dispatch, so
 	// every handler they run has returned; see Shutdown for what that does
-	// not cover. On std, Listen returns when Serve does, as soon as
+	// not cover. When the shutdown's ctx is done first, Listen has not
+	// returned, a handler is still running, and nothing waits for it:
+	// abandoned is closed (abandonListen) and the Start* call returns while
+	// Listen finishes in its own goroutine, and closes listenDone, when the
+	// handler returns. On std, Listen returns when Serve does, as soon as
 	// Engine.Shutdown has closed the listener, at the start of its drain;
 	// Shutdown waits here only after its own Engine.Shutdown call, which is
 	// that drain, has returned. On adaptive, Engine.Shutdown waits for the
@@ -606,11 +610,21 @@ func (s *Server) cancelListen() {
 // Server is closed as part of shutdown.
 //
 // On every engine Shutdown waits for that drain, bounded by ctx: it runs the
-// hooks, and returns, only once the Listen call of the Start* entry point has
-// returned. If ctx is done first, the hooks still run, with ctx, and Shutdown
-// returns ctx's error (on epoll, io_uring and adaptive a drain that ctx's
-// deadline ends can finish at that same instant, and Shutdown then returns nil:
-// nil at the deadline does not mean nothing was cut, celeris#1225). Because it
+// hooks, and returns, once the Listen call of the Start* entry point has
+// returned, or when ctx is done, whichever comes first. If ctx is done first
+// (its deadline passed, or it was cancelled), a handler is still running and
+// no engine can stop one: the hooks still run, with ctx, which is done, and
+// Shutdown returns ctx's error (on epoll, io_uring and adaptive a drain that
+// ctx's deadline ends can finish at that same instant, and Shutdown then
+// returns nil: nil at the deadline does not mean nothing was cut,
+// celeris#1225). The engine does not wait for the handler either: at ctx's end
+// it releases its listeners, so the address can be bound again at once, and
+// shuts down the connections still open, and the Start* call that the server
+// was started with returns after the hooks, with the handler still running. A
+// handler that outlives the shutdown keeps its [Context], request and response
+// (nothing recycles them under it), its connection is shut down (a write it
+// makes is an error or is discarded, and never reaches another connection),
+// and what the hooks released is gone: see [Config.ShutdownTimeout]. Because it
 // waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
 // call it from another goroutine (celeris#703). The Start* call that the
@@ -734,8 +748,9 @@ func (s *Server) cancelListen() {
 //     net/http until it is about five seconds old (closeIdleConns, as for a
 //     silent one below), so Shutdown on std waits for it until the head
 //     completes, ReadHeaderTimeout cuts it, it is five seconds old, or ctx is
-//     done, when Shutdown returns ctx's error and leaves the connection open
-//     (still open 4 s later when measured).
+//     done, when Shutdown returns ctx's error and std closes the connection with
+//     every other one still open (a connection hijacked by the application
+//     excepted).
 //   - A request head that has reached the kernel without the server having read
 //     it is answered, with Connection: close, on epoll, io_uring and adaptive, as
 //     a request in progress is (also for a connection whose head arrived while
@@ -1358,7 +1373,9 @@ func (s *Server) StartWithListener(ln net.Listener) error {
 // down gracefully using [Config.ShutdownTimeout], and this call returns once
 // that shutdown, including the [Server.OnShutdown] hooks, has finished; so it
 // does when a direct [Server.Shutdown] stops it. A hook must therefore not
-// wait for this call to return; see [Server.OnShutdown].
+// wait for this call to return; see [Server.OnShutdown]. As with
+// [Server.StartWithContext], it returns at the shutdown's deadline at the
+// latest, on every engine, whether or not a handler is still running.
 func (s *Server) StartWithListenerAndContext(ctx context.Context, ln net.Listener) error {
 	eng, err := s.prepareWithListener(ln)
 	if err != nil {
@@ -1459,6 +1476,11 @@ func InheritListener(envVar string) (net.Listener, error) {
 // shutdown, including the [Server.OnShutdown] hooks, has finished; so it does
 // when a direct [Server.Shutdown] stops it. A hook must therefore not wait for
 // StartWithContext to return; see [Server.OnShutdown].
+//
+// On every engine it returns at the deadline of that shutdown at the latest,
+// with a handler still running or not: a handler is not stopped, but the
+// listener is released and the connections are shut down; see
+// [Config.ShutdownTimeout] for what a handler that outlives it can still touch.
 //
 // Returns ErrAlreadyStarted if called more than once. May also return
 // configuration validation errors or engine initialization errors.

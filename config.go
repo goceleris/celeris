@@ -600,7 +600,34 @@ type Config struct {
 	// ShutdownTimeout is the deadline of the graceful shutdown that cancelling
 	// the context of StartWithContext or StartWithListenerAndContext starts
 	// (default 30s): one deadline for the drain of in-flight requests and then
-	// the OnShutdown hooks, which run with what is left of it.
+	// the OnShutdown hooks, which run with what is left of it (a context that
+	// is already done, when the drain used all of it: the hooks run all the
+	// same, and the Start call returns after them).
+	//
+	// On every engine (std, epoll, io_uring and adaptive, inline and async
+	// routes) the Start call returns at the deadline, hooks included, whether
+	// or not a handler is still running. A handler cannot be stopped, so one
+	// that outlives the deadline goes on running after the return. What it can
+	// touch then:
+	//   - its [Context], its request and its response are its own and stay
+	//     valid until it returns; the server does not recycle them under it.
+	//   - its connection has been shut down by the engine at the deadline (the
+	//     descriptor stays allocated to the engine until the handler has
+	//     returned and the engine has closed it, so it is never reused under
+	//     the handler): the client sees the end of the stream, and what the
+	//     handler writes is an error or is discarded, and never reaches the
+	//     client or another connection. Hijacked connections are the
+	//     application's and are left alone.
+	//   - the listener is released at the return: the address can be bound
+	//     again at once, by a plain bind or by a second Server.
+	//   - the OnShutdown hooks have already run, so what they released (a
+	//     database pool, say) is gone: a handler that uses it gets errors.
+	//   - a late write is an error or is discarded, never a crash and never
+	//     bytes in another request's response.
+	//
+	// [Server.Shutdown] with a ctx that has a deadline does the same at that
+	// deadline. Set the timeout above the time the longest request you want to
+	// finish needs.
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing
