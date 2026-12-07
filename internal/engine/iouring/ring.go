@@ -312,6 +312,33 @@ func (r *Ring) Submit() (int, error) {
 	return int(ret), nil
 }
 
+// SubmitRun submits pending SQEs like Submit and, in the same call, lets the
+// kernel run the ring's deferred task work (the completions of recvs that were
+// armed on a socket without data, on a DEFER_TASKRUN ring) without waiting for
+// any completion. Submit alone leaves that work to the next wait: on a
+// DEFER_TASKRUN ring (kernel 6.1 and later, the default tier) only an enter
+// with GETEVENTS runs it; on other rings any enter does.
+func (r *Ring) SubmitRun() (int, error) {
+	if r.pending == 0 {
+		return 0, nil
+	}
+	n := r.pending
+	ret, _, errno := unix.Syscall6(
+		uintptr(sysIOUringEnter),
+		uintptr(r.fd),
+		uintptr(n),
+		0,
+		uintptr(enterGetEvents),
+		0, 0,
+	)
+	if errno != 0 {
+		r.pending = retryPending(n, errno)
+		return 0, fmt.Errorf("io_uring_enter submit: %w", errno)
+	}
+	r.pending = n - uint32(ret)
+	return int(ret), nil
+}
+
 // WaitCQE waits for at least one CQE to become available.
 func (r *Ring) WaitCQE() error {
 	_, _, errno := unix.Syscall6(

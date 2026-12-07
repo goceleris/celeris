@@ -55,7 +55,13 @@
 // The same Handler works on every engine. On the std engine the connection
 // is hijacked for direct I/O; on native engines (epoll, io_uring) it stays
 // in the event loop with TCP-level backpressure. [Conn.BackpressureDropped]
-// returns 0 in healthy operation.
+// returns 0 in healthy operation. On the native engines, an event loop that
+// has just handed a small message to a connection's reader gives up its
+// processor once before it waits for the next event, so the reader runs at
+// once. It does so only for a read that completes a message small enough to
+// arrive in one read buffer; the reads of a larger message, and a read that
+// completes no message, do not, and a connection whose handler runs on a
+// dispatch goroutine (an async route) is not affected. It has no setting.
 //
 // For broadcasting one message to many connections, register each [*Conn]
 // with a [Hub] and publish via [Hub.Broadcast], [Hub.BroadcastFilter], or
