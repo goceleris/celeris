@@ -48,11 +48,10 @@ var epoch = time.Now()
 // net/http writes after the handler.
 //
 // Writes after Detach may come from more than one goroutine (Context.Detach is
-// public), though net/http's ResponseWriter does not allow them to overlap
-// without the caller's own lock. The bookkeeping is atomics and does not need
-// that: with writes in flight the bound is measured from the start of the
-// latest one, so a stream that keeps starting writes is never cut for a write
-// that has finished.
+// public). The detachedWriter that carries them serializes them (net/http's
+// ResponseWriter does not allow two calls at once), so at most one write is in
+// flight; the bookkeeping here stays atomics, and the bound is measured from
+// the start of the latest write.
 type detachedWrites struct {
 	rc *http.ResponseController
 	// wt is the longest a write may be parked, 0 for no limit.
@@ -207,27 +206,174 @@ func (d *detachedWrites) abandon() {
 	d.stop()
 }
 
-// detachedWriter is the http.ResponseWriter a detached stream writes through:
-// the one net/http gave, with each Write and Flush noted for the watchdog. A
-// stream that has not detached writes to net/http's directly.
+// detachedWriter is the http.ResponseWriter that the writes of a StreamWriter
+// go through on std. It guards net/http's writer, which does not allow two
+// calls at once and none at all after ServeHTTP has returned: HTTP/1 has put
+// the response's buffered writer back in its pool by then (a Write that does
+// not fit the buffer dereferences nil, one that does lands in a buffer that
+// another connection's response may hold) and HTTP/2 panics ("Write called
+// after Handler finished"). A handler that takes a StreamWriter and returns
+// while a goroutine still writes (a Detach on std without the
+// Context.EngineSupportsAsyncDetach check, or no Detach at all) must get an
+// error, never a crash and never a byte in another response.
+//
+// It is installed when the handler takes its StreamWriter (StreamTaken) or
+// detaches (StreamDetached), so a request that never streams pays nothing. wmu
+// orders every call with each other and with the end of the handler: the bridge
+// sets over under wmu right after HandleStream returns (before the bridge's own
+// answers), so a call either completes before that or is refused with
+// stream.ErrStreamEnded and touches nothing. A call parked in a socket write
+// holds wmu; the handler's return cuts that write first (see markOver).
+//
+// d, the deadline machinery of a detached stream (watchdog, poke, see
+// detachedWrites), is nil until StreamDetached sets it. It is an atomic
+// pointer, not guarded by wmu: Detach never waits for a write that a goroutine
+// of the handler is parked in (it clears the write deadline and installs d at
+// once, as it did before the guard; a write that began earlier is not timed by
+// the watchdog and ends when the socket takes it, the deadline is cut, or the
+// handler returns). A stream that took its writer and never detached has none:
+// its writes are not timed, as before.
 type detachedWriter struct {
 	http.ResponseWriter
-	d *detachedWrites
+	d atomic.Pointer[detachedWrites]
+
+	// wmu guards over, and is held across each call into net/http.
+	wmu  sync.Mutex
+	over bool
+	// hijacked is set by Hijack, under wmu, and read without it by cutWrite:
+	// a hijacked connection is never cut.
+	hijacked atomic.Bool
+}
+
+// begin notes a write for the watchdog of a detached stream and returns what
+// done needs: the deadline machinery as it was when the write began (a Detach
+// during the write must not make done count a write that begin did not).
+func (w *detachedWriter) begin() *detachedWrites {
+	d := w.d.Load()
+	if d != nil {
+		d.begin()
+	}
+	return d
+}
+
+func (w *detachedWriter) done(d *detachedWrites) {
+	if d != nil {
+		d.done()
+	}
+}
+
+// markOver refuses every later call of the writer. cut is the handler's return
+// (not the deferred end after a panic): a call that is inside net/http then is
+// misuse by definition, so its write is cut at once (a deadline in the past)
+// instead of waited for, and the return and the shutdown never wait for a
+// client that reads nothing. The cut also fails the last bytes net/http writes
+// for the response, so that client sees a truncated body. The legitimate path
+// finds wmu free. A hijacked connection is the caller's: nothing is cut.
+func (w *detachedWriter) markOver(cut bool) {
+	if cut && !w.wmu.TryLock() {
+		w.cutWrite()
+		w.wmu.Lock()
+	} else if !cut {
+		w.wmu.Lock()
+	}
+	w.over = true
+	w.wmu.Unlock()
+}
+
+// cutWrite fails the write a goroutine is parked in. Not under wmu, which that
+// write holds: d.poke takes d.mu, and nothing takes d.mu then wmu. Without d
+// (never detached) the connection's write deadline is set in the past, as poke
+// does.
+func (w *detachedWriter) cutWrite() {
+	if w.hijacked.Load() {
+		return
+	}
+	if d := w.d.Load(); d != nil {
+		d.poke()
+		return
+	}
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(pastDeadline)
 }
 
 func (w *detachedWriter) Write(p []byte) (int, error) {
-	w.d.begin()
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return 0, stream.ErrStreamEnded
+	}
+	d := w.begin()
 	n, err := w.ResponseWriter.Write(p)
-	w.d.done()
+	w.done(d)
 	return n, err
 }
 
-func (w *detachedWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		w.d.begin()
-		f.Flush()
-		w.d.done()
+// Header is net/http's header map while the request is running, and a map
+// nobody reads once it is over. The caller edits the map after Header
+// returns, outside wmu: it is the handler's own, or a call that a user's
+// goroutines must not overlap (WriteHeader of a StreamWriter goes through
+// streamHeader, which holds wmu).
+func (w *detachedWriter) Header() http.Header {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return http.Header{}
 	}
+	return w.ResponseWriter.Header()
+}
+
+// WriteHeader sends nothing once the request is over.
+func (w *detachedWriter) WriteHeader(status int) {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+// streamHeader is stdResponseWriter.WriteHeader for a guarded stream.
+func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2]string) error {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return stream.ErrStreamEnded
+	}
+	h := w.ResponseWriter.Header()
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
+	w.ResponseWriter.WriteHeader(status)
+	s.SetHeadersSent()
+	return nil
+}
+
+// flush is Flush with the error: stream.ErrStreamEnded once the request is
+// over.
+func (w *detachedWriter) flush() error {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return stream.ErrStreamEnded
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		d := w.begin()
+		f.Flush()
+		w.done(d)
+	}
+	return nil
+}
+
+func (w *detachedWriter) Flush() { _ = w.flush() }
+
+// closed is Close of a StreamWriter: nothing to send on std, an error once the
+// request is over.
+func (w *detachedWriter) closed() error {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return stream.ErrStreamEnded
+	}
+	return nil
 }
 
 // Unwrap lets http.NewResponseController reach net/http's writer.
@@ -235,13 +381,21 @@ func (w *detachedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter 
 
 // Hijack hands the connection over, and ends the watchdog and the poke for it.
 func (w *detachedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if w.over {
+		return nil, nil, stream.ErrStreamEnded
+	}
 	h, ok := w.ResponseWriter.(http.Hijacker)
 	if !ok {
 		return nil, nil, stream.ErrHijackNotSupported
 	}
 	conn, brw, err := h.Hijack()
 	if err == nil {
-		w.d.abandon()
+		w.hijacked.Store(true)
+		if d := w.d.Load(); d != nil {
+			d.abandon()
+		}
 	}
 	return conn, brw, err
 }

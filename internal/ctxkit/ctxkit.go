@@ -39,6 +39,12 @@ var ReclaimUnusedStreamWriter func(c any) bool
 // response a middleware outside the registering one holds back with
 // BufferResponse does not count: it leaves when that middleware flushes it.
 //
+// A registered function must not write the response itself (no Blob, String,
+// NoContent or StreamWriter call on c): the method that called it goes on to set
+// its own headers and write after it returns, so Context.Redirect, for one,
+// would add its Location header to a response that has already gone. The one
+// user today, the session middleware, only persists the session.
+//
 // Registrations compose: the functions run in the order they were registered,
 // each exactly once. The first to return an error refuses the send: nothing is
 // written, the method that called them returns the error, and the later ones

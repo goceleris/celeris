@@ -3,6 +3,7 @@ package sse
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,7 +89,9 @@ type Client struct {
 // observes the queueClosed flag and returns [ErrClientClosed] instead of
 // panicking, but the contract still belongs to the caller — spawned
 // goroutines that publish into a Client must be joined before the handler
-// returns.
+// returns. A Send made after the handler returned returns [ErrClientClosed]
+// (the Client is not pooled and is closed for good); the race detector still
+// reports it, as it is misuse.
 //
 // e's strings may be another request's strings, as when a handler relays
 // c.Param or c.Query to a connected Client. What Send keeps after it returns
@@ -143,12 +146,28 @@ func (c *Client) sendBlocking(e Event) error {
 	return nil
 }
 
-func (c *Client) sendQueued(e Event) error {
+func (c *Client) sendQueued(e Event) (err error) {
+	// The handler's teardown closes the queue after it sets queueClosed. A
+	// Send that passed that check just before, from a goroutine that outlived
+	// the handler, then sends on a closed channel; it gets ErrClientClosed, as
+	// Send documents, instead of ending the process. (The race detector still
+	// reports such a call: it is misuse, and it returns an error.) The recover
+	// also covers a closed-channel panic raised inside the OnSlowClient
+	// callback, which becomes the same error.
+	defer func() {
+		if r := recover(); r != nil {
+			if re, ok := r.(runtime.Error); ok && strings.Contains(re.Error(), "send on closed channel") {
+				err = ErrClientClosed
+				return
+			}
+			panic(r)
+		}
+	}()
 	if c.queueClosed.Load() {
 		return ErrClientClosed
 	}
-	if err := c.ctx.Err(); err != nil {
-		return err
+	if cerr := c.ctx.Err(); cerr != nil {
+		return cerr
 	}
 	// With the default policy a full queue drops the event, which nothing
 	// keeps, so a drop costs no copy (celeris#888). The check is a hint: a
@@ -324,38 +343,27 @@ func (c *Client) LastEventID() string {
 	return c.lastEventID
 }
 
-const maxPooledBufSize = 4096
-
-var clientPool = sync.Pool{New: func() any {
-	return &Client{buf: make([]byte, 0, 256)}
-}}
-
+// acquireClient makes the Client of one stream. It is not pooled: a goroutine
+// that outlived the handler may still hold it (a misuse the documentation
+// forbids), and a pooled Client would hand that goroutine the next stream's
+// writer. One allocation per stream, nothing per event.
 func acquireClient(ctx context.Context, sw *celeris.StreamWriter, cancel context.CancelFunc, lastEventID string) *Client {
-	c := clientPool.Get().(*Client)
-	c.sw = sw
-	c.ctx = ctx
-	c.cancel = cancel
-	c.lastEventID = lastEventID
-	c.buf = c.buf[:0]
-	c.closed = false
-	return c
+	return &Client{sw: sw, ctx: ctx, cancel: cancel, lastEventID: lastEventID, buf: make([]byte, 0, 256)}
 }
 
+// releaseClient ends the Client for good: every later call returns
+// ErrClientClosed (or the stream's cancelled context error) and touches
+// nothing. ctx and cancel stay the stream's own (done, and harmless to call).
+// The writes are under mu, as every other writer of closed and sw: a Close or
+// a Send that a goroutine still has in flight does not race them.
 func releaseClient(c *Client) {
 	c.brokerRefs.Wait()
+	c.mu.Lock()
+	// A Client released without a Close (a rejected OnConnect) is closed too.
+	c.closed = true
 	c.sw = nil
-	c.ctx = nil
-	c.cancel = nil
-	c.lastEventID = ""
-	c.queue = nil
-	c.queueClosed.Store(false)
-	c.drainDone = nil
-	c.onSlowClient = nil
-	c.droppedEvents.Store(0)
-	c.replayStore = nil
-	if cap(c.buf) <= maxPooledBufSize {
-		clientPool.Put(c)
-	}
+	c.mu.Unlock()
+	c.queueClosed.Store(true)
 }
 
 // New creates an SSE handler with the given config.
