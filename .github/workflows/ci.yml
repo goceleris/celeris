@@ -1454,12 +1454,17 @@ jobs:
           # exists for). Every such file must belong to an entry. test/server's
           # race761_off_test.go is the one that holds no guard: it only sets a constant
           # (raceOn761 = false) that makes the large-response tests run full size.
+          # The root package's detach_race_off_linux_test.go is the same kind: it only
+          # sets detachRaceOn = false, and the test that reads it
+          # (TestDetachAfterTakingTheWriterWhileAWriteIsParked) runs without -race in the
+          # step "celeris#1577 native Detach-after-writer order" (celeris#1577).
           declare -A listed=()
           for entry in "${entries[@]}"; do listed[${entry%% *}]=${entry#* }; done
           undiscovered=0
           while IFS= read -r f; do
             dir=$(dirname "$f")
             if [ "$dir" = test/server ]; then continue; fi
+            if [ "$f" = detach_race_off_linux_test.go ]; then continue; fi
             if [ -z "${listed[$dir]+set}" ]; then
               echo "$f is a //go:build !race test file of a package that the entries do not list"
               undiscovered=1
