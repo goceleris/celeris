@@ -69,7 +69,7 @@ func tcpFD(t *testing.T, c *net.TCPConn) int {
 func (r *abandonRig) reached() int {
 	n := 0
 	for _, c := range r.clients {
-		_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Millisecond))
 		if _, err := c.Read(make([]byte, 1)); err == io.EOF {
 			n++
 		}
