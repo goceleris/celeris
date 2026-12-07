@@ -218,8 +218,8 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // [Broker.Close], or on its own), the drain writes out what is queued at the
 // client's pace, so the unsubscribe can last until the client has read it, until
 // WriteTimeout ends it (60 s by default; unbounded with WriteTimeout -1) or until
-// the context ends. A Client may be subscribed from [Config.OnConnect]. On the
-// loop thread the drain can be waiting behind a [Client.Send] of c
+// the context ends. On the loop thread the drain can be waiting behind a
+// [Client.Send] of c
 // that waits for its client, and events already queued for the subscriber, up
 // to [BrokerConfig.SubscriberBuffer], can still reach the wire after it returns.
 //

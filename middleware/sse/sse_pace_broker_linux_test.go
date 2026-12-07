@@ -610,7 +610,7 @@ func TestPaceBrokerKeepsUpUnaffected(t *testing.T) {
 }
 
 // paceRegistry holds the Clients of a many-subscriber test, so that a sampler
-// can read their unsent bytes without touching one that went back to its pool:
+// can read their unsent bytes without touching one that was released:
 // a handler leaves the registry (under the write lock) before it returns.
 type paceRegistry struct {
 	mu      sync.RWMutex
