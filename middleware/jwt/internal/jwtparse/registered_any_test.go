@@ -370,21 +370,21 @@ func TestWithLeewayKeepsOwnValidChecks(t *testing.T) {
 // CheckClaimsType is what the middleware calls at construction.
 func TestCheckClaimsType(t *testing.T) {
 	none := NewParser()
-	if none.ChecksRegisteredClaims() || none.CheckClaimsType(&taggedOnly{}) != nil {
+	if ChecksRegisteredClaims(none) || CheckClaimsType(none, &taggedOnly{}) != nil {
 		t.Error("a parser without the options must accept any claims type")
 	}
 	for _, opt := range []ParserOption{WithIssuer("a"), WithAudience("a"), WithSubject("a")} {
 		p := NewParser(opt)
-		if !p.ChecksRegisteredClaims() {
+		if !ChecksRegisteredClaims(p) {
 			t.Error("ChecksRegisteredClaims is false with an option set")
 		}
 		for _, ok := range []Claims{MapClaims{}, &RegisteredClaims{}, &embedValue{}, &embedPointer{}, &embedNested{}, embedValue{}, &nilEmbed{}} {
-			if err := p.CheckClaimsType(ok); err != nil {
+			if err := CheckClaimsType(p, ok); err != nil {
 				t.Errorf("%T: %v", ok, err)
 			}
 		}
 		for _, bad := range []Claims{&taggedOnly{}, &getterOnly{}} {
-			err := p.CheckClaimsType(bad)
+			err := CheckClaimsType(p, bad)
 			if err == nil || !strings.Contains(err.Error(), "embed jwt.RegisteredClaims") {
 				t.Errorf("%T: got %v", bad, err)
 			}

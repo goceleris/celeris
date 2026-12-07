@@ -436,8 +436,9 @@ func checkEmbeddedRegistered(claims Claims) error {
 
 // ChecksRegisteredClaims reports whether the parser has an issuer, audience
 // or subject option, that is, whether it needs to read registered claims
-// from the caller's claims type.
-func (p *Parser) ChecksRegisteredClaims() bool {
+// from the caller's claims type. A function, not a method, so Parser's
+// exported method set (and api/) does not change.
+func ChecksRegisteredClaims(p *Parser) bool {
 	return p.issuer != "" || p.audience != "" || p.subject != ""
 }
 
@@ -447,7 +448,7 @@ func (p *Parser) ChecksRegisteredClaims() bool {
 // The middleware calls it once at construction so the misconfiguration fails
 // there rather than as a refusal on every request. The text matches the
 // per-request error.
-func (p *Parser) CheckClaimsType(claims Claims) error {
+func CheckClaimsType(p *Parser, claims Claims) error {
 	if claims == nil {
 		return nil
 	}

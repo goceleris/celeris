@@ -176,14 +176,14 @@ func New(config ...Config) celeris.HandlerFunc {
 // request. With a ClaimsFactory it calls the factory once; without options it
 // calls nothing.
 func checkClaimsType(parser *jwtparse.Parser, factory func() jwtparse.Claims, template jwtparse.Claims) {
-	if !parser.ChecksRegisteredClaims() {
+	if !jwtparse.ChecksRegisteredClaims(parser) {
 		return
 	}
 	claims := template
 	if factory != nil {
 		claims = factory()
 	}
-	if err := parser.CheckClaimsType(claims); err != nil {
+	if err := jwtparse.CheckClaimsType(parser, claims); err != nil {
 		panic("jwt: " + err.Error())
 	}
 }
