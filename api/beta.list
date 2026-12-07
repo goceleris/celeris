@@ -1,0 +1,8 @@
+# The beta packages (GOVERNANCE.md, Compatibility): one import path below
+# github.com/goceleris/celeris per line. GOVERNANCE.md names the same packages
+# and a test fails when the two disagree. A package leaves beta by deleting
+# its line here and its mention in GOVERNANCE.md in the same change.
+driver/memcached
+driver/postgres
+driver/redis
+middleware/websocket

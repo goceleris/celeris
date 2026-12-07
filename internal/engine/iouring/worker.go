@@ -3673,7 +3673,18 @@ func (w *Worker) initProtocol(cs *connState) {
 					// (celeris#761). Close it, through the detach queue as a
 					// handler error does; the stream's next Write reports it
 					// (detachedStreamErr, celeris#884 item 45, #885 item 30).
-					cs.asyncClosed.Store(true)
+					//
+					// A hook has no error return, and a handler that writes in a
+					// loop finishes its writes (the refused ones cost a few
+					// instructions) before the worker thread has run the close, so
+					// the refusal is also reported to the middleware through
+					// OnError, here under detachMu: WebSocket records it, and its
+					// next write returns it, where it used to return nil until the
+					// close was done. Once: a later refused write finds
+					// asyncClosed set.
+					if !cs.asyncClosed.Swap(true) && cs.h1State != nil && cs.h1State.OnError != nil {
+						cs.h1State.OnError(conn.ErrWriteRefused)
+					}
 				} else if !cs.fixedFile && !ringSendOutstanding(cs) && len(cs.writeBuf) > 0 {
 					if n, werr := unix.Write(cs.fd, cs.writeBuf); werr == nil {
 						w.bytesWritten.Add(uint64(n))

@@ -64,6 +64,19 @@ jobs:
         run: go -C .github/tools run ./apidump
       - name: apidump's own tests
         run: go -C .github/tools test -count=1 ./apidump
+      # The packages in api/beta.list are beta (GOVERNANCE.md, Compatibility):
+      # their API may change in a minor release, so a change to them is not
+      # refused. This step lists it, in the log and the job summary, for the
+      # release notes. It reads the committed api/ files, which the step above
+      # has just shown to be current, and never fails the job.
+      - name: Beta API changes, reported and not gated
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          go -C .github/tools run ./apidump -beta-since "$BASE_SHA"
       # `mage tools` keeps an h2spec on PATH that says 2.6.0 unless its build
       # info names another version of h2spec's module (celeris#890). No go
       # test reaches magefiles, so this runs the real target on stand-ins.
