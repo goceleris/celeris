@@ -172,7 +172,9 @@ type Config struct {
 	// above any other. A CPU quota (a container's cpu.max) with the whole mask
 	// lowers GOMAXPROCS and not the mask: the default is then GOMAXPROCS loops on
 	// the first CPUs of the mask, which on a big.LITTLE host can be little CPUs
-	// (a quota of 4 CPUs on the 12-CPU host above gives 4 loops on CPUs 0 to 3).
+	// (a quota of 4 CPUs on the 12-CPU host above gives 4 loops on CPUs 0 to 3;
+	// Go rounds a quota up and sets at least 2, so --cpus 1 gives 2 loops, as
+	// v1.5.11 did).
 	// On io_uring a count is still capped by RLIMIT_MEMLOCK
 	// (each worker locks memory for its ring and buffers), and the cap keeps the
 	// first loops of the plan. The loops started are Metrics.Workers of

@@ -372,3 +372,16 @@ func TestPlanUnrestrictedHomogeneousEqualsTheOldPlan(t *testing.T) {
 		}
 	}
 }
+
+// A CPU quota without a cpuset (docker --cpus N, a cgroup cpu.max): the mask is
+// the whole machine and Go sets GOMAXPROCS from the quota (rounded up, at least
+// 2), so the default asks for GOMAXPROCS workers and they take the first CPUs
+// of the mask, one each. Measured in docker on 8 CPUs: --cpus 2 and --cpus 1
+// both give GOMAXPROCS 2 and 2 loops on epoll, io_uring and adaptive, the same
+// on v1.5.11, on main before this plan and here (8 loops with
+// GODEBUG=containermaxprocs=0).
+func TestPlanCPUQuotaWithTheWholeMask(t *testing.T) {
+	h := newFakeHost(t, rng(0, msr1CPUs-1))
+	eq(t, "quota of 2 CPUs", planWorkerCPUs(2, h.src()).CPUs, []int{0, 1})
+	eq(t, "quota of 6 CPUs", planWorkerCPUs(6, h.src()).CPUs, rng(0, 5))
+}
