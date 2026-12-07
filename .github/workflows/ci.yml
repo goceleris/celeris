@@ -77,6 +77,15 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           go -C .github/tools run ./apidump -beta-since "$BASE_SHA"
+      # Some request-path functions sit close to the compiler's inlining budget
+      # (SetHeaderTrust is at cost 79 of 80). A change that pushes one over it
+      # turns every caller's inlined copy into a call and no test fails; this
+      # step fails instead. The functions are listed in .github/inline-guard.list
+      # (the reason each one is listed is named there).
+      - name: Inlining guard
+        run: .github/scripts/inline-guard.sh
+      - name: Inlining guard's own test
+        run: .github/scripts/inline-guard-test.sh
       # `mage tools` keeps an h2spec on PATH that says 2.6.0 unless its build
       # info names another version of h2spec's module (celeris#890). No go
       # test reaches magefiles, so this runs the real target on stand-ins.
@@ -2911,6 +2920,13 @@ jobs:
             echo "expected no SKIP line -- a skip is not coverage"
             exit 1
           fi
+      # The Pool at the server's connection limit (celeris#1585): a second
+      # PostgreSQL 18.3 with max_connections=20 (a service cannot take server
+      # arguments), 40 calls against it, a limit raised while running, and no
+      # connection obtainable. Named tally, no SKIP.
+      - name: Postgres pool at the server's connection limit (max_connections=20)
+        shell: bash
+        run: bash .github/scripts/pg-ceiling.sh postgres:18.3
       # Since v1.6.0 a database/sql Connector dials direct connections unless it
       # has WithStreaming (or streaming=true in the DSN): the event-loop path is
       # an option, and the steps above no longer run it. The fixes made on that
