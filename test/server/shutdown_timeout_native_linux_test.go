@@ -359,7 +359,7 @@ func TestShutdownTimeoutHooksGetWhatIsLeft(t *testing.T) {
 			if r.hookContextErr() != nil {
 				t.Errorf("the hook's ctx is done (%v) though the drain ended with time left", r.hookContextErr())
 			}
-			if min, max := timeout-drainTime-stallMax, timeout-drainTime+50*time.Millisecond; left < min || left > max {
+			if lo, hi := timeout-drainTime-stallMax, timeout-drainTime+50*time.Millisecond; left < lo || left > hi {
 				t.Errorf("the hook had %v left, want about %v", left, timeout-drainTime)
 			}
 			if r.handlerRunning() {

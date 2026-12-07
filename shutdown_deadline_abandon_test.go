@@ -53,7 +53,7 @@ func (e *stuckEngine) Abandon()                       { e.abandoned.Add(1) }
 // later, and closes listenDone then.
 func TestStartReturnsAtTheShutdownDeadlineWhenListenDoesNotReturn(t *testing.T) {
 	const deadline = 150 * time.Millisecond
-	const cap = 3 * time.Second
+	const limit = 3 * time.Second
 	cases := []struct {
 		name string
 		// run starts the Start call and returns a function that stops the
@@ -108,8 +108,8 @@ func TestStartReturnsAtTheShutdownDeadlineWhenListenDoesNotReturn(t *testing.T) 
 				if err != nil {
 					t.Errorf("the Start call returned %v, want nil", err)
 				}
-			case <-time.After(cap):
-				t.Fatalf("the Start call did not return within %v of the shutdown, with Listen held and a deadline of %v", cap, deadline)
+			case <-time.After(limit):
+				t.Fatalf("the Start call did not return within %v of the shutdown, with Listen held and a deadline of %v", limit, deadline)
 			}
 			took := time.Since(begin)
 			if took < deadline-20*time.Millisecond {
@@ -149,7 +149,7 @@ func TestStartReturnsAtTheShutdownDeadlineWhenListenDoesNotReturn(t *testing.T) 
 			close(eng.release)
 			select {
 			case <-s.listenDone:
-			case <-time.After(cap):
+			case <-time.After(limit):
 				t.Fatal("listenDone never closed after Listen returned")
 			}
 		})

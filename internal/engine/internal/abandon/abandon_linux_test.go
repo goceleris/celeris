@@ -156,8 +156,8 @@ func TestShutdownSkipsOtherPortsAndWrongInodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(pr)
-	defer unix.Close(pw)
+	defer func() { _ = unix.Close(pr) }()
+	defer func() { _ = unix.Close(pw) }()
 	if got := Shutdown(pr, 0, r.port); got != (Counts{}) {
 		t.Errorf("Shutdown(pipe) = %+v, want nothing", got)
 	}
@@ -181,7 +181,7 @@ func TestShutdownEpollSetReachesOnlyTheServersSockets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(epfd)
+	defer func() { _ = unix.Close(epfd) }()
 	for _, fd := range []int{r.lnFD, r.serverFD, connFD(t, r.client)} {
 		if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(fd)}); err != nil {
 			t.Fatal(err)
@@ -191,7 +191,7 @@ func TestShutdownEpollSetReachesOnlyTheServersSockets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(efd)
+	defer func() { _ = unix.Close(efd) }()
 	if err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(efd)}); err != nil {
 		t.Fatal(err)
 	}
