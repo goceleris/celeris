@@ -86,6 +86,12 @@ const rollBackRuns1577 = 25000
 // several may run at once), and one goroutine that makes every counted call in
 // turn (WriteHeader, Write, Flush, Close), as the one owner of a StreamWriter does.
 func TestRollBackKeepsTheCountOfACallThatArrivedDuringTheHold1577(t *testing.T) {
+	// The defect this guards shows only while the callers and the roll-back
+	// run on different Ps at once: with one P the test passed on the head
+	// that had the defect. So the test sets its own processor count (at
+	// least 4, whatever -cpu or GOMAXPROCS says) and restores it at the end.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(max(4, runtime.GOMAXPROCS(0))))
+	t.Logf("GOMAXPROCS %d, NumCPU %d", runtime.GOMAXPROCS(0), runtime.NumCPU())
 	t.Run("three_goroutines_on_Flush", func(t *testing.T) {
 		rollBackAgainstCalls1577(t, 3, func(a *h1ResponseAdapter) { _ = a.Flush(nil) })
 	})
