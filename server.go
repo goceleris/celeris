@@ -1411,13 +1411,17 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 30 * time.Second
 	}
-	listenDone := s.listenDone
+	listenDone, abandoned := s.listenDone, s.abandoned
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 		case <-listenDone:
+		case <-abandoned:
+			// A direct Shutdown gave up waiting for Listen at its deadline
+			// (the Start call returns, and waits for this goroutine): ctx is
+			// live, or the cancel that came later finds the shutdown claimed.
 		}
 		// Shut down if the caller cancelled, whichever case woke us, unless
 		// the caller has already called Server.Shutdown: running it a second
