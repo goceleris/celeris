@@ -171,6 +171,14 @@ func (e *Engine) Listen(ctx context.Context) error {
 
 	resolved.MaxEvents = splitMaxEvents(resolved.MaxEvents, topo, plan.Allowed)
 
+	// lpweight DIAG (lpweight_linux.go): on a host whose loops' CPUs differ in
+	// capacity, register this start-up so that its sockets record the order
+	// they join the SO_REUSEPORT group in, and the last one attaches the
+	// capacity-weighted program. Unregistered as soon as every loop is
+	// listening (finish below), or when Listen returns early.
+	lpwR := lpwBegin(e.cfg, cpus)
+	defer lpwR.end()
+
 	e.mu.Lock()
 	e.loops = make([]*Loop, resolved.Workers)
 	e.loopWatch = stream.NewLoopWatch()
@@ -225,6 +233,8 @@ func (e *Engine) Listen(ctx context.Context) error {
 	}
 	// Every loop has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "epoll", plan, takePinFailures(loops))
+	// Every socket has joined the group: unregister, and log what was attached.
+	lpwR.finish(e.cfg)
 
 	// Every loop has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe

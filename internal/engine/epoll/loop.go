@@ -6154,7 +6154,9 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
+	// lpweight DIAG: exactly listen(2) unless a start-up that weights its
+	// listeners by CPU capacity is registered (lpweight_linux.go).
+	if err := lpwListen(fd, addr); err != nil {
 		diag := bindiag.Format(fd, sa)
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
