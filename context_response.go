@@ -1695,8 +1695,8 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // WriteTimeout -1), and when Shutdown's budget runs out the writes of the
 // streams still running fail. A handler that detaches for a long-poll or a
 // stream of its own gets the same. The writes may come from more than one
-// goroutine, as far as the response writer allows it; the bound is kept per
-// stream. The native engines apply neither timeout to a detached connection as
+// goroutine; on std they are serialized (one at a time), and the bound is kept
+// per stream. The native engines apply neither timeout to a detached connection as
 // a whole: ReadTimeout and IdleTimeout not at all, WriteTimeout only as "no
 // progress for WriteTimeout" on the bytes the engine has queued for the peer
 // (see [Config.WriteTimeout]).
@@ -1725,9 +1725,10 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // not, so [Context.Context] is cancelled then; it stays the request's
 // context, cancelled, when called after that.
 //
-// A goroutine that reads the request after the handler returned (Header, Body
-// and the like) races with the stream's reset on every engine: it reads
-// before the handler returns, as above, or may see empty values.
+// On the std engine and on HTTP/2 a goroutine that reads the request after the
+// handler returned (Header, Body and the like) races with the stream's reset:
+// it reads before the handler returns, as above, or may see empty values. (On
+// native HTTP/1 the detached stream is kept for the goroutine.)
 //
 // What the Context reads from the stream at call time is not the request's
 // after that: Header, RequestHeaders, Body, RemoteAddr and the :authority Host

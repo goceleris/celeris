@@ -325,9 +325,10 @@ func (rw *stdResponseWriter) StreamDetached() {
 	}
 	inner := rw.w
 	if dw != nil {
-		dw.wmu.Lock()
-		defer dw.wmu.Unlock()
-		if dw.d != nil || dw.hijacked.Load() || dw.over {
+		// Not under wmu: a goroutine of the handler may be parked in a write
+		// that holds it, and Detach must neither wait for it nor leave the
+		// write deadline armed under it (as before the guard).
+		if dw.d.Load() != nil || dw.hijacked.Load() {
 			return // already detached, or the connection is the caller's
 		}
 		inner = dw.ResponseWriter
@@ -345,10 +346,14 @@ func (rw *stdResponseWriter) StreamDetached() {
 		}
 	}
 	if dw != nil {
-		dw.d = d
+		if !dw.d.CompareAndSwap(nil, d) && d.stopPoke != nil {
+			d.stopPoke() // another Detach was first
+		}
 		return
 	}
-	rw.w = &detachedWriter{ResponseWriter: rw.w, d: d}
+	dw = &detachedWriter{ResponseWriter: rw.w}
+	dw.d.Store(d)
+	rw.w = dw
 }
 
 // StreamTaken implements stream.TakeNotifier: the handler took its
@@ -380,8 +385,8 @@ func (rw *stdResponseWriter) handlerReturned() {
 func (rw *stdResponseWriter) streamEnded() {
 	if dw, ok := rw.w.(*detachedWriter); ok {
 		dw.markOver(false)
-		if dw.d != nil {
-			dw.d.end()
+		if d := dw.d.Load(); d != nil {
+			d.end()
 		}
 	}
 }

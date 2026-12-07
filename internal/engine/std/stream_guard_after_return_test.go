@@ -32,16 +32,16 @@ func TestStreamTakenThenDetachedKeepsTheDetach855(t *testing.T) {
 		t.Fatalf("taking the writer set %v, want nothing", got)
 	}
 	dw, ok := rw.w.(*detachedWriter)
-	if !ok || dw.d != nil {
-		t.Fatalf("after StreamTaken: %T, d set: %v", rw.w, ok && dw.d != nil)
+	if !ok || dw.d.Load() != nil {
+		t.Fatalf("after StreamTaken: %T, d set: %v", rw.w, ok && dw.d.Load() != nil)
 	}
 
 	rw.StreamDetached()
 	if got, want := w.take(), []string{"w:zero"}; !eq855(got, want) {
 		t.Fatalf("StreamDetached after StreamTaken set %v, want %v (the write deadline cleared)", got, want)
 	}
-	if dw.d == nil || dw.d.wt != time.Second {
-		t.Fatalf("the watchdog bound was not set: %+v", dw.d)
+	if dw.d.Load() == nil || dw.d.Load().wt != time.Second {
+		t.Fatalf("the watchdog bound was not set: %+v", dw.d.Load())
 	}
 	rw.StreamDetached() // a second call changes nothing
 	if got := w.take(); len(got) != 0 {
@@ -67,7 +67,7 @@ func TestStreamDetachedWithoutTakenInstallsTheGuard855(t *testing.T) {
 	rw := &stdResponseWriter{w: w}
 	rw.StreamDetached()
 	dw, ok := rw.w.(*detachedWriter)
-	if !ok || dw.d == nil {
+	if !ok || dw.d.Load() == nil {
 		t.Fatalf("StreamDetached left %T", rw.w)
 	}
 }

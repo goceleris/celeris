@@ -158,8 +158,14 @@ func cutProbe(t *testing.T, proto string, wt time.Duration, detach bool) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the write that was parked when the handler returned was not cut within 3 s")
 	}
-	if d := r.at.Sub(ret); d > 2*time.Second {
-		t.Errorf("the parked write returned %v after the handler returned", d)
+	// The write ends because the handler returned and cut it: after the return
+	// and within 500 ms of it. (With WriteTimeout 2 s net/http's own deadline
+	// would end it too, but only 1.7 s after the return.)
+	if r.at.Before(ret) {
+		t.Errorf("the parked write ended %v BEFORE the handler returned: something other than the cut ended it (%v)", ret.Sub(r.at), r.err)
+	}
+	if d := r.at.Sub(ret); d > 500*time.Millisecond {
+		t.Errorf("the parked write returned %v after the handler returned, want the cut within 500 ms", d)
 	}
 	if r.err == nil || strings.HasPrefix(r.err.Error(), "PANIC") {
 		t.Errorf("the parked write returned %v, want an error", r.err)

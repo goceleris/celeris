@@ -226,14 +226,18 @@ func (d *detachedWrites) abandon() {
 // holds wmu; the handler's return cuts that write first (see markOver).
 //
 // d, the deadline machinery of a detached stream (watchdog, poke, see
-// detachedWrites), is nil until StreamDetached sets it; it is read and set
-// under wmu. A stream that took its writer and never detached has none: its
-// writes are not timed, as before.
+// detachedWrites), is nil until StreamDetached sets it. It is an atomic
+// pointer, not guarded by wmu: Detach never waits for a write that a goroutine
+// of the handler is parked in (it clears the write deadline and installs d at
+// once, as it did before the guard; a write that began earlier is not timed by
+// the watchdog and ends when the socket takes it, the deadline is cut, or the
+// handler returns). A stream that took its writer and never detached has none:
+// its writes are not timed, as before.
 type detachedWriter struct {
 	http.ResponseWriter
-	d *detachedWrites
+	d atomic.Pointer[detachedWrites]
 
-	// wmu guards over and d, and is held across each call into net/http.
+	// wmu guards over, and is held across each call into net/http.
 	wmu  sync.Mutex
 	over bool
 	// hijacked is set by Hijack, under wmu, and read without it by cutWrite:
@@ -241,17 +245,20 @@ type detachedWriter struct {
 	hijacked atomic.Bool
 }
 
-// begin and done note a write for the watchdog of a detached stream; wmu is
-// held.
-func (w *detachedWriter) begin() {
-	if w.d != nil {
-		w.d.begin()
+// begin notes a write for the watchdog of a detached stream and returns what
+// done needs: the deadline machinery as it was when the write began (a Detach
+// during the write must not make done count a write that begin did not).
+func (w *detachedWriter) begin() *detachedWrites {
+	d := w.d.Load()
+	if d != nil {
+		d.begin()
 	}
+	return d
 }
 
-func (w *detachedWriter) done() {
-	if w.d != nil {
-		w.d.done()
+func (w *detachedWriter) done(d *detachedWrites) {
+	if d != nil {
+		d.done()
 	}
 }
 
@@ -281,10 +288,7 @@ func (w *detachedWriter) cutWrite() {
 	if w.hijacked.Load() {
 		return
 	}
-	// d is read without wmu, which is held by the parked write; it is set
-	// once, by the handler's own goroutine (StreamDetached), which is this
-	// goroutine.
-	if d := w.d; d != nil {
+	if d := w.d.Load(); d != nil {
 		d.poke()
 		return
 	}
@@ -297,9 +301,9 @@ func (w *detachedWriter) Write(p []byte) (int, error) {
 	if w.over {
 		return 0, stream.ErrStreamEnded
 	}
-	w.begin()
+	d := w.begin()
 	n, err := w.ResponseWriter.Write(p)
-	w.done()
+	w.done(d)
 	return n, err
 }
 
@@ -352,9 +356,9 @@ func (w *detachedWriter) flush() error {
 		return stream.ErrStreamEnded
 	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		w.begin()
+		d := w.begin()
 		f.Flush()
-		w.done()
+		w.done(d)
 	}
 	return nil
 }
@@ -389,8 +393,8 @@ func (w *detachedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, brw, err := h.Hijack()
 	if err == nil {
 		w.hijacked.Store(true)
-		if w.d != nil {
-			w.d.abandon()
+		if d := w.d.Load(); d != nil {
+			d.abandon()
 		}
 	}
 	return conn, brw, err

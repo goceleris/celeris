@@ -51,8 +51,8 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 // belongs to a handler that has returned: a goroutine kept the writer past the
 // handler (on the std engine and on HTTP/2 the response ends with the handler,
 // detached or not; see [Context.Detach] and [Context.EngineSupportsAsyncDetach])
-// and called it afterwards. The call sends nothing and touches nothing of the
-// request that took the writer's place. Test for it with errors.Is.
+// and called it afterwards. The call sends nothing: no byte reaches the
+// response, or the response of another request. Test for it with errors.Is.
 var ErrStreamEnded = stream.ErrStreamEnded
 
 // ErrStreamRefused is what a [StreamWriter] write returns on an HTTP/1.1
