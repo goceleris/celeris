@@ -68,7 +68,11 @@ func restartChild1589() {
 	<-ctx.Done()
 	say("TERM")
 	err := <-done
-	say("EXITED err=%v", err)
+	accepts, reqs := int64(-1), int64(-1)
+	if info := s.EngineInfo(); info != nil {
+		accepts, reqs = int64(info.Metrics.AcceptCount), int64(info.Metrics.RequestCount)
+	}
+	say("EXITED accepts=%d requests=%d err=%v", accepts, reqs, err)
 }
 
 func TestRestartChild1589(t *testing.T) {
@@ -140,6 +144,7 @@ type restartCounts1589 struct {
 	newReset, newEOF int // new connection accepted by the kernel, request never answered: RST / EOF
 	kaReset, kaEOF   int // request sent on a kept-alive connection, never answered: RST / EOF
 	kaClosedByServer int // a response said Connection: close (the client reconnects; not a failure)
+	dials            int // connections the client established
 	other            int
 	failAt           []string // kind@ms relative to the old process's SIGTERM
 	term             atomic.Int64
@@ -198,6 +203,9 @@ func restartLoad1589(addr string, c *restartCounts1589, stop <-chan struct{}, wg
 					time.Sleep(time.Millisecond)
 					continue
 				}
+				c.mu.Lock()
+				c.dials++
+				c.mu.Unlock()
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 				_, werr := io.WriteString(conn, "GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
 				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -265,6 +273,9 @@ func restartLoad1589(addr string, c *restartCounts1589, stop <-chan struct{}, wg
 						continue
 					}
 					br = bufio.NewReader(conn)
+					c.mu.Lock()
+					c.dials++
+					c.mu.Unlock()
 				}
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 				_, werr := io.WriteString(conn, "GET /who HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -347,13 +358,14 @@ func TestNativeRestartWithReusePort1589(t *testing.T) {
 						t.Errorf("round %d: the old process did not exit: %s", round, exited)
 					}
 					drainMs := (time.Now().UnixNano() - c.term.Load()) / 1e6
+					oldExit := exited
 					time.Sleep(300 * time.Millisecond)
 					close(stop)
 					wg.Wait()
 					_ = nw.cmd.Process.Signal(syscall.SIGTERM)
-					nw.wait("EXITED", 30*time.Second)
-					t.Logf("celeris1589 restart: engine=%s arm=%s round=%d ok_old=%d ok_new=%d refused=%d new_reset=%d new_eof=%d ka_reset=%d ka_eof=%d other=%d ka_closed_by_server=%d old_drain_ms=%d failures=%v first_other=%q",
-						eng, arm, round, c.okOld, c.okNew, c.refused, c.newReset, c.newEOF, c.kaReset, c.kaEOF, c.other, c.kaClosedByServer, drainMs, c.failAt, c.firstOther)
+					newExit, _ := nw.wait("EXITED", 30*time.Second)
+					t.Logf("celeris1589 restart: engine=%s arm=%s round=%d dials=%d ok_old=%d ok_new=%d refused=%d new_reset=%d new_eof=%d ka_reset=%d ka_eof=%d other=%d ka_closed_by_server=%d old_drain_ms=%d failures=%v first_other=%q old_exit=%q new_exit=%q",
+						eng, arm, round, c.dials, c.okOld, c.okNew, c.refused, c.newReset, c.newEOF, c.kaReset, c.kaEOF, c.other, c.kaClosedByServer, drainMs, c.failAt, c.firstOther, oldExit, newExit)
 					tot.okOld += c.okOld
 					tot.okNew += c.okNew
 					tot.refused += c.refused
