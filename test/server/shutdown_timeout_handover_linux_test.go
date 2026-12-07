@@ -280,20 +280,18 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 				// A known number of handlers inside before the deadline: one per
 				// route, as many as leave a worker free.
 				var stuck []net.Conn
-				want := 0
+				var routes []string
 				for _, route := range stuckRouteNames {
-					if cell.async || want < workers-2 {
+					if cell.async || len(routes) < workers-2 {
 						stuck = append(stuck, fillHandlers(t, addr, route, sr, 1)...)
-						want++
+						routes = append(routes, route)
 					}
 				}
-				inside := 0
-				for _, n := range stuckRouteNames {
-					inside += int(sr.entered[n].Load())
-				}
-				t.Logf("%s/%s: %d workers, %d idle connections, %d handlers inside (wanted %d)", cell.name, mode, workers, len(idle), inside, want)
-				if inside < want {
-					t.Fatalf("only %d of %d handlers entered before the deadline", inside, want)
+				t.Logf("%s/%s: %d workers, %d idle connections, handlers wanted on %v", cell.name, mode, workers, len(idle), routes)
+				for _, route := range routes {
+					if got := sr.entered[route].Load(); got < 1 {
+						t.Fatalf("route %s: no handler inside before the deadline (%d workers)", route, workers)
+					}
 				}
 				mk2 := func() *celeris.Server {
 					s2 := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, ShutdownTimeout: 5 * time.Second})
@@ -487,22 +485,48 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 				}
 				_ = c.Close()
 			}
-			time.Sleep(200 * time.Millisecond)
+			// Poll for every late write: a handler that never reports is a failure.
+			until := time.Now().Add(10 * time.Second)
+			for time.Now().Before(until) {
+				sr.mu.Lock()
+				all := true
+				for route, w := range wantPer {
+					if len(sr.late[route]) < w {
+						all = false
+					}
+				}
+				sr.mu.Unlock()
+				if all {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
 			sr.mu.Lock()
+			defer sr.mu.Unlock()
 			for _, route := range stuckRouteNames {
 				t.Logf("%s: route %s: %d handlers inside, late write results %v", cell.name, route, wantPer[route], sr.late[route])
 			}
-			str := sr.late["str"]
-			sr.mu.Unlock()
-			if cell.eng != celeris.Std {
-				for _, v := range str {
+			for route, w := range wantPer {
+				got := sr.late[route]
+				if len(got) != w {
+					t.Errorf("route %s: %d late write results, want %d", route, len(got), w)
+					continue
+				}
+				// Fixed results: nil for a buffered response, c.File (sendfile
+				// included) and a StreamWriter write on an inline route. An
+				// async StreamWriter write may return an error and may return
+				// nil: logged only.
+				if route == "stream" && cell.async {
+					continue
+				}
+				for _, v := range got {
 					if v != "nil" {
-						t.Errorf("a buffered late write returned %q, want nil", v)
+						t.Errorf("route %s: a late write returned %q, want nil", route, v)
 					}
 				}
-				if foreign > 0 {
-					t.Errorf("%d stuck requests received late bytes", foreign)
-				}
+			}
+			if foreign > 0 {
+				t.Errorf("%d stuck requests received late bytes", foreign)
 			}
 		})
 	}
@@ -543,6 +567,9 @@ func TestShutdownTimeoutBlockingHook(t *testing.T) {
 			if took < 300*time.Millisecond+hookTime-50*time.Millisecond {
 				t.Errorf("Start returned after %v, before the hook (%v after the deadline) had finished", took, hookTime)
 			}
+			if took > 300*time.Millisecond+hookTime+time.Second {
+				t.Errorf("Start returned after %v: it waited for something beyond the deadline and the hook (the handler holds for %v)", took, stallHold)
+			}
 			if r.returnedAt.Load() < hookEnd.Load() {
 				t.Error("Start returned before the hook did")
 			}
@@ -565,6 +592,105 @@ func TestShutdownTimeoutBlockingHook(t *testing.T) {
 			if gs > base+1 {
 				t.Errorf("goroutines did not return to the baseline: %d, was %d", gs, base)
 			}
+		})
+	}
+}
+
+// TestShutdownTimeoutHTTP2PoolStream: a stream on the shared HTTP/2 worker pool
+// (an async route over h2c) outlives the deadline. The engine's loop does not
+// wait for it, and closes the connection at the end of the drain, so the
+// descriptor is not kept for the handler as an HTTP/1 handler's is. What keeps
+// the handler's late write from reaching anything is that it never writes to a
+// descriptor: it queues frame bytes on the connection's HTTP/2 write queue,
+// which only the engine's loop drains (epoll's drainH2Writes, io_uring's write
+// hook), and the loop is gone. The case runs a second server on the same
+// address while the stream runs, whose connections take the numbers the first
+// server's loops closed, releases the handler, and checks that the h2c client
+// never gets the late body and that none of the second server's connections is
+// cut or answered wrongly.
+func TestShutdownTimeoutHTTP2PoolStream(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "big")
+	if err := os.WriteFile(file, make([]byte, 20<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, cell := range []stallCell{handoverCells[1], handoverCells[3], handoverCells[5]} {
+		t.Run(cell.name, func(t *testing.T) {
+			addr := freeAddr(t)
+			sr := newStuckRoutes()
+			t.Cleanup(sr.let)
+			s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 4, 500*time.Millisecond, sr, file) }, addr)
+			type h2res struct {
+				body string
+				err  error
+			}
+			res := make(chan h2res, 1)
+			go func() {
+				resp, err := h2cDrainOrderClient().Get("http://" + addr + "/hang/str")
+				if err != nil {
+					res <- h2res{err: err}
+					return
+				}
+				b, rerr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				res <- h2res{body: string(b), err: rerr}
+			}()
+			until := time.Now().Add(10 * time.Second)
+			for sr.entered["str"].Load() < 1 && time.Now().Before(until) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if sr.entered["str"].Load() < 1 {
+				t.Fatal("the HTTP/2 stream never reached its handler")
+			}
+			begin := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = s1.Shutdown(ctx)
+			cancel()
+			<-d1
+			if took := time.Since(begin); took > 3*time.Second {
+				t.Errorf("returned after %v", took)
+			}
+			mk2 := func() *celeris.Server {
+				s2 := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, ShutdownTimeout: 5 * time.Second})
+				s2.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
+				return s2
+			}
+			s2, d2 := startPlain(t, cell, mk2, addr)
+			clients := dialServed(addr, 200, 2*time.Second)
+			if n := broken(clients); n > 0 {
+				t.Fatalf("%d of %d server 2 connections failed before the handler was released", n, len(clients))
+			}
+			sr.let()
+			until = time.Now().Add(10 * time.Second)
+			for time.Now().Before(until) {
+				sr.mu.Lock()
+				n := len(sr.late["str"])
+				sr.mu.Unlock()
+				if n >= 1 {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			sr.mu.Lock()
+			late := append([]string(nil), sr.late["str"]...)
+			sr.mu.Unlock()
+			if len(late) != 1 {
+				t.Fatalf("the late write never happened: %v", late)
+			}
+			time.Sleep(200 * time.Millisecond)
+			got := <-res
+			cut := broken(clients)
+			t.Logf("%s: HTTP/2 pool stream: late write returned %v; h2c client got body %q err %v; server 2: %d connections, %d cut", cell.name, late, got.body, got.err, len(clients), cut)
+			if got.err == nil && strings.Contains(got.body, "late-") {
+				t.Errorf("the h2c client received the late body %q", got.body)
+			}
+			if cut > 0 {
+				t.Errorf("%d of %d server 2 connections failed after the late write", cut, len(clients))
+			}
+			closeAll(clients)
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel2()
+			_ = s2.Shutdown(ctx2)
+			<-d2
 		})
 	}
 }

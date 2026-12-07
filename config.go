@@ -612,23 +612,31 @@ type Config struct {
 	// adaptive):
 	//   - its [Context], its request and its response are its own and stay
 	//     valid until it returns; the server does not recycle them under it.
-	//   - its connection, for a handler that holds the request (inline or
-	//     async), has been shut down at the deadline: the client sees the end
-	//     of the stream, and the descriptor stays open, and the engine's, until
-	//     the handler has returned, when the engine closes it (measured: about
-	//     35 ms later); it is never reused under the handler. A detached stream
-	//     (Detach, WebSocket, SSE) is different: its descriptor is closed at the
-	//     deadline while its goroutine runs, and a guard on its writes makes
-	//     them fail. Hijacked connections are the application's and are left
-	//     alone. A connection of the development-only io_uring fixed-files mode
-	//     is not shut down.
+	//   - its connection, for an HTTP/1 handler that holds the request (inline
+	//     or async), has been shut down at the deadline: the client sees the
+	//     end of the stream, and the descriptor stays open, and the engine's,
+	//     until the handler has returned, when the engine closes it (measured:
+	//     about 35 ms later); it is never reused under the handler. Two cases
+	//     differ. A detached stream (Detach, WebSocket, SSE) has its descriptor
+	//     closed at the deadline while its goroutine runs, and a guard on its
+	//     writes makes them fail. An HTTP/2 stream on the shared worker pool can
+	//     still be running when the engine closes its connection (read from the
+	//     code, not measured: io_uring's Worker.shutdown and epoll's
+	//     Loop.shutdown close every connection they hold once the HTTP/2 wait
+	//     has ended, and neither waits for the pool's handlers). Hijacked
+	//     connections are the application's and are left alone. A connection of
+	//     the development-only io_uring fixed-files mode is not shut down.
 	//   - every late write is discarded and reaches neither the client nor
 	//     another connection. What it returns depends on the route (measured):
 	//     nil for a buffered response method ([Context.String], JSON, Blob), for
 	//     [Context.File] (sendfile included) and for a [StreamWriter] write on an
-	//     inline route; an error ("use of closed network connection") for a
-	//     StreamWriter write on an async route, a detached write, a WebSocket
-	//     write and an SSE write. No errno such as EPIPE reaches the handler.
+	//     inline route. For a [StreamWriter] write on an async route and for a
+	//     detached write it may return an error ("celeris: response write on a
+	//     closed connection: use of closed network connection"), but the first
+	//     write can still return nil (seen on io_uring under the race detector).
+	//     A WebSocket write returns "websocket: write on closed connection" and
+	//     an SSE write "context canceled". No errno such as EPIPE reaches the
+	//     handler.
 	//   - the listener is released at the return: the address can be bound
 	//     again at once, by a bind with SO_REUSEADDR (as Go's net.Listen sets)
 	//     or SO_REUSEPORT, or by a second Server. On io_uring the second
@@ -637,9 +645,10 @@ type Config struct {
 	//   - the OnShutdown hooks have already run, so what they released (a
 	//     database pool, say) is gone: a handler that uses it gets errors.
 	//   - a handler that never returns keeps a bounded set that does not grow
-	//     with later requests: its connection socket, its loop's listener
-	//     socket (shut down), an epoll or ring descriptor, an eventfd and a
-	//     timerfd, and one to four goroutines.
+	//     with later requests: its connection socket; on an inline route its
+	//     loop's listener socket (shut down); on epoll the loop's epoll
+	//     descriptor and timerfd, on io_uring its ring; an eventfd; and one to
+	//     four goroutines.
 	//
 	// std leaves the connections open, as net/http does: a handler that writes
 	// after the deadline reaches its client if the client is still connected.

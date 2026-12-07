@@ -36,6 +36,10 @@ const (
 	// runner: far from stallHold, so a return that waited for the handler
 	// fails the case.
 	stallMax = 3 * time.Second
+	// goroutineMargin is how far above its baseline the process's goroutine
+	// count may settle once an abandoned engine has unwound: the test's own
+	// HTTP client may keep a goroutine or two.
+	goroutineMargin = 2
 )
 
 type stallCell struct {
@@ -482,7 +486,7 @@ func TestShutdownTimeoutSecondStart(t *testing.T) {
 			var fds, gs int
 			for {
 				fds, gs = openFDs(t), runtime.NumGoroutine()
-				if fds <= baseFDs || time.Now().After(deadline) {
+				if (fds <= baseFDs && gs <= baseGoroutines+goroutineMargin) || time.Now().After(deadline) {
 					break
 				}
 				time.Sleep(50 * time.Millisecond)
@@ -491,13 +495,16 @@ func TestShutdownTimeoutSecondStart(t *testing.T) {
 			if fds > baseFDs {
 				t.Errorf("descriptors did not return to the baseline: %d, was %d", fds, baseFDs)
 			}
+			if gs > baseGoroutines+goroutineMargin {
+				t.Errorf("goroutines did not return to the baseline: %d, was %d (margin %d)", gs, baseGoroutines, goroutineMargin)
+			}
 		})
 	}
 }
 
-// TestShutdownTimeoutLateWrite: a handler that writes after the return fails or
-// is discarded, never crashes the process, and nothing it writes reaches
-// another connection: a second server's clients, served on the same address
+// TestShutdownTimeoutLateWrite: a buffered write by a handler after the return
+// returns nil and is discarded, and nothing it writes reaches another
+// connection: a second server's clients, served on the same address
 // (and, as descriptors are reused, the same numbers) while the first handler is
 // released, read exactly their own bodies.
 func TestShutdownTimeoutLateWrite(t *testing.T) {

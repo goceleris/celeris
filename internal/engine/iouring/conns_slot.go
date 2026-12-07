@@ -82,6 +82,11 @@ func (w *Worker) markConnsClosing() {
 	w.connsMu.Unlock()
 }
 
+// abandonBatchHook, when non-nil, runs in abandonConns between a batch's
+// duplication and its shutdowns, with no lock held: where a worker can enter
+// shutdown between two batches. Tests only (nil in production).
+var abandonBatchHook func()
+
 // abandonBatch is how many descriptors abandonConns duplicates under one hold
 // of connsMu.
 const abandonBatch = 256
@@ -136,6 +141,9 @@ func (w *Worker) abandonConns(port int) abandon.Counts {
 			}
 		}
 		w.connsMu.Unlock()
+		if abandonBatchHook != nil {
+			abandonBatchHook()
+		}
 		for _, nfd := range dups {
 			c = c.Add(abandon.ShutdownDup(nfd, 0, port))
 		}
