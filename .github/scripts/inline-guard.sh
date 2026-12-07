@@ -6,8 +6,10 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 LIST=${1:-.github/inline-guard.list}
+[ -r "$LIST" ] || { echo "inline-guard: list $LIST not found or not readable"; exit 2; }
 bad=0
 dirs=$(grep -v -E '^\s*(#|$)' "$LIST" | awk '{print $1}' | sort -u)
+[ -n "$dirs" ] || { echo "inline-guard: list $LIST names no function"; exit 2; }
 for d in $dirs; do
   out=$(go build -gcflags='-m=2' "./$d" 2>&1) || { echo "inline-guard: go build ./$d failed:"; echo "$out" | head -20; exit 2; }
   while read -r dir fn; do

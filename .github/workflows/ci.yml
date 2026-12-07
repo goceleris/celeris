@@ -68,7 +68,7 @@ jobs:
       # (SetHeaderTrust is at cost 79 of 80). A change that pushes one over it
       # turns every caller's inlined copy into a call and no test fails; this
       # step fails instead. The functions are listed in .github/inline-guard.list
-      # (the reviews that relied on them are named there).
+      # (the reason each one is listed is named there).
       - name: Inlining guard
         run: .github/scripts/inline-guard.sh
       - name: Inlining guard's own test
