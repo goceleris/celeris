@@ -26,7 +26,7 @@ package engine
 // Which deliveries ask for the yield is decided by the frames, not by the size
 // of the read: WSFrameTracker follows the client's frame headers in the bytes
 // handed over and asks only when a delivery completes a small message, one
-// whose frames fit in one read buffer. A delivery that ends inside a frame
+// whose frames fit in one read buffer. A delivery that completes no message
 // wakes a reader that cannot finish a read, and a large message is left to
 // arrive without yields, as the engines did before the yield existed.
 

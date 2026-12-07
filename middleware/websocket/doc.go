@@ -46,7 +46,7 @@
 // processor once before it waits for the next event, so the reader runs at
 // once. It does so only for a read that completes a message small enough to
 // arrive in one read buffer; the reads of a larger message, and a read that
-// ends inside a frame, do not, and a connection whose handler runs on a
+// completes no message, do not, and a connection whose handler runs on a
 // dispatch goroutine (an async route) is not affected. It has no setting.
 //
 // For broadcasting one message to many connections, register each [*Conn]

@@ -37,7 +37,7 @@ var testHookWSYield atomic.Pointer[func(listenAddr net.Addr)]
 //
 // Which deliveries ask is the frame tracker's decision (engine.WSFrameTracker):
 // a delivery that completes a small message, one that fits in a read buffer,
-// asks; a delivery that ends inside a frame, or belongs to a larger message,
+// asks; a delivery that completes no message, or belongs to a larger message,
 // does not, and the yield is still one per batch however many deliveries ask.
 // The tracker lives in the closure, so connState has no field for it. A
 // promoted connection switches it off for good: its bytes are no longer all
