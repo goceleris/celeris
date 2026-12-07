@@ -451,12 +451,13 @@ func (s *H1State) CurrentRoute() (method, path string) {
 	return s.req.Method, s.req.Path
 }
 
-// UpdateWriteFn replaces the response adapter's write function. Called by
-// OnDetach to route StreamWriter writes through the mutex-guarded writeFn. It
-// keeps the write-error query (the engines' OnDetach uses HoldStream,
-// SwitchStreamHooks and ReleaseStream).
+// UpdateWriteFn is HoldStream, SwitchStreamHooks (keeping the query) and
+// ReleaseStream in one call, for tests: the engines' OnDetach takes the three
+// steps itself.
 func (s *H1State) UpdateWriteFn(fn func([]byte)) {
-	s.SwapStreamHooks(fn, s.rw.writeErr, true)
+	s.rw.holdStream()
+	s.rw.switchStream(fn, s.rw.writeErr) // read under the hold
+	s.rw.releaseStream(true)
 }
 
 // HoldStream is the first of the three steps an engine's OnDetach takes on the
@@ -1507,7 +1508,10 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 	// across requests on the same connection (write is the engine's
 	// per-conn writeFn closure, hijackFn is set once at initProtocol), so
 	// wire them on the first request and skip the re-assignment after.
-	// UpdateWriteFn handles the rare detach swap if it happens.
+	// Detach's switch (H1State.SwitchStreamHooks) replaces write when a
+	// handler detaches. The stream gate is not reset here: it is the
+	// connection's, and after a rolled-back Detach it holds only the counts of
+	// calls in flight, which those calls give back.
 	rw := &state.rw
 	if rw.write == nil {
 		rw.write = write

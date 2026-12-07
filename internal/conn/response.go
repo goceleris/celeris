@@ -1290,17 +1290,51 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedHeader(status, headers)
 	}
-	return a.streamHeader(status, headers)
+	a.werr = nil
+	noContent := status < 200 || status == 204 || status == 304
+	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
+	a.streamBroken = false
+	a.streamInterim = status >= 100 && status < 200 && status != 101
+	a.streamOpen = !a.streamNoBody
+	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
+	buf := a.respBuf[:0]
+	closing := a.closing(status)
+	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+		headers = withoutConnectionHeaders(headers)
+	}
+	buf = appendStatusLine(buf, status)
+	buf = appendCachedDate(buf)
+	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
+		buf = append(buf, "transfer-encoding: chunked\r\n"...)
+	}
+	for _, h := range headers {
+		// Same invariant as WriteResponse: headers reach this path
+		// pre-validated by celeris.Context's Set methods.
+		buf = append(buf, h[0]...)
+		buf = append(buf, ": "...)
+		buf = append(buf, h[1]...)
+		buf = append(buf, crlf...)
+	}
+	if closing {
+		buf = append(buf, "connection: close\r\n"...)
+	}
+	buf = append(buf, crlf...)
+	a.respBuf = buf
+	// Asked with the size of the head, as Write is with its chunk: a head that
+	// would take the response held unsent past the engine's limit is not staged.
+	if err := a.askWriteErr(len(buf)); err != nil {
+		return err
+	}
+	a.write(buf)
+	return a.askWriteErr(0)
 }
 
+// countedHeader is WriteHeader on the pre-Detach side: the same body, counted
+// (see the stream gate).
 func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
-	return a.streamHeader(status, headers)
-}
-
-func (a *h1ResponseAdapter) streamHeader(status int, headers [][2]string) error {
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
@@ -1404,6 +1438,13 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 // only by an Add of +1 and the Add of -1 that the same call makes for it, and
 // the flags only by an Or or an And that leaves the count bits as they are
 // (releaseStream says why the roll-back must not store).
+//
+// WriteHeader, Write and Close carry their body twice: after the test of
+// gateSwapped, where the detached side runs it as it ran before the gate, with
+// one load more and no other frame; and in countedHeader, countedChunk and
+// countedClose, which hold the count, its deferred leave (open-coded) and the
+// body in one frame. TestStreamBodiesAreOneCopy1577 holds the copies equal.
+// Flush's body (streamFlush) is small enough to be inlined into both sides.
 const (
 	gateCount   = 1<<30 - 1
 	gateClosing = 1 << 30
@@ -1536,16 +1577,148 @@ func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedChunk(data)
 	}
-	return a.streamChunk(data)
+	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
+	// the header block (transfer-encoding: chunked says what a GET would
+	// get); a chunk here would be read as the start of the next response
+	// on the connection. Nor after the response was ended (Close): a chunk
+	// behind the last chunk is no chunk.
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+		return nil
+	}
+	// The engine refused an earlier write of this response, or the conn is
+	// gone: stage nothing more behind it.
+	if a.werr != nil {
+		return a.werr
+	}
+	// A zero-length chunk is the last chunk (RFC 9112 §7.1): an empty Write
+	// sends nothing, as net/http's does, and Close ends the response.
+	if len(data) == 0 {
+		return nil
+	}
+	// A chunk of more than 1 GiB goes out as several, so that the size of the
+	// buffer that frames one cannot overflow.
+	for len(data) > maxChunkData {
+		if err := a.streamChunk(data[:maxChunkData]); err != nil {
+			return err
+		}
+		data = data[maxChunkData:]
+	}
+	// Chunked transfer encoding: hex(len)\r\n data \r\n, built in the
+	// connection's scratch (see chunkBuf).
+	limit := maxChunkScratch
+	if a.scratchDetached {
+		limit = chunkScratchKeep
+	}
+	var chunk []byte
+	n := len(data)
+	if n <= limit-20 {
+		if need := n + 20; cap(a.chunkBuf) < need {
+			a.chunkBuf = make([]byte, 0, 1<<bits.Len(uint(need-1)))
+		}
+		chunk = a.chunkBuf[:0]
+		chunk = strconv.AppendInt(chunk, int64(n), 16)
+		chunk = append(chunk, '\r', '\n')
+		if err := a.askWriteErr(len(chunk) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(chunk, data...)
+	} else {
+		// Framed in a buffer of its own, grown from the prefix by append, which
+		// does not zero the bytes the copy overwrites (make would).
+		if cap(a.chunkBuf) < 32 {
+			a.chunkBuf = make([]byte, 0, 32)
+		}
+		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
+		prefix = append(prefix, '\r', '\n')
+		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(prefix[:len(prefix):len(prefix)], data...)
+	}
+	chunk = append(chunk, crlf...)
+	a.write(chunk)
+	a.streamWritten += int64(n)
+	// And again after the hook: a detached conn's hook refuses a write whose
+	// backlog is over the limit, and drops it.
+	return a.askWriteErr(0)
 }
 
+// countedChunk is Write on the pre-Detach side: the same body, counted (see the
+// stream gate).
 func (a *h1ResponseAdapter) countedChunk(data []byte) error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
-	return a.streamChunk(data)
+	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
+	// the header block (transfer-encoding: chunked says what a GET would
+	// get); a chunk here would be read as the start of the next response
+	// on the connection. Nor after the response was ended (Close): a chunk
+	// behind the last chunk is no chunk.
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+		return nil
+	}
+	// The engine refused an earlier write of this response, or the conn is
+	// gone: stage nothing more behind it.
+	if a.werr != nil {
+		return a.werr
+	}
+	// A zero-length chunk is the last chunk (RFC 9112 §7.1): an empty Write
+	// sends nothing, as net/http's does, and Close ends the response.
+	if len(data) == 0 {
+		return nil
+	}
+	// A chunk of more than 1 GiB goes out as several, so that the size of the
+	// buffer that frames one cannot overflow.
+	for len(data) > maxChunkData {
+		if err := a.streamChunk(data[:maxChunkData]); err != nil {
+			return err
+		}
+		data = data[maxChunkData:]
+	}
+	// Chunked transfer encoding: hex(len)\r\n data \r\n, built in the
+	// connection's scratch (see chunkBuf).
+	limit := maxChunkScratch
+	if a.scratchDetached {
+		limit = chunkScratchKeep
+	}
+	var chunk []byte
+	n := len(data)
+	if n <= limit-20 {
+		if need := n + 20; cap(a.chunkBuf) < need {
+			a.chunkBuf = make([]byte, 0, 1<<bits.Len(uint(need-1)))
+		}
+		chunk = a.chunkBuf[:0]
+		chunk = strconv.AppendInt(chunk, int64(n), 16)
+		chunk = append(chunk, '\r', '\n')
+		if err := a.askWriteErr(len(chunk) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(chunk, data...)
+	} else {
+		// Framed in a buffer of its own, grown from the prefix by append, which
+		// does not zero the bytes the copy overwrites (make would).
+		if cap(a.chunkBuf) < 32 {
+			a.chunkBuf = make([]byte, 0, 32)
+		}
+		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
+		prefix = append(prefix, '\r', '\n')
+		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(prefix[:len(prefix):len(prefix)], data...)
+	}
+	chunk = append(chunk, crlf...)
+	a.write(chunk)
+	a.streamWritten += int64(n)
+	// And again after the hook: a detached conn's hook refuses a write whose
+	// backlog is over the limit, and drops it.
+	return a.askWriteErr(0)
 }
 
+// streamChunk is the body of Write once more, with neither the gate's test nor
+// a count, for the pieces of a chunk over maxChunkData: they are written inside
+// the call that holds the count, or on the detached side, and a second count
+// inside the first would hold off a swap that waits for the first.
 func (a *h1ResponseAdapter) streamChunk(data []byte) error {
 	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
 	// the header block (transfer-encoding: chunked says what a GET would
@@ -1681,17 +1854,32 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedClose()
 	}
-	return a.streamClose()
+	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
+	// Write), and one that is already ended is not ended twice.
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+		return nil
+	}
+	a.streamOpen = false
+	if a.werr != nil {
+		return a.werr
+	}
+	// The last chunk is asked for like any other write: one that would take
+	// the response past the engine's limit is not staged, so a Close never
+	// stages bytes and reports them refused.
+	last := []byte("0\r\n\r\n")
+	if err := a.askWriteErr(len(last)); err != nil {
+		return err
+	}
+	a.write(last)
+	return a.askWriteErr(0)
 }
 
+// countedClose is Close on the pre-Detach side: the same body, counted (see the
+// stream gate).
 func (a *h1ResponseAdapter) countedClose() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
-	return a.streamClose()
-}
-
-func (a *h1ResponseAdapter) streamClose() error {
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
 	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
