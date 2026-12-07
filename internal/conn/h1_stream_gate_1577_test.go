@@ -62,9 +62,12 @@ func TestStreamGateIsBalanced1577(t *testing.T) {
 }
 
 // rollBackRuns1577 is how many roll-backs each arm of the test below makes. On
-// the code that reopened the gate with a Store(0) the test failed after about
-// 1,100 roll-backs on a laptop and 1,700 in a linux/arm64 container; this is
-// many times that, and the whole test takes about a second under -race.
+// the code that reopened the gate with a Store(0), this test failed in every run
+// within 20 roll-backs under -race (linux/arm64, 4 CPUs) and within 180 without
+// it (darwin/arm64); the review's first reproduction, which started new
+// goroutines for every roll-back, needed about 1,100 and 1,700. 25,000 is over
+// a hundred times the most this test needed, and the whole test takes about
+// 0.3 s under -race.
 const rollBackRuns1577 = 25000
 
 // What this guards: a roll-back must not lose or wrap the count of a call that
