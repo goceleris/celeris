@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// celeris#884 item 49: Worker.run's ring waits treated every error as the end
+// celeris#884 item 49: Worker.runLoop's ring waits treated every error as the end
 // of the worker (w.shutdown(); return). On kernels 5.19 to 6.1 the wait of
 // io_uring_enter answers EBUSY when completions overflowed behind a full CQ
 // ring cannot be flushed (io_cqring_wait: "if we can't even flush overflow,
@@ -300,7 +300,7 @@ func ringWaitSites884(fset *token.FileSet, f *ast.File) (bad []string, seen int)
 	}
 	for _, d := range f.Decls {
 		fn, ok := d.(*ast.FuncDecl)
-		if !ok || fn.Body == nil || fn.Name.Name != "run" {
+		if !ok || fn.Body == nil || fn.Name.Name != "runLoop" {
 			continue
 		}
 		covered := map[ast.Node]bool{}
@@ -336,7 +336,7 @@ func ringWaitSites884(fset *token.FileSet, f *ast.File) (bad []string, seen int)
 	return bad, seen
 }
 
-// TestEveryRingWaitOfRunGoesThroughTheHelper884: the four waits of Worker.run
+// TestEveryRingWaitOfRunGoesThroughTheHelper884: the four waits of Worker.runLoop
 // (SQPOLL's WaitCQETimeout, SubmitAndWait twice, SubmitAndWaitTimeout) each
 // answer an error through ringWaitContinues, none by shutting down itself.
 func TestEveryRingWaitOfRunGoesThroughTheHelper884(t *testing.T) {
@@ -347,10 +347,10 @@ func TestEveryRingWaitOfRunGoesThroughTheHelper884(t *testing.T) {
 	}
 	bad, seen := ringWaitSites884(fset, f)
 	if seen != 4 {
-		t.Errorf("Worker.run has %d ring waits, want 4: the scan or the loop changed", seen)
+		t.Errorf("Worker.runLoop has %d ring waits, want 4: the scan or the loop changed", seen)
 	}
 	for _, b := range bad {
-		t.Errorf("%s: a ring wait of Worker.run that does not answer its error through ringWaitContinues (celeris#884)", b)
+		t.Errorf("%s: a ring wait of Worker.runLoop that does not answer its error through ringWaitContinues (celeris#884)", b)
 	}
 }
 
@@ -359,7 +359,7 @@ func TestEveryRingWaitOfRunGoesThroughTheHelper884(t *testing.T) {
 // result is dropped, are reported.
 func TestRingWaitScanSeesAnUnroutedWait884(t *testing.T) {
 	const src = `package iouring
-func (w *Worker) run() {
+func (w *Worker) runLoop() {
 	err := w.ring.SubmitAndWait()
 	if (err != nil || ringWaitSeam.Load() != nil) && !w.ringWaitContinues(1, err) { return }
 	err = w.ring.SubmitAndWaitTimeout(1)

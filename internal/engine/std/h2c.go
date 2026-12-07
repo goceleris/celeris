@@ -97,12 +97,16 @@ type h2cHandler struct {
 	// counts a body it refuses: a request and a request-body error (may be
 	// nil).
 	bodyRefused func()
+	// wrapHijack puts the connection's slot of Config.MaxConns on a connection
+	// this handler hijacks (Engine.wrapHijacked); nil is the identity, and it is
+	// nil with no limit set. Last, so that no older field moves.
+	wrapHijack func(net.Conn) net.Conn
 }
 
 func (h *h2cHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Prior knowledge (RFC 7540 3.4).
 	if h.priorKnowledge && r.Method == "PRI" && len(r.Header) == 0 && r.URL.Path == "*" && r.Proto == "HTTP/2.0" {
-		conn, err := h2cPriorKnowledge(w)
+		conn, err := h2cPriorKnowledge(w, h.wrapHijack)
 		if err != nil {
 			return
 		}
@@ -134,7 +138,7 @@ func (h *h2cHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ServeHTTP with 101 and serves the connection as HTTP/2, the request as its
 // stream 1.
 func (h *h2cHandler) serveUpgrade(w http.ResponseWriter, r *http.Request, settings []byte) {
-	conn, err := h2cUpgrade(w, r, h.maxBody)
+	conn, err := h2cUpgrade(w, r, h.maxBody, h.wrapHijack)
 	if err != nil {
 		if errors.Is(err, errH2CUpgradeBodyTooLarge) {
 			// The connection is not taken over: refuse as Bridge does
@@ -176,15 +180,22 @@ func (h *h2cHandler) serveUpgrade(w http.ResponseWriter, r *http.Request, settin
 // h2cPriorKnowledge hijacks the connection and checks the rest of the client
 // preface, the part of it net/http read as the request "PRI * HTTP/2.0"; the
 // returned conn gives ServeConn that part back, as it expects it first.
-func h2cPriorKnowledge(w http.ResponseWriter) (net.Conn, error) {
+func h2cPriorKnowledge(w http.ResponseWriter, wrap func(net.Conn) net.Conn) (net.Conn, error) {
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return nil, err
+	}
+	if wrap != nil {
+		conn = wrap(conn)
 	}
 	const expectedBody = "SM\r\n\r\n"
 	buf := make([]byte, len(expectedBody))
 	n, err := io.ReadFull(rw, buf)
 	if err != nil {
+		// The connection is ours since the hijack: close it, which also gives its
+		// slot of Config.MaxConns back (left open, it would hold the slot until
+		// the garbage collector found it).
+		_ = conn.Close()
 		return nil, fmt.Errorf("h2c: error reading client preface: %w", err)
 	}
 	if string(buf[:n]) == expectedBody {
@@ -204,7 +215,7 @@ var errH2CUpgradeBodyTooLarge = errors.New("h2c: upgrade request body over MaxRe
 // limit): a larger one is errH2CUpgradeBodyTooLarge, with the connection not
 // taken over (celeris#976), and a declared Content-Length over it is that
 // error before a byte is read.
-func h2cUpgrade(w http.ResponseWriter, r *http.Request, maxBody int64) (_ net.Conn, err error) {
+func h2cUpgrade(w http.ResponseWriter, r *http.Request, maxBody int64, wrap func(net.Conn) net.Conn) (_ net.Conn, err error) {
 	// A declared Content-Length over the limit is refused before a byte of
 	// the body is read: the client may never send it, and the read below
 	// would wait for the bytes (or for ReadTimeout). No length declared (-1,
@@ -239,6 +250,9 @@ func h2cUpgrade(w http.ResponseWriter, r *http.Request, maxBody int64) (_ net.Co
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return nil, err
+	}
+	if wrap != nil {
+		conn = wrap(conn)
 	}
 	_, _ = rw.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n" +
 		"Connection: Upgrade\r\n" +

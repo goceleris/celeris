@@ -496,7 +496,7 @@ func (s *Stream) HasDoneCh() bool {
 // ErrStreamEnded is what a StreamWriter call returns when the stream's use is
 // over: its handler returned (on HTTP/2 the stream ends then, detached or not;
 // see Context.Detach) or the stream was released (celeris#904).
-var ErrStreamEnded = errors.New("h2: the response stream has ended (the handler returned)")
+var ErrStreamEnded = errors.New("celeris: the response has ended (the handler returned)")
 
 // Gen returns the stream's use token: the value a StreamWriter presents with
 // its calls (UseStreamer) to prove they belong to the use that made it.

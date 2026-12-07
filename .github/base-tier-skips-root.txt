@@ -23,3 +23,14 @@ TestMultishotRingSurvivesHijacks tier base has no multishot recv
 
 # Its probe (keptProbeIOUring) calls io_uring usable only at the high tier: "no usable io_uring".
 TestServerAsyncRouteDetachThenGoexitOnIOUring no usable io_uring at the base tier
+
+# Its io_uring leg needs the high tier (wdSkipUnlessIOUring): "no usable io_uring". The io_uring arms of the other TestWaitDrain tests are covered by the pattern above.
+TestWaitDrainAdaptiveSwitchMidStream no usable io_uring at the base tier
+
+# celeris#1577: under -race (this job runs -race) the native engines report their own write hook
+# against the goroutine's write when a handler takes the StreamWriter, a goroutine writes, and
+# then it Detaches. The test skips those arms under -race; the Unit steps job runs them without
+# -race and forbids the skip. Whichever of #1571 and #1583 merges second removes these lines.
+TestDetachAfterTakingTheWriterWhileAWriteIsParked/epoll native order racy under -race until #1583 (celeris#1577)
+TestDetachAfterTakingTheWriterWhileAWriteIsParked/iouring native order racy under -race until #1583 (celeris#1577)
+TestDetachAfterTakingTheWriterWhileAWriteIsParked/adaptive native order racy under -race until #1583 (celeris#1577)

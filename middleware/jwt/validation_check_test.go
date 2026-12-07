@@ -100,3 +100,24 @@ func TestMapClaimsExpJSONNumber(t *testing.T) {
 		t.Fatalf("JWTLateAdmits json.Number: got %d, want >=%d (before=%d)", after, before+1, before)
 	}
 }
+
+type validationOwnClaims struct {
+	jwtparse.RegisteredClaims
+	Role string `json:"role"`
+}
+
+// The caller's own claims struct embedding RegisteredClaims is read like the
+// built-in type: a late admit is counted, one inside the leeway is not.
+func TestValidateAdmissionOwnClaimsStruct(t *testing.T) {
+	before := validation.JWTLateAdmits.Load()
+	inside := &validationOwnClaims{RegisteredClaims: jwtparse.RegisteredClaims{ExpiresAt: jwtparse.NewNumericDate(time.Now().Add(-30 * time.Second))}}
+	validateAdmission(inside, time.Minute)
+	if got := validation.JWTLateAdmits.Load(); got != before {
+		t.Fatalf("inside the leeway bumped the counter: %d, want %d", got, before)
+	}
+	late := &validationOwnClaims{RegisteredClaims: jwtparse.RegisteredClaims{ExpiresAt: jwtparse.NewNumericDate(time.Now().Add(-2 * time.Minute))}}
+	validateAdmission(late, time.Minute)
+	if got := validation.JWTLateAdmits.Load(); got < before+1 {
+		t.Fatalf("a late admit on the caller's struct was not counted: %d, before %d", got, before)
+	}
+}
