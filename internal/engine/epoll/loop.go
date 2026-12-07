@@ -929,6 +929,9 @@ func (l *Loop) run(ctx context.Context) {
 		// replaces per-request atomic.Add with one atomic per event loop
 		// iteration, eliminating cache-line bouncing under multi-worker
 		// contention.
+		if lpDiag { // LPCAUSE diag (lpcause_on.go); a false constant in the release build
+			lpcFlush(l, l.reqBatch, l.bytesReadBatch, l.bytesWrittenBatch)
+		}
 		if l.reqBatch > 0 {
 			l.reqCount.Add(l.reqBatch)
 			l.reqBatch = 0
@@ -1360,6 +1363,9 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 		cs.writeFn = l.makeWriteFn(cs)
 		l.activeConns.Add(1)
 		l.acceptCount.Add(1)
+		if lpDiag { // LPCAUSE diag (lpcause_on.go); a false constant in the release build
+			lpcAccept(l)
+		}
 
 		if l.cfg.OnConnect != nil {
 			l.cfg.OnConnect(cs.remoteAddr)
@@ -5918,6 +5924,9 @@ func (l *Loop) shutdown() {
 // path); this is shutdown's copy, for what the loop's last work after that
 // flush added (celeris#874). Loop thread.
 func (l *Loop) flushBatchedCounters() {
+	if lpDiag { // LPCAUSE diag (lpcause_on.go): the last batches (this loop's line is written at the end); a false constant in the release build
+		lpcFlush(l, l.reqBatch, l.bytesReadBatch, l.bytesWrittenBatch)
+	}
 	if l.reqBatch > 0 {
 		l.reqCount.Add(l.reqBatch)
 		l.reqBatch = 0
@@ -5929,6 +5938,9 @@ func (l *Loop) flushBatchedCounters() {
 	if l.bytesWrittenBatch > 0 {
 		l.bytesWritten.Add(l.bytesWrittenBatch)
 		l.bytesWrittenBatch = 0
+	}
+	if lpDiag { // LPCAUSE diag (lpcause_on.go): this loop's line, on its way out; a false constant in the release build
+		lpcReport(l)
 	}
 }
 
