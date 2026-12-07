@@ -874,7 +874,12 @@ type Worker struct {
 	hasBufReturns bool       // set when provided buffers need publishing
 	sendsPending  bool       // true when SEND SQEs are in the SQ ring (guarantees CQE production)
 	wsPending     bool       // a recv of this batch asked for the yield (wrapWSDelivery), cleared by it; worker thread only; in the padding after sendsPending
-	h2Conns       []int      // FDs of H2 connections (for write queue polling)
+	// wsBackoff is the yield's bound (engine.WSYieldBackoff): how many of the
+	// next batches that ask skip the yield after one that took too long.
+	// Worker thread only. Four bytes in the same padding, after wsPending: no
+	// other field of Worker has moved.
+	wsBackoff engine.WSYieldBackoff
+	h2Conns   []int // FDs of H2 connections (for write queue polling)
 	// wakeFD owns the H2 / wakeup eventfd. Producers on other goroutines
 	// (drivers, transplants, detached WS/SSE, the H2 write queue) signal
 	// through the handle, so none of them can write the descriptor number

@@ -8,15 +8,18 @@ import (
 	"sync/atomic"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/mono"
 )
 
-// testHookWSYield, when set, runs at every yield, on the loop's goroutine
-// just before runtime.Gosched, with the address the loop listens on, so that
-// a test counts the yields of its own server and no other. A test seam: a load
-// and a nil test per yield, in production nil. It counts the decision to
-// yield; TestYieldAfterWSBatchGivesUpTheProcessor pins the call to
-// runtime.Gosched. It is not a counter every loop shares: that would be a
-// locked add on one cache line from every loop, once per yield.
+// testHookWSYield, when set, runs for every batch that asked for the yield,
+// on the loop's goroutine, before the bound decides whether this one yields or
+// skips (engine.WSYieldBackoff), with the address the loop listens on, so that
+// a test counts the asks of its own server and no other. A test seam: a load
+// and a nil test per ask, in production nil. It counts the asks, not the calls
+// to runtime.Gosched: TestYieldAfterWSBatchGivesUpTheProcessor pins the call,
+// and TestYieldBoundEngagesAndReleases the skipping. It is not a counter every
+// loop shares: that would be a locked add on one cache line from every loop,
+// once per ask.
 var testHookWSYield atomic.Pointer[func(listenAddr net.Addr)]
 
 // wrapWSDelivery wraps the WebSocket delivery callback of the connection cs,
@@ -66,10 +69,24 @@ func (l *Loop) wrapWSDelivery(cs *connState, deliver func([]byte)) func([]byte) 
 //
 // The flag is cleared here, so one batch yields at most once, and a batch with
 // no such read never sets it.
+//
+// The yield is bounded (engine.WSYieldBackoff): the loop reads the monotonic
+// clock before and after runtime.Gosched, and a yield that took longer than
+// engine.WSYieldBound, the loop having waited behind a long run queue, makes
+// the next batches that ask skip it (1, then 2, 4, up to engine.WSYieldCap),
+// after which the loop yields once again to look; a yield within the bound
+// ends the skipping. A skipped batch goes on to its wait as a build without
+// the yield does. The test hook runs for every batch that asked, skipped or
+// not, so that it counts what the frames asked for.
 func (l *Loop) yieldAfterWSBatch() {
 	l.wsPending = false
 	if h := testHookWSYield.Load(); h != nil {
 		(*h)(l.listenAddr)
 	}
+	if l.wsBackoff.Skip() {
+		return
+	}
+	t0 := mono.Now()
 	runtime.Gosched()
+	l.wsBackoff.Took(mono.Now() - t0)
 }
