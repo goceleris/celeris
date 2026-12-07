@@ -293,7 +293,7 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 				if err == nil {
 					t.Fatal("token accepted")
 				}
-				if !strings.Contains(err.Error(), "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked") {
+				if !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
 					t.Errorf("error does not say what is wrong: %v", err)
 				}
 			})
@@ -320,7 +320,7 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 					if !errors.Is(err, r.want) {
 						t.Fatalf("got %v, want %v", err, r.want)
 					}
-					if !strings.Contains(err.Error(), "the token has no registered claims") || strings.Contains(err.Error(), "Valid panicked") {
+					if !strings.Contains(err.Error(), "the token has no registered claims (claims type ") || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims)") || strings.Contains(err.Error(), "Valid panicked") {
 						t.Errorf("error does not say it is the absent claim: %v", err)
 					}
 				})
@@ -355,7 +355,7 @@ func TestParseNilEmbeddedOwnValidThatPanics(t *testing.T) {
 	if err == nil {
 		t.Fatal("token accepted")
 	}
-	want := "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked: "
+	want := "has a nil pointer on the way to its RegisteredClaims) and Valid panicked: "
 	if !strings.Contains(err.Error(), want) {
 		t.Errorf("error %q does not contain %q", err, want)
 	}
@@ -572,7 +572,7 @@ func TestParseNilPointerAboveRegisteredClaims(t *testing.T) {
 			for n, opt := range all {
 				t.Run(n, func(t *testing.T) {
 					err := parseWith(t, opt, fresh(), payload)
-					if err == nil || !strings.Contains(err.Error(), "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked") {
+					if err == nil || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
 						t.Fatalf("got %v, want the refusal with the reason", err)
 					}
 				})

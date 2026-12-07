@@ -464,7 +464,7 @@ func validNilEmbedded(claims Claims) (err error) {
 		// A Valid that panics with http.ErrAbortHandler here also becomes
 		// this refusal (a 401) rather than an aborted response.
 		if r := recover(); r != nil {
-			err = fmt.Errorf("the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked: %v", r)
+			err = fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims) and Valid panicked: %v", claims, r)
 		}
 	}()
 	return claims.Valid()
@@ -474,7 +474,7 @@ func validNilEmbedded(claims Claims) (err error) {
 // struct whose embedded *RegisteredClaims is nil: the claim is absent, as for
 // any other type, and the text says why.
 func errAbsentRegistered(sentinel error, claims Claims) error {
-	return &wrapErr{outer: sentinel, inner: fmt.Errorf("the token has no registered claims (claims type %T embeds a nil *RegisteredClaims)", claims)}
+	return &wrapErr{outer: sentinel, inner: fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims)", claims)}
 }
 
 // ChecksRegisteredClaims reports whether the parser has an issuer, audience

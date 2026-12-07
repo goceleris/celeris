@@ -274,7 +274,7 @@ func TestNilEmbeddedOwnValidThatPanicsIs401(t *testing.T) {
 	if !errors.As(err, &he) || he.Code != 401 {
 		t.Fatalf("got %v, want a 401 HTTPError", err)
 	}
-	if !strings.Contains(err.Error(), "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked") {
+	if !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
 		t.Errorf("error does not say what is wrong: %v", err)
 	}
 }
