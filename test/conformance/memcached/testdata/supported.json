@@ -98,7 +98,20 @@
             "GetMulti"
           ],
           "covers": [
-            "TestRoundTripMissingKey"
+            "TestRoundTripMissingKey",
+            "TestRoundTripFlagsAndCAS"
+          ]
+        },
+        {
+          "id": "add",
+          "label": "Add of a key that is not there, and of a key that is already stored",
+          "returns": "a key that is not there is stored; a stored key is `ErrNotStored` and keeps its value",
+          "works": [
+            "Add",
+            "AddBytes"
+          ],
+          "covers": [
+            "TestRoundTripAdd"
           ]
         },
         {
