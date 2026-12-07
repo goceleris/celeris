@@ -8910,6 +8910,7 @@ func (w *Worker) flushBatches() {
 // Submit calls retryPending): closing the ring first drops any reference an
 // accept that did get through would hold on the socket's file.
 func (w *Worker) releaseFailedInit() {
+	w.unregisterListenSink() // the worker thread: see listenSinks
 	if w.bufRing != nil && w.ring != nil {
 		w.bufRing.Close(w.ring)
 	}

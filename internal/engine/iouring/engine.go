@@ -663,8 +663,8 @@ func (e *Engine) Abandon() {
 	}
 	l, ok := abandon.ShutdownByInode(inodes, port)
 	total = total.Add(l)
-	if e.cfg.Logger != nil {
-		e.cfg.Logger.Warn("io_uring: the shutdown deadline passed with handlers still running; the listeners are released and the connections shut down, the handlers are not stopped",
+	if e.cfg.Logger != nil && total != (abandon.Counts{}) {
+		e.cfg.Logger.Warn("io_uring: Listen had not returned at the shutdown deadline (a handler is still running, or a peer is not taking its response): the listeners are released and the connections shut down, nothing is waited for",
 			"listeners", total.Listeners, "connections", total.Conns, "procfs_readable", ok)
 	}
 }

@@ -605,10 +605,10 @@ type Config struct {
 	// same, and the Start call returns after them).
 	//
 	// On every engine (std, epoll, io_uring and adaptive, inline and async
-	// routes) the Start call returns at the deadline, hooks included, whether
-	// or not a handler is still running. A handler cannot be stopped, so one
-	// that outlives the deadline goes on running after the return. What it can
-	// touch then:
+	// routes) the Start call returns at the deadline, plus the time the hooks
+	// take, whether or not a handler is still running. A handler cannot be
+	// stopped, so one that outlives the deadline goes on running after the
+	// return. What it can touch then:
 	//   - its [Context], its request and its response are its own and stay
 	//     valid until it returns; the server does not recycle them under it.
 	//   - on the native engines (epoll, io_uring, adaptive) its connection has
@@ -616,25 +616,29 @@ type Config struct {
 	//     allocated to the engine until the handler has returned and the engine
 	//     has closed it, so it is never reused under the handler): the client
 	//     sees the end of the stream, and what the handler writes is discarded
-	//     (a response method such as [Context.String] only buffers the
-	//     response and returns nil; the engine finds the connection shut down
-	//     when the handler returns and closes it), and it never reaches the
-	//     client or another connection.
+	//     and never reaches the client or another connection. A response
+	//     method such as [Context.String] only buffers the response and
+	//     returns nil; a write that goes to the socket at once (a detached or
+	//     streamed write, a file sent with sendfile) fails with an error. An
+	//     HTTP/2 stream on the shared worker pool can still be running when
+	//     the engine closes its connection at the end of the drain.
 	//     std leaves the connection as net/http does, open: a handler that
 	//     writes after the deadline reaches its client if the client is still
 	//     connected. Hijacked connections are the application's on every
 	//     engine and are left alone.
 	//   - the listener is released at the return: the address can be bound
-	//     again at once, by a plain bind or by a second Server.
+	//     again at once, by a bind with SO_REUSEADDR (as Go's net.Listen sets)
+	//     or SO_REUSEPORT, or by a second Server. On io_uring the second
+	//     Server can still fail to get its ring memory (RLIMIT_MEMLOCK) while
+	//     the first engine's rings, held by the unwinding workers, exist.
 	//   - the OnShutdown hooks have already run, so what they released (a
 	//     database pool, say) is gone: a handler that uses it gets errors.
-	//   - a late write is, on the native engines, discarded without an error to
-	//     the handler, and on every engine never a crash and never bytes in
-	//     another request's response.
+	//   - a late write is never a crash and never bytes in another request's
+	//     response, on every engine.
 	//
-	// [Server.Shutdown] with a ctx that has a deadline does the same at that
-	// deadline. Set the timeout above the time the longest request you want to
-	// finish needs.
+	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
+	// cancel); a ctx that is never done waits for the handler. Set the timeout
+	// above the time the longest request you want to finish needs.
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing

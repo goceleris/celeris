@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/abandon"
@@ -303,7 +305,8 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // write a handler makes after this fails with EPIPE and cannot reach a socket
 // that was given the same number.
 //
-// The epoll descriptor is read under ctlMu, which the loop takes to close it.
+// The epoll descriptor is duplicated under ctlMu, which the loop takes to close
+// it, and the duplicate is read after the lock is let go.
 // Driver connections registered in the same set are not touched (they are not
 // bound to the server's port). Idempotent; never waits for a loop or a handler.
 func (e *Engine) Abandon() {
@@ -320,16 +323,25 @@ func (e *Engine) Abandon() {
 		if l == nil {
 			continue
 		}
+		// The lock covers the duplication alone; the duplicate is the
+		// loop's epoll instance for as long as this pass holds it.
+		epfd := -1
 		l.ctlMu.RLock()
 		if !l.ctlClosed && l.epollFD >= 0 {
-			c, ok := abandon.ShutdownEpollSet(l.epollFD, port)
+			if nfd, err := abandon.Dup(l.epollFD); err == nil {
+				epfd = nfd
+			}
+		}
+		l.ctlMu.RUnlock()
+		if epfd >= 0 {
+			c, ok := abandon.ShutdownEpollSet(epfd, port)
+			_ = unix.Close(epfd)
 			total = total.Add(c)
 			supported = supported && ok
 		}
-		l.ctlMu.RUnlock()
 	}
-	if e.cfg.Logger != nil {
-		e.cfg.Logger.Warn("epoll: the shutdown deadline passed with handlers still running; the listeners are released and the connections shut down, the handlers are not stopped",
+	if e.cfg.Logger != nil && total != (abandon.Counts{}) {
+		e.cfg.Logger.Warn("epoll: Listen had not returned at the shutdown deadline (a handler is still running, or a peer is not taking its response): the listeners are released and the connections shut down, nothing is waited for",
 			"listeners", total.Listeners, "connections", total.Conns, "procfs_readable", supported)
 	}
 }

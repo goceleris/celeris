@@ -527,8 +527,14 @@ func (s *Server) listen(parent context.Context, eng engine.Engine) error {
 		// The shutdown that stopped the server gave up waiting for Listen at
 		// its deadline (abandonListen): a handler was still running, and no
 		// handler can be stopped. Listen returns when it ends, in the
-		// goroutine above, which nothing waits for.
-		return nil
+		// goroutine above, which nothing waits for. A Listen that returned
+		// at the same instant keeps its result.
+		select {
+		case err := <-result:
+			return err
+		default:
+			return nil
+		}
 	}
 }
 
@@ -625,8 +631,8 @@ func (s *Server) cancelListen() {
 // started with returns after the hooks, with the handler still running. A
 // handler that outlives the shutdown keeps its [Context], request and response
 // (nothing recycles them under it), a write it makes on a native engine is
-// discarded (the response method returns nil) and never reaches another
-// connection, and what the
+// discarded (a response method returns nil; a write that goes to the socket at
+// once fails) and never reaches another connection, and what the
 // hooks released is gone: see [Config.ShutdownTimeout]. Because it
 // waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
@@ -882,6 +888,11 @@ func (s *Server) shutdown(ctx context.Context) error {
 // call is let go, which waits for the hooks as it does after any shutdown. Safe
 // to call more than once.
 func (s *Server) abandonListen(eng engine.Engine) {
+	select {
+	case <-s.listenDone:
+		return // Listen returned while ctx ended: nothing is left running
+	default:
+	}
 	if a, ok := eng.(engine.Abandoner); ok {
 		a.Abandon()
 	}
@@ -1376,8 +1387,9 @@ func (s *Server) StartWithListener(ln net.Listener) error {
 // that shutdown, including the [Server.OnShutdown] hooks, has finished; so it
 // does when a direct [Server.Shutdown] stops it. A hook must therefore not
 // wait for this call to return; see [Server.OnShutdown]. As with
-// [Server.StartWithContext], it returns at the shutdown's deadline at the
-// latest, on every engine, whether or not a handler is still running.
+// [Server.StartWithContext], it returns at the shutdown's deadline, plus the
+// time the hooks take, on every engine, whether or not a handler is still
+// running.
 func (s *Server) StartWithListenerAndContext(ctx context.Context, ln net.Listener) error {
 	eng, err := s.prepareWithListener(ln)
 	if err != nil {
@@ -1483,8 +1495,8 @@ func InheritListener(envVar string) (net.Listener, error) {
 // when a direct [Server.Shutdown] stops it. A hook must therefore not wait for
 // StartWithContext to return; see [Server.OnShutdown].
 //
-// On every engine it returns at the deadline of that shutdown at the latest,
-// with a handler still running or not: a handler is not stopped, but the
+// On every engine it returns at the deadline of that shutdown, plus the time
+// the hooks take, with a handler still running or not: a handler is not stopped, but the
 // listener is released and the connections are shut down; see
 // [Config.ShutdownTimeout] for what a handler that outlives it can still touch.
 //
