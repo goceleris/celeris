@@ -1405,7 +1405,18 @@ func newWorker(id, cpuID int, tier TierStrategy, handler stream.Handler,
 	}, nil
 }
 
+// run is the worker loop: runLoop, with its thread registered as an event
+// loop's. A handler that runs inline on this thread must not wait for the conn
+// it serves to drain (conn.OnLoopThread, StreamWriter.WaitDrain). The
+// registration is here and not a defer of runLoop, so that its own defers stay
+// as they were.
 func (w *Worker) run(ctx context.Context) {
+	runtime.LockOSThread() // runLoop never unlocks it; the registration is of this thread
+	defer conn.RegisterLoopThread()()
+	w.runLoop(ctx)
+}
+
+func (w *Worker) runLoop(ctx context.Context) {
 	// celeris#905: the worker changes state that belongs to its OS thread,
 	// the CPU affinity and the NUMA memory policy below and the ring's task
 	// context, so it never unlocks the thread. A goroutine that exits locked
@@ -3662,7 +3673,18 @@ func (w *Worker) initProtocol(cs *connState) {
 					// (celeris#761). Close it, through the detach queue as a
 					// handler error does; the stream's next Write reports it
 					// (detachedStreamErr, celeris#884 item 45, #885 item 30).
-					cs.asyncClosed.Store(true)
+					//
+					// A hook has no error return, and a handler that writes in a
+					// loop finishes its writes (the refused ones cost a few
+					// instructions) before the worker thread has run the close, so
+					// the refusal is also reported to the middleware through
+					// OnError, here under detachMu: WebSocket records it, and its
+					// next write returns it, where it used to return nil until the
+					// close was done. Once: a later refused write finds
+					// asyncClosed set.
+					if !cs.asyncClosed.Swap(true) && cs.h1State != nil && cs.h1State.OnError != nil {
+						cs.h1State.OnError(conn.ErrWriteRefused)
+					}
 				} else if !cs.fixedFile && !ringSendOutstanding(cs) && len(cs.writeBuf) > 0 {
 					if n, werr := unix.Write(cs.fd, cs.writeBuf); werr == nil {
 						w.bytesWritten.Add(uint64(n))

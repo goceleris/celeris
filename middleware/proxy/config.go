@@ -23,7 +23,8 @@ type Config struct {
 
 	// TrustedHeaders lists which forwarded headers to inspect.
 	// "x-forwarded-for" and "x-real-ip" have built-in chain-walk and validation
-	// logic. Any other header name (e.g. "cf-connecting-ip") is treated as a
+	// logic; every X-Forwarded-For line of a request is read, in order, as one
+	// list. Any other header name (e.g. "cf-connecting-ip") is treated as a
 	// single-value IP header: the value is parsed with netip.ParseAddr and used
 	// only if valid.
 	// Values are lowercased at init time.

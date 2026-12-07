@@ -45,6 +45,28 @@ type disconnect888 struct {
 	// ended by a full queue is not one ended by the stall bound.
 	slowClose time.Time
 	started   time.Time
+	// slowDepth and slowDropped are the queue depth and the client's dropped
+	// count when OnSlowClient first answered ClientPolicyClose (zero without
+	// slowClose). exit is how the handler's loop ended: the first of a Send
+	// error, the context's end, or a Send that found the queue closed, with
+	// the time and the queue depth at that moment (nil when the handler is
+	// still running at OnDisconnect, which cannot happen: the stream's
+	// teardown follows the handler's return).
+	slowDepth   int
+	slowDropped uint64
+	exit        *handlerExit888
+}
+
+// handlerExit888 is where serve888's handler stopped sending, and why: the
+// observable end of the stream from the producer's side. The engine's own
+// reason for a close (the stall sweep, the send cap, a peer reset) is not
+// visible to the middleware: it reaches the handler only as a cancelled
+// context (SetWSDetachClose, SetWSErrorHandler) or a failed write, so those
+// show here as "ctx done" or a Send error that is not the queue's own.
+type handlerExit888 struct {
+	at    time.Time
+	why   string
+	depth int
 }
 
 // nonReadCell888 is one engine configuration of the matrix.
@@ -129,6 +151,9 @@ type producer888 struct {
 	// socket fills). From WriteTimeout on the policy is Close, as in the other
 	// producers.
 	dropEarly bool
+	// dropAlways makes a full queue drop the event for the whole run (the
+	// control for a reading client: the stall bound is what it measures).
+	dropAlways bool
 }
 
 func (p producer888) wt() time.Duration {
@@ -166,6 +191,8 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 	tb.Helper()
 	done := make(chan disconnect888, 1)
 	var started, early, slowClose atomic.Int64 // handler start (unix nanos), events dropped by dropEarly, first ClientPolicyClose (unix nanos)
+	var slowDepth, slowDropped atomic.Int64    // queue depth and dropped count at that first ClientPolicyClose
+	var exit atomic.Pointer[handlerExit888]    // the first way the handler stopped sending
 	wt := p.wt()
 	var burst string
 	if p.fastFor == 0 {
@@ -175,18 +202,23 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 	handler := sse.New(sse.Config{
 		HeartbeatInterval: -1,
 		MaxQueueDepth:     4,
-		OnSlowClient: func(*sse.Client, sse.Event) sse.ClientPolicy {
-			if p.dropEarly && time.Since(time.Unix(0, started.Load())) < wt {
+		OnSlowClient: func(c *sse.Client, _ sse.Event) sse.ClientPolicy {
+			if p.dropAlways || (p.dropEarly && time.Since(time.Unix(0, started.Load())) < wt) {
 				early.Add(1)
 				return sse.ClientPolicyDrop
 			}
-			slowClose.CompareAndSwap(0, time.Now().UnixNano())
+			if slowClose.CompareAndSwap(0, time.Now().UnixNano()) {
+				slowDepth.Store(int64(c.QueueDepth()))
+				slowDropped.Store(int64(c.DroppedEvents()))
+			}
 			return sse.ClientPolicyClose
 		},
 		OnDisconnect: func(*celeris.Context, *sse.Client) {
-			d := disconnect888{at: time.Now(), early: early.Load(), started: time.Unix(0, started.Load())}
+			d := disconnect888{at: time.Now(), early: early.Load(), started: time.Unix(0, started.Load()), exit: exit.Load()}
 			if n := slowClose.Load(); n != 0 {
 				d.slowClose = time.Unix(0, n)
+				d.slowDepth = int(slowDepth.Load())
+				d.slowDropped = uint64(slowDropped.Load())
 			}
 			select {
 			case done <- d:
@@ -196,6 +228,17 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 		Handler: func(client *sse.Client) {
 			started.Store(time.Now().UnixNano())
 			ctx := client.Context()
+			// stopped records how the handler's loop ended (the first time only).
+			stopped := func(why string) {
+				exit.CompareAndSwap(nil, &handlerExit888{at: time.Now(), why: why, depth: client.QueueDepth()})
+			}
+			send := func(e sse.Event) bool {
+				if err := client.Send(e); err != nil {
+					stopped("Send: " + err.Error())
+					return false
+				}
+				return true
+			}
 			if p.fastFor > 0 {
 				fast := strings.Repeat("z", p.fastBytes)
 				tk := time.NewTicker(p.fastEvery)
@@ -203,23 +246,25 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 				for end := time.Now().Add(p.fastFor); time.Now().Before(end); {
 					select {
 					case <-ctx.Done():
+						stopped("ctx done")
 						return
 					case <-tk.C:
-						if err := client.Send(sse.Event{Event: "fast", Data: fast}); err != nil {
+						if !send(sse.Event{Event: "fast", Data: fast}) {
 							return
 						}
 					}
 				}
-			} else if err := client.Send(sse.Event{Event: "burst", Data: burst}); err != nil {
+			} else if !send(sse.Event{Event: "burst", Data: burst}) {
 				return
 			}
 			select {
 			case <-ctx.Done():
+				stopped("ctx done")
 				return
 			case <-time.After(p.settle):
 			}
 			for range p.flood {
-				if err := client.Send(sse.Event{Event: "tick", Data: trickle}); err != nil {
+				if !send(sse.Event{Event: "tick", Data: trickle}) {
 					return
 				}
 			}
@@ -228,9 +273,10 @@ func serve888(tb testing.TB, cell nonReadCell888, p producer888) (addr string, d
 			for {
 				select {
 				case <-ctx.Done():
+					stopped("ctx done")
 					return
 				case <-tick.C:
-					if err := client.Send(sse.Event{Event: "tick", Data: trickle}); err != nil {
+					if !send(sse.Event{Event: "tick", Data: trickle}) {
 						return
 					}
 				}
@@ -375,46 +421,160 @@ func TestSlowReadingClientKeepsStream888(t *testing.T) {
 			// The burst fills the socket and queues the rest in the engine;
 			// then 400 KB/s into a client that takes about 100 KB/s: bytes are
 			// queued for it the whole run, and the backlog (a few MB) stays far
-			// below 64 MiB.
-			addr, disconnected, shutdown := serve888(t, cell, producer888{burstBytes: burstFor888(t), settle: 700 * time.Millisecond, trickleBytes: 4 << 10, trickleEvery: 10 * time.Millisecond})
+			// below 64 MiB. dropAlways: a full 4-slot queue (about 40 ms of
+			// delay in the drain goroutine at one event per 10 ms) must not end
+			// the stream through OnSlowClient's ClientPolicyClose, which is not
+			// the limit this control measures; on a starved runner it did.
+			addr, disconnected, shutdown := serve888(t, cell, producer888{burstBytes: burstFor888(t), settle: 700 * time.Millisecond, trickleBytes: 4 << 10, trickleEvery: 10 * time.Millisecond, dropAlways: true})
 			defer shutdown()
+			began := time.Now()
 			conn := dialSmallRcvBuf888(t, addr)
 			stop := make(chan struct{})
-			readDone := make(chan int64, 1)
+			readDone := make(chan slowRead888, 1)
 			go func() {
-				var total int64
+				var r slowRead888
 				buf := make([]byte, 4096)
 				tk := time.NewTicker(40 * time.Millisecond)
 				defer tk.Stop()
+				last := time.Now()
 				for {
 					select {
 					case <-stop:
-						readDone <- total
+						r.end = time.Now()
+						readDone <- r
 						return
 					case <-tk.C:
 					}
-					_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+					before := time.Now()
+					_ = conn.SetReadDeadline(before.Add(time.Second))
 					n, err := conn.Read(buf)
-					total += int64(n)
+					now := time.Now()
+					r.lastBlock = now.Sub(before)
+					r.maxBlock = max(r.maxBlock, r.lastBlock)
+					r.total += int64(n)
+					if n > 0 {
+						r.reads++
+						r.maxGap = max(r.maxGap, now.Sub(last))
+						last = now
+						r.lastRead = now
+					}
 					if err != nil {
-						readDone <- total
+						r.err, r.end = err, now
+						readDone <- r
 						return
 					}
 				}
 			}()
+			lag := probeSchedLag888(10*time.Millisecond, stop)
 			const run = 5 * nonReadWriteTimeout888
 			select {
-			case <-disconnected:
+			case d := <-disconnected:
 				close(stop)
+				r := <-readDone
+				// One line per failure, for tabulating which limit ended the
+				// stream: cause is the condition that fired.
+				t.Logf("%s", describeEnd888(cell.name, began, d, r, <-lag))
 				t.Fatalf("the stream of a client that kept reading (%d bytes taken) was ended before %v (WriteTimeout %v)",
-					<-readDone, run, nonReadWriteTimeout888)
+					r.total, run, nonReadWriteTimeout888)
 			case <-time.After(run):
 			}
 			close(stop)
-			if got := <-readDone; got < 100<<10 {
-				t.Fatalf("the client took only %d bytes in %v: the control did not read", got, run)
+			r := <-readDone
+			t.Logf("T888-OK cell=%s read_bytes=%d reads=%d reader_max_gap=%v reader_max_block=%v reader_err=%v sched_lag_max=%v", cell.name, r.total, r.reads, r.maxGap.Round(time.Millisecond), r.maxBlock.Round(time.Millisecond), r.err, (<-lag).Round(time.Millisecond))
+			if r.total < 100<<10 {
+				t.Fatalf("the client took only %d bytes in %v: the control did not read", r.total, run)
 			}
 			t.Logf("the stream lived %v with a reading client", run)
 		})
 	}
+}
+
+// slowRead888 is what the slow reader saw: bytes taken, the longest time
+// between two reads that took bytes (a reader that was not scheduled for about
+// WriteTimeout is a peer that took nothing for that long, and the stall bound
+// is then right to end the stream), how long its reads blocked, and the error
+// that ended it, if one did.
+type slowRead888 struct {
+	lastRead, end time.Time
+	total         int64
+	reads         int
+	maxGap        time.Duration
+	// maxBlock and lastBlock are the longest and the last time a Read spent
+	// blocked. The server holds a backlog of MB for this client, so a Read
+	// returns at once while it sends: a long block means the server stopped
+	// sending (then the engine sees no byte acknowledged and blames the peer),
+	// where a long maxGap with short blocks means the reader itself was not
+	// scheduled (the runner).
+	maxBlock, lastBlock time.Duration
+	err                 error
+}
+
+// probeSchedLag888 measures how late a 10 ms ticker fires while the test runs:
+// the worst case is how long this process went without being scheduled, which
+// is the noise of the runner that the timing bounds of the test live in. It
+// stops when stop is closed and sends the worst lateness on the channel it
+// returns.
+func probeSchedLag888(every time.Duration, stop <-chan struct{}) <-chan time.Duration {
+	out := make(chan time.Duration, 1)
+	go func() {
+		var worst time.Duration
+		tk := time.NewTicker(every)
+		defer tk.Stop()
+		prev := time.Now()
+		for {
+			select {
+			case <-stop:
+				out <- worst
+				return
+			case now := <-tk.C:
+				worst = max(worst, now.Sub(prev)-every)
+				prev = now
+			}
+		}
+	}()
+	return out
+}
+
+// describeEnd888 renders the one-line account of a stream that ended while its
+// client was reading. cause names the limit that fired, as far as the
+// middleware and the client can tell:
+//
+//	queue-full: OnSlowClient answered ClientPolicyClose (a full 4-slot queue)
+//	engine-close: the handler stopped on a cancelled context or a failed write
+//	  with no full queue before it. Here that is the engine's WriteTimeout
+//	  (stall) sweep by elimination: the client never closes its side, the
+//	  64 MiB cap is far out of reach, and the server's shutdown comes after
+//	  the run. reader_max_block and since_last_read say whether the server
+//	  had stopped sending (blocked reads: the engine saw nothing acknowledged
+//	  for the bound) or the reader was not scheduled (long gaps, short blocks)
+//	other: neither
+//
+// The client never closes its side before the end of the run, so a peer close
+// is not a cause here.
+func describeEnd888(cell string, began time.Time, d disconnect888, r slowRead888, schedLag time.Duration) string {
+	cause := "other"
+	switch {
+	case !d.slowClose.IsZero():
+		cause = "queue-full"
+	case d.exit != nil:
+		cause = "engine-close"
+	}
+	exit := "none"
+	if d.exit != nil {
+		exit = fmt.Sprintf("%q at %v depth %d", d.exit.why, d.exit.at.Sub(began).Round(time.Millisecond), d.exit.depth)
+	}
+	slow := "none"
+	if !d.slowClose.IsZero() {
+		slow = fmt.Sprintf("%v after connect (%v after the handler began) depth %d dropped %d", d.slowClose.Sub(began).Round(time.Millisecond), d.slowClose.Sub(d.started).Round(time.Millisecond), d.slowDepth, d.slowDropped)
+	}
+	rerr := "none"
+	if r.err != nil {
+		rerr = fmt.Sprintf("%v at %v", r.err, r.end.Sub(began).Round(time.Millisecond))
+	}
+	sinceRead := time.Duration(-1)
+	if !r.lastRead.IsZero() {
+		sinceRead = d.at.Sub(r.lastRead).Round(time.Millisecond)
+	}
+	return fmt.Sprintf("T888-END cell=%s cause=%s elapsed=%v onslowclient_close=[%s] handler_exit=[%s] reader_bytes=%d reader_reads=%d reader_max_gap=%v reader_max_block=%v reader_last_block=%v reader_err=[%s] since_last_read=%v sched_lag_max=%v",
+		cell, cause, d.at.Sub(began).Round(time.Millisecond), slow, exit, r.total, r.reads, r.maxGap.Round(time.Millisecond), r.maxBlock.Round(time.Millisecond), r.lastBlock.Round(time.Millisecond), rerr, sinceRead, schedLag.Round(time.Millisecond))
 }
