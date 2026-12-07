@@ -1,0 +1,52 @@
+# Stress run of one test for issue #1584 (TestShutdownPartialHeadHeld_1225 on io_uring and adaptive).
+# Runs only on a push to the branch ab/stress-1584; never on main, never on a pull request.
+name: Stress TestShutdownPartialHeadHeld_1225 (#1584)
+
+on:
+  push:
+    branches: [ab/stress-1584]
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: stress ${{ matrix.tier }} shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [base, default]
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: TestShutdownPartialHeadHeld_1225 (io_uring, adaptive), -race -count=40
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          if [ "${{ matrix.tier }}" = "base" ]; then export CELERIS_MAX_IOURING_TIER=base; fi
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc), kernel: $(uname -r), CELERIS_MAX_IOURING_TIER=${CELERIS_MAX_IOURING_TIER:-unset}"
+          rc=0
+          go test -p 1 -race -count=40 -timeout=50m -v -run 'TestShutdownPartialHeadHeld_1225/(io_uring|adaptive)' ./test/server > /tmp/stress.log 2>&1 || rc=$?
+          echo "go test exit code: $rc"
+          echo "engine start lines (first 6):"
+          grep -E 'engine listening' /tmp/stress.log | sed -E 's/addr=[^ ]+ //' | sort | uniq -c | head -6
+          echo "subtest results:"
+          grep -E -- '--- (PASS|FAIL): TestShutdownPartialHeadHeld_1225/(io_uring|adaptive)/' /tmp/stress.log | sed -E 's/ \([0-9.]+s\)//; s/^ +//' | sort | uniq -c
+          echo "failure messages:"
+          grep -E '_test\.go:[0-9]+:' /tmp/stress.log | sort | uniq -c | head -20
+          exit $rc
+      - name: Full test output of a failing shard
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-1584-${{ matrix.tier }}-shard-${{ matrix.shard }}
+          path: /tmp/stress.log
+          retention-days: 30
