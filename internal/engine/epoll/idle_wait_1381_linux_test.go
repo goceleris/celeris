@@ -349,7 +349,7 @@ func TestIdleLoopKeepsTheShortWait1381(t *testing.T) {
 		len(loops), window, rounds, rates, idleWaitFloor1381, ticks, idleTickFloor1381, p.of(loops[0]).maxWait.Load(), idleWaitMaxMs1381)
 	for i, l := range loops {
 		if w := p.of(l).maxWait.Load(); w < 1 || w > idleWaitMaxMs1381 {
-			t.Errorf("loop %d: the longest wait tier read at a sweep after 100 empty rounds was %d ms, want 1 to %d: it takes a wait longer than 4 ms with nothing to serve", i, w, idleWaitMaxMs1381)
+			t.Errorf("loop %d: the longest wait tier read at an idle sweep (at least %d empty rounds) was %d ms, want 1 to %d: it takes a wait longer than 4 ms with nothing to serve", i, idleEmpties1381, w, idleWaitMaxMs1381)
 		}
 		if rate := float64(ticks[i]) / window.Seconds(); rate < idleTickFloor1381 {
 			t.Errorf("loop %d: its sweep timer ticked %.0f times a second while idle, want at least %d (it ticks every 25 ms): the timer is slower than v1.5.11's", i, rate, idleTickFloor1381)
