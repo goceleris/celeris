@@ -1,6 +1,7 @@
 package protobuf
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -101,6 +102,15 @@ func TestBindProtoBufInvalidData(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid protobuf") {
 		t.Errorf("err = %v, want to contain 'invalid protobuf'", err)
+	}
+	// Malformed client input: a 400 when the handler returns it, with the
+	// sentinel still reachable.
+	var he *celeris.HTTPError
+	if !errors.As(err, &he) || he.Code != 400 {
+		t.Errorf("err = %v, want a *celeris.HTTPError with status 400", err)
+	}
+	if !errors.Is(err, ErrInvalidProtoBuf) {
+		t.Errorf("errors.Is(err, ErrInvalidProtoBuf) = false for %v", err)
 	}
 }
 
