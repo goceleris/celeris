@@ -9,13 +9,12 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 )
 
-// celeris#886 item 31 (from PR #1062): on a big.LITTLE host the two
-// sub-engines can start different numbers of loops (PR #1062's NIC interrupt
-// placement can add one or two pinned loops to one of them), and the only test
-// of Metrics().Workers summed 12 + 12.
+// celeris#886 item 31: the two sub-engines can start different numbers of loops
+// (io_uring under an RLIMIT_MEMLOCK cut starts fewer than epoll), and the only
+// test of Metrics().Workers summed 12 + 12.
 
 // TestMetricsWorkersSumsUnequalSubEngines886: 8 loops on epoll and 10 on
-// io_uring (8 plus two extra pinned loops) are 18, the divisor that matches the
+// io_uring are 18, the divisor that matches the
 // summed ActiveConnections; a standby that has not been built yet adds none.
 func TestMetricsWorkersSumsUnequalSubEngines886(t *testing.T) {
 	e, _ := newAdaptiveStartingOnEpoll(t)
@@ -43,9 +42,9 @@ func TestMetricsWorkersSumsUnequalSubEngines886(t *testing.T) {
 // conns-per-worker is the ACTIVE engine's connections over the ACTIVE engine's
 // loops, not over the adaptive sum. It is driven through ctrl.evaluate, so that
 // it is the engine the controller hands to the sampler that is under test. This
-// is the divisor 886 item 30 (2) asks about on a big.LITTLE host (8 loops, not
-// GOMAXPROCS 12); the thresholds are not changed by this test, only the
-// arithmetic is pinned.
+// is the divisor 886 item 30 (2) asks about when the sub-engines run different
+// loop counts (8 loops on epoll, not the sum 18); the thresholds are not
+// changed by this test, only the arithmetic is pinned.
 func TestControllerDividesByTheActiveEnginesOwnLoops886(t *testing.T) {
 	epoll, iou := newMockEngine(engine.Epoll), newMockEngine(engine.IOUring)
 	epoll.SetMetrics(engine.EngineMetrics{Workers: 8, ActiveConnections: 192})
@@ -55,8 +54,8 @@ func TestControllerDividesByTheActiveEnginesOwnLoops886(t *testing.T) {
 	c.cooldown = 0
 	c.evaluate(time.Now(), false)
 	// 192 connections are 24/worker on 8 loops, at the up-threshold. The same
-	// 192 connections on the 12 loops a host of alike CPUs would start are 16;
-	// divided by the sum of both engines' loops they would be 10.67.
+	// 192 connections on 12 loops would be 16; divided by the sum of both
+	// engines' loops they would be 10.67.
 	if got := sampler.last.ConnsPerWorker; got != 24 {
 		t.Errorf("ConnsPerWorker = %v for 192 connections on 8 loops, want 24 (not 192/18 = %v)", got, 192.0/18)
 	}
