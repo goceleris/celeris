@@ -1,9 +1,9 @@
 # Hosted amd64 router benchmark for #1533 (four arms). Runs only on a push to its own throwaway branch; never on main, never on a pull request.
-name: Router lookups for #1533 (hosted amd64, four arms)
+name: Router lookups, main against main before #1529 and v1.5.11 (hosted amd64)
 
 on:
   push:
-    branches: [ab/bench-1533-hosted-20261207]
+    branches: [ab/bench-router-v1511-20261207]
 
 permissions:
   contents: read
