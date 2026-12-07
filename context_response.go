@@ -2,6 +2,7 @@ package celeris
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -654,7 +655,10 @@ func (c *Context) NoContent(code int) error {
 	return nil
 }
 
-// SetHeader sets a response header, replacing any existing value for the key.
+// SetHeader sets a response header, replacing any existing value for the key:
+// exactly one value is left, in the place of the first one, and the values
+// that [Context.AddHeader] added after it are dropped. Use AddHeader for a
+// header that is sent more than once (set-cookie).
 // Keys are lowercased for HTTP/2 compliance (RFC 7540 §8.1.2).
 // CRLF characters are stripped to prevent header injection.
 func (c *Context) SetHeader(key, value string) {
@@ -679,14 +683,50 @@ func (c *Context) SetHeader(key, value string) {
 	for i, h := range c.respHeaders {
 		if h[0] == k {
 			c.respHeaders[i][1] = v
+			if c.respMulti {
+				c.dropRespHeaders(i+1, k)
+			}
 			return
 		}
 	}
 	c.respHeaders = append(c.respHeaders, [2]string{k, v})
 }
 
+// dropRespHeaders removes every entry of k from respHeaders[from:], in place
+// and without allocating. The slots the list shrinks out of are cleared, so
+// reset (which clears up to len) leaves no stale header pointing into a
+// request buffer. It first scans without writing, so a list that holds no
+// duplicate is left untouched.
+//
+// Not inlined, on purpose: it runs only when respMulti says a duplicate may
+// exist, and inlined it would give SetHeader a larger frame on the path of a
+// key that is set once.
+//
+//go:noinline
+func (c *Context) dropRespHeaders(from int, k string) {
+	hs := c.respHeaders
+	// Read-only scan to the first entry to drop.
+	j := from
+	for j < len(hs) && hs[j][0] != k {
+		j++
+	}
+	if j == len(hs) {
+		return
+	}
+	for r := j + 1; r < len(hs); r++ {
+		if hs[r][0] != k {
+			hs[j] = hs[r]
+			j++
+		}
+	}
+	clear(hs[j:])
+	c.respHeaders = hs[:j]
+}
+
 // SetHeaderTrust replaces an existing header with the same key (or
-// appends a new one if absent) without sanitizing key or value. The
+// appends a new one if absent) without sanitizing key or value. Like
+// [Context.SetHeader] it leaves exactly one value for the key: the first
+// match takes the value and any later match is dropped. The
 // caller MUST guarantee:
 //
 //   - key is lowercase ASCII (no characters in [A-Z]) and contains no
@@ -703,13 +743,29 @@ func (c *Context) SetHeader(key, value string) {
 // validated input (e.g. request-id middleware writing a generated UUID
 // under a config-validated header name).
 func (c *Context) SetHeaderTrust(key, value string) {
-	for i, h := range c.respHeaders {
-		if h[0] == key {
-			c.respHeaders[i][1] = value
+	h := c.respHeaders
+	for i := range h {
+		if h[i][0] == key {
+			h[i][1] = value
+			if !c.respMulti {
+				return
+			}
+			// A duplicate may exist (see Context.respMulti): drop the later
+			// entries. Written out here, with no call, so the function stays
+			// inlinable into its callers (inline cost under 80).
+			w := i + 1
+			for _, e := range h[w:] {
+				if e[0] != key {
+					h[w] = e
+					w++
+				}
+			}
+			clear(h[w:])
+			c.respHeaders = h[:w]
 			return
 		}
 	}
-	c.respHeaders = append(c.respHeaders, [2]string{key, value})
+	c.respHeaders = append(h, [2]string{key, value})
 }
 
 // AppendRespHeader appends a response header without sanitization or
@@ -729,6 +785,7 @@ func (c *Context) SetHeaderTrust(key, value string) {
 // Use [Context.SetHeader] when any of these invariants might not hold
 // — it is the safe default.
 func (c *Context) AppendRespHeader(key, value string) {
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{key, value})
 }
 
@@ -752,6 +809,7 @@ func (c *Context) AddHeader(key, value string) {
 			break
 		}
 	}
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{k, v})
 }
 
@@ -764,6 +822,7 @@ func (c *Context) varyOn(name string) {
 			return
 		}
 	}
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{"vary", name})
 }
 
@@ -818,6 +877,7 @@ func (c *Context) ResponseHeaders() [][2]string {
 // to replay stored responses. The provided headers are copied; the caller
 // retains ownership of the slice.
 func (c *Context) SetResponseHeaders(headers [][2]string) {
+	c.respMulti = true
 	if len(headers) <= len(c.respHdrBuf) {
 		copy(c.respHdrBuf[:len(headers)], headers)
 		c.respHeaders = c.respHdrBuf[:len(headers)]
@@ -1293,17 +1353,12 @@ func (c *Context) FileFromFS(name string, fsys fs.FS) error {
 	return c.Blob(200, contentType, data)
 }
 
-// delRespHeader removes the response header key (lowercase, as SetHeader
-// stores it) if it is set.
+// delRespHeader removes every value of the response header key (lowercase, as
+// SetHeader stores it), if it is set.
 func (c *Context) delRespHeader(key string) {
-	for i, h := range c.respHeaders {
-		if h[0] == key {
-			last := len(c.respHeaders) - 1
-			copy(c.respHeaders[i:], c.respHeaders[i+1:])
-			// The slot past the new end is cleared, so reset (which clears up to
-			// len) leaves no stale header pointing into a request buffer.
-			c.respHeaders[last] = [2]string{}
-			c.respHeaders = c.respHeaders[:last]
+	for i := range c.respHeaders {
+		if c.respHeaders[i][0] == key {
+			c.dropRespHeaders(i, key)
 			return
 		}
 	}
@@ -2095,6 +2150,124 @@ func (sw *StreamWriter) BytesWritten() int64 {
 	return sw.bytesWritten.Load()
 }
 
+// Unsent reports how many bytes of the response the engine has accepted from
+// [StreamWriter.Write] and has not yet handed to the kernel (HTTP/2: not yet
+// sent for the peer's flow-control windows). It is a read: it takes no part in
+// sending and returns at once, on any goroutine and on the event loop too. It
+// answers for every engine and protocol (see [StreamWriter.WaitDrain] for the
+// table). A loop that polls it on the event loop thread to wait would spin that
+// loop while nothing sends the bytes: wait with [StreamWriter.WaitDrain] from a
+// goroutine instead.
+//
+// On HTTP/1.1 on epoll, io_uring and Adaptive the figure is what the 64 MiB
+// limit of [ErrStreamRefused] is measured against: a writer that keeps Unsent
+// well under it is never refused (before [Context.Detach] nothing is sent, so
+// it can only grow: write less than the limit, or Detach). It counts a
+// response still queued from earlier on the same connection, and under
+// io_uring a SEND_ZC's buffer until the kernel has released it.
+func (sw *StreamWriter) Unsent() int {
+	if sw.refused != nil {
+		return 0
+	}
+	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
+		return d.UnsentUse(sw.stream, sw.gen)
+	}
+	return 0
+}
+
+// WaitDrain blocks the calling goroutine until [StreamWriter.Unsent] is at
+// most maxUnsent, the connection ends, or ctx is done. It is how a handler
+// that produces a response faster than the client reads it (an export, a
+// large download, a feed) paces itself on the epoll, io_uring and Adaptive
+// engines, where [StreamWriter.Write] queues and returns: write a chunk or a
+// few, then WaitDrain(ctx, low) once Unsent passes a high mark. The default
+// Write never waits (a Hub fan-out or a broker must not stall on one slow
+// client), so a writer that never calls WaitDrain is cut at the 64 MiB limit
+// of [ErrStreamRefused] as before.
+//
+//	for chunk := range chunks {
+//		if _, err := sw.Write(chunk); err != nil {
+//			return err
+//		}
+//		if sw.Unsent() > 8<<20 {
+//			if err := sw.WaitDrain(ctx, 1<<20); err != nil {
+//				return err // the client left, the response was cut, or ctx ended
+//			}
+//		}
+//	}
+//
+// The same code is right on every engine and protocol; what each does is:
+//
+//	engine and protocol              Unsent                       WaitDrain
+//	std (HTTP/1.1, HTTP/2)           0 (Write blocks in the       nil at once
+//	                                 kernel itself)
+//	epoll, io_uring, Adaptive,       bytes staged (nothing is     ErrWaitBeforeDetach at
+//	HTTP/1.1, before Detach          sent until the handler       once
+//	                                 returns)
+//	same, after Detach, from a       bytes queued for the         waits (below)
+//	goroutine                        kernel
+//	same, after Detach, on the       bytes queued for the         ErrWaitOnLoop at once
+//	event loop (an inline handler)   kernel (a read)
+//	same, after Hijack               0                            ErrWaitBeforeDetach at
+//	                                                              once
+//	HTTP/2, route marked Async       bytes buffered for the       nil at once (Write
+//	                                 peer's window, normally 0    already waited for the
+//	                                                              window)
+//	HTTP/2, route not Async          bytes buffered for the       ErrWaitOnLoop at once
+//	                                 peer's window (the buffer
+//	                                 is not capped)
+//	HTTP/2, after the handler        0                            an error at once (the
+//	returned                                                      stream has ended)
+//
+// Where WaitDrain waits (a detached HTTP/1.1 connection) it returns nil once
+// Unsent is at most maxUnsent (a negative maxUnsent is 0), an error wrapping
+// [net.ErrClosed] if the connection ends first (the peer left, the server shut
+// down, the write timeout closed a stalled peer), [ErrStreamRefused] if the
+// engine cut the response at its limit, or ctx's error. It returns nil at once
+// when Unsent is already at most maxUnsent. On a detached connection called on
+// an event loop it returns [ErrWaitOnLoop] at once, whether or not anything is
+// unsent, so a handler that waits on the loop fails the first time it runs and
+// not only under a slow client (before Detach it returns
+// [ErrWaitBeforeDetach], on any thread). A handler that streams a large
+// response and waits must run on a goroutine: mark the route [Route.Async]
+// (it then also waits on HTTP/2) or [Context.Detach] and write from a
+// goroutine (HTTP/1.1).
+//
+// How soon it returns: the wait looks at the connection from time to time, it is
+// not woken by the engine, so that the engine's send paths carry nothing for it.
+// The interval follows the drain: it estimates how fast the client takes bytes
+// and sleeps about as long as the queue needs to come down to the mark, never
+// less than 50 microseconds and never more than 50 milliseconds. A queue that
+// reaches the mark, and a connection that ends, are noticed within that
+// ceiling of 50 ms (usually within a small fraction of the time the drain
+// takes); ctx ends the wait at once. Once a wait has settled at the ceiling it
+// costs the engine 20 short looks a second, however slow its client is; each
+// wait starts with a few quick looks (about ten in its first 100 milliseconds)
+// before it has seen the client drain.
+//
+// A wait is ended by the connection and by ctx, nothing else. The server's
+// WriteTimeout (60 s unless set) closes a detached connection whose peer takes
+// nothing for that long, which ends the wait. With WriteTimeout -1 that check
+// is off, and a peer that stays connected and never reads holds the goroutine
+// until the connection ends (the peer closes it, or the server shuts down) or
+// ctx is done. Pass a ctx with a deadline, or keep a WriteTimeout, for any wait
+// on a client you do not control. A sleeping wait holds no lock of the
+// connection: the engine keeps sending to the client and other connections are
+// not affected.
+//
+// A connection that never calls WaitDrain pays nothing for it: nothing is
+// allocated for it, and no engine path does anything on its account. Calls on
+// one StreamWriter must not be concurrent, as for its other methods.
+func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
+	if sw.refused != nil {
+		return sw.refused
+	}
+	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
+		return d.WaitDrainUse(ctx, sw.stream, sw.gen, maxUnsent)
+	}
+	return nil
+}
+
 // Flush asks the engine to send buffered data to the network. It is a request,
 // not a guarantee, and on HTTP/1.1 on epoll, io_uring and Adaptive (the Linux
 // default, which runs on the first two) it sends nothing: what reaches the
@@ -2111,7 +2284,9 @@ func (sw *StreamWriter) BytesWritten() int64 {
 // never ends. A response that needs more than that has to Detach. After Detach
 // each Write is handed to the connection at once (the calling goroutine
 // usually tries the send, and the engine finishes what the socket does not
-// take). The std engine flushes through [net/http.Flusher]. To deliver bytes
+// take). Flush does not wait for the client: to pace a writer against a slow
+// client, see [StreamWriter.Unsent] and [StreamWriter.WaitDrain]. The std
+// engine flushes through [net/http.Flusher]. To deliver bytes
 // while the handler is still running, Detach it (see
 // [Context.EngineSupportsAsyncDetach]).
 //

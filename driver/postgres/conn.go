@@ -2407,6 +2407,10 @@ func (c *pgConn) prepareStatement(ctx context.Context, name, query string) (*pro
 		Query:     ps.query,
 		ParamOIDs: ps.params,
 		Columns:   ps.cols,
+		// Computed here, once per prepare and again on every re-prepare, so a
+		// statement's result formats always follow the description its server-side
+		// statement has: the executions reuse the slice.
+		ResultFormats: resultFormatsFor(ps.cols),
 	}, nil
 }
 
@@ -2543,7 +2547,18 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 		if stmt, ok := c.stmtCache.get(query); ok {
 			// Cached: skip the server-side Describe round-trip; we
 			// already know the row description from the initial prep.
-			return c.doExtendedQuery(ctx, stmt.Name, query, args, stmt.Columns)
+			rows, err := c.doExtendedQuery(ctx, stmt.Name, query, args, stmt.Columns, stmt.ResultFormats)
+			if err != nil && isCachedPlanChanged(err) {
+				// The server refuses the statement for good: the result type of its
+				// plan changed (ALTER TABLE ... TYPE). Drop the cache entry and the
+				// server's copy, so the next call prepares it again and takes the
+				// columns and result formats of the new description. This call
+				// returns the server's error, as before; it is not retried (inside a
+				// transaction the error has aborted it).
+				c.stmtCache.remove(query)
+				c.dropPreparedAsync(stmt)
+			}
+			return rows, err
 		}
 		// Cache miss with autoCache on — prepare + cache + execute.
 		name := c.mintStmtName()
@@ -2556,7 +2571,7 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.doExtendedQuery(ctx, name, query, args, prep.Columns)
+			return c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2571,7 +2586,7 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 	if len(args) == 0 {
 		return c.simpleQuery(ctx, query)
 	}
-	return c.extendedQuery(ctx, "", query, args)
+	return c.extendedQuery(ctx, "", query, args, nil)
 }
 
 // isListenOrUnlisten reports whether q starts with LISTEN or UNLISTEN
@@ -3190,30 +3205,48 @@ func (c *pgConn) simpleExecCmd(ctx context.Context, query string, wantRollback b
 // extendedQuery issues Parse(stmtName) + Bind + Describe P + Execute + Sync.
 // When stmtName is empty, Parse uses the unnamed statement; when non-empty,
 // a Parse for an already-server-known name is still valid (PG accepts
-// re-Parse of the same query with the same OIDs).
-func (c *pgConn) extendedQuery(ctx context.Context, stmtName, query string, args []driver.NamedValue) (driver.Rows, error) {
-	rows, err := c.doExtendedQuery(ctx, stmtName, query, args, nil)
+// re-Parse of the same query with the same OIDs). prep is the named statement's
+// prepared description, nil for the unnamed statement: its result formats go in
+// the Bind, and a re-prepare after a lost statement replaces them.
+func (c *pgConn) extendedQuery(ctx context.Context, stmtName, query string, args []driver.NamedValue, prep *protocol.PreparedStmt) (driver.Rows, error) {
+	var formats []int16
+	if prep != nil {
+		formats = prep.ResultFormats
+	}
+	rows, err := c.doExtendedQuery(ctx, stmtName, query, args, nil, formats)
 	if stmtName != "" && isPreparedStatementNotFound(err) {
 		c.stmtCache.remove(query)
-		prep, prepErr := c.prepareStatement(ctx, stmtName, query)
+		fresh, prepErr := c.prepareStatement(ctx, stmtName, query)
 		if prepErr != nil {
 			return nil, prepErr
 		}
-		c.stmtCache.put(query, prep)
+		c.stmtCache.put(query, fresh)
+		if prep != nil {
+			// The caller's statement handle keeps using its own prep: it gets
+			// the formats of the description the server now has.
+			prep.ResultFormats = fresh.ResultFormats
+		}
 		if err := ctxEndedErr(ctx); err != nil {
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
-		rows, err = c.doExtendedQuery(ctx, stmtName, query, args, prep.Columns)
+		rows, err = c.doExtendedQuery(ctx, stmtName, query, args, fresh.Columns, fresh.ResultFormats)
 	}
 	return rows, err
 }
 
-func (c *pgConn) doExtendedQuery(ctx context.Context, stmtName, query string, args []driver.NamedValue, cachedCols []protocol.ColumnDesc) (driver.Rows, error) {
+// doExtendedQuery sends Bind(+Describe)+Execute+Sync. resultFormats is the
+// Bind result-format vector of a named statement (see resultFormatsFor); nil
+// asks for binary in every column, as the unnamed statement does, whose columns
+// are not known before the Bind.
+func (c *pgConn) doExtendedQuery(ctx context.Context, stmtName, query string, args []driver.NamedValue, cachedCols []protocol.ColumnDesc, resultFormats []int16) (driver.Rows, error) {
 	if c.closed.Load() {
 		return nil, ErrClosed
 	}
 	if err := c.rowsOpenErr(); err != nil {
 		return nil, err
+	}
+	if len(resultFormats) == 0 {
+		resultFormats = binaryResultFormats
 	}
 	values, formats, encSlot, err := encodeArgs(args)
 	if err != nil {
@@ -3235,14 +3268,22 @@ func (c *pgConn) doExtendedQuery(ctx context.Context, stmtName, query string, ar
 	if !hasDescribe {
 		// Prepare-time Describe returns FormatCode=0 (text) because
 		// Postgres doesn't decide the output encoding until Execute,
-		// which carries the resultFormats vector. We pass
-		// [FormatBinary] below, so reflect that on the cached column
-		// slice to keep decode on the binary path. Use a shallow copy
-		// so the cached slice in stmtCache isn't mutated.
+		// which carries the resultFormats vector. Reflect that vector on
+		// the cached column slice, so decode follows what the Bind asked
+		// for. Use a shallow copy so the cached slice in stmtCache isn't
+		// mutated.
 		cols := make([]protocol.ColumnDesc, len(cachedCols))
 		copy(cols, cachedCols)
-		for i := range cols {
-			cols[i].FormatCode = protocol.FormatBinary
+		if len(resultFormats) == 1 {
+			// The common case, one code for every column: the loop it always was.
+			f := resultFormats[0]
+			for i := range cols {
+				cols[i].FormatCode = f
+			}
+		} else {
+			for i := range cols {
+				cols[i].FormatCode = resultFormatAt(resultFormats, i)
+			}
 		}
 		req.columns = cols
 		req.extended.Columns = cols
@@ -3266,7 +3307,6 @@ func (c *pgConn) doExtendedQuery(ctx context.Context, stmtName, query string, ar
 	// enqueue it raced with that read.
 	req.extended.SkipParse = stmtName != ""
 	c.enqueue(req)
-	resultFormats := []int16{protocol.FormatBinary}
 
 	// Sync fast path for extended query. See simpleQuery for syncMode rationale.
 	if c.syncLoop != nil {
@@ -4182,3 +4222,63 @@ var (
 	_ driver.NamedValueChecker  = (*pgConn)(nil)
 	_ async.Conn                = (*pgConn)(nil)
 )
+
+// binaryResultFormats is the Bind result-format vector that asks for binary in
+// every column: one code applies to all of them, so it is right for any column
+// count, zero included. It is shared and never written to.
+var binaryResultFormats = []int16{protocol.FormatBinary}
+
+// resultFormatsFor returns the result-format vector of a prepared statement with
+// the described columns cols. A column whose type is a listed binary-only type
+// (see binaryOnlyTypes) with no binary decoder is asked for in text: the server's
+// own text output is the value, where its binary form is wire bytes that only a
+// decoder reads. Every other column is asked for in binary. The result is the
+// shared single-code binary vector when no column needs text, which is what Bind
+// has always sent; otherwise one code per column. It runs once when a statement
+// is prepared (see prepareStatement), never per execution.
+//
+// The type registry decides, so a codec registered with RegisterType for a
+// listed OID that has a binary decoder keeps the column in binary. A type that
+// is not listed (an enum, a composite, a user-defined or extension type) stays
+// in binary, as before.
+func resultFormatsFor(cols []protocol.ColumnDesc) []int16 {
+	var out []int16
+	for i := range cols {
+		if !needsTextResult(cols[i].TypeOID) {
+			continue
+		}
+		if out == nil {
+			out = make([]int16, len(cols))
+			for j := range out {
+				out[j] = protocol.FormatBinary
+			}
+		}
+		out[i] = protocol.FormatText
+	}
+	if out == nil {
+		return binaryResultFormats
+	}
+	return out
+}
+
+// resultFormatAt is the format of column i under the Bind result-format vector
+// formats: one code applies to every column, otherwise codes are per column.
+func resultFormatAt(formats []int16, i int) int16 {
+	if len(formats) == 1 {
+		return formats[0]
+	}
+	if i < len(formats) {
+		return formats[i]
+	}
+	return protocol.FormatBinary
+}
+
+// needsTextResult reports whether a column of type oid is asked for in text: a
+// listed binary-only type that has no binary decoder in the registry.
+func needsTextResult(oid uint32) bool {
+	if _, listed := binaryOnlyTypes[oid]; !listed {
+		return false
+	}
+	c := protocol.LookupOID(oid)
+	return c == nil || c.DecodeBinary == nil
+}

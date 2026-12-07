@@ -1217,8 +1217,11 @@ func decodeBinaryInto(dest any, raw []byte, codec *protocol.TypeCodec) (bool, er
 		*d = string(raw)
 		return true, nil
 	case *[]byte:
-		// The value's wire bytes, for every type, exactly as v1.5.11: scan into
-		// a string for text.
+		// Only a binary column of a type with a codec comes here: the value's
+		// binary wire bytes, as in v1.5.11 (scan into a string for the text).
+		// A column the server sent as text never comes here; for a type with
+		// no binary decoder on a cached or prepared statement, a *[]byte holds
+		// that text.
 		cp := make([]byte, len(raw))
 		copy(cp, raw)
 		*d = cp
