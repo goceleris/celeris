@@ -1439,12 +1439,12 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 // the flags only by an Or or an And that leaves the count bits as they are
 // (releaseStream says why the roll-back must not store).
 //
-// WriteHeader, Write and Close carry their body twice: after the test of
+// WriteHeader, Write, Flush and Close carry their body twice: after the test of
 // gateSwapped, where the detached side runs it as it ran before the gate, with
-// one load more and no other frame; and in countedHeader, countedChunk and
-// countedClose, which hold the count, its deferred leave (open-coded) and the
-// body in one frame. TestStreamBodiesAreOneCopy1577 holds the copies equal.
-// Flush's body (streamFlush) is small enough to be inlined into both sides.
+// one load more and no other frame; and in countedHeader, countedChunk,
+// countedFlush and countedClose, which hold the count, its deferred leave
+// (open-coded) and the body in one frame. TestStreamBodiesAreOneCopy1577 holds
+// the copies equal.
 const (
 	gateCount   = 1<<30 - 1
 	gateClosing = 1 << 30
@@ -1833,17 +1833,18 @@ func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedFlush()
 	}
-	return a.streamFlush()
+	if a.werr != nil {
+		return a.werr
+	}
+	return a.askWriteErr(0)
 }
 
+// countedFlush is Flush on the pre-Detach side: the same body, counted (see the
+// stream gate).
 func (a *h1ResponseAdapter) countedFlush() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
-	return a.streamFlush()
-}
-
-func (a *h1ResponseAdapter) streamFlush() error {
 	if a.werr != nil {
 		return a.werr
 	}
