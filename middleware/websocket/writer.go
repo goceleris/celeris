@@ -47,7 +47,7 @@ type messageWriter struct {
 // entire message).
 func (c *Conn) NextWriter(messageType MessageType) (io.WriteCloser, error) {
 	if c.closed.Load() {
-		return nil, ErrWriteClosed
+		return nil, c.closedErr()
 	}
 	if !c.fragWriting.CompareAndSwap(false, true) {
 		return nil, errors.New("websocket: cannot call NextWriter while another NextWriter is active")
