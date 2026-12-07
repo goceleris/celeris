@@ -71,16 +71,23 @@ func (w *Worker) wrapWSDelivery(cs *connState, deliver func([]byte)) func([]byte
 // the yield never holds anything back: the combined submit-and-wait the loop
 // makes next would otherwise run after it. That is the one extra syscall a
 // yielding batch costs, and the wait that follows is then the timed one
-// (nothing is pending). A submit that fails skips the yield and leaves the
-// error to the wait below, which meets it again. SQPOLL needs no submit: the
-// kernel thread takes the SQEs.
+// (nothing is pending). The submit also lets the kernel run the ring's
+// deferred task work (io_uring_enter with GETEVENTS and no minimum, see
+// Ring.SubmitRun): the completions of the recvs armed on sockets that had no
+// data come from that work. After a plain submit the loop sees completions
+// ready and nothing pending and skips its wait, and a worker that kept
+// yielding for connections whose data was already there never ran that work,
+// so the other connections' recvs waited (10 s and more in
+// TestBackpressurePauseDoesNotCancelInflightSend). A submit that fails skips
+// the yield and leaves the error to the wait below, which meets it again.
+// SQPOLL needs no submit: the kernel thread takes the SQEs.
 //
 // The flag is cleared here, so one batch yields at most once, and a batch with
 // no such recv never sets it.
 func (w *Worker) yieldAfterWSBatch() {
 	w.wsPending = false
 	if !w.sqpoll && w.ring != nil && w.ring.Pending() > 0 {
-		if _, err := w.ring.Submit(); err != nil {
+		if _, err := w.ring.SubmitRun(); err != nil {
 			return
 		}
 	}
