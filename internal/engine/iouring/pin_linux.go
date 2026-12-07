@@ -29,7 +29,7 @@ var pinFailures platform.PinFailures
 
 // pinOwnThread pins the calling (locked) worker thread to the CPU the engine
 // planned for this worker. A worker whose planned CPU is negative (cpuID < 0: the
-// planner never plans one since celeris#1036, a test plan may) does nothing. A pin the
+// planner does not plan one, a test plan may) does nothing. A pin the
 // kernel refuses leaves the worker unpinned and says so: cpuID becomes -1,
 // which is what CPUID reports for a worker that is not pinned and what
 // NewRingCPU reads as "no SQPOLL thread affinity", and the failure is recorded
