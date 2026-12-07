@@ -369,6 +369,64 @@ func FuzzWSFrameTracker(f *testing.F) {
 	})
 }
 
+// The same comparison against the reference parser with a 64-byte buffer, so
+// that fuzz inputs (a few hundred bytes) reach the branch of messages larger
+// than one buffer, fragmented messages and the control frames between their
+// fragments. The decisions must match for a random chunking and for the
+// one-byte feed.
+func FuzzWSFrameTrackerSmallBuffer(f *testing.F) {
+	f.Add(append(append(clientFrame(false, 2, 50), clientFrame(true, 9, 4)...), clientFrame(true, 0, 30)...), uint64(1))
+	f.Add(append(append(clientFrame(false, 2, 20), clientFrame(true, 9, 4)...), clientFrame(true, 0, 20)...), uint64(2))
+	f.Add(append(clientFrame(true, 2, 58), clientFrame(true, 2, 59)...), uint64(3)) // 64 and 65 bytes on the wire
+	f.Fuzz(func(t *testing.T, b []byte, seed uint64) {
+		const buf = 64
+		ends := refEnds(b, buf)
+		ones := make([]int, 0, len(b))
+		for c := 1; c < len(b); c++ {
+			ones = append(ones, c)
+		}
+		r := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+		var cuts []int
+		for c := r.IntN(16) + 1; c < len(b); c += r.IntN(16) + 1 {
+			cuts = append(cuts, c)
+		}
+		for _, cs := range [][]int{cuts, ones} {
+			var tr WSFrameTracker
+			prev := 0
+			var got []bool
+			for _, c := range append(append([]int(nil), cs...), len(b)) {
+				got = append(got, tr.Note(b[prev:c], buf))
+				prev = c
+			}
+			exp := want(ends, cs, len(b))
+			for i := range exp {
+				if got[i] != exp[i] {
+					t.Fatalf("cuts %v: piece %d asks %v, the reference parser says %v", cs, i, got[i], exp[i])
+				}
+			}
+		}
+	})
+}
+
+// A message larger than a buffer sent as two fragments of 5000 bytes with a
+// ping between them: only the ping asks. A control frame between the
+// fragments must not reset the wire size of the message.
+func TestWSFrameTrackerLargeFragmentedWithPing(t *testing.T) {
+	var tr WSFrameTracker
+	for i, f := range [][]byte{clientFrame(false, 2, 5000), clientFrame(true, 9, 4), clientFrame(true, 0, 5000)} {
+		if got, want := tr.Note(f, testBuf), i == 1; got != want {
+			t.Fatalf("piece %d asks %v, want %v", i, got, want)
+		}
+	}
+	// A small fragmented message with a ping between its fragments: the ping
+	// asks and so does the message at its last fragment.
+	for i, f := range [][]byte{clientFrame(false, 1, 1000), clientFrame(true, 9, 4), clientFrame(true, 0, 1000)} {
+		if got, want := tr.Note(f, testBuf), i > 0; got != want {
+			t.Fatalf("small message, piece %d asks %v, want %v", i, got, want)
+		}
+	}
+}
+
 // The cost per delivery: a 7-byte frame (header parsed) and an 8 KiB read in
 // the middle of a large frame (skipped).
 func BenchmarkWSFrameTracker(b *testing.B) {
