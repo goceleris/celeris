@@ -57,7 +57,7 @@ func TestSyncFallThroughAfterTheCapKeepsOrderAndTheError1104(t *testing.T) {
 		}},
 		{"doExtendedQuery", append(pgMsg(protocol.BackendParseComplete, nil), pgMsg(protocol.BackendBindComplete, nil)...), func(c *pgConn, ctx context.Context) (driver.Rows, error) {
 			cols := []protocol.ColumnDesc{{Name: "a", TypeOID: protocol.OIDText, FormatCode: protocol.FormatText}}
-			return c.doExtendedQuery(ctx, "", "SELECT a FROM t", nil, cols)
+			return c.doExtendedQuery(ctx, "", "SELECT a FROM t", nil, cols, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

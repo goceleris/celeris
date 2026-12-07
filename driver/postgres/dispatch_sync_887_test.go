@@ -62,7 +62,7 @@ var syncCalls = []struct {
 	{"simpleQuery", func(c *pgConn, ctx context.Context) { _, _ = c.simpleQuery(ctx, "SELECT 1") }},
 	{"simpleExec", func(c *pgConn, ctx context.Context) { _, _, _ = c.simpleExec(ctx, "SELECT 1") }},
 	{"simpleExecNoTag", func(c *pgConn, ctx context.Context) { _ = c.simpleExecNoTag(ctx, "SELECT 1") }},
-	{"doExtendedQuery", func(c *pgConn, ctx context.Context) { _, _ = c.doExtendedQuery(ctx, "", "SELECT 1", nil, nil) }},
+	{"doExtendedQuery", func(c *pgConn, ctx context.Context) { _, _ = c.doExtendedQuery(ctx, "", "SELECT 1", nil, nil, nil) }},
 	{"doExtendedExec", func(c *pgConn, ctx context.Context) { _, _ = c.doExtendedExec(ctx, "", "SELECT 1", nil) }},
 }
 
