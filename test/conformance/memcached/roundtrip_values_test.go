@@ -338,6 +338,39 @@ func TestRoundTripMissingKey(t *testing.T) {
 	}
 }
 
+// TestRoundTripAdd: Add and AddBytes store a key that is not there, and a key
+// that is already stored is ErrNotStored on both protocols (on the binary
+// protocol the server answers KEY_EXISTS, which is not a CAS conflict here;
+// celeris#1451). The stored value is left as it was.
+func TestRoundTripAdd(t *testing.T) {
+	for _, proto := range mcProtocols {
+		t.Run(proto.String(), func(t *testing.T) {
+			c := newClient(t, celmc.WithProtocol(proto))
+			ctx := ctxWithTimeout(t, 20*time.Second)
+			k := uniqueKey(t, "add")
+			if err := c.Add(ctx, k, "first", 0); err != nil {
+				t.Fatalf("Add of a key that is not there = %v, want nil", err)
+			}
+			if err := c.Add(ctx, k, "second", 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCASConflict) {
+				t.Errorf("Add of a stored key = %v, want ErrNotStored", err)
+			}
+			if v, err := c.Get(ctx, k); err != nil || v != "first" {
+				t.Errorf("Get after a refused Add = %q, %v; want %q, nil", v, err, "first")
+			}
+			kb := uniqueKey(t, "addb")
+			if err := c.AddBytes(ctx, kb, []byte("first"), 0); err != nil {
+				t.Fatalf("AddBytes of a key that is not there = %v, want nil", err)
+			}
+			if err := c.AddBytes(ctx, kb, []byte("second"), 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCASConflict) {
+				t.Errorf("AddBytes of a stored key = %v, want ErrNotStored", err)
+			}
+			if v, err := c.GetBytes(ctx, kb); err != nil || string(v) != "first" {
+				t.Errorf("GetBytes after a refused AddBytes = %q, %v; want %q, nil", v, err, "first")
+			}
+		})
+	}
+}
+
 // TestRoundTripFlagsAndCAS: the client API cannot set item flags, so a flag is
 // stored with a raw text `set`; Gets, Get and GetMulti must read it back on
 // both protocols, and CAS tokens must change with every store.
