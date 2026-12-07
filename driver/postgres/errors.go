@@ -206,6 +206,16 @@ func isPreparedStatementNotFound(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "26000"
 }
 
+// isCachedPlanChanged reports whether err is a PG error with SQLSTATE 0A000
+// (feature_not_supported), which the server returns for every later call of a
+// prepared statement whose result type changed ("cached plan must not change
+// result type": ALTER TABLE ... TYPE, a column added to a SELECT *). The
+// message is not read, it depends on lc_messages.
+func isCachedPlanChanged(err error) bool {
+	var pgErr *protocol.PGError
+	return errors.As(err, &pgErr) && pgErr.Code == "0A000"
+}
+
 // connLostError is the error of a request that the connection's end cut off
 // before its ReadyForQuery. It matches [ErrClosed] and [io.ErrUnexpectedEOF]
 // with errors.Is, and the cause (a reset, a timeout, a protocol error) when

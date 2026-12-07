@@ -7,7 +7,8 @@
 // parameters as v1.5.11 sends, so the driver connects through PgBouncer and other
 // poolers (a pooler refuses a startup parameter it does not track). The extended protocol
 // (every statement with arguments, cached, prepared or unnamed) asks for binary
-// results, which do not depend on session settings. The simple protocol (a
+// results, which do not depend on session settings, except for the columns of a
+// type without a codec on the cached and prepared paths (see below). The simple protocol (a
 // statement without arguments) reads the server's text, which a role or
 // database can change. The driver reads what it can:
 //
@@ -35,14 +36,49 @@
 //
 // The driver has no codec for time, timetz, interval, inet, cidr, macaddr,
 // macaddr8, oid, money, bit, the geometric types, tsvector, tsquery, ranges, and
-// the arrays of types without an array codec. On the extended protocol such a
-// column arrives in binary: scanning it into a *string is an error that names
-// the type and says to cast it to text in the query (SELECT col::text), a
-// *[]byte, *any and a sql.Scanner receive the value's wire bytes as in v1.5.11
-// (scan into a string for text), and on the simple protocol the text is the
-// value. A type the driver does not know at all (an
-// enum, a composite) is left as it was: an enum's binary form is its text.
-// Through database/sql the raw bytes still reach a *string, because database/sql
-// converts the driver's []byte itself: cast to text there. Typed codecs are
-// tracked in goceleris/celeris#1352.
+// the arrays of types without an array codec (the list, generated from the
+// code, is testdata/text_result_types.json). For a statement the driver
+// prepares (the cached path, the default for a statement with arguments, and a
+// Prepare), the server is asked for these columns in text, and for every other
+// column in binary: the server's own text is the value, in a *string, a
+// *[]byte, an *any (a []byte) and a database/sql string destination. That text
+// follows the session's settings, as the simple protocol's does: an interval
+// follows IntervalStyle, money lc_monetary, and the date, timestamp and
+// timestamptz arrays DateStyle and TimeZone. A v1.5.11 program that decoded the
+// binary bytes of one of these columns by hand must read the text now.
+//
+// The unnamed path (auto_cache_statements=false, and a statement that is not
+// cached) sends Parse, Bind and Execute in one flight, so the columns are not
+// known when the Bind goes out and everything arrives in binary. There,
+// scanning such a column into a *string is an error that names the type and
+// says to cast it to text in the query (SELECT col::text), and a *[]byte, *any
+// and a sql.Scanner receive the value's wire bytes as in v1.5.11; through
+// database/sql the raw bytes reach a *string. Cast to text in the query
+// (SELECT col::text) to get the same value on every path. On the simple
+// protocol the text is the value.
+//
+// The formats are fixed when a statement is prepared. A RegisterType made after
+// a statement is cached does not change that statement until it is prepared
+// again or evicted. After an ALTER TABLE that changes a cached query's result
+// type the server answers the next call with SQLSTATE 0A000 (cached plan must
+// not change result type); the driver returns that error and drops the cached
+// statement, so the call after it prepares the query again. A statement from
+// Prepare keeps the server's copy and the error: prepare it again. The one
+// exception: when the same query also runs through the cached path on the same
+// connection, Prepare and the cached path share one server statement, the cached
+// path's 0A000 drops it, and the Prepare handle prepares it again on its next
+// call.
+//
+// A domain over one of these types is read as its base type, so a plain domain
+// comes back as text; an array of such a domain has a type of its own and stays
+// binary, like the other user-defined types below.
+//
+// Extension and user-defined types (PostGIS geometry and geography, hstore,
+// ltree, composite types, range types you define, enum arrays, pgvector's vector) are left
+// as they were in v1.5.11, on every path: they come back in the server's binary
+// form. Read them with a library that decodes that form (the PostGIS readers
+// do), or cast to text in the query (SELECT col::text). A reader that wants the
+// text form, pgvector's Vector.Scan for one, needs the cast. An enum's binary
+// form is its text, so an enum needs neither. Typed codecs are tracked in
+// goceleris/celeris#1352.
 package postgres

@@ -2624,7 +2624,7 @@ jobs:
   # AsyncHandlers arm of TestH2CUnmatchedThroughTimeoutSingleflight836
   # (AsyncHandlers: !raceOn761) never ran in CI. This job builds the test binary
   # without -race and without coverage (race761_off_test.go makes raceOn761
-  # false) and runs the eight tests that read lean761(), n836() or raceOn761,
+  # false) and runs the nine tests that read lean761(), n836() or raceOn761,
   # by name, with memlock raised (they start io_uring engines), -v, and a tally
   # by name: each must run once and PASS, with no SKIP line. The script prints
   # the wall time and the peak resident set of the test process, so a log says
@@ -2655,6 +2655,7 @@ jobs:
             TestH2DetachedContextIsItsRequests836
             TestH2InlineCleanupDoesNotReleaseAReusedStream947
             TestH2CUnmatchedThroughTimeoutSingleflight836
+            TestWaitDrainLargeStreams
           )
           regex=$(IFS='|'; echo "${tests[*]}")
           # Discovery: a Test function of ./test/server that reads lean761(), raceOn761, n836() or

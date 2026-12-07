@@ -1141,7 +1141,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 		if configureFn != nil {
 			configureFn(&cfg)
 		}
-		if errs := cfg.Validate(); len(errs) > 0 {
+		errs := append(cfg.Validate(), s.config.validateOwnFields()...)
+		if len(errs) > 0 {
 			s.startErr = fmt.Errorf("config validation: %w", errors.Join(errs...))
 			return
 		}
