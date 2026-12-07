@@ -36,6 +36,7 @@ func ReleaseUpgradeInfo(info *UpgradeInfo) {
 	info.Settings = nil
 	info.Method = ""
 	info.URI = ""
+	info.RemoteAddr = ""
 	info.Body = nil
 	info.Remaining = nil
 	// Reuse Headers backing array where possible: a clean-up loop zeroing
@@ -66,6 +67,10 @@ type UpgradeInfo struct {
 	// excluding Upgrade/Connection/HTTP2-Settings (which are consumed by
 	// the upgrade mechanism itself and do not belong on H2 stream 1).
 	Headers [][2]string
+	// RemoteAddr is the connection's peer address (H1State.RemoteAddr). Stream
+	// 1 is opened, and its handler run, before the engine sets the address on
+	// the H2 state, so it travels here.
+	RemoteAddr string
 	// Body holds the request body (may be empty).
 	Body []byte
 	// Remaining holds the bytes AFTER the H1 request in the recv buffer.

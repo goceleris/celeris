@@ -22,6 +22,14 @@ var errCaptureResponseTooLarge = errors.New("adapters: response body exceeds 100
 // into a celeris HandlerFunc. The adapted middleware receives a reconstructed
 // *http.Request and a responseCapture that records headers, status, and body.
 //
+// The request the middleware receives carries the connection's peer address in
+// RemoteAddr, in "host:port" form, as net/http sets it on a server request. It
+// is the address of the TCP peer, the value [celeris.Context.RemoteAddr]
+// returns, and not the client behind a proxy: Config.TrustedProxies, the proxy
+// middleware and [celeris.Context.SetClientIP] change what
+// [celeris.Context.ClientIP] returns and leave RemoteAddr alone. Its Body is
+// never nil.
+//
 // When the stdlib middleware calls the inner handler (next.ServeHTTP), the
 // celeris handler chain continues via c.Next(). Any headers the stdlib
 // middleware set on the ResponseWriter before calling next are propagated
@@ -158,6 +166,9 @@ func buildRequest(c *celeris.Context) *http.Request {
 	target := next(urlLen)
 	host = next(len(host))
 	req, _ := http.NewRequestWithContext(c.Context(), method, target, body)
+	if body == nil {
+		req.Body = http.NoBody
+	}
 
 	for _, h := range hdrs {
 		if strings.HasPrefix(h[0], ":") {
@@ -171,6 +182,8 @@ func buildRequest(c *celeris.Context) *http.Request {
 		req.Host = host
 	}
 
+	// The TCP peer, as net/http sets it, not the client ClientIP resolves
+	// behind Config.TrustedProxies.
 	req.RemoteAddr = c.RemoteAddr()
 
 	if cl := c.ContentLength(); cl >= 0 {
@@ -248,6 +261,17 @@ func releaseCapture(rec *responseCapture) {
 //
 // The proxy sets X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto
 // headers automatically via httputil.ProxyRequest.SetXForwarded.
+//
+// A header the backend sends replaces a header of the same name that a celeris
+// middleware set earlier, the rule [celeris.Adapt] follows (Set-Cookie, Vary,
+// Link, Warning, WWW-Authenticate, Proxy-Authenticate, Via and Server-Timing
+// are appended instead). To keep the middleware's value, remove the backend's
+// header in [WithModifyResponse]:
+//
+//	adapters.WithModifyResponse(func(r *http.Response) error {
+//		r.Header.Del("Access-Control-Allow-Origin")
+//		return nil
+//	})
 //
 // Panics if target is nil.
 func ReverseProxy(target *url.URL, opts ...Option) celeris.HandlerFunc {
