@@ -1,5 +1,5 @@
 # Stress run of one driver/postgres test (TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd, first seen failing 7 Dec 2026,
-# 'the statement neither returned nor had its callback start'), on main as it is (a8ca4dac) and on main before #1556 (be66c140).
+# 'the statement neither returned nor had its callback start'). Third run: the head of #1593 (the test-only fix), 10 x 600 under -race, no load; zero failures required.
 # Runs only on a push to the branch ab/stress-ctxwatch-20261207; never on main, never on a pull request. Throwaway, never merged.
 name: Stress ctx-watch direct cancel test
 
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [a8ca4dac, be66c140]
+        arm: [pr1593]
         load: [none]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
@@ -29,11 +29,11 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.4"
-      - name: The test under -race, -count=600, at ${{ matrix.arm }}, load ${{ matrix.load }} (second run, bot msg_4834dd5edb06)
+      - name: The test under -race, -count=600, at ${{ matrix.arm }}, load ${{ matrix.load }} (third run: the fix of #1593, bot msg_0827cb18424c)
         shell: bash
         run: |
           set -o pipefail
-          case "${{ matrix.arm }}" in a8ca4dac) sha=a8ca4dac038a9a621ea432ae49f36c94866e49ec ;; be66c140) sha=be66c140e655065934a04747d72957d1791dafaf ;; esac
+          case "${{ matrix.arm }}" in pr1593) sha=78bff144bbc2f9717094c55c17ff021fd729376e ;; a8ca4dac) sha=a8ca4dac038a9a621ea432ae49f36c94866e49ec ;; be66c140) sha=be66c140e655065934a04747d72957d1791dafaf ;; esac
           cp .github/stress-ctxwatch-extract.py /tmp/extract.py   # the arm's checkout removes the branch's own files
           git -c advice.detachedHead=false checkout -q "$sha"
           echo "testing $(git rev-parse HEAD) ($(git log -1 --format=%s | cut -c1-70)); CPUs $(nproc), kernel $(uname -r)"
