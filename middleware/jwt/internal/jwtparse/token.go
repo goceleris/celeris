@@ -131,33 +131,34 @@ func WithValidMethods(methods []string) ParserOption {
 	}
 }
 
-// WithLeeway adds a time leeway for exp/nbf/iat validation.
+// WithLeeway adds a time leeway for exp/nbf/iat validation. It applies to
+// MapClaims, RegisteredClaims and a claims struct that embeds RegisteredClaims.
 func WithLeeway(d time.Duration) ParserOption {
 	return func(p *Parser) {
 		p.leeway = d
 	}
 }
 
-// WithIssuer requires the token to have the specified issuer. It reads the
-// claim from [MapClaims], [RegisteredClaims], or any claims struct that
-// embeds [RegisteredClaims]; with another claims type every token is refused
-// and the error says to embed RegisteredClaims.
+// WithIssuer requires the token to have the specified issuer. This check needs
+// a claims type that embeds jwt.RegisteredClaims (or MapClaims); with any
+// other claims type the middleware refuses to be constructed and the parser
+// refuses every token.
 func WithIssuer(iss string) ParserOption {
 	return func(p *Parser) {
 		p.issuer = iss
 	}
 }
 
-// WithAudience requires the token to contain the specified audience. The
-// claims types it reads are the same as for [WithIssuer].
+// WithAudience requires the token to contain the specified audience. This
+// check needs a claims type that embeds jwt.RegisteredClaims (or MapClaims).
 func WithAudience(aud string) ParserOption {
 	return func(p *Parser) {
 		p.audience = aud
 	}
 }
 
-// WithSubject requires the token to have the specified subject. The claims
-// types it reads are the same as for [WithIssuer].
+// WithSubject requires the token to have the specified subject. This check
+// needs a claims type that embeds jwt.RegisteredClaims (or MapClaims).
 func WithSubject(sub string) ParserOption {
 	return func(p *Parser) {
 		p.subject = sub
@@ -336,7 +337,12 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 	if err := method.Verify(signingInput, sig, key); err != nil {
 		return token, &wrapErr{outer: ErrTokenSignatureInvalid, inner: err}
 	}
-	// 9. Validate claims with leeway support.
+	// 9. Validate claims with leeway support. A claims struct that embeds a
+	// nil *RegisteredClaims (the token carried no registered claim) is refused
+	// first: the promoted Valid would dereference the nil pointer.
+	if err := checkEmbeddedRegistered(claims); err != nil {
+		return token, err
+	}
 	if err := claims.Valid(); err != nil {
 		if p.leeway > 0 && isTimeError(err) {
 			if rerr := validateClaimsWithLeeway(claims, p.leeway); rerr != nil {
@@ -388,10 +394,10 @@ type registeredValue interface {
 	registeredClaims() RegisteredClaims
 }
 
-// registeredOf returns the embedded registered claims of a claims type. The
+// RegisteredOf returns the embedded registered claims of a claims type. The
 // result is nil, with ok true, when the type embeds a nil *RegisteredClaims:
 // the claim is absent. ok is false when the type embeds nothing readable.
-func registeredOf(claims Claims) (rc *RegisteredClaims, ok bool) {
+func RegisteredOf(claims Claims) (rc *RegisteredClaims, ok bool) {
 	if c, isPtr := claims.(registeredPointer); isPtr {
 		return c.registeredClaimsPtr(), true
 	}
@@ -407,10 +413,60 @@ func registeredOf(claims Claims) (rc *RegisteredClaims, ok bool) {
 // claim. It stays a match for the check's sentinel (errors.Is) and says how to
 // fix the type.
 func errUnreadableClaims(sentinel error, claims Claims, option string) error {
-	return &wrapErr{
-		outer: sentinel,
-		inner: fmt.Errorf("claims type %T does not embed RegisteredClaims, so %s cannot read the claim; embed jwt.RegisteredClaims in it", claims, option),
+	return &wrapErr{outer: sentinel, inner: unreadableClaims(claims, option)}
+}
+
+func unreadableClaims(claims Claims, option string) error {
+	return fmt.Errorf("claims type %T does not embed RegisteredClaims, so %s cannot read the claim; embed jwt.RegisteredClaims in it", claims, option)
+}
+
+// checkEmbeddedRegistered refuses a claims struct whose embedded
+// *RegisteredClaims is nil, which json leaves behind when the token has none
+// of the registered claims. The built-in types are never in this state.
+func checkEmbeddedRegistered(claims Claims) error {
+	switch claims.(type) {
+	case *RegisteredClaims, RegisteredClaims, MapClaims:
+		return nil
 	}
+	if c, ok := claims.(registeredPointer); ok && c.registeredClaimsPtr() == nil {
+		return fmt.Errorf("claims type %T embeds a nil *RegisteredClaims: the token has no registered claims", claims)
+	}
+	return nil
+}
+
+// ChecksRegisteredClaims reports whether the parser has an issuer, audience
+// or subject option, that is, whether it needs to read registered claims
+// from the caller's claims type.
+func (p *Parser) ChecksRegisteredClaims() bool {
+	return p.issuer != "" || p.audience != "" || p.subject != ""
+}
+
+// CheckClaimsType returns an error when the parser has an issuer, audience or
+// subject option and claims is of a type those checks cannot read: not
+// MapClaims, not RegisteredClaims and not a struct embedding RegisteredClaims.
+// The middleware calls it once at construction so the misconfiguration fails
+// there rather than as a refusal on every request. The text matches the
+// per-request error.
+func (p *Parser) CheckClaimsType(claims Claims) error {
+	if claims == nil {
+		return nil
+	}
+	switch claims.(type) {
+	case *RegisteredClaims, RegisteredClaims, MapClaims:
+		return nil
+	}
+	if _, ok := RegisteredOf(claims); ok {
+		return nil
+	}
+	switch {
+	case p.issuer != "":
+		return unreadableClaims(claims, "WithIssuer")
+	case p.audience != "":
+		return unreadableClaims(claims, "WithAudience")
+	case p.subject != "":
+		return unreadableClaims(claims, "WithSubject")
+	}
+	return nil
 }
 
 func (p *Parser) checkIssuer(claims Claims) error {
@@ -428,7 +484,7 @@ func (p *Parser) checkIssuer(claims Claims) error {
 			return nil
 		}
 	default:
-		rc, ok := registeredOf(claims)
+		rc, ok := RegisteredOf(claims)
 		if !ok {
 			return errUnreadableClaims(ErrInvalidIssuer, claims, "WithIssuer")
 		}
@@ -463,7 +519,7 @@ func (p *Parser) checkAudience(claims Claims) error {
 			}
 		}
 	default:
-		rc, ok := registeredOf(claims)
+		rc, ok := RegisteredOf(claims)
 		if !ok {
 			return errUnreadableClaims(ErrInvalidAudience, claims, "WithAudience")
 		}
@@ -498,7 +554,7 @@ func (p *Parser) checkSubject(claims Claims) error {
 			return nil
 		}
 	default:
-		rc, ok := registeredOf(claims)
+		rc, ok := RegisteredOf(claims)
 		if !ok {
 			return errUnreadableClaims(ErrInvalidSubject, claims, "WithSubject")
 		}
@@ -591,7 +647,29 @@ func validateClaimsWithLeeway(claims Claims, leeway time.Duration) error {
 			}
 		}
 	default:
-		// Unknown claims type; re-run Valid() which already failed.
+		// The caller's own struct. When it embeds RegisteredClaims, run its
+		// Valid again with the registered times moved by the leeway, so the
+		// struct's own checks all run and only the time claims are relaxed.
+		// The times are put back before this returns.
+		rc, ok := claims.(registeredPointer)
+		if !ok {
+			return claims.Valid()
+		}
+		reg := rc.registeredClaimsPtr()
+		if reg == nil {
+			return claims.Valid()
+		}
+		saved := *reg
+		defer func() { *reg = saved }()
+		if saved.ExpiresAt != nil {
+			reg.ExpiresAt = &NumericDate{Time: saved.ExpiresAt.Add(leeway)}
+		}
+		if saved.NotBefore != nil {
+			reg.NotBefore = &NumericDate{Time: saved.NotBefore.Add(-leeway)}
+		}
+		if saved.IssuedAt != nil {
+			reg.IssuedAt = &NumericDate{Time: saved.IssuedAt.Add(-leeway)}
+		}
 		return claims.Valid()
 	}
 	return nil

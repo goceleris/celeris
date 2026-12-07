@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/celeristest"
@@ -121,11 +122,21 @@ func TestParseOptionsWithOwnClaimsStructAllThree(t *testing.T) {
 }
 
 // A claims struct the parser cannot read the registered claims from is
-// refused, and the cause names the fix.
+// refused per request, and the cause names the fix. (A constant type fails
+// at construction instead: TestNewPanicsForUnreadableClaimsType.)
 func TestParseOptionsWithUnreadableClaimsStruct(t *testing.T) {
+	// New checks the type with its first call to the factory; a factory that
+	// returns another type afterwards still gets the per-request refusal.
+	calls := 0
 	_, err := serveWithClaims(t, jwt.Config{
-		ClaimsFactory: func() jwt.Claims { return &plainClaims{} },
-		ParseOptions:  []jwt.ParserOption{jwt.WithIssuer("https://auth.example")},
+		ClaimsFactory: func() jwt.Claims {
+			calls++
+			if calls == 1 {
+				return &userClaims{}
+			}
+			return &plainClaims{}
+		},
+		ParseOptions: []jwt.ParserOption{jwt.WithIssuer("https://auth.example")},
 	}, jwt.MapClaims{"iss": "https://auth.example"})
 	var he *celeris.HTTPError
 	if !errors.As(err, &he) || he.Code != 401 {
@@ -136,5 +147,85 @@ func TestParseOptionsWithUnreadableClaimsStruct(t *testing.T) {
 	}
 	if msg := err.Error(); !strings.Contains(msg, "plainClaims") || !strings.Contains(msg, "RegisteredClaims") {
 		t.Errorf("error %q should name the claims type and say to embed RegisteredClaims", msg)
+	}
+}
+
+func mustPanic(t *testing.T, want string, f func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("did not panic")
+		}
+		if msg, _ := r.(string); !strings.Contains(msg, want) {
+			t.Fatalf("panic %v does not contain %q", r, want)
+		}
+	}()
+	f()
+}
+
+// A claims type the issuer, audience and subject options cannot read fails at
+// construction with the same message, not as a 401 on every request.
+func TestNewPanicsForUnreadableClaimsType(t *testing.T) {
+	for name, opt := range map[string]jwt.ParserOption{
+		"issuer":   jwt.WithIssuer("https://auth.example"),
+		"audience": jwt.WithAudience("api"),
+		"subject":  jwt.WithSubject("ada"),
+	} {
+		t.Run(name+"/factory", func(t *testing.T) {
+			mustPanic(t, "does not embed RegisteredClaims", func() {
+				jwt.New(jwt.Config{SigningKey: claimsSecret, ClaimsFactory: func() jwt.Claims { return &plainClaims{} }, ParseOptions: []jwt.ParserOption{opt}})
+			})
+		})
+		t.Run(name+"/template", func(t *testing.T) {
+			mustPanic(t, "embed jwt.RegisteredClaims", func() {
+				jwt.New(jwt.Config{SigningKey: claimsSecret, Claims: &plainClaims{}, ParseOptions: []jwt.ParserOption{opt}})
+			})
+		})
+	}
+	// Without the options, or with a readable type, nothing changes.
+	calls := 0
+	jwt.New(jwt.Config{SigningKey: claimsSecret, ClaimsFactory: func() jwt.Claims { calls++; return &plainClaims{} }})
+	if calls != 0 {
+		t.Errorf("the factory was called %d times at construction without the options", calls)
+	}
+	jwt.New(jwt.Config{SigningKey: claimsSecret, ClaimsFactory: func() jwt.Claims { return &userClaims{} }, ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}})
+	jwt.New(jwt.Config{SigningKey: claimsSecret, Claims: &userClaims{}, ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}})
+	jwt.New(jwt.Config{SigningKey: claimsSecret, ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}})
+}
+
+// A struct embedding *RegisteredClaims, without a Valid of its own, with a
+// token that has no registered claim: 401 with the reason, no panic.
+func TestNilEmbeddedRegisteredClaimsIs401(t *testing.T) {
+	for name, opts := range map[string][]jwt.ParserOption{"no options": nil, "issuer": {jwt.WithIssuer("x")}} {
+		t.Run(name, func(t *testing.T) {
+			_, err := serveWithClaims(t, jwt.Config{ClaimsFactory: func() jwt.Claims { return &userClaimsPtr{} }, ParseOptions: opts}, jwt.MapClaims{"role": "admin"})
+			var he *celeris.HTTPError
+			if !errors.As(err, &he) || he.Code != 401 {
+				t.Fatalf("got %v, want a 401 HTTPError", err)
+			}
+			if !strings.Contains(err.Error(), "no registered claims") {
+				t.Errorf("error does not say what is wrong: %v", err)
+			}
+		})
+	}
+}
+
+// WithLeeway through the middleware with the caller's struct.
+func TestLeewayWithOwnClaimsStruct(t *testing.T) {
+	soon := time.Now().Add(-30 * time.Second).Unix()
+	long := time.Now().Add(-5 * time.Minute).Unix()
+	cfg := jwt.Config{
+		ClaimsFactory: func() jwt.Claims { return &userClaims{} },
+		ParseOptions:  []jwt.ParserOption{jwt.WithLeeway(time.Minute)},
+	}
+	rec, err := serveWithClaims(t, cfg, jwt.MapClaims{"exp": soon})
+	if err != nil || rec.StatusCode != 204 {
+		t.Fatalf("inside the leeway: %v, status %d", err, rec.StatusCode)
+	}
+	_, err = serveWithClaims(t, cfg, jwt.MapClaims{"exp": long})
+	var he *celeris.HTTPError
+	if !errors.As(err, &he) || he.Code != 401 {
+		t.Fatalf("outside the leeway: got %v, want 401", err)
 	}
 }

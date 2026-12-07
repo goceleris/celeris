@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Claims types a caller can supply through ClaimsFactory.
@@ -218,9 +219,9 @@ func TestIssuerWithOwnStructEmbeddingRegisteredClaims(t *testing.T) {
 	}
 }
 
-// nilEmbed embeds *RegisteredClaims and has its own Valid, so a token that
-// carries no registered claims leaves the embedded pointer nil and reaches the
-// checks. An absent claim is a wrong claim: the plain sentinel, no panic.
+// nilEmbed embeds *RegisteredClaims and has its own Valid; nilEmbedPromoted
+// embeds it without one, so Valid is promoted from the nil pointer. A token
+// without any registered claim leaves the pointer nil.
 type nilEmbed struct {
 	*RegisteredClaims
 	Role string `json:"role"`
@@ -228,29 +229,165 @@ type nilEmbed struct {
 
 func (c *nilEmbed) Valid() error { return nil }
 
-func TestRegisteredChecksNilEmbeddedPointer(t *testing.T) {
-	checks := []struct {
-		name string
-		opt  ParserOption
-		want error
-	}{
-		{"issuer", WithIssuer("https://auth.example"), ErrInvalidIssuer},
-		{"subject", WithSubject("ada"), ErrInvalidSubject},
-		{"audience", WithAudience("api"), ErrInvalidAudience},
+type nilEmbedPromoted struct {
+	*RegisteredClaims
+	Role string `json:"role"`
+}
+
+// The parser refuses such a token with an error that says what is wrong, for
+// each option and with none, whether or not the struct has its own Valid. It
+// never reaches the promoted Valid, which would dereference the nil pointer.
+func TestParseRefusesNilEmbeddedRegisteredClaims(t *testing.T) {
+	opts := map[string]ParserOption{
+		"issuer":   WithIssuer("https://auth.example"),
+		"subject":  WithSubject("ada"),
+		"audience": WithAudience("api"),
+		"leeway":   WithLeeway(time.Minute),
+		"none":     WithValidMethods([]string{"HS256"}),
 	}
-	for _, ck := range checks {
-		t.Run(ck.name, func(t *testing.T) {
-			c := &nilEmbed{}
-			err := parseWith(t, ck.opt, c, MapClaims{"role": "admin"})
-			if c.RegisteredClaims != nil {
-				t.Fatal("test setup: the embedded pointer was allocated")
+	types := map[string]func() Claims{
+		"own Valid":      func() Claims { return &nilEmbed{} },
+		"promoted Valid": func() Claims { return &nilEmbedPromoted{} },
+	}
+	for tn, fresh := range types {
+		for on, opt := range opts {
+			t.Run(tn+"/"+on, func(t *testing.T) {
+				err := parseWith(t, opt, fresh(), MapClaims{"role": "admin"})
+				if err == nil {
+					t.Fatal("token accepted")
+				}
+				if !strings.Contains(err.Error(), "nil *RegisteredClaims") || !strings.Contains(err.Error(), "no registered claims") {
+					t.Errorf("error does not say what is wrong: %v", err)
+				}
+			})
+		}
+	}
+	// With one registered claim present the pointer is allocated and the
+	// token goes through.
+	c := &nilEmbedPromoted{}
+	if err := parseWith(t, WithSubject("ada"), c, MapClaims{"sub": "ada"}); err != nil {
+		t.Fatalf("token with a registered claim refused: %v", err)
+	}
+}
+
+// Called directly, an absent claim behind a nil embedded pointer is a wrong
+// claim (the plain sentinel), not an unreadable type.
+func TestRegisteredChecksNilEmbeddedPointerDirect(t *testing.T) {
+	c := &nilEmbed{}
+	if err := NewParser(WithIssuer("x")).checkIssuer(c); !errors.Is(err, ErrInvalidIssuer) || strings.Contains(err.Error(), "does not embed") {
+		t.Errorf("issuer: %v", err)
+	}
+	if err := NewParser(WithSubject("x")).checkSubject(c); !errors.Is(err, ErrInvalidSubject) || strings.Contains(err.Error(), "does not embed") {
+		t.Errorf("subject: %v", err)
+	}
+	if err := NewParser(WithAudience("x")).checkAudience(c); !errors.Is(err, ErrInvalidAudience) || strings.Contains(err.Error(), "does not embed") {
+		t.Errorf("audience: %v", err)
+	}
+}
+
+// WithLeeway on a claims struct: inside the leeway accepted, outside refused,
+// for exp, nbf and iat, with the struct embedding RegisteredClaims by value,
+// by pointer and nested, and with a Valid of its own that has to keep running.
+type leewayOwnValid struct {
+	RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (c *leewayOwnValid) Valid() error {
+	if c.Role == "banned" {
+		return errors.New("banned")
+	}
+	return c.RegisteredClaims.Valid()
+}
+
+func TestWithLeewayOnClaimsStruct(t *testing.T) {
+	carriers := []claimsCase{
+		{"*embedValue", func() Claims { return &embedValue{} }},
+		{"*embedPointer", func() Claims { return &embedPointer{} }},
+		{"*embedNested", func() Claims { return &embedNested{} }},
+		{"*RegisteredClaims", func() Claims { return &RegisteredClaims{} }},
+		{"MapClaims", func() Claims { return MapClaims{} }},
+		{"*leewayOwnValid", func() Claims { return &leewayOwnValid{} }},
+	}
+	now := time.Now()
+	leeway := time.Minute
+	cases := []struct {
+		name    string
+		payload MapClaims
+		want    error
+	}{
+		{"exp inside", MapClaims{"exp": now.Add(-30 * time.Second).Unix()}, nil},
+		{"exp outside", MapClaims{"exp": now.Add(-2 * time.Minute).Unix()}, ErrTokenExpired},
+		{"nbf inside", MapClaims{"nbf": now.Add(30 * time.Second).Unix()}, nil},
+		{"nbf outside", MapClaims{"nbf": now.Add(2 * time.Minute).Unix()}, ErrTokenNotValidYet},
+		{"iat inside", MapClaims{"iat": now.Add(30 * time.Second).Unix()}, nil},
+		{"iat outside", MapClaims{"iat": now.Add(2 * time.Minute).Unix()}, ErrTokenUsedBeforeIssued},
+	}
+	for _, cc := range carriers {
+		for _, tc := range cases {
+			t.Run(cc.name+"/"+tc.name, func(t *testing.T) {
+				c := cc.fresh()
+				err := parseWith(t, WithLeeway(leeway), c, tc.payload)
+				if tc.want == nil && err != nil {
+					t.Fatalf("inside the leeway, refused: %v", err)
+				}
+				if tc.want != nil && !errors.Is(err, tc.want) {
+					t.Fatalf("outside the leeway: got %v, want %v", err, tc.want)
+				}
+				// The claims keep the token's own times, not the shifted ones.
+				if rc, ok := RegisteredOf(c); ok && rc != nil {
+					for _, k := range []string{"exp", "nbf", "iat"} {
+						want, has := tc.payload[k].(int64)
+						var got *NumericDate
+						switch k {
+						case "exp":
+							got = rc.ExpiresAt
+						case "nbf":
+							got = rc.NotBefore
+						case "iat":
+							got = rc.IssuedAt
+						}
+						if has && got != nil && got.Unix() != want {
+							t.Errorf("%s was left shifted: %d, want %d", k, got.Unix(), want)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// A Valid of the struct's own that fails for another reason still refuses the
+// token inside the leeway: the leeway relaxes the time claims only.
+func TestWithLeewayKeepsOwnValidChecks(t *testing.T) {
+	payload := MapClaims{"exp": time.Now().Add(-30 * time.Second).Unix(), "role": "banned"}
+	err := parseWith(t, WithLeeway(time.Minute), &leewayOwnValid{}, payload)
+	if err == nil {
+		t.Fatal("a token the struct's own Valid refuses was accepted inside the leeway")
+	}
+}
+
+// CheckClaimsType is what the middleware calls at construction.
+func TestCheckClaimsType(t *testing.T) {
+	none := NewParser()
+	if none.ChecksRegisteredClaims() || none.CheckClaimsType(&taggedOnly{}) != nil {
+		t.Error("a parser without the options must accept any claims type")
+	}
+	for _, opt := range []ParserOption{WithIssuer("a"), WithAudience("a"), WithSubject("a")} {
+		p := NewParser(opt)
+		if !p.ChecksRegisteredClaims() {
+			t.Error("ChecksRegisteredClaims is false with an option set")
+		}
+		for _, ok := range []Claims{MapClaims{}, &RegisteredClaims{}, &embedValue{}, &embedPointer{}, &embedNested{}, embedValue{}, &nilEmbed{}} {
+			if err := p.CheckClaimsType(ok); err != nil {
+				t.Errorf("%T: %v", ok, err)
 			}
-			if !errors.Is(err, ck.want) {
-				t.Fatalf("got %v, want %v", err, ck.want)
+		}
+		for _, bad := range []Claims{&taggedOnly{}, &getterOnly{}} {
+			err := p.CheckClaimsType(bad)
+			if err == nil || !strings.Contains(err.Error(), "embed jwt.RegisteredClaims") {
+				t.Errorf("%T: got %v", bad, err)
 			}
-			if strings.Contains(err.Error(), "does not embed") {
-				t.Errorf("an absent claim was reported as an unreadable type: %v", err)
-			}
-		})
+		}
 	}
 }
