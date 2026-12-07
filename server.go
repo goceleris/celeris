@@ -132,13 +132,6 @@ type Server struct {
 	// so the atomic orders it.
 	listenDone chan struct{}
 
-	// abandoned is closed, once (abandonOnce), by a shutdown whose ctx ended
-	// before Listen had returned: the Start* call that is waiting for Listen
-	// stops waiting and returns, once the hooks have run (see listen).
-	// publishEngine makes it together with listenDone.
-	abandoned   chan struct{}
-	abandonOnce sync.Once
-
 	notFoundHandler         HandlerFunc
 	methodNotAllowedHandler HandlerFunc
 	errorHandler            func(*Context, error)
@@ -152,6 +145,14 @@ type Server struct {
 	// routesRegistered is set the first time handle() runs. Use() panics if
 	// it sees this true (see Use godoc for rationale).
 	routesRegistered bool
+
+	// abandoned is closed, once (abandonOnce), by a shutdown whose ctx ended
+	// before Listen had returned: the Start* call that is waiting for Listen
+	// stops waiting and returns, once the hooks have run (see listen).
+	// publishEngine makes it together with listenDone. Declared last, cold, so
+	// that no field the request path reads moves.
+	abandoned   chan struct{}
+	abandonOnce sync.Once
 }
 
 // New creates a Server with the given configuration.
