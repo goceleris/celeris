@@ -278,3 +278,61 @@ func TestNilEmbeddedOwnValidThatPanicsIs401(t *testing.T) {
 		t.Errorf("error does not say what is wrong: %v", err)
 	}
 }
+
+// Base sits between the caller's struct and RegisteredClaims behind a pointer.
+type Base struct {
+	jwt.RegisteredClaims
+}
+
+type userClaimsViaBase struct {
+	*Base
+	Role string `json:"role"`
+}
+
+type userClaimsViaBaseOwnValid struct {
+	*Base
+	Role string `json:"role"`
+}
+
+func (c *userClaimsViaBaseOwnValid) Valid() error { return nil }
+
+// A nil pointer above RegisteredClaims through the middleware: construction
+// works with the options (the zero value from the factory has the nil
+// pointer), and the requests answer as for a nil embedded *RegisteredClaims.
+func TestNilPointerAboveRegisteredClaimsThroughMiddleware(t *testing.T) {
+	noClaims := jwt.MapClaims{"role": "admin"}
+	var he *celeris.HTTPError
+
+	_, err := serveWithClaims(t, jwt.Config{ClaimsFactory: func() jwt.Claims { return &userClaimsViaBase{} }, ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}}, noClaims)
+	if !errors.As(err, &he) || he.Code != 401 || !strings.Contains(err.Error(), "Valid panicked") {
+		t.Fatalf("no own Valid: got %v, want 401 with the reason", err)
+	}
+	rec, err := serveWithClaims(t, jwt.Config{ClaimsFactory: func() jwt.Claims { return &userClaimsViaBaseOwnValid{} }}, noClaims)
+	if err != nil || rec.StatusCode != 204 {
+		t.Fatalf("own Valid, no options: %v, status %d, want 204", err, rec.StatusCode)
+	}
+	_, err = serveWithClaims(t, jwt.Config{ClaimsFactory: func() jwt.Claims { return &userClaimsViaBaseOwnValid{} }, ParseOptions: []jwt.ParserOption{jwt.WithSubject("ada")}}, noClaims)
+	if !errors.As(err, &he) || he.Code != 401 || !errors.Is(err, jwt.ErrInvalidSubject) {
+		t.Fatalf("own Valid, subject option: got %v, want 401 ErrInvalidSubject", err)
+	}
+	rec, err = serveWithClaims(t, jwt.Config{ClaimsFactory: func() jwt.Claims { return &userClaimsViaBase{} }, ParseOptions: []jwt.ParserOption{jwt.WithIssuer("https://auth.example")}}, jwt.MapClaims{"iss": "https://auth.example"})
+	if err != nil || rec.StatusCode != 204 {
+		t.Fatalf("registered claims present: %v, status %d, want 204", err, rec.StatusCode)
+	}
+}
+
+// A typed nil Config.Claims template (or a factory returning one) with an
+// option: New checks the type and builds, as on main.
+func TestNewWithTypedNilTemplate(t *testing.T) {
+	jwt.New(jwt.Config{SigningKey: claimsSecret, Claims: (*userClaims)(nil), ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}})
+	jwt.New(jwt.Config{SigningKey: claimsSecret, Claims: (*userClaimsPtr)(nil), ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}})
+	jwt.New(jwt.Config{SigningKey: claimsSecret, ClaimsFactory: func() jwt.Claims { return (*userClaimsViaBase)(nil) }, ParseOptions: []jwt.ParserOption{jwt.WithAudience("x")}})
+	mustPanic(t, "does not embed RegisteredClaims", func() {
+		jwt.New(jwt.Config{SigningKey: claimsSecret, Claims: (*plainClaims)(nil), ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}})
+	})
+	// The typed nil template still serves: cloneClaims makes a fresh value.
+	rec, err := serveWithClaims(t, jwt.Config{Claims: (*userClaims)(nil), ParseOptions: []jwt.ParserOption{jwt.WithIssuer("https://auth.example")}}, jwt.MapClaims{"iss": "https://auth.example"})
+	if err != nil || rec.StatusCode != 204 {
+		t.Fatalf("typed nil template: %v, status %d", err, rec.StatusCode)
+	}
+}

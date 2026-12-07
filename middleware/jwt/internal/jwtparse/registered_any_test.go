@@ -169,22 +169,22 @@ func TestRegisteredChecksValueForms(t *testing.T) {
 	}
 	for name, c := range forms {
 		t.Run(name, func(t *testing.T) {
-			if err := NewParser(WithIssuer("iss-a")).checkIssuer(c); err != nil {
+			if err := NewParser(WithIssuer("iss-a")).issuerError(c); err != nil {
 				t.Errorf("issuer, right: %v", err)
 			}
-			if err := NewParser(WithIssuer("iss-x")).checkIssuer(c); !errors.Is(err, ErrInvalidIssuer) {
+			if err := NewParser(WithIssuer("iss-x")).issuerError(c); !errors.Is(err, ErrInvalidIssuer) {
 				t.Errorf("issuer, wrong: %v", err)
 			}
-			if err := NewParser(WithSubject("sub-a")).checkSubject(c); err != nil {
+			if err := NewParser(WithSubject("sub-a")).subjectError(c); err != nil {
 				t.Errorf("subject, right: %v", err)
 			}
-			if err := NewParser(WithSubject("sub-x")).checkSubject(c); !errors.Is(err, ErrInvalidSubject) {
+			if err := NewParser(WithSubject("sub-x")).subjectError(c); !errors.Is(err, ErrInvalidSubject) {
 				t.Errorf("subject, wrong: %v", err)
 			}
-			if err := NewParser(WithAudience("aud-b")).checkAudience(c); err != nil {
+			if err := NewParser(WithAudience("aud-b")).audienceError(c); err != nil {
 				t.Errorf("audience, right: %v", err)
 			}
-			if err := NewParser(WithAudience("aud-x")).checkAudience(c); !errors.Is(err, ErrInvalidAudience) {
+			if err := NewParser(WithAudience("aud-x")).audienceError(c); !errors.Is(err, ErrInvalidAudience) {
 				t.Errorf("audience, wrong: %v", err)
 			}
 		})
@@ -383,13 +383,13 @@ func TestParseDoesNotRecoverOtherPanics(t *testing.T) {
 // claim (the plain sentinel), not an unreadable type.
 func TestRegisteredChecksNilEmbeddedPointerDirect(t *testing.T) {
 	c := &nilEmbed{}
-	if err := NewParser(WithIssuer("x")).checkIssuer(c); !errors.Is(err, ErrInvalidIssuer) || strings.Contains(err.Error(), "does not embed") {
+	if err := NewParser(WithIssuer("x")).issuerError(c); !errors.Is(err, ErrInvalidIssuer) || strings.Contains(err.Error(), "does not embed") {
 		t.Errorf("issuer: %v", err)
 	}
-	if err := NewParser(WithSubject("x")).checkSubject(c); !errors.Is(err, ErrInvalidSubject) || strings.Contains(err.Error(), "does not embed") {
+	if err := NewParser(WithSubject("x")).subjectError(c); !errors.Is(err, ErrInvalidSubject) || strings.Contains(err.Error(), "does not embed") {
 		t.Errorf("subject: %v", err)
 	}
-	if err := NewParser(WithAudience("x")).checkAudience(c); !errors.Is(err, ErrInvalidAudience) || strings.Contains(err.Error(), "does not embed") {
+	if err := NewParser(WithAudience("x")).audienceError(c); !errors.Is(err, ErrInvalidAudience) || strings.Contains(err.Error(), "does not embed") {
 		t.Errorf("audience: %v", err)
 	}
 }
@@ -497,6 +497,143 @@ func TestCheckClaimsType(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "embed jwt.RegisteredClaims") {
 				t.Errorf("%T: got %v", bad, err)
 			}
+		}
+	}
+}
+
+// A nil pointer ABOVE RegisteredClaims (exported types: encoding/json cannot
+// allocate an embedded pointer to an unexported struct): the claims struct embeds *Mid2 (depth
+// 2) or *top3 -> *Mid3 (depth 3), the pointed-to struct embeds
+// RegisteredClaims, and a token without registered claims leaves the first
+// pointer nil. Treated exactly as a nil embedded *RegisteredClaims.
+type Mid2 struct {
+	RegisteredClaims
+}
+
+type nilAbove2 struct {
+	*Mid2
+	Role string `json:"role"`
+}
+
+type nilAbove2Own struct {
+	*Mid2
+	Role string `json:"role"`
+}
+
+func (c *nilAbove2Own) Valid() error { return nil }
+
+type Mid3 struct {
+	*Mid2
+}
+
+type nilAbove3 struct {
+	*Mid3
+	Role string `json:"role"`
+}
+
+type nilAbove3Own struct {
+	*Mid3
+	Role string `json:"role"`
+}
+
+func (c *nilAbove3Own) Valid() error { return nil }
+
+func TestParseNilPointerAboveRegisteredClaims(t *testing.T) {
+	payload := MapClaims{"role": "admin"}
+	readers := map[string]struct {
+		opt  ParserOption
+		want error
+	}{
+		"issuer":   {WithIssuer("https://auth.example"), ErrInvalidIssuer},
+		"subject":  {WithSubject("ada"), ErrInvalidSubject},
+		"audience": {WithAudience("api"), ErrInvalidAudience},
+	}
+	others := map[string]ParserOption{
+		"leeway": WithLeeway(time.Minute),
+		"none":   WithValidMethods([]string{"HS256"}),
+	}
+	promoted := map[string]func() Claims{
+		"depth 2": func() Claims { return &nilAbove2{} },
+		"depth 3": func() Claims { return &nilAbove3{} },
+	}
+	own := map[string]func() Claims{
+		"depth 2": func() Claims { return &nilAbove2Own{} },
+		"depth 3": func() Claims { return &nilAbove3Own{} },
+	}
+	for dn, fresh := range promoted {
+		t.Run("no own Valid, "+dn, func(t *testing.T) {
+			all := map[string]ParserOption{}
+			for n, r := range readers {
+				all[n] = r.opt
+			}
+			for n, o := range others {
+				all[n] = o
+			}
+			for n, opt := range all {
+				t.Run(n, func(t *testing.T) {
+					err := parseWith(t, opt, fresh(), payload)
+					if err == nil || !strings.Contains(err.Error(), "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked") {
+						t.Fatalf("got %v, want the refusal with the reason", err)
+					}
+				})
+			}
+		})
+	}
+	for dn, fresh := range own {
+		t.Run("own Valid, "+dn, func(t *testing.T) {
+			for n, opt := range others {
+				t.Run(n, func(t *testing.T) {
+					if err := parseWith(t, opt, fresh(), payload); err != nil {
+						t.Fatalf("refused, the struct's own Valid accepts it: %v", err)
+					}
+				})
+			}
+			for n, r := range readers {
+				t.Run(n, func(t *testing.T) {
+					err := parseWith(t, r.opt, fresh(), payload)
+					if !errors.Is(err, r.want) || !strings.Contains(err.Error(), "the token has no registered claims") {
+						t.Fatalf("got %v, want %v as an absent claim", err, r.want)
+					}
+				})
+			}
+		})
+	}
+	// With the registered claims present the pointers are allocated, and
+	// the checks and the leeway read through them.
+	for dn, fresh := range promoted {
+		t.Run("present, "+dn, func(t *testing.T) {
+			full := MapClaims{"iss": "https://auth.example", "sub": "ada", "aud": "api", "exp": time.Now().Add(-30 * time.Second).Unix()}
+			for n, r := range readers {
+				if err := parseWith(t, r.opt, fresh(), full); !errors.Is(err, ErrTokenExpired) {
+					t.Errorf("%s without leeway: got %v, want expired", n, err)
+				}
+			}
+			if err := parseWith(t, WithLeeway(time.Minute), fresh(), full); err != nil {
+				t.Errorf("inside the leeway: %v", err)
+			}
+			p := NewParser(WithLeeway(time.Minute), WithIssuer("https://auth.example"), WithAudience("api"), WithSubject("ada"))
+			key := hmacKey()
+			tok := mustSignToken(t, SigningMethodHS256, full, key)
+			if _, err := p.ParseWithClaims(tok, fresh(), func(_ *Token) (any, error) { return key, nil }); err != nil {
+				t.Errorf("all options, right values: %v", err)
+			}
+		})
+	}
+}
+
+// The construction check reads the type, not the value: a typed nil template
+// and a struct whose embedded pointers are nil are checked without touching
+// them.
+func TestCheckClaimsTypeReadsTheType(t *testing.T) {
+	p := NewParser(WithIssuer("x"))
+	for _, c := range []Claims{(*embedValue)(nil), (*embedPointer)(nil), &nilAbove2{}, &nilAbove3{}, (*nilAbove3)(nil), &embedPointer{}} {
+		if err := CheckClaimsType(p, c); err != nil {
+			t.Errorf("%T: %v", c, err)
+		}
+	}
+	for _, c := range []Claims{(*taggedOnly)(nil), &taggedOnly{}} {
+		if err := CheckClaimsType(p, c); err == nil || !strings.Contains(err.Error(), "embed jwt.RegisteredClaims") {
+			t.Errorf("%T: got %v", c, err)
 		}
 	}
 }

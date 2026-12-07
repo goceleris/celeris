@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -356,19 +357,22 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 		}
 	}
 
-	// 10. Parser-level issuer/audience checks.
-	if p.issuer != "" {
-		if err := p.checkIssuer(claims); err != nil {
+	// 10. Parser-level issuer/audience checks. checkIssuer, checkAudience and
+	// checkSubject are the small checks for the built-in claims types, inlined
+	// here as before (false for any other type); the *Error functions run only
+	// when they say no: they read the caller's own struct and build the error.
+	if p.issuer != "" && !p.checkIssuer(claims) {
+		if err := p.issuerError(claims); err != nil {
 			return token, err
 		}
 	}
-	if p.audience != "" {
-		if err := p.checkAudience(claims); err != nil {
+	if p.audience != "" && !p.checkAudience(claims) {
+		if err := p.audienceError(claims); err != nil {
 			return token, err
 		}
 	}
-	if p.subject != "" {
-		if err := p.checkSubject(claims); err != nil {
+	if p.subject != "" && !p.checkSubject(claims) {
+		if err := p.subjectError(claims); err != nil {
 			return token, err
 		}
 	}
@@ -384,11 +388,12 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 // RegisteredClaims the one rule for reading the registered claims from a
 // caller's own struct.
 //
-// registeredPointer is tried first: through an embedded *RegisteredClaims that
-// is nil (a token without registered claims) it returns nil instead of
-// dereferencing the nil pointer, and it copies nothing. registeredValue only
-// serves a struct that embeds RegisteredClaims by value and is itself passed
-// by value, which the pointer method set does not reach.
+// RegisteredOf uses them only when no pointer lies between the claims value
+// and its RegisteredClaims (a promoted method would dereference such a
+// pointer). registeredPointer is tried first: through an embedded
+// *RegisteredClaims that is nil it returns nil, and it copies nothing.
+// registeredValue only serves a struct that embeds RegisteredClaims by value
+// and is itself passed by value, which the pointer method set does not reach.
 type registeredPointer interface {
 	registeredClaimsPtr() *RegisteredClaims
 }
@@ -398,9 +403,22 @@ type registeredValue interface {
 }
 
 // RegisteredOf returns the embedded registered claims of a claims type. The
-// result is nil, with ok true, when the type embeds a nil *RegisteredClaims:
-// the claim is absent. ok is false when the type embeds nothing readable.
+// result is nil, with ok true, when a pointer on the way to them is nil (the
+// embedded *RegisteredClaims, or a pointer to a struct that embeds it): the
+// token has no registered claims and every claim is absent. ok is false when
+// the type embeds nothing readable.
+//
+// When no pointer lies between the claims value and its RegisteredClaims, the
+// promoted methods are used. Otherwise the path is walked with reflect, so a
+// nil intermediate pointer is seen instead of dereferenced.
 func RegisteredOf(claims Claims) (rc *RegisteredClaims, ok bool) {
+	p := registeredPathOf(reflect.TypeOf(claims))
+	if !p.ok {
+		return nil, false
+	}
+	if p.throughPointer {
+		return walkRegistered(claims, p), true
+	}
 	if c, isPtr := claims.(registeredPointer); isPtr {
 		return c.registeredClaimsPtr(), true
 	}
@@ -431,8 +449,8 @@ func embeddedRegisteredNil(claims Claims) bool {
 	case *RegisteredClaims, RegisteredClaims, MapClaims:
 		return false
 	}
-	c, ok := claims.(registeredPointer)
-	return ok && c.registeredClaimsPtr() == nil
+	rc, ok := RegisteredOf(claims)
+	return ok && rc == nil
 }
 
 // validNilEmbedded calls Valid on a claims struct whose embedded
@@ -443,6 +461,8 @@ func embeddedRegisteredNil(claims Claims) bool {
 // a panic in Valid for any other claims value is not caught here.
 func validNilEmbedded(claims Claims) (err error) {
 	defer func() {
+		// A Valid that panics with http.ErrAbortHandler here also becomes
+		// this refusal (a 401) rather than an aborted response.
 		if r := recover(); r != nil {
 			err = fmt.Errorf("the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked: %v", r)
 		}
@@ -479,7 +499,9 @@ func CheckClaimsType(p *Parser, claims Claims) error {
 	case *RegisteredClaims, RegisteredClaims, MapClaims:
 		return nil
 	}
-	if _, ok := RegisteredOf(claims); ok {
+	// The type decides, not the value: a typed nil template or a struct whose
+	// embedded pointers are still nil is checked the same way.
+	if registeredPathOf(reflect.TypeOf(claims)).ok {
 		return nil
 	}
 	switch {
@@ -493,7 +515,62 @@ func CheckClaimsType(p *Parser, claims Claims) error {
 	return nil
 }
 
-func (p *Parser) checkIssuer(claims Claims) error {
+func (p *Parser) checkIssuer(claims Claims) bool {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		return c.Issuer == p.issuer
+	case RegisteredClaims:
+		return c.Issuer == p.issuer
+	case MapClaims:
+		iss, _ := c["iss"].(string)
+		return iss == p.issuer
+	}
+	return false
+}
+
+func (p *Parser) checkAudience(claims Claims) bool {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		for _, a := range c.Audience {
+			if a == p.audience {
+				return true
+			}
+		}
+	case RegisteredClaims:
+		for _, a := range c.Audience {
+			if a == p.audience {
+				return true
+			}
+		}
+	case MapClaims:
+		switch aud := c["aud"].(type) {
+		case string:
+			return aud == p.audience
+		case []any:
+			for _, a := range aud {
+				if s, ok := a.(string); ok && s == p.audience {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (p *Parser) checkSubject(claims Claims) bool {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		return c.Subject == p.subject
+	case RegisteredClaims:
+		return c.Subject == p.subject
+	case MapClaims:
+		sub, _ := c["sub"].(string)
+		return sub == p.subject
+	}
+	return false
+}
+
+func (p *Parser) issuerError(claims Claims) error {
 	switch c := claims.(type) {
 	case *RegisteredClaims:
 		if c.Issuer == p.issuer {
@@ -522,7 +599,7 @@ func (p *Parser) checkIssuer(claims Claims) error {
 	return ErrInvalidIssuer
 }
 
-func (p *Parser) checkAudience(claims Claims) error {
+func (p *Parser) audienceError(claims Claims) error {
 	switch c := claims.(type) {
 	case *RegisteredClaims:
 		if p.hasAudience(c.Audience) {
@@ -569,7 +646,7 @@ func (p *Parser) hasAudience(aud Audience) bool {
 	return false
 }
 
-func (p *Parser) checkSubject(claims Claims) error {
+func (p *Parser) subjectError(claims Claims) error {
 	switch c := claims.(type) {
 	case *RegisteredClaims:
 		if c.Subject == p.subject {
@@ -684,11 +761,10 @@ func validateClaimsWithLeeway(claims Claims, leeway time.Duration) error {
 		// Valid again with the registered times moved by the leeway, so the
 		// struct's own checks all run and only the time claims are relaxed.
 		// The times are put back before this returns.
-		rc, ok := claims.(registeredPointer)
+		reg, ok := RegisteredOf(claims)
 		if !ok {
 			return claims.Valid()
 		}
-		reg := rc.registeredClaimsPtr()
 		if reg == nil {
 			return validNilEmbedded(claims)
 		}
