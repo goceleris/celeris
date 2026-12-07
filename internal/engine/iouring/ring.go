@@ -42,6 +42,23 @@ func MaxWorkersForMemlock() int {
 	return maxByMemlock
 }
 
+// MemlockLimit returns the RLIMIT_MEMLOCK soft limit in bytes, and false when
+// it is unlimited or cannot be read. Start-up only: the adaptive engine names
+// it in the line that says why it runs without io_uring.
+func MemlockLimit() (bytes uint64, ok bool) {
+	var rlim unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &rlim); err != nil || rlim.Cur == ^uint64(0) {
+		return 0, false
+	}
+	return rlim.Cur, true
+}
+
+// MemlockBytesFor returns the RLIMIT_MEMLOCK soft limit, in bytes, that
+// funds workers io_uring workers: the budget MaxWorkersForMemlock divides by.
+func MemlockBytesFor(workers int) uint64 {
+	return uint64(max(workers, 0)) * minMemlockPerWorker
+}
+
 // memlockCeiling is the worker ceiling RLIMIT_MEMLOCK imposes (-1: none). A
 // variable so a test can stand in a ceiling without a ring having to fit it.
 var memlockCeiling = MaxWorkersForMemlock

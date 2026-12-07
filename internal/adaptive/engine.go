@@ -222,6 +222,57 @@ func ioUringViable(p engine.CapabilityProfile, cfg resource.Config) bool {
 	return true
 }
 
+// memlockHoldsIOUringOff reports whether the only thing that keeps io_uring out
+// of the adaptive engine on this host is RLIMIT_MEMLOCK: the kernel has the
+// fast tier and the limit funds fewer workers (funded) than the engines start
+// (want). It reads what ioUringViable reads and answers the same way for the
+// memlock gate.
+func memlockHoldsIOUringOff(p engine.CapabilityProfile, cfg resource.Config) (funded, want int, held bool) {
+	if !p.IOUringTier.Available() {
+		return 0, 0, false
+	}
+	bundlesEra := p.KernelMajor > 6 || (p.KernelMajor == 6 && p.KernelMinor >= 10)
+	fastTier := p.DeferTaskrun && p.SingleIssuer && p.MultishotRecv && p.ProvidedBuffers
+	if !bundlesEra && !fastTier {
+		return 0, 0, false
+	}
+	want = cfg.Resources.Resolve().Workers
+	if maxW := maxWorkersForMemlock(); maxW != -1 && maxW < want {
+		return maxW, want, true
+	}
+	return 0, 0, false
+}
+
+// memlockLimitBytes and memlockBytesFor are the memlock figures the start-up
+// line carries, behind vars so a test can stand in a limit.
+var (
+	memlockLimitBytes = iouring.MemlockLimit
+	memlockBytesFor   = iouring.MemlockBytesFor
+)
+
+// logMemlockHeldIOUringOff says, once at New, that the adaptive engine starts
+// without io_uring (and never switches to it) because RLIMIT_MEMLOCK funds fewer
+// workers than the engine starts: it names the limit found and the value that
+// would be enough. Nothing is logged when the operator chose the engine with
+// CELERIS_ADAPTIVE_START, or when something other than memlock rules io_uring
+// out.
+func logMemlockHeldIOUringOff(logger *slog.Logger, p engine.CapabilityProfile, cfg resource.Config) {
+	if v := os.Getenv("CELERIS_ADAPTIVE_START"); v == "iouring" || v == "epoll" {
+		return
+	}
+	funded, want, held := memlockHoldsIOUringOff(p, cfg)
+	if !held {
+		return
+	}
+	cur, _ := memlockLimitBytes()
+	logger.Warn("adaptive engine: io_uring is not used, RLIMIT_MEMLOCK funds fewer workers than the engine starts",
+		"memlock_limit_bytes", cur,
+		"workers_funded", funded,
+		"workers_needed", want,
+		"memlock_needed_bytes", memlockBytesFor(want),
+		"hint", "raise the limit to at least memlock_needed_bytes (`ulimit -l`, systemd LimitMEMLOCK=, or a container's --ulimit memlock) to let the engine use io_uring")
+}
+
 // maxWorkersForMemlock is the io_uring memlock worker-ceiling probe behind a var
 // so tests can inject a low cap without mutating the process RLIMIT_MEMLOCK.
 var maxWorkersForMemlock = iouring.MaxWorkersForMemlock
@@ -391,6 +442,9 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// constructing an engine, so it is cheap enough for the start decision.
 	profile := probe.Probe()
 	startType := chooseStartEngine(profile, cfg)
+	if startType == engine.Epoll {
+		logMemlockHeldIOUringOff(logger, profile, cfg)
+	}
 
 	sampler := newLiveSampler(cpuMon)
 
