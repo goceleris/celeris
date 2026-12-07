@@ -160,8 +160,59 @@ func insertStatic(parent *node, text string) *node {
 	return child
 }
 
+// searchAfterStatic finishes search's loop for the siblings that follow the
+// static child taken, which took the whole of the path and holds no route: it
+// tries their parameter and catch-all children for that path, which is
+// taken.path byte for byte, in order, exactly as search's loop would. A static
+// child among them cannot match: the static children of one node start with
+// distinct bytes (insertStatic adds a static child only when no static sibling
+// shares its first byte, and a split keeps the first byte), and the path starts
+// with the first byte of taken.
+//
+// It is out of line, and search returns its result rather than continuing its
+// loop, so that the compiler still predicts search's recursive call after a
+// static match as the likely path and lays that call out as the fall-through,
+// as before celeris#1529: a block that continues the loop there is predicted
+// instead, and the call then sits behind a taken jump that every static match
+// pays. It is declared before search to keep search's code where it was before
+// celeris#1529 (amd64: at 0 mod 64); that holds only until code before it
+// changes.
+//
+//go:noinline
+func searchAfterStatic(taken *node, params *Params, siblings []*node) ([]HandlerFunc, string, bool) {
+	path := taken.path
+	for _, ch := range siblings {
+		switch ch.nType {
+		case param:
+			end := findSegmentEnd(path)
+			if end == 0 {
+				continue
+			}
+			*params = append(*params, Param{Key: ch.paramKey, Value: path[:end]})
+			remaining := path[end:]
+			if remaining == "" {
+				if ch.handlers != nil {
+					return ch.handlers, ch.fullPath, ch.async
+				}
+				*params = (*params)[:len(*params)-1]
+				continue
+			}
+			if handlers, fp, as := search(ch, remaining, params); handlers != nil {
+				return handlers, fp, as
+			}
+			*params = (*params)[:len(*params)-1]
+
+		case catchAll:
+			*params = append(*params, Param{Key: ch.paramKey, Value: "/" + path})
+			return ch.handlers, ch.fullPath, ch.async
+		}
+	}
+	return nil, "", false
+}
+
 func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) {
-	for _, ch := range n.children {
+	children := n.children
+	for i, ch := range children {
 		switch ch.nType {
 		case static:
 			if len(path) >= len(ch.path) && path[:len(ch.path)] == ch.path {
@@ -179,8 +230,9 @@ func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) 
 					// This node takes the whole request but holds no route, as the
 					// shared prefix of two longer static routes does ("se" of
 					// "settings" and "search"). The siblings that follow, a
-					// parameter or a catch-all, still get their turn.
-					continue
+					// parameter or a catch-all, still get their turn, in
+					// searchAfterStatic.
+					return searchAfterStatic(ch, params, children[i+1:len(children):len(children)])
 				}
 				if handlers, fp, as := search(ch, remaining, params); handlers != nil {
 					return handlers, fp, as
