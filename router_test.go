@@ -307,10 +307,10 @@ func TestCatchAllDedup(t *testing.T) {
 	if handlers == nil {
 		t.Fatal("expected handlers for /files/a.txt")
 	}
-	// Both registrations should share the same catchall node.
-	// The first key ("filepath") wins because it created the node.
-	if len(params) != 1 || params[0].Key != "filepath" {
-		t.Fatalf("expected param key 'filepath', got %+v", params)
+	// Both registrations share the same catchall node. The second replaces the
+	// handler, so its name ("path") is the one the handler reads.
+	if len(params) != 1 || params[0].Key != "path" {
+		t.Fatalf("expected param key 'path', got %+v", params)
 	}
 }
 
