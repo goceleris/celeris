@@ -78,9 +78,11 @@ type RegisteredClaims struct {
 	ID        string       `json:"jti,omitempty"`
 }
 
-// registeredClaims returns a copy of c. It exists to be promoted (see
-// [registeredCarrier]).
+// registeredClaims and registeredClaimsPtr exist to be promoted by embedding
+// (see [registeredPointer] and [registeredValue]).
 func (c RegisteredClaims) registeredClaims() RegisteredClaims { return c }
+
+func (c *RegisteredClaims) registeredClaimsPtr() *RegisteredClaims { return c }
 
 // Valid validates exp, nbf, and iat claims against the current time.
 func (c RegisteredClaims) Valid() error {

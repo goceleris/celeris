@@ -368,14 +368,38 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 	return token, nil
 }
 
-// registeredCarrier is satisfied by every claims type that embeds
-// [RegisteredClaims], by value or by pointer, at any depth: the method is
-// promoted from the embedded field. It is unexported so no type outside this
-// package can implement it any other way, which makes embedding
+// registeredPointer and registeredValue are satisfied by every claims type
+// that embeds [RegisteredClaims], by value or by pointer, at any depth: the
+// methods are promoted from the embedded field. They are unexported so no type
+// outside this package can implement them any other way, which makes embedding
 // RegisteredClaims the one rule for reading the registered claims from a
 // caller's own struct.
-type registeredCarrier interface {
+//
+// registeredPointer is tried first: through an embedded *RegisteredClaims that
+// is nil (a token without registered claims) it returns nil instead of
+// dereferencing the nil pointer, and it copies nothing. registeredValue only
+// serves a struct that embeds RegisteredClaims by value and is itself passed
+// by value, which the pointer method set does not reach.
+type registeredPointer interface {
+	registeredClaimsPtr() *RegisteredClaims
+}
+
+type registeredValue interface {
 	registeredClaims() RegisteredClaims
+}
+
+// registeredOf returns the embedded registered claims of a claims type. The
+// result is nil, with ok true, when the type embeds a nil *RegisteredClaims:
+// the claim is absent. ok is false when the type embeds nothing readable.
+func registeredOf(claims Claims) (rc *RegisteredClaims, ok bool) {
+	if c, isPtr := claims.(registeredPointer); isPtr {
+		return c.registeredClaimsPtr(), true
+	}
+	if c, isVal := claims.(registeredValue); isVal {
+		v := c.registeredClaims()
+		return &v, true
+	}
+	return nil, false
 }
 
 // errUnreadableClaims is returned when a claims type is neither one of the
@@ -404,11 +428,11 @@ func (p *Parser) checkIssuer(claims Claims) error {
 			return nil
 		}
 	default:
-		rc, ok := claims.(registeredCarrier)
+		rc, ok := registeredOf(claims)
 		if !ok {
 			return errUnreadableClaims(ErrInvalidIssuer, claims, "WithIssuer")
 		}
-		if rc.registeredClaims().Issuer == p.issuer {
+		if rc != nil && rc.Issuer == p.issuer {
 			return nil
 		}
 	}
@@ -439,11 +463,11 @@ func (p *Parser) checkAudience(claims Claims) error {
 			}
 		}
 	default:
-		rc, ok := claims.(registeredCarrier)
+		rc, ok := registeredOf(claims)
 		if !ok {
 			return errUnreadableClaims(ErrInvalidAudience, claims, "WithAudience")
 		}
-		if p.hasAudience(rc.registeredClaims().Audience) {
+		if rc != nil && p.hasAudience(rc.Audience) {
 			return nil
 		}
 	}
@@ -474,11 +498,11 @@ func (p *Parser) checkSubject(claims Claims) error {
 			return nil
 		}
 	default:
-		rc, ok := claims.(registeredCarrier)
+		rc, ok := registeredOf(claims)
 		if !ok {
 			return errUnreadableClaims(ErrInvalidSubject, claims, "WithSubject")
 		}
-		if rc.registeredClaims().Subject == p.subject {
+		if rc != nil && rc.Subject == p.subject {
 			return nil
 		}
 	}

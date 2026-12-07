@@ -217,3 +217,40 @@ func TestIssuerWithOwnStructEmbeddingRegisteredClaims(t *testing.T) {
 		t.Fatalf("claims not decoded: %+v", c)
 	}
 }
+
+// nilEmbed embeds *RegisteredClaims and has its own Valid, so a token that
+// carries no registered claims leaves the embedded pointer nil and reaches the
+// checks. An absent claim is a wrong claim: the plain sentinel, no panic.
+type nilEmbed struct {
+	*RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (c *nilEmbed) Valid() error { return nil }
+
+func TestRegisteredChecksNilEmbeddedPointer(t *testing.T) {
+	checks := []struct {
+		name string
+		opt  ParserOption
+		want error
+	}{
+		{"issuer", WithIssuer("https://auth.example"), ErrInvalidIssuer},
+		{"subject", WithSubject("ada"), ErrInvalidSubject},
+		{"audience", WithAudience("api"), ErrInvalidAudience},
+	}
+	for _, ck := range checks {
+		t.Run(ck.name, func(t *testing.T) {
+			c := &nilEmbed{}
+			err := parseWith(t, ck.opt, c, MapClaims{"role": "admin"})
+			if c.RegisteredClaims != nil {
+				t.Fatal("test setup: the embedded pointer was allocated")
+			}
+			if !errors.Is(err, ck.want) {
+				t.Fatalf("got %v, want %v", err, ck.want)
+			}
+			if strings.Contains(err.Error(), "does not embed") {
+				t.Errorf("an absent claim was reported as an unreadable type: %v", err)
+			}
+		})
+	}
+}
