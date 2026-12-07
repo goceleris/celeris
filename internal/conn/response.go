@@ -1278,6 +1278,13 @@ func statusText(code int) string {
 // h1 streaming support — h1ResponseAdapter implements stream.Streamer.
 
 func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedHeader(status, headers)
+	}
+	return a.streamHeader(status, headers)
+}
+
+func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
@@ -1368,14 +1375,14 @@ const (
 	gateSwapped = 1 << 31
 )
 
-// enterStream reports whether the call is counted: it runs on the pre-Detach
-// side and must be ended with leaveStream (deferred, so that a panic out of
-// the hook cannot leave the count up, which a swap would wait on for good).
-// False: the adapter is detached, there is nothing to leave.
+// enterStream counts a call that found the adapter not yet detached (WriteHeader,
+// Write, Flush and Close look at gateSwapped first, inline, so that a call on the
+// detached side costs one load). It reports whether the call is counted: it runs
+// on the pre-Detach side and must be ended with leaveStream (deferred, so that a
+// panic out of the hook cannot leave the count up, which a swap would wait on
+// for good). False: the swap finished in between, the adapter is detached, and
+// there is nothing to leave.
 func (a *h1ResponseAdapter) enterStream() bool {
-	if a.gate.Load()&gateSwapped != 0 {
-		return false
-	}
 	if a.gate.Add(1)&gateClosing == 0 {
 		return true
 	}
@@ -1472,6 +1479,13 @@ func (a *h1ResponseAdapter) headResponse() bool {
 }
 
 func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedChunk(data)
+	}
+	return a.streamChunk(data)
+}
+
+func (a *h1ResponseAdapter) countedChunk(data []byte) error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
@@ -1589,9 +1603,20 @@ func (a *h1ResponseAdapter) streamComplete() bool {
 // which a Flush cannot change, see StreamWriter.Flush). It reports what the
 // engine says of the connection, as Write does.
 func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedFlush()
+	}
+	return a.streamFlush()
+}
+
+func (a *h1ResponseAdapter) countedFlush() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
+	return a.streamFlush()
+}
+
+func (a *h1ResponseAdapter) streamFlush() error {
 	if a.werr != nil {
 		return a.werr
 	}
@@ -1599,9 +1624,20 @@ func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
 }
 
 func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedClose()
+	}
+	return a.streamClose()
+}
+
+func (a *h1ResponseAdapter) countedClose() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
+	return a.streamClose()
+}
+
+func (a *h1ResponseAdapter) streamClose() error {
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
 	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
