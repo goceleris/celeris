@@ -49,7 +49,8 @@ func advertisedSettings(t *testing.T, addr string) map[http2.SettingID]uint32 {
 // TestH2CAdvertisedFrameSizeAndWindow reads the SETTINGS frame a std server
 // sends and checks the two values Config.MaxFrameSize and
 // Config.InitialWindowSize decide. A zero Config advertises 1 MiB for both, as
-// x/net's server does by default; a set value is advertised as it is set.
+// x/net's server does by default; a set value is advertised as it is set, except that std raises
+// a window below 65535 to 65535.
 func TestH2CAdvertisedFrameSizeAndWindow(t *testing.T) {
 	const mib = 1 << 20
 	for _, tc := range []struct {
@@ -60,7 +61,12 @@ func TestH2CAdvertisedFrameSizeAndWindow(t *testing.T) {
 	}{
 		{"zero Config", 0, 0, mib, mib},
 		{"set", 32 << 10, 256 << 10, 32 << 10, 256 << 10},
-		{"window below the protocol default", 0, 16 << 10, mib, 16 << 10},
+		// Below the protocol default the std engine raises the window to it
+		// (see TestH2CSmallWindowUpload); from it up the value is advertised as set.
+		{"window 16 KiB is raised", 0, 16 << 10, mib, 65535},
+		{"window 65534 is raised", 0, 65534, mib, 65535},
+		{"window 65535 is kept", 0, 65535, mib, 65535},
+		{"window 65536 is kept", 0, 65536, mib, 65536},
 		{"largest window", 0, 1<<31 - 1, mib, 1<<31 - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

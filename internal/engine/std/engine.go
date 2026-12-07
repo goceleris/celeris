@@ -157,7 +157,14 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		// (MaxUploadBufferPerConnection) has no Config field and stays x/net's
 		// default. InitialWindowSize is at most 2^31-1 (resource.Config.Validate),
 		// so the int32 conversion holds.
-		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize, MaxUploadBufferPerStream: int32(cfg.InitialWindowSize)} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
+		//
+		// x/net also enforces the window it advertises, from the moment it
+		// sends SETTINGS, while a client sends its first flight assuming the
+		// protocol default before it has read them: a window below it resets
+		// an upload larger than the window with FLOW_CONTROL_ERROR. So the
+		// window is floored at h2MinStreamWindow.
+		h2Window := max(cfg.InitialWindowSize, h2MinStreamWindow)
+		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize, MaxUploadBufferPerStream: int32(h2Window)} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
 		httpHandler = &h2cHandler{
 			next:           bridge,
 			h2s:            h2s,
@@ -203,6 +210,11 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 
 	return e, nil
 }
+
+// h2MinStreamWindow is the HTTP/2 default initial stream window (RFC 9113
+// section 6.9.2), the lowest window the std engine advertises: a client may
+// send that much before it has read the server's SETTINGS.
+const h2MinStreamWindow uint32 = 65535
 
 // stdTimeout translates celeris's internal "disabled" encoding into the value
 // net/http actually treats as disabled for the field it is assigned to.
