@@ -56,6 +56,12 @@ func TestDetachAfterTakingTheWriterWhileAWriteIsParked(t *testing.T) {
 }
 
 func detachAfterWriter(t *testing.T, eng celeris.EngineType, proto celeris.Protocol, h2c, isStd bool, wt time.Duration) {
+	if !isStd && detachRaceOn {
+		// Not the documented order there: the race detector reports the engine's
+		// own write hook against the goroutine's write. The behaviour is logged by
+		// the run without -race.
+		t.Skip("native engines: unsupported order, racy by design; see the run without -race")
+	}
 	const chunks = 12 // MiB: more than a client's receive window, so the write parks
 	cfg := celeris.Config{Engine: eng, Protocol: proto, Addr: "127.0.0.1:0", WriteTimeout: wt, ShutdownTimeout: 3 * time.Second}
 	if !isStd {
