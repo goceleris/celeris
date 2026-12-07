@@ -39,6 +39,12 @@ func validateAdmission(c jwtparse.Claims, leeway time.Duration) {
 		if now.Unix() > exp+int64(leeway.Seconds()) {
 			validation.JWTLateAdmits.Add(1)
 		}
+	default:
+		// The caller's own claims struct: read exp from the embedded
+		// RegisteredClaims, as the parser does.
+		if rc, ok := jwtparse.RegisteredOf(c); ok && rc != nil && rc.ExpiresAt != nil && now.After(rc.ExpiresAt.Add(leeway)) {
+			validation.JWTLateAdmits.Add(1)
+		}
 	}
 }
 
