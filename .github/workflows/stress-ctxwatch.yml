@@ -19,8 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         arm: [a8ca4dac, be66c140]
-        load: [none, hog]
-        shard: [1, 2, 3]
+        load: [none]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,11 +29,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.4"
-      - name: The test under -race, -count=300, at ${{ matrix.arm }}, load ${{ matrix.load }}
+      - name: The test under -race, -count=600, at ${{ matrix.arm }}, load ${{ matrix.load }} (second run, bot msg_4834dd5edb06)
         shell: bash
         run: |
           set -o pipefail
           case "${{ matrix.arm }}" in a8ca4dac) sha=a8ca4dac038a9a621ea432ae49f36c94866e49ec ;; be66c140) sha=be66c140e655065934a04747d72957d1791dafaf ;; esac
+          cp .github/stress-ctxwatch-extract.py /tmp/extract.py   # the arm's checkout removes the branch's own files
           git -c advice.detachedHead=false checkout -q "$sha"
           echo "testing $(git rev-parse HEAD) ($(git log -1 --format=%s | cut -c1-70)); CPUs $(nproc), kernel $(uname -r)"
           hogs=""
@@ -42,16 +43,16 @@ jobs:
             echo "started $(nproc) busy loops:$hogs"
           fi
           rc=0
-          go test -race -count=300 -timeout=50m -v -run '^TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd$' ./driver/postgres/ > /tmp/stress.log 2>&1 || rc=$?
+          go test -race -count=600 -timeout=50m -v -run '^TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd$' ./driver/postgres/ > /tmp/stress.log 2>&1 || rc=$?
           [ -n "$hogs" ] && kill $hogs 2>/dev/null || true
           echo "go test exit code: $rc"
           pass=$(grep -c -- '^--- PASS: TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd ' /tmp/stress.log || true)
           fail=$(grep -c -- '^--- FAIL: TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd ' /tmp/stress.log || true)
           subfail=$(grep -c -- '--- FAIL: TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd/' /tmp/stress.log || true)
           races=$(grep -c 'WARNING: DATA RACE' /tmp/stress.log || true)
-          echo "TALLY arm=${{ matrix.arm }} load=${{ matrix.load }} shard=${{ matrix.shard }}: top-level PASS $pass FAIL $fail, subtest FAIL lines $subfail, DATA RACE $races (want 300, 0, 0, 0)"
+          echo "TALLY arm=${{ matrix.arm }} load=${{ matrix.load }} shard=${{ matrix.shard }}: top-level PASS $pass FAIL $fail, subtest FAIL lines $subfail, DATA RACE $races (want 600, 0, 0, 0)"
           if [ "$fail" -ne 0 ] || [ "$races" -ne 0 ] || [ "$rc" -ne 0 ]; then
-            echo "=== every failing block, with 80 lines after it (the full -v output of the failures) ==="
-            grep -n -A80 -- '--- FAIL\|WARNING: DATA RACE\|panic:' /tmp/stress.log | head -2000
+            echo "=== the COMPLETE output of every failing run: from its '=== RUN' line to its '--- FAIL' summary, message and goroutine dump included ==="
+            python3 /tmp/extract.py /tmp/stress.log
             exit 1
           fi
