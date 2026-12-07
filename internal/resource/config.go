@@ -169,6 +169,23 @@ type Config struct {
 	// a caller builds as a literal always starts un-normalised and gets
 	// the full default pass; it travels with the value on copy.
 	defaulted bool
+
+	// ReusePort lets several servers or processes listen on Addr: the kernel
+	// shares new connections among them, and each server counts and drains
+	// only its own. False (the default): the epoll and io_uring engines refuse
+	// to start on an address another socket already listens on, and so does
+	// the adaptive engine (internal/portcheck, celeris#1589). The check runs
+	// once, before the first loop binds; with ReusePort set there is none.
+	// See celeris.Config.ReusePort.
+	//
+	// The adaptive engine checks the address itself and sets ReusePort on the
+	// configs of its sub-engines, whose listeners share the port with each
+	// other's at a switch; with a pre-bound Listener its start sub-engine
+	// keeps the caller's value and checks after it has closed that listener.
+	//
+	// Appended at the end of the struct (the layout rule of the hot fields
+	// above).
+	ReusePort bool
 }
 
 // maxSocketBusyPoll is the largest SO_BUSY_POLL budget the kernel takes: its

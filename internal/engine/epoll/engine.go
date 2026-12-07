@@ -16,6 +16,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/platform"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 	"github.com/goceleris/celeris/internal/tcpack"
@@ -157,6 +158,24 @@ func (e *Engine) Listen(ctx context.Context) error {
 		portHoldHook(concrete)
 	}
 
+	// celeris#1589: refuse an address another socket already listens on,
+	// once, before the first loop binds, unless the config shares it on
+	// purpose. A supplied listener was closed above, so it never trips the
+	// check; a port 0 was given a port nothing is bound to and is not
+	// checked. Never at a resume or a listener re-create: those bind beside
+	// this engine's other loops, which are listening.
+	releaseCheck := func() {}
+	if !e.cfg.ReusePort {
+		release, err := portcheck.Start(e.cfg.Addr, parseAddr)
+		if err != nil {
+			return fmt.Errorf("epoll: %w", err)
+		}
+		// Released once every loop listens (below), or on any return
+		// before that.
+		releaseCheck = release
+		defer release()
+	}
+
 	resolved := e.cfg.Resources.Resolve()
 
 	topo := detectNUMA()
@@ -224,6 +243,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 			return initErr
 		}
 	}
+	// Every loop listens: a second engine of this process may probe now,
+	// and is refused.
+	releaseCheck()
 	// Every loop has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "epoll", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(loops))
 

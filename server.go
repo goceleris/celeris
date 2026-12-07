@@ -1297,6 +1297,12 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // serving on ln's port across the switch. [Config.Addr] is ignored in favour
 // of ln's address.
 //
+// On the native engines the address is checked after ln is closed, as for
+// [Server.Start]: when another socket still listens on it, the start fails
+// with [ErrAddrInUse], so a restart that starts the new process while the
+// old one still listens sets [Config.ReusePort]. Handing over a listener
+// does not by itself share the address.
+//
 // As with [Server.Start], when [Server.Shutdown] stops it, StartWithListener
 // returns only after that Shutdown call has returned, hooks included.
 //

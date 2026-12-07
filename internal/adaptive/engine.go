@@ -391,7 +391,20 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		}
 		cfg.Addr = lnAddr
 	case cfg.Addr != "":
+		// celeris#1589: refuse an address another socket already listens
+		// on, once, here, before the hold is taken (a probe cannot bind
+		// beside the exclusive hold, nor the hold beside a probe), unless
+		// the config shares it on purpose. Never at a switch or a resume.
+		unlock := func() {}
+		if !cfg.ReusePort {
+			u, err := checkAddr(cfg.Addr)
+			if err != nil {
+				return nil, err
+			}
+			unlock = u
+		}
 		resolved, h, exclusive, err := holdPort(cfg.Addr)
+		unlock()
 		if err != nil {
 			// The address is left as given, as it was when net.Listen could
 			// not bind it either (see holdPort). The start engine binds that
@@ -441,6 +454,16 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	startCfg := cfg
 	standbyCfg := cfg
 	standbyCfg.Listener = nil
+	// celeris#1589: the sub-engines never check the address themselves. New
+	// has checked it above, and a sub-engine that probed would find the other
+	// one's listeners at a switch and refuse to start. The one exception is a
+	// start engine given a pre-bound Listener: New took no hold and ran no
+	// check for it, and the start engine's Listen closes the listener first,
+	// then checks as a standalone engine does, with the caller's ReusePort.
+	standbyCfg.ReusePort = true
+	if cfg.Listener == nil {
+		startCfg.ReusePort = true
+	}
 
 	// Constructors for each slot. The standby's constructor is stored on the
 	// Engine and only invoked on the first switch. The io_uring constructor

@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/goceleris/celeris/internal/conn"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
@@ -76,6 +77,20 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 // handler may want to log it). The std engine and HTTP/2 do not return it:
 // they report their own errors.
 var ErrStreamRefused = conn.ErrWriteRefused
+
+// ErrAddrInUse is what a start error of the epoll, io_uring and adaptive
+// engines matches ([errors.Is]) when another socket already listens on
+// [Config.Addr], or on an address that overlaps it, and [Config.ReusePort]
+// is not set. The error names the address and the option. It also matches
+// [syscall.EADDRINUSE], as the std engine's error (from net.Listen) does on
+// the same address; the std engine's error does not match ErrAddrInUse.
+//
+// A sentinel of its own and not EADDRINUSE alone, because EADDRINUSE also
+// comes from a bind that fails for other reasons (a socket of another user
+// in the port's SO_REUSEPORT group, a bound socket that set no reuse option),
+// while this error means the check found a listener and the server did not
+// bind at all.
+var ErrAddrInUse = portcheck.ErrAddrInUse
 
 // ErrWaitOnLoop is what [StreamWriter.WaitDrain] returns, at once and without
 // waiting, when it is called where waiting would stall an event loop. On

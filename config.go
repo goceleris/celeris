@@ -114,7 +114,36 @@ type Config struct {
 	// on the port have no SO_REUSEPORT (a net/http server's TIME_WAIT ends,
 	// say), the hold it can take is the weaker one: it keeps out the sockets
 	// that do not set SO_REUSEADDR, not those that do (net.Listen's do).
+	//
+	// On the epoll, io_uring and adaptive engines a server refuses to start on
+	// an address another socket already listens on, as the std engine
+	// (net.Listen) does: Start returns an error that names the address and
+	// matches [ErrAddrInUse]. An address that only overlaps (0.0.0.0:8080
+	// beside a listener on 127.0.0.1:8080, or a dual-stack [::]:8080) counts,
+	// as it does for net.Listen. The connections a stopped server left in
+	// TIME_WAIT do not: a server restarted at once on its port starts. Set
+	// [Config.ReusePort] to share the address on purpose.
 	Addr string
+	// ReusePort lets several servers or processes listen on [Config.Addr]:
+	// the kernel shares new connections among them, and each server counts
+	// and drains only its own (its metrics, MaxConns and Shutdown see only
+	// the connections it accepted). The default, false, makes the epoll,
+	// io_uring and adaptive engines refuse to start on an address another
+	// socket already listens on ([ErrAddrInUse]); with ReusePort set they do
+	// not check, and bind beside the other listeners as they did before
+	// v1.6.0.
+	//
+	// Set it on every process of a deliberate group: several processes that
+	// serve one port side by side, one per core or one per container sharing
+	// a network namespace, and blue/green or rolling restarts in which the
+	// new process starts while the old one still listens, including a
+	// socket-inheritance restart through [Server.StartWithListener]. The
+	// group is a SO_REUSEPORT group, so it forms only among the native
+	// engines' listeners of one user; a listener of another kind (net.Listen,
+	// the std engine) on the address still makes the start fail. The std
+	// engine ignores the field: it listens with net.Listen, which refuses an
+	// address that has a listener.
+	ReusePort bool
 	// Protocol is the HTTP protocol version (default Auto — auto-detect H1/H2).
 	Protocol Protocol
 	// Engine is the I/O engine (default Adaptive on Linux, Std elsewhere).
@@ -1071,6 +1100,7 @@ func (c Config) toResourceConfig() resource.Config {
 		DisableKeepAlive:     c.DisableKeepAlive,
 		DisableDeferAccept:   c.DisableDeferAccept,
 		Logger:               c.Logger,
+		ReusePort:            c.ReusePort,
 	}
 
 	if c.Workers > 0 {
