@@ -33,7 +33,7 @@ func detachRig1577(t *testing.T) {
 	var mu sync.Mutex
 	var buf []byte
 	pre := func(b []byte) { buf = append(buf, b...) } // the engine's pre-Detach hook: no lock
-	guarded := func(b []byte) {                        // after Detach: under the connection's lock
+	guarded := func(b []byte) {                       // after Detach: under the connection's lock
 		mu.Lock()
 		buf = append(buf, b...)
 		mu.Unlock()
