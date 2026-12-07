@@ -839,6 +839,11 @@ func (c *Context) Redirect(code int, url string) error {
 	if code < 300 || code > 308 {
 		return fmt.Errorf("%w: %d", ErrInvalidRedirectCode, code)
 	}
+	if c.written || c.detached {
+		// NoContent's answer (ErrResponseWritten, ErrDetached), without the
+		// header: a detached Context's goroutine must not touch respHeaders.
+		return c.NoContent(code)
+	}
 	c.SetHeader("location", url)
 	return c.NoContent(code)
 }
@@ -1657,8 +1662,12 @@ func (c *Context) SetWSIdleDeadline(ns int64) {
 //     close the conn underneath the still-running goroutine.
 //
 // A goroutine that does write on std after the handler returned (a Detach
-// without this check) does not crash the process: on a detached Context its
-// StreamWriter calls return an error and send nothing.
+// without this check, or no Detach at all) does not crash the process and
+// cannot reach another response: a call of a StreamWriter that its handler took
+// returns [ErrStreamEnded] and sends nothing. The call that is inside net/http
+// when the handler returns is cut (the client sees a truncated body). This
+// holds for the writer of a request that took a StreamWriter; a request that
+// wrote with [Context.Blob] or [Context.JSON] has no writer to keep.
 //
 // Added in celeris v1.4.4 to fix the engine asymmetry that caused
 // goceleris/probatorium#103 to file celeris#273: SSE responses were
@@ -1715,6 +1724,10 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // On HTTP/2 the engine ends the stream when the handler returns, detached or
 // not, so [Context.Context] is cancelled then; it stays the request's
 // context, cancelled, when called after that.
+//
+// A goroutine that reads the request after the handler returned (Header, Body
+// and the like) races with the stream's reset on every engine: it reads
+// before the handler returns, as above, or may see empty values.
 //
 // What the Context reads from the stream at call time is not the request's
 // after that: Header, RequestHeaders, Body, RemoteAddr and the :authority Host
@@ -2160,6 +2173,10 @@ func (c *Context) StreamWriter() *StreamWriter {
 	var gen uint64
 	if !c.detached {
 		rw, gen = c.stream.ResponseWriter, c.stream.Gen()
+		// std: guard the writer against a call after the handler returned.
+		if n, ok := rw.(stream.TakeNotifier); ok {
+			n.StreamTaken()
+		}
 	} else {
 		// A detached Context's goroutine may call this after the handler
 		// returned, when on HTTP/2 the stream has ended and the pooled object

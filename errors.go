@@ -47,6 +47,14 @@ var ErrAcceptControlNotSupported = errors.New("celeris: engine does not support 
 // Use [Context.StreamWriter] or the relevant middleware's write API instead.
 var ErrDetached = errors.New("celeris: cannot write standard response on detached context")
 
+// ErrStreamEnded is what a [StreamWriter] call returns when the response
+// belongs to a handler that has returned: a goroutine kept the writer past the
+// handler (on the std engine and on HTTP/2 the response ends with the handler,
+// detached or not; see [Context.Detach] and [Context.EngineSupportsAsyncDetach])
+// and called it afterwards. The call sends nothing and touches nothing of the
+// request that took the writer's place. Test for it with errors.Is.
+var ErrStreamEnded = stream.ErrStreamEnded
+
 // ErrStreamRefused is what a [StreamWriter] write returns on an HTTP/1.1
 // connection of the epoll, io_uring or Adaptive engine once the engine has
 // refused bytes of the response: the response staged and not yet sent is at

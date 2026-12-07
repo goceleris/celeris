@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// A Client is pooled, and Send documents that it must not be called after the
-// handler returned. A goroutine that does call it anyway (std cannot keep a
+// A Client used after the handler returned: Send documents that it must not be
+// called then, and a goroutine that does call it anyway (std cannot keep a
 // stream past the handler) gets an error, never a nil dereference or a send on
 // a closed channel.
 func TestStaleClientCallsReturnErrors(t *testing.T) {
@@ -61,4 +61,45 @@ func TestStaleClientCallsReturnErrors(t *testing.T) {
 			t.Fatalf("blocking Send on a closed queue = %v, want ErrClientClosed", err)
 		}
 	})
+}
+
+// A goroutine that keeps the Client of request A after A's handler returned
+// must not reach request B's stream: the Client is not pooled, so B has its own
+// and A's stays closed for good (a pooled Client handed to B would deliver A's
+// stale Send into B's queue).
+func TestStaleClientDoesNotReachNextRequest(t *testing.T) {
+	crossed := 0
+	for i := 0; i < 1000; i++ {
+		ctxA, cancelA := context.WithCancel(context.Background())
+		a := acquireClient(ctxA, nil, cancelA, "")
+		cancelA()
+		releaseClient(a) // A's handler has returned; a goroutine still holds a
+
+		ctxB, cancelB := context.WithCancel(context.Background())
+		b := acquireClient(ctxB, nil, cancelB, "")
+		b.queue = make(chan Event, 1) // B in queued mode
+
+		err := a.Send(Event{Data: "from A"}) // the stale goroutine
+		if err == nil {
+			t.Fatalf("round %d: a stale Send returned nil", i)
+		}
+		select {
+		case e := <-b.queue:
+			crossed++
+			if crossed == 1 {
+				t.Logf("B's queue received %q (a == b: %v)", e.Data, a == b)
+			}
+		default:
+		}
+		// a stale Close must not close B's stream either
+		_ = a.Close()
+		if b.closed || ctxB.Err() != nil {
+			t.Fatalf("round %d: a stale Close reached B", i)
+		}
+		cancelB()
+		releaseClient(b)
+	}
+	if crossed > 0 {
+		t.Errorf("a stale Client's Send reached the next request in %d of 1000 rounds", crossed)
+	}
 }
