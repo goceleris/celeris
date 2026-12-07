@@ -64,6 +64,19 @@ jobs:
         run: go -C .github/tools run ./apidump
       - name: apidump's own tests
         run: go -C .github/tools test -count=1 ./apidump
+      # The packages in api/beta.list are beta (GOVERNANCE.md, Compatibility):
+      # their API may change in a minor release, so a change to them is not
+      # refused. This step lists it, in the log and the job summary, for the
+      # release notes. It reads the committed api/ files, which the step above
+      # has just shown to be current, and never fails the job.
+      - name: Beta API changes, reported and not gated
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          go -C .github/tools run ./apidump -beta-since "$BASE_SHA"
       # Some request-path functions sit close to the compiler's inlining budget
       # (SetHeaderTrust is at cost 79 of 80). A change that pushes one over it
       # turns every caller's inlined copy into a call and no test fails; this
@@ -2620,7 +2633,7 @@ jobs:
   # AsyncHandlers arm of TestH2CUnmatchedThroughTimeoutSingleflight836
   # (AsyncHandlers: !raceOn761) never ran in CI. This job builds the test binary
   # without -race and without coverage (race761_off_test.go makes raceOn761
-  # false) and runs the eight tests that read lean761(), n836() or raceOn761,
+  # false) and runs the nine tests that read lean761(), n836() or raceOn761,
   # by name, with memlock raised (they start io_uring engines), -v, and a tally
   # by name: each must run once and PASS, with no SKIP line. The script prints
   # the wall time and the peak resident set of the test process, so a log says
@@ -2651,6 +2664,7 @@ jobs:
             TestH2DetachedContextIsItsRequests836
             TestH2InlineCleanupDoesNotReleaseAReusedStream947
             TestH2CUnmatchedThroughTimeoutSingleflight836
+            TestWaitDrainLargeStreams
           )
           regex=$(IFS='|'; echo "${tests[*]}")
           # Discovery: a Test function of ./test/server that reads lean761(), raceOn761, n836() or

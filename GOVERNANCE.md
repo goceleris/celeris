@@ -130,10 +130,10 @@ so the design can be discussed without a diff attached.
 
 From v1.6.0, the supported API is every exported identifier of the
 packages that have no `internal` element in their import path and are
-not marked experimental: `celeris`, `celeristest`, `observe`, the
-`middleware/...` packages (the four nested modules `compress`,
-`metrics`, `otel` and `protobuf` included), and `driver/postgres`,
-`driver/redis` and `driver/memcached`.
+not marked experimental or beta: `celeris`, `celeristest`, `observe`,
+and the `middleware/...` packages (the four nested modules `compress`,
+`metrics`, `otel` and `protobuf` included) other than
+`middleware/websocket`, which is beta.
 
 - **Supported packages follow the
   [Go 1 compatibility promise](https://go.dev/doc/go1compat)** within a
@@ -151,7 +151,8 @@ not marked experimental: `celeris`, `celeristest`, `observe`, the
   `postgres.PGError`, `postgres.TypeCodec`, the drivers' `PoolStats` and
   `PoolWorkerStats`, and `middleware/jwt`'s `Claims` and `Token`) is
   supported through that alias: its exported fields and methods
-  follow the promise above. The one exception is the provider type
+  follow the promise above, and the drivers' aliases follow the beta
+  level of their packages. The one exception is the provider type
   under "Not covered" below.
 - **Packages marked experimental** in their package documentation may
   change or go away in a minor release, and the release notes say when
@@ -159,6 +160,18 @@ not marked experimental: `celeris`, `celeristest`, `observe`, the
   is experimental follows the experimental level: today that is
   `observe.Snapshot`'s `ValidationCounters` field, of type
   `validation.Counters`, which exists only under `-tags=validation`.
+- **Packages marked beta** in their package documentation are tested and
+  released with the rest and are meant to become supported, but their API
+  and behaviour may still change in a minor release; the release notes
+  list every such change. Today that is driver/postgres, driver/redis,
+  driver/memcached and middleware/websocket. A package leaves beta in a
+  minor release, and from then on it follows the promise above.
+- **A supported identifier whose type is beta** follows the beta level: today
+  that is `middleware/csrf/memcachedstore`, `middleware/csrf/redisstore`,
+  `middleware/jwt/jwtcache`, `middleware/jwt/jwtmccache`,
+  `middleware/ratelimit/memcachedstore`, `middleware/ratelimit/redisstore`,
+  `middleware/session/memcachedstore`, `middleware/session/postgresstore` and
+  `middleware/session/redisstore`, where they take a beta package's type.
 - **Not covered:**
   - Every package with an `internal` element in its import path:
     `internal/**`, `driver/internal/**`, `middleware/internal/**` and

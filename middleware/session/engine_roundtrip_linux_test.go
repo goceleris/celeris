@@ -31,3 +31,22 @@ func TestLoginRoundTripNativeEngines(t *testing.T) {
 		})
 	}
 }
+
+// TestVisitCounterNativeEngines is the visit counter round trip on the
+// io_uring and epoll engines.
+func TestVisitCounterNativeEngines(t *testing.T) {
+	if testing.Short() {
+		t.Skip("native engine round trip skipped in -short")
+	}
+	for _, tc := range []struct {
+		name   string
+		engine celeris.EngineType
+	}{
+		{"iouring", celeris.IOUring},
+		{"epoll", celeris.Epoll},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runVisitCounter(t, tc.engine)
+		})
+	}
+}
