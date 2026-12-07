@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// WriteHeader, Write and Close carry their body twice (see the stream gate in
+// WriteHeader, Write, Flush and Close carry their body twice (see the stream gate in
 // response.go): after the test of gateSwapped, for the detached side, and in the
 // counted function of the pre-Detach side; Write's is there a third time in
 // streamChunk, for the pieces of a chunk over maxChunkData. A change made to one
@@ -52,6 +52,7 @@ func TestStreamBodiesAreOneCopy1577(t *testing.T) {
 	for _, c := range []struct{ public, counted, plain string }{
 		{"WriteHeader", "countedHeader", ""},
 		{"Write", "countedChunk", "streamChunk"},
+		{"Flush", "countedFlush", ""},
 		{"Close", "countedClose", ""},
 	} {
 		// The public method's first statement is the test of gateSwapped, the
