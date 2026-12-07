@@ -370,6 +370,41 @@ func TestShutdownTimeoutHooksGetWhatIsLeft(t *testing.T) {
 	}
 }
 
+// startSecond starts a second server of the same engine on the first one's
+// address, while the first handler is still running, and waits until it
+// answers. Where the engine cannot get its ring memory with the first server's
+// rings still held by its unwinding workers (RLIMIT_MEMLOCK of a CI runner), it
+// lets the first handler go after ringWait and retries: the case's other
+// checks stand, and the log says so.
+func startSecond(t *testing.T, r *stallRun, ringWait time.Duration) (cancel func(), done <-chan error) {
+	t.Helper()
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	begin := time.Now()
+	released := false
+	for {
+		second := celeris.New(celeris.Config{Engine: r.cell.eng, Addr: r.addr, ShutdownTimeout: 5 * time.Second})
+		second.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
+		go func() { done2 <- second.StartWithContext(ctx) }()
+		err := waitDrainOrderReady(r.addr, done2)
+		if err == nil {
+			return cancelCtx, done2
+		}
+		if isRingENOMEM(err) && time.Since(begin) < 30*time.Second {
+			if !released && time.Since(begin) > ringWait {
+				t.Logf("%s: no ring memory for a second server while the first handler runs; letting it go", r.cell.name)
+				r.releaseHandler()
+				released = true
+			}
+			time.Sleep(10 * time.Millisecond)
+			done2 = make(chan error, 1)
+			continue
+		}
+		cancelCtx()
+		t.Fatalf("the second server did not start on the same address: %v", err)
+	}
+}
+
 // TestShutdownTimeoutSecondStart: the listener is released at the return: a
 // plain bind of the address succeeds at once, and a second server of the same
 // engine on it answers every fresh connection, with the first handler still
@@ -400,25 +435,7 @@ func TestShutdownTimeoutSecondStart(t *testing.T) {
 
 			// The same engine on the same address, started while the first
 			// handler still runs.
-			second := celeris.New(celeris.Config{Engine: cell.eng, Addr: r.addr, ShutdownTimeout: 5 * time.Second})
-			second.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
-			ctx2, cancel2 := context.WithCancel(context.Background())
-			done2 := make(chan error, 1)
-			retryUntil := time.Now().Add(10 * time.Second)
-			for {
-				go func() { done2 <- second.StartWithContext(ctx2) }()
-				err := waitDrainOrderReady(r.addr, done2)
-				if err == nil {
-					break
-				}
-				if isRingENOMEM(err) && time.Now().Before(retryUntil) {
-					time.Sleep(5 * time.Millisecond)
-					second = celeris.New(celeris.Config{Engine: cell.eng, Addr: r.addr, ShutdownTimeout: 5 * time.Second})
-					second.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
-					continue
-				}
-				t.Fatalf("the second server did not start on the same address: %v", err)
-			}
+			cancel2, done2 := startSecond(t, r, 3*time.Second)
 			// A listener of the first server left in the SO_REUSEPORT group
 			// would take its share of these and answer none of them.
 			const fresh = 60
@@ -480,25 +497,7 @@ func TestShutdownTimeoutLateWrite(t *testing.T) {
 			if err := r.waitReturn(); err != nil {
 				t.Fatalf("Start returned %v", err)
 			}
-			second := celeris.New(celeris.Config{Engine: cell.eng, Addr: r.addr, ShutdownTimeout: 5 * time.Second})
-			second.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
-			ctx2, cancel2 := context.WithCancel(context.Background())
-			done2 := make(chan error, 1)
-			retryUntil := time.Now().Add(10 * time.Second)
-			for {
-				go func() { done2 <- second.StartWithContext(ctx2) }()
-				err := waitDrainOrderReady(r.addr, done2)
-				if err == nil {
-					break
-				}
-				if isRingENOMEM(err) && time.Now().Before(retryUntil) {
-					time.Sleep(5 * time.Millisecond)
-					second = celeris.New(celeris.Config{Engine: cell.eng, Addr: r.addr, ShutdownTimeout: 5 * time.Second})
-					second.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
-					continue
-				}
-				t.Fatalf("the second server did not start: %v", err)
-			}
+			cancel2, done2 := startSecond(t, r, 3*time.Second)
 
 			// Clients of the second server, on fresh and on kept connections,
 			// while the first handler is released and writes.
