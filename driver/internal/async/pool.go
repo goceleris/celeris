@@ -9,8 +9,40 @@ import (
 	"time"
 )
 
-// ErrPoolClosed is returned from Acquire once the pool has been closed.
-var ErrPoolClosed = errors.New("celeris/async: pool is closed")
+// ErrPoolClosed is returned from Acquire once the pool has been closed. A
+// driver whose callers match its own closed sentinel registers that sentinel
+// with AliasClosedError, so that errors.Is(err, sentinel) holds for this error
+// too: a call that passed the driver's own closed check just before Close set
+// the flag gets this error from Acquire, and must still match the driver's.
+var ErrPoolClosed error = poolClosedError{}
+
+// poolClosedError is ErrPoolClosed's type: the same message as before, and an
+// Is method that also matches every sentinel registered with
+// AliasClosedError.
+type poolClosedError struct{}
+
+func (poolClosedError) Error() string { return "celeris/async: pool is closed" }
+
+// Is reports whether target is a driver sentinel registered with
+// AliasClosedError (errors.Is matches ErrPoolClosed itself by equality).
+func (poolClosedError) Is(target error) bool {
+	for _, a := range closedAliases {
+		if target == a {
+			return true
+		}
+	}
+	return false
+}
+
+// closedAliases is written only by AliasClosedError, from package init
+// functions, before any pool exists; it is read-only afterwards.
+var closedAliases []error
+
+// AliasClosedError makes errors.Is(ErrPoolClosed, target) true. Call it only
+// from a package init function.
+func AliasClosedError(target error) {
+	closedAliases = append(closedAliases, target)
+}
 
 // ErrPoolExhausted is returned when MaxOpen is reached and no slot becomes
 // available before the context deadline.

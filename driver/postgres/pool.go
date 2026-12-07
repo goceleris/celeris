@@ -287,6 +287,11 @@ type Pool struct {
 // ErrPoolClosed is returned from Pool methods after Close has been called.
 var ErrPoolClosed = errors.New("celeris-postgres: pool is closed")
 
+// The inner pool's closed error matches ErrPoolClosed with errors.Is: a call
+// that passed the Pool's own closed check just before Close set the flag gets
+// the inner pool's error from its Acquire.
+func init() { async.AliasClosedError(ErrPoolClosed) }
+
 // Open opens a worker-affinity pool. The DSN is parsed once here; connect
 // errors surface on the first Acquire.
 func Open(dsnStr string, opts ...Option) (*Pool, error) {
