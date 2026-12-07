@@ -77,11 +77,7 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 	defer c.mu.Unlock()
 
 	if c.state != clientOpen {
-		// Before the start the drain waits for it (celeris#1595), and then
-		// writes as below.
-		if err := c.awaitStart(); err != nil {
-			return err
-		}
+		return c.writePreparedAtStart(pe)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
@@ -96,6 +92,17 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 		return err
 	}
 	return nil
+}
+
+// writePreparedAtStart is writePrepared for a Client that is not open, with c.mu
+// held: before the start the drain waits for it (awaitStart, celeris#1595) and
+// then writes as writePrepared does. Out of line, so that writePrepared's path
+// for an open Client stays what it was.
+func (c *Client) writePreparedAtStart(pe *PreparedEvent) error {
+	if err := c.awaitStart(); err != nil {
+		return err
+	}
+	return c.writePreparedHeld(pe)
 }
 
 // writePreparedHeld is the write of WritePreparedEvent, with c.mu held.
