@@ -293,7 +293,7 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 				if err == nil {
 					t.Fatal("token accepted")
 				}
-				if !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
+				if !strings.Contains(err.Error(), "the token has no registered claims (claims type ") || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
 					t.Errorf("error does not say what is wrong: %v", err)
 				}
 			})
@@ -572,7 +572,7 @@ func TestParseNilPointerAboveRegisteredClaims(t *testing.T) {
 			for n, opt := range all {
 				t.Run(n, func(t *testing.T) {
 					err := parseWith(t, opt, fresh(), payload)
-					if err == nil || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
+					if err == nil || !strings.Contains(err.Error(), "the token has no registered claims (claims type ") || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
 						t.Fatalf("got %v, want the refusal with the reason", err)
 					}
 				})
@@ -591,7 +591,7 @@ func TestParseNilPointerAboveRegisteredClaims(t *testing.T) {
 			for n, r := range readers {
 				t.Run(n, func(t *testing.T) {
 					err := parseWith(t, r.opt, fresh(), payload)
-					if !errors.Is(err, r.want) || !strings.Contains(err.Error(), "the token has no registered claims") {
+					if !errors.Is(err, r.want) || !strings.Contains(err.Error(), "the token has no registered claims (claims type ") || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims)") {
 						t.Fatalf("got %v, want %v as an absent claim", err, r.want)
 					}
 				})
