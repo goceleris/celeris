@@ -115,6 +115,11 @@ func rollBackAgainstCalls1577(t *testing.T, callers int, call func(a *h1Response
 			for !stop.Load() {
 				call(a)
 				calls.Add(1)
+				// A call never blocks, so without this a caller would keep its
+				// processor for a whole time slice whenever the goroutines outnumber
+				// the processors (GOMAXPROCS 1, a loaded runner), and each roll-back
+				// would wait that long for the next call.
+				runtime.Gosched()
 			}
 		}()
 	}
