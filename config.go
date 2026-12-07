@@ -608,24 +608,27 @@ type Config struct {
 	// routes) the Start call returns at the deadline, plus the time the hooks
 	// take, whether or not a handler is still running. A handler cannot be
 	// stopped, so one that outlives the deadline goes on running after the
-	// return. What it can touch then:
+	// return. What it can touch then, on the native engines (epoll, io_uring,
+	// adaptive):
 	//   - its [Context], its request and its response are its own and stay
 	//     valid until it returns; the server does not recycle them under it.
-	//   - on the native engines (epoll, io_uring, adaptive) its connection has
-	//     been shut down by the engine at the deadline (the descriptor stays
-	//     allocated to the engine until the handler has returned and the engine
-	//     has closed it, so it is never reused under the handler): the client
-	//     sees the end of the stream, and what the handler writes is discarded
-	//     and never reaches the client or another connection. A response
-	//     method such as [Context.String] only buffers the response and
-	//     returns nil; a write that goes to the socket at once (a detached or
-	//     streamed write, a file sent with sendfile) fails with an error. An
-	//     HTTP/2 stream on the shared worker pool can still be running when
-	//     the engine closes its connection at the end of the drain.
-	//     std leaves the connection as net/http does, open: a handler that
-	//     writes after the deadline reaches its client if the client is still
-	//     connected. Hijacked connections are the application's on every
-	//     engine and are left alone.
+	//   - its connection, for a handler that holds the request (inline or
+	//     async), has been shut down at the deadline: the client sees the end
+	//     of the stream, and the descriptor stays open, and the engine's, until
+	//     the handler has returned, when the engine closes it (measured: about
+	//     35 ms later); it is never reused under the handler. A detached stream
+	//     (Detach, WebSocket, SSE) is different: its descriptor is closed at the
+	//     deadline while its goroutine runs, and a guard on its writes makes
+	//     them fail. Hijacked connections are the application's and are left
+	//     alone. A connection of the development-only io_uring fixed-files mode
+	//     is not shut down.
+	//   - every late write is discarded and reaches neither the client nor
+	//     another connection. What it returns depends on the route (measured):
+	//     nil for a buffered response method ([Context.String], JSON, Blob), for
+	//     [Context.File] (sendfile included) and for a [StreamWriter] write on an
+	//     inline route; an error ("use of closed network connection") for a
+	//     StreamWriter write on an async route, a detached write, a WebSocket
+	//     write and an SSE write. No errno such as EPIPE reaches the handler.
 	//   - the listener is released at the return: the address can be bound
 	//     again at once, by a bind with SO_REUSEADDR (as Go's net.Listen sets)
 	//     or SO_REUSEPORT, or by a second Server. On io_uring the second
@@ -633,8 +636,15 @@ type Config struct {
 	//     the first engine's rings, held by the unwinding workers, exist.
 	//   - the OnShutdown hooks have already run, so what they released (a
 	//     database pool, say) is gone: a handler that uses it gets errors.
-	//   - a late write is never a crash and never bytes in another request's
-	//     response, on every engine.
+	//   - a handler that never returns keeps a bounded set that does not grow
+	//     with later requests: its connection socket, its loop's listener
+	//     socket (shut down), an epoll or ring descriptor, an eventfd and a
+	//     timerfd, and one to four goroutines.
+	//
+	// std leaves the connections open, as net/http does: a handler that writes
+	// after the deadline reaches its client if the client is still connected.
+	// What a detached writer does on std after the shutdown is not changed by
+	// this setting.
 	//
 	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
 	// cancel); a ctx that is never done waits for the handler. Set the timeout

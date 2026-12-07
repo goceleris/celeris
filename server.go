@@ -631,9 +631,10 @@ func (s *Server) cancelListen() {
 // started with returns after the hooks, with the handler still running. A
 // handler that outlives the shutdown keeps its [Context], request and response
 // (nothing recycles them under it), a write it makes on a native engine is
-// discarded (a response method returns nil; a write that goes to the socket at
-// once fails) and never reaches another connection, and what the
-// hooks released is gone: see [Config.ShutdownTimeout]. Because it
+// discarded and never reaches another connection (what the write returns, nil
+// or an error, depends on the route), and what the hooks released is gone: see
+// [Config.ShutdownTimeout]. The engines do this once per server, however many
+// times Shutdown is called. Because it
 // waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
 // call it from another goroutine (celeris#703). The Start* call that the
@@ -886,19 +887,25 @@ func (s *Server) shutdown(ctx context.Context) error {
 // not returned: the engine releases its listeners and connections without
 // waiting for the handlers still running (engine.Abandoner), then the Start*
 // call is let go, which waits for the hooks as it does after any shutdown. Safe
-// to call more than once.
+// to call more than once: the engine is asked once (abandonOnce).
 func (s *Server) abandonListen(eng engine.Engine) {
 	select {
 	case <-s.listenDone:
 		return // Listen returned while ctx ended: nothing is left running
 	default:
 	}
-	if a, ok := eng.(engine.Abandoner); ok {
-		a.Abandon()
+	if s.abandoned == nil {
+		return
 	}
-	if s.abandoned != nil {
-		s.abandonOnce.Do(func() { close(s.abandoned) })
-	}
+	// Once per server, the engine's part included: a second direct Shutdown
+	// finds nothing more to release, and an engine must not be asked again after
+	// its descriptors have been closed and reissued.
+	s.abandonOnce.Do(func() {
+		if a, ok := eng.(engine.Abandoner); ok {
+			a.Abandon()
+		}
+		close(s.abandoned)
+	})
 }
 
 // waitListen waits for listenDone, bounded by ctx, and returns ctx's error if

@@ -302,8 +302,8 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // frees the address at once, and the connections' peers see the end of the
 // stream. They are shut down, not closed: the descriptor numbers stay the
 // loop's until it closes them itself, after the handlers have returned, so a
-// write a handler makes after this fails with EPIPE and cannot reach a socket
-// that was given the same number.
+// write a handler makes after this is discarded or refused and cannot reach a
+// socket that was given the same number.
 //
 // The epoll descriptor is duplicated under ctlMu, which the loop takes to close
 // it, and the duplicate is read after the lock is let go.

@@ -10,9 +10,9 @@
 //
 //   - A socket is shut down with shutdown(2), never closed. The descriptor
 //     number stays allocated to the engine until the engine closes it itself,
-//     so a write the still-running handler makes later fails with EPIPE (or
-//     the read side sees end of file) and can never reach a socket that was
-//     given the same number afterwards.
+//     so a write the still-running handler makes later is refused or
+//     discarded (the read side sees end of file) and can never reach a socket
+//     that was given the same number afterwards.
 //   - The number is not trusted. A descriptor the engine may close while this
 //     package looks at it is first duplicated: the duplicate names the socket
 //     as it was at that instant, whatever the engine does with its own

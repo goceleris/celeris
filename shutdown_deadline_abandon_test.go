@@ -142,8 +142,13 @@ func TestStartReturnsAtTheShutdownDeadlineWhenListenDoesNotReturn(t *testing.T) 
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel2()
 			_ = s.Shutdown(ctx2)
-			if n := eng.abandoned.Load(); n > 2 {
-				t.Errorf("Abandon was called %d times", n)
+			ctx3, cancel3 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel3()
+			_ = s.Shutdown(ctx3)
+			// Once per server: an engine is not asked again after its
+			// descriptors were closed and reissued.
+			if n := eng.abandoned.Load(); n != 1 {
+				t.Errorf("Abandon was called %d times after three Shutdown calls, want once", n)
 			}
 
 			close(eng.release)

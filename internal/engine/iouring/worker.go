@@ -1017,6 +1017,13 @@ type Worker struct {
 	// Written on the worker thread when a listener is created, read by Abandon.
 	// Declared last, cold, so that no field moves.
 	listenIno atomic.Uint64
+	// connsClosing is set, under connsMu, at the start of shutdown, before it
+	// closes any connection descriptor and for good: from then on the slots of
+	// w.conns may name numbers that are closed, and the process may have
+	// reissued them (shutdown leaves the slots set, deliberately), so
+	// abandonConns must not look at them. Declared last, cold, so that no
+	// field moves.
+	connsClosing bool
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -8726,6 +8733,9 @@ func (w *Worker) shutdown() {
 	// The thread's listeners are not this worker's to record any more once it
 	// has ended (see listenSinks).
 	defer w.unregisterListenSink()
+	// Before any descriptor is closed below: after this, Engine.Abandon leaves
+	// the conn table alone (abandonConns).
+	w.markConnsClosing()
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet — and closeAdoptQueue must run before

@@ -634,8 +634,8 @@ func fallbackTier(current TierStrategy) TierStrategy {
 // listener leaves the SO_REUSEPORT group and frees the address at once, and
 // the connections' peers see the end of the stream. They are shut down, not
 // closed: the descriptor numbers stay the worker's until it closes them itself,
-// after the handlers have returned, so a write a handler makes after this
-// fails with EPIPE and cannot reach a socket that was given the same number.
+// after the handlers have returned, so a write a handler makes after this is
+// discarded or refused and cannot reach a socket that was given the same number.
 // The listener is found by its inode (Worker.listenIno), the connections
 // through the conn table under connsMu. Driver connections are not touched.
 // Idempotent; never waits for a worker or a handler.

@@ -71,6 +71,17 @@ func (w *Worker) connSlotBusy(fd int) bool {
 	return busy
 }
 
+// markConnsClosing records, under connsMu, that this worker is about to close
+// its connections' descriptors and leave their slots set (shutdown does, on
+// purpose: the table stays reachable until the Worker is collected), so that
+// abandonConns, which trusts a set slot to name an open descriptor, stops.
+// Worker thread, first thing in shutdown.
+func (w *Worker) markConnsClosing() {
+	w.connsMu.Lock()
+	w.connsClosing = true
+	w.connsMu.Unlock()
+}
+
 // abandonBatch is how many descriptors abandonConns duplicates under one hold
 // of connsMu.
 const abandonBatch = 256
@@ -86,12 +97,37 @@ const abandonBatch = 256
 // is set under connsMu is open and the worker's own for that instant, and its
 // duplicate names that connection whatever the worker does next. Any other
 // goroutine: the worker may be inside a handler.
+//
+// Lock order, which is the proof (connsMu orders a descriptor's close against
+// this pass's read of its slot):
+//  1. Every close path of a running worker clears the slot under connsMu
+//     before it closes the descriptor, and this pass duplicates under connsMu:
+//     a slot seen set under the lock names an open descriptor, and the
+//     duplicate is a reference to that socket whatever happens next.
+//  2. Worker.shutdown closes descriptors and keeps their slots set, so it sets
+//     connsClosing under connsMu before its first close, and this pass reads
+//     it under connsMu at the start of every batch, before the batch's first
+//     duplicate.
+//  3. So this pass's hold of the lock is either before shutdown's (every
+//     descriptor it duplicates is still open) or after it (it duplicates
+//     nothing, and a slot's number may be another socket's).
+//
+// This pass is only ever asked once per server (Server.abandonListen). A
+// fixed-file connection (CELERIS_IOURING_FIXED_FILES=1, development only) has
+// no descriptor of its own to reach and is skipped.
 func (w *Worker) abandonConns(port int) abandon.Counts {
 	var c abandon.Counts
 	dups := make([]int, 0, abandonBatch)
 	for next := 0; next < len(w.conns); {
 		dups = dups[:0]
 		w.connsMu.Lock()
+		if w.connsClosing {
+			// Read under the lock for every batch: a worker can enter
+			// shutdown between two of them. Its descriptors are closed or
+			// about to be, and a slot that is set no longer says open.
+			w.connsMu.Unlock()
+			break
+		}
 		for ; next < len(w.conns) && len(dups) < abandonBatch; next++ {
 			if ownsDescriptorNumber(w.conns[next]) {
 				if nfd, err := abandon.Dup(next); err == nil {
