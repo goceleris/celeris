@@ -34,6 +34,13 @@
 // and [Config].SkipPaths bypass the middleware dynamically or by exact path.
 // Use [SignToken] to create signed tokens for testing or token issuance.
 //
+// The parse options [WithIssuer], [WithAudience] and [WithSubject] read the
+// claim from [MapClaims], from [RegisteredClaims], or from your own claims
+// struct when it embeds [RegisteredClaims].
+//
+// A token without an exp claim is accepted; there is no option to require
+// one yet. Set exp when you issue a token.
+//
 // # Documentation
 //
 // Full guides and examples: https://goceleris.dev/docs/middleware-auth

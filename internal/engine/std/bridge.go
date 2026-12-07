@@ -175,7 +175,12 @@ func (b *Bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rctx := r.Context()
 	s.OnWSDetachClose = func(fn func()) { context.AfterFunc(rctx, fn) }
 
-	if err := b.handler.HandleStream(rctx, s); err != nil {
+	herr := b.handler.HandleStream(rctx, s)
+	// The handler has returned: a goroutine that still calls the stream's
+	// writer is refused from here on, before the answers below (and net/http's
+	// own) use the response (see detachedWriter.markOver).
+	rw.handlerReturned()
+	if err := herr; err != nil {
 		b.engine.metrics.errs.Handler.Add(1)
 		if !s.GetHeadersSent() {
 			http.Error(w, "handler error", http.StatusInternalServerError)
@@ -206,8 +211,8 @@ func closeAfterUnreadBody(w http.ResponseWriter) {
 // stdResponseWriter adapts http.ResponseWriter to stream.ResponseWriter.
 //
 // It is 24 bytes, as it was before the detach support (celeris#855): w is
-// replaced by a *detachedWriter when the handler detaches, so a request that
-// never detaches pays nothing for it. eng, the engine whose request this is
+// replaced by a *detachedWriter when the handler takes its StreamWriter or
+// detaches, so a request that does neither pays nothing for it. eng, the engine whose request this is
 // (the write timeout and the base context a detached stream is bounded by,
 // see StreamDetached), takes the place of the flag that says whether the
 // response has begun, which is the stream's headersSent: the bridge reads it
@@ -245,6 +250,9 @@ func (rw *stdResponseWriter) WriteResponse(s *stream.Stream, status int, headers
 // Streaming support — stdResponseWriter implements stream.Streamer.
 
 func (rw *stdResponseWriter) WriteHeader(s *stream.Stream, status int, headers [][2]string) error {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		return dw.streamHeader(s, status, headers)
+	}
 	h := rw.w.Header()
 	for _, hdr := range headers {
 		h.Add(hdr[0], hdr[1])
@@ -260,6 +268,9 @@ func (rw *stdResponseWriter) Write(_ *stream.Stream, data []byte) error {
 }
 
 func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		return dw.flush()
+	}
 	if f, ok := rw.w.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -267,6 +278,9 @@ func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
 }
 
 func (rw *stdResponseWriter) Close(_ *stream.Stream) error {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		return dw.closed()
+	}
 	return nil
 }
 
@@ -300,15 +314,26 @@ func (rw *stdResponseWriter) Close(_ *stream.Stream) error {
 // ends. Context.Detach does not call this after a Hijack; the check keeps a
 // direct caller from arming one.
 func (rw *stdResponseWriter) StreamDetached() {
-	switch rw.w.(type) {
+	var dw *detachedWriter
+	switch w := rw.w.(type) {
 	case *detachedWriter:
-		return
+		dw = w // the handler took its StreamWriter first (StreamTaken): upgrade it
 	case *hijackedWriter:
 		// Hijack came first: the connection is the caller's, with no deadline
 		// of ours on it, and none is armed here or when the request ends.
 		return
 	}
-	rc := http.NewResponseController(rw.w)
+	inner := rw.w
+	if dw != nil {
+		// Not under wmu: a goroutine of the handler may be parked in a write
+		// that holds it, and Detach must neither wait for it nor leave the
+		// write deadline armed under it (as before the guard).
+		if dw.d.Load() != nil || dw.hijacked.Load() {
+			return // already detached, or the connection is the caller's
+		}
+		inner = dw.ResponseWriter
+	}
+	rc := http.NewResponseController(inner)
 	_ = rc.SetWriteDeadline(time.Time{})
 	d := &detachedWrites{rc: rc}
 	if e := rw.eng; e != nil {
@@ -320,14 +345,49 @@ func (rw *stdResponseWriter) StreamDetached() {
 			d.stopPoke = context.AfterFunc(e.baseCtx, d.poke)
 		}
 	}
-	rw.w = &detachedWriter{ResponseWriter: rw.w, d: d}
+	if dw != nil {
+		if !dw.d.CompareAndSwap(nil, d) && d.stopPoke != nil {
+			d.stopPoke() // another Detach was first
+		}
+		return
+	}
+	dw = &detachedWriter{ResponseWriter: rw.w}
+	dw.d.Store(d)
+	rw.w = dw
+}
+
+// StreamTaken implements stream.TakeNotifier: the handler took its
+// StreamWriter, so a goroutine may come to hold it. The writer is guarded
+// (detachedWriter) before that can happen, so a call made after the handler
+// returned gets an error instead of reaching a response net/http has finished.
+// A request that never takes a StreamWriter keeps net/http's writer as it is.
+// Idempotent; Context.StreamWriter calls it from the handler's goroutine only.
+func (rw *stdResponseWriter) StreamTaken() {
+	switch rw.w.(type) {
+	case *detachedWriter, *hijackedWriter:
+		return
+	}
+	rw.w = &detachedWriter{ResponseWriter: rw.w}
+}
+
+// handlerReturned is called when the handler has returned, before the bridge
+// writes anything of its own: later calls of a guarded writer are refused, and
+// a write that a goroutine is parked in is cut (detachedWriter.markOver).
+func (rw *stdResponseWriter) handlerReturned() {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.markOver(true)
+	}
 }
 
 // streamEnded is called as the request's ServeHTTP returns (see
-// detachedWrites.end).
+// detachedWrites.end): after a panic the handler's return has not run
+// handlerReturned.
 func (rw *stdResponseWriter) streamEnded() {
 	if dw, ok := rw.w.(*detachedWriter); ok {
-		dw.d.end()
+		dw.markOver(false)
+		if d := dw.d.Load(); d != nil {
+			d.end()
+		}
 	}
 }
 
@@ -367,6 +427,7 @@ func (*hijackedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 var _ stream.Hijacker = (*stdResponseWriter)(nil)
 var _ stream.Streamer = (*stdResponseWriter)(nil)
 var _ stream.DetachNotifier = (*stdResponseWriter)(nil)
+var _ stream.TakeNotifier = (*stdResponseWriter)(nil)
 
 // AppendRequestHeaders appends the fields of h to hdrs as the stream's request
 // headers: names lowercased, and several Cookie lines joined into one field
