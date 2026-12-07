@@ -196,6 +196,13 @@ const maxSocketBusyPoll = math.MaxInt32 * time.Microsecond
 func (c Config) Validate() []error {
 	var errs []error
 
+	// celeris#1589: ReusePort is never ignored silently. Outside Linux the
+	// kernel does not split new connections among listeners of one port, so
+	// the option is refused here, for a supplied Listener too.
+	if c.ReusePort && runtime.GOOS != "linux" {
+		errs = append(errs, fmt.Errorf("celeris: Config.ReusePort is supported on Linux only: on %s the kernel does not split new connections among listeners that share a port the way Linux's SO_REUSEPORT does", runtime.GOOS))
+	}
+
 	if c.Addr != "" {
 		_, port, err := net.SplitHostPort(c.Addr)
 		if err != nil {

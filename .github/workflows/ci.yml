@@ -657,8 +657,10 @@ jobs:
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l)"
-          go test -race -count=1 -timeout=900s -v -run '1589$' . ./internal/portcheck/ 2>&1 | tee /tmp/c1589.log
-          want=$(grep -hoE '^func (Test[A-Za-z0-9_]*1589)\(' ./*_test.go ./internal/portcheck/*_test.go | sort -u | wc -l)
+          # The restart experiment (TestNativeRestartWithReusePort1589) runs 5 rounds per
+          # engine and arm here; its 20-round counts are in the pull request.
+          CELERIS_1589_RESTART_ROUNDS=5 go test -race -count=1 -timeout=900s -v -run '1589$' . ./internal/portcheck/ 2>&1 | tee /tmp/c1589.log
+          want=$(go test -list '1589$' . ./internal/portcheck/ | grep -cE '^Test')
           passed=$(grep -cE '^--- PASS: Test[A-Za-z0-9_]*1589 \(' /tmp/c1589.log || true)
           failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1589.log || true)
           skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1589.log)
