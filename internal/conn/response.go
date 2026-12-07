@@ -230,14 +230,10 @@ type h1ResponseAdapter struct {
 	// chunkScratchKeep (scratchDetached).
 	chunkBuf        []byte
 	scratchDetached bool
-	// gate orders a StreamWriter call (WriteHeader, Write, Flush, Close) that is
-	// in flight against the swap of the write hook, the error query and the chunk
-	// scratch that Context.Detach makes (swapStream). It sits in what was
-	// padding, so no other field moves (see enterStream).
-	gate     atomic.Uint32
-	hijackFn func() (net.Conn, error)
+	hijackFn        func() (net.Conn, error)
 	hijacked        bool
-	respBuf         []byte // per-connection reusable response buffer, avoids sync.Pool per request
+	gate            atomic.Uint32 // orders a StreamWriter call in flight against Detach's swap (swapStream); in what was padding
+	respBuf         []byte        // per-connection reusable response buffer, avoids sync.Pool per request
 }
 
 // sendfileThreshold is the minimum body size at which the H1 response
@@ -1364,7 +1360,7 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 // takes the new side, so a write that races with Detach goes through the old
 // hook (and finishes before the swap) or through the new one, never both.
 //
-// The gate is one word in the padding after scratchDetached: a sync.Mutex is
+// The gate is one word in the padding after hijacked: a sync.Mutex is
 // two words and would move the fields behind it, H1State's among them.
 const (
 	gateCount   = 1<<30 - 1
