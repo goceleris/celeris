@@ -1397,7 +1397,9 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 
 // InheritListener returns a [net.Listener] from the file descriptor in the
 // named environment variable. Returns nil, nil if the variable is not set.
-// Used for zero-downtime restart patterns.
+// Used for zero-downtime restart patterns. On the epoll, io_uring and adaptive
+// engines a new process that starts while the old one still listens on the
+// address sets [Config.ReusePort] (see [Server.StartWithListener]).
 func InheritListener(envVar string) (net.Listener, error) {
 	fdStr := os.Getenv(envVar)
 	if fdStr == "" {
