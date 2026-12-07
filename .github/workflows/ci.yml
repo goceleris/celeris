@@ -2881,6 +2881,13 @@ jobs:
             echo "expected no SKIP line -- a skip is not coverage"
             exit 1
           fi
+      # The Pool at the server's connection limit (celeris#1585): a second
+      # PostgreSQL 18.3 with max_connections=20 (a service cannot take server
+      # arguments), 40 calls against it, a limit raised while running, and no
+      # connection obtainable. Named tally, no SKIP.
+      - name: Postgres pool at the server's connection limit (max_connections=20)
+        shell: bash
+        run: bash .github/scripts/pg-ceiling.sh postgres:18.3
       # Since v1.6.0 a database/sql Connector dials direct connections unless it
       # has WithStreaming (or streaming=true in the DSN): the event-loop path is
       # an option, and the steps above no longer run it. The fixes made on that

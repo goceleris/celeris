@@ -45,7 +45,8 @@ type Conn interface {
 // PoolConfig controls pool sizing and lifetime.
 type PoolConfig struct {
 	// MaxOpen is the total connection cap across all workers.
-	// Zero means unlimited.
+	// Zero means unlimited. With WaitAtRefusal the server's connection
+	// limit can hold the pool below it (Acquire).
 	MaxOpen int
 	// MaxIdlePerWorker bounds the idle pool held on each worker. Connections
 	// beyond this limit on Release are closed.
@@ -127,6 +128,14 @@ func NewPool[C Conn](cfg PoolConfig, dial func(ctx context.Context, workerID int
 // When MaxOpen > 0 and all slots are in use, Acquire blocks until a slot is
 // released or the context expires (returning ctx.Err()). The semaphore tracks
 // in-use connections; idle connections do not hold slots.
+//
+// On a pool that WaitAtRefusal was called on, a dial the server refuses at its
+// connection limit, while the pool holds at least one connection open or being
+// opened, waits the same way: until a connection is released (or a probe finds
+// room on the server) or the context expires, with an error that wraps
+// ctx.Err() and the server's refusal. The pool then holds the number it has
+// open as its ceiling and tries to grow again later (ceiling.go). With none,
+// the server's error is returned.
 func (p *Pool[C]) Acquire(ctx context.Context, workerHint int) (C, error) {
 	var zero C
 	if p.closed.Load() {

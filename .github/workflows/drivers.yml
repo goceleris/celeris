@@ -140,6 +140,13 @@ jobs:
         run: >-
           go test -tags postgres -race -count=1 -timeout=300s
           ./test/conformance/postgres/...
+      # The Pool at the server's connection limit (celeris#1585): a second
+      # server of this version with max_connections=20 on port 5433.
+      - name: Pool at the server's connection limit (max_connections=20)
+        if: matrix.pg == '18.3'
+        env:
+          PG_IMAGE: postgres:${{ matrix.pg }}
+        run: bash .github/scripts/pg-ceiling.sh "$PG_IMAGE"
       - name: pgspec
         run: |
           set -o pipefail
