@@ -398,6 +398,7 @@ func (rw *stdResponseWriter) Hijack(s *stream.Stream) (net.Conn, error) {
 	}
 	conn, _, err := h.Hijack()
 	if err == nil {
+		conn = rw.eng.wrapHijacked(conn)
 		s.SetHeadersSent()
 		// A detached writer has ended its watchdog through its own Hijack. A
 		// plain one is marked, so a Detach after the Hijack leaves it alone

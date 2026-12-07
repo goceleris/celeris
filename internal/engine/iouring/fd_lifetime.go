@@ -727,7 +727,9 @@ func (w *Worker) endOwedOpsAtShutdown() {
 					}
 					w.staleConnCQE(c, fd, ud)
 				case udAccept:
-					if c.Res >= 0 && !w.fixedFiles {
+					// A poll of the limited accept (decodeGen != 0) reports a
+					// readiness mask, not a descriptor.
+					if c.Res >= 0 && !w.fixedFiles && decodeGen(ud) == 0 {
 						closeFD(int(c.Res))
 					}
 					// No more completions from this accept: it is over, and

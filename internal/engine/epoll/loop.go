@@ -26,6 +26,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/protocol/detect"
@@ -393,15 +394,27 @@ type Loop struct {
 	// TCP stack whose TCP_INFO answers but does not fill it. nil in
 	// production. Loop thread (a test sets it before it drives the loop).
 	ackedProbe func(fd int) (uint64, error)
+
+	// limiter is the server-wide connection limit (celeris.Config.MaxConns),
+	// shared by every loop and, on the adaptive engine, by both sub-engines.
+	// Nil when the user set no limit: the accept and close paths then test the
+	// pointer and do nothing else. limWaiter is this loop's place in the
+	// limiter's wake list; acceptGated is set when acceptAll found no slot and
+	// stopped calling accept4 (loop-thread-only): the connections wait in the
+	// kernel's accept queue until a release wakes the loop.
+	limiter     *limit.Limiter
+	limWaiter   *limit.Waiter
+	acceptGated bool
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
 	resolved resource.ResolvedResources,
 	cfg resource.Config, reqCount *atomic.Uint64, activeConns *atomic.Int64, errs *errclass.Counters,
 	asyncPromoted *atomic.Uint64, acceptPaused *atomic.Bool,
-	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64) *Loop {
+	acceptCount, closeCount, bytesRead, bytesWritten *atomic.Uint64,
+	limiter *limit.Limiter) *Loop {
 
-	return &Loop{
+	l := &Loop{
 		id:           id,
 		cpuID:        cpuID,
 		epollFD:      -1,
@@ -447,8 +460,66 @@ func newLoop(id, cpuID int, handler stream.Handler,
 			IdleTimeout:          cfg.IdleTimeout,
 			Logger:               cfg.Logger,
 		},
-		async: cfg.AsyncHandlers,
+		async:   cfg.AsyncHandlers,
+		limiter: limiter,
 	}
+	if l.limiter != nil {
+		// The wake is the loop's eventfd (a handle: a no-op once shutdown has
+		// closed the descriptor). The loop sees it as one more wake and reads
+		// the waiter's state (see the wake eventfd's event in run, which ends the
+		// gate).
+		l.limWaiter = l.limiter.NewWaiter(l.wakeFD.Signal)
+	}
+	return l
+}
+
+// registerListenAndWake puts the listen socket in the epoll set and creates the
+// loop's wake eventfd. It reports false after it has closed what the loop made
+// so far and sent the failure on l.ready: the caller returns. With a limit, a
+// loop that reached the limit resumes accepting only when a release wakes it
+// through the eventfd, so a loop that cannot have one does not start; with no
+// limit nothing waits on the eventfd and the loop runs without it. It is a
+// method of its own so that run keeps the number of returns that lets the
+// compiler open-code its defers.
+func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
+	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
+		Events: unix.EPOLLIN | unix.EPOLLET,
+		Fd:     int32(listenFD),
+	}); err != nil {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- fmt.Errorf("loop %d: epoll_ctl listen: %w", l.id, err)
+		return false
+	}
+
+	efd, efdErr := eventfdCreate(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if efdErr != nil {
+		efd = -1
+	}
+	if efd >= 0 {
+		if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
+			Events: unix.EPOLLIN | unix.EPOLLET,
+			Fd:     int32(efd),
+		}); err != nil {
+			_ = unix.Close(efd)
+			efd, efdErr = -1, err
+		}
+	}
+	if efd < 0 && l.limiter != nil {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.limWaiter.Close()
+		l.ready <- fmt.Errorf("loop %d: Config.MaxConns needs the loop's wake eventfd, and it could not be created: %w", l.id, efdErr)
+		return false
+	}
+	// celeris#655: producers hold the handle, never the number, so the
+	// descriptor cannot be written once shutdown has closed it.
+	if !l.wakeFD.Set(efd) && efd >= 0 {
+		_ = unix.Close(efd)
+	}
+	return true
 }
 
 // run is the loop: runLoop, with its thread registered as an event loop's. A
@@ -514,34 +585,8 @@ func (l *Loop) runLoop(ctx context.Context) {
 	l.listenFD = listenFD
 	l.deferCapable = !l.cfg.DisableDeferAccept
 
-	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
-		Events: unix.EPOLLIN | unix.EPOLLET,
-		Fd:     int32(listenFD),
-	}); err != nil {
-		_ = unix.Close(listenFD)
-		l.listenFD = -1
-		l.closeEpollFD()
-		l.ready <- fmt.Errorf("loop %d: epoll_ctl listen: %w", l.id, err)
+	if !l.registerListenAndWake(epollFD, listenFD) {
 		return
-	}
-
-	efd, efdErr := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-	if efdErr != nil {
-		efd = -1
-	}
-	if efd >= 0 {
-		if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, efd, &unix.EpollEvent{
-			Events: unix.EPOLLIN | unix.EPOLLET,
-			Fd:     int32(efd),
-		}); err != nil {
-			_ = unix.Close(efd)
-			efd = -1
-		}
-	}
-	// celeris#655: producers hold the handle, never the number, so the
-	// descriptor cannot be written once shutdown has closed it.
-	if !l.wakeFD.Set(efd) && efd >= 0 {
-		_ = unix.Close(efd)
 	}
 
 	// timerfd: forces a look at whether checkTimeouts is due (sweepDue,
@@ -746,6 +791,17 @@ func (l *Loop) runLoop(ctx context.Context) {
 			if efd := l.wakeFD.FD(); fd == efd && efd >= 0 {
 				var buf [8]byte
 				_, _ = unix.Read(efd, buf[:])
+				// A release took the connection count off the limit and woke this
+				// loop: re-drain the accept queue, which the edge-triggered listen
+				// socket will not report again for connections that were already
+				// queued when the loop gated. The release clears the gate before
+				// it signals the eventfd, so the read above leaves nothing
+				// unseen. This is the only place the gate is looked at: a pass
+				// that is not a wake reads nothing of it. Only a wake costs the
+				// byte test.
+				if l.acceptGated && !l.limWaiter.Gated() {
+					l.endGate()
+				}
 				continue
 			}
 
@@ -1257,12 +1313,57 @@ const (
 	acceptCapped                    // acceptAllCap reached: the queue may hold more
 	acceptFDLimit                   // EMFILE/ENFILE: counted in AcceptFDLimit
 	acceptFailed                    // any other accept error: counted in AcceptOther
+	acceptGated                     // the connection limit is reached: the queue is left as it is
 )
+
+// reserveConn takes a slot of the connection limit before accept4 is called,
+// so that no connection is accepted that would have to be closed again
+// (Config.MaxConns). It reports false when the limit is reached: the loop is
+// then gated (acceptAll stops calling accept4, the connections wait in the
+// kernel's accept queue) and the release that frees a slot wakes it.
+// Only called with a limiter.
+func (l *Loop) reserveConn() bool {
+	if l.limiter.TryAcquire() {
+		return true
+	}
+	// Gate publishes the gate and tries once more: a slot freed between the
+	// failed TryAcquire and the publication would otherwise wake nobody.
+	if l.limWaiter.Gate() {
+		return true
+	}
+	// The release that frees a slot wakes this loop through its eventfd, which
+	// a loop with a limit always has (run refuses to start without it).
+	l.acceptGated = true
+	return false
+}
+
+// endGate runs on the wake of a gated loop whose gate a release has cleared:
+// the loop re-drains its accept queue on the pass that follows.
+func (l *Loop) endGate() {
+	l.acceptGated = false
+	if l.listenFD >= 0 {
+		l.listenHot = true
+	}
+}
+
+// releaseConn gives back a slot taken by reserveConn or held by a connection
+// that has ended. Only called with a limiter.
+func (l *Loop) releaseConn() { l.limiter.Release() }
 
 func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 	for i := 0; i < acceptAllCap; i++ {
+		// One CAS per accept, only when the user set a limit.
+		if l.limiter != nil && !l.reserveConn() {
+			l.listenHot = false
+			return acceptGated
+		}
 		newFD, sa, err := unix.Accept4(l.listenFD, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 		if err != nil {
+			if l.limiter != nil {
+				// No connection came: the slot goes back (the release that
+				// takes the count off the limit wakes a loop gated meanwhile).
+				l.releaseConn()
+			}
 			switch err {
 			case unix.EAGAIN:
 				// Listen queue fully drained — ET edge satisfied.
@@ -1303,6 +1404,9 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 		// table is diagnosable rather than just "connections vanishing".
 		if newFD < 0 || newFD >= connTableSize {
 			_ = unix.Close(newFD)
+			if l.limiter != nil {
+				l.releaseConn()
+			}
 			l.errs.ConnTableCap.Add(1)
 			l.fdCapDrops++
 			if !l.fdCapWarned && l.logger != nil {
@@ -1340,6 +1444,9 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 		ev := httpEpollEvent(newFD, gen, unix.EPOLLIN|unix.EPOLLET|unix.EPOLLRDHUP)
 		if err := unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, newFD, &ev); err != nil {
 			_ = unix.Close(newFD)
+			if l.limiter != nil {
+				l.releaseConn()
+			}
 			l.errs.ConnRegister.Add(1)
 			continue
 		}
@@ -2883,6 +2990,16 @@ func (l *Loop) hijackConn(fd int) (net.Conn, error) {
 	f := os.NewFile(uintptr(fd), "tcp")
 	c, err := net.FileConn(f)
 	_ = f.Close()
+	if l.limiter != nil {
+		// The slot of Config.MaxConns stays held while the hijacker has the
+		// connection: the net.Conn gives it back when it is closed. When the
+		// descriptor could not be turned into one the connection is gone.
+		if err != nil {
+			l.releaseConn()
+		} else {
+			c = limit.WrapConn(c, l.limiter)
+		}
+	}
 
 	// CRITICAL (#3.1): off-thread, never release cs to the pool. When the
 	// handler calls Hijack from inside the dispatch goroutine's ProcessH1, the
@@ -4882,6 +4999,11 @@ func snapshotH1Deadlines(cs *connState) (snap h1DeadlineSnapshot, ok bool) {
 // (celeris#1194). Set before an engine is created and restored after it stops.
 var timerfdCreate = unix.TimerfdCreate
 
+// eventfdCreate makes the loop's wake eventfd at start. A variable only so that
+// a test can make it fail; nothing else writes it, and it is called once per
+// loop, never on a pass.
+var eventfdCreate = unix.Eventfd
+
 // sweepFloor is the least time between two checkTimeouts sweeps that the run
 // loop's iteration gate asks for, and the period of the timerfd that
 // guarantees a look at whether one is due (sweepDue, celeris#1430) on an idle
@@ -5721,6 +5843,11 @@ func (l *Loop) closeConn(fd int) {
 	l.connCount--
 	l.activeConns.Add(-1)
 	l.closeCount.Add(1)
+	if l.limiter != nil {
+		// The connection's slot of Config.MaxConns, given back after its
+		// descriptor is closed.
+		l.releaseConn()
+	}
 
 	if l.cfg.OnDisconnect != nil {
 		l.cfg.OnDisconnect(cs.remoteAddr)
@@ -5885,6 +6012,12 @@ func (l *Loop) shutdown() {
 		l.conns[fd] = nil
 		l.driverMu.Unlock()
 		_ = unix.Close(fd)
+		if l.limiter != nil {
+			// The slot of Config.MaxConns. At the end of the engine this is
+			// moot; for a loop that stops alone (a listener re-create failure)
+			// the limiter outlives it, and the slots of its connections must go with them.
+			l.releaseConn()
+		}
 		if cs.detachMu == nil {
 			l.dropAsk(cs) // celeris#657 P8: never pool a connState an ask still names
 			releaseConnState(cs)
@@ -5907,6 +6040,9 @@ func (l *Loop) shutdown() {
 	// (celeris#662).
 	l.listenFDClosed.Store(true)
 	l.pause.Notify()
+	if l.limWaiter != nil {
+		l.limWaiter.Close()
+	}
 	// celeris#655: Close waits for the signals already in flight and turns
 	// every later one into a no-op, so the producers asyncWG does not track
 	// — detached WS/SSE callbacks, the H2 write queue — cannot write this
