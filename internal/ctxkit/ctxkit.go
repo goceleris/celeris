@@ -23,6 +23,48 @@ var ReleaseContext func(c any)
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
 
+// BeforeSend is registered by the celeris package at init time: it is
+// Context.setBeforeSend for the middleware whose work must be complete before
+// the response can reach the client (middleware/session: the store holds the
+// session before the response that carries its cookie leaves; a rate limiter
+// that refunds a token could register one too). c is the *celeris.Context.
+// fn points at a function the caller keeps alive until the Context is released
+// (a field of a pooled per-request value, so registering allocates nothing).
+//
+// Each registered function runs once, on the goroutine that writes the
+// response, before the first byte of the response can leave: from c.Blob (and
+// so String, JSON, HTML, XML, Respond, StreamReader), c.NoContent and
+// c.Redirect, from the file-serving methods, from the first WriteHeader, Write,
+// Flush or Close of a StreamWriter, and from Hijack and UpgradeWebSocket. A
+// response a middleware outside the registering one holds back with
+// BufferResponse does not count: it leaves when that middleware flushes it.
+//
+// A registered function must not write the response itself (no Blob, String,
+// NoContent or StreamWriter call on c): the method that called it goes on to set
+// its own headers and write after it returns, so Context.Redirect, for one,
+// would add its Location header to a response that has already gone. The one
+// user today, the session middleware, only persists the session.
+//
+// Registrations compose: the functions run in the order they were registered,
+// each exactly once. The first to return an error refuses the send: nothing is
+// written, the method that called them returns the error, and the later ones
+// are not run for that send. The refused function and those after it are asked
+// again by the next send on the Context (the ones before it are not). A
+// StreamWriter whose first use is refused stays refused: every later call on
+// that writer returns the same error, and Context.StreamWriter hands the same
+// refused writer back, so a retry cannot send what the function refused (until
+// the response is given back, as the session middleware does so that the error
+// handler can answer). A function that panics ends the send with that panic:
+// the functions after it are not run, and an answer the recovery middleware
+// then writes goes out without them having run. A function registered from
+// inside a running one waits for the next send, and is lost if the send in
+// progress is refused and the response then answered by other means. Registering when none is pending, as the only
+// middleware does, takes no allocation; a second registration on the same
+// request allocates the chain. The registrations are dropped when the Context
+// is released. Use of a StreamWriter after its request has ended (without
+// Detach) is invalid, and is not guarded here.
+var BeforeSend func(c any, fn *func() error)
+
 // JoinedHeader is registered by the celeris package at init time: it is
 // Context.joinedHeader for the proxy middleware. c is the *celeris.Context and
 // key a lowercase header name. It returns every non-empty line of the header,

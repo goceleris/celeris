@@ -13,6 +13,7 @@ import (
 	"time"
 
 	celmc "github.com/goceleris/celeris/driver/memcached"
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // This file reads back what the memcached driver writes, and what a server
@@ -76,15 +77,32 @@ var mcTooLargeCases = []struct {
 	n    int
 }{{"1MiB", 1 << 20}, {"2MiB", 2 << 20}}
 
-// mcKnownBug classifies a Gets round trip that fails today: M1, the binary
-// protocol drops an empty value from a GET reply (state.go dispatchBinary
-// appends an item only when the value is non-empty), so Gets reports a miss for
-// an item that exists. The cell runs only with the mcrtbugs tag.
-func mcKnownBug(proto celmc.Protocol, valueLen int) string {
-	if proto == celmc.ProtocolBinary && valueLen == 0 {
-		return "M1 binary Gets on an empty value reports a cache miss"
-	}
+// mcKnownBug classifies a Gets round trip that fails today. There is none: M1
+// (the binary protocol dropped an empty value from a GET reply, so Gets reported
+// a miss for an item that exists) was fixed by #1354. The classifier stays, with
+// its build tags, for the next one: a classified cell runs in the default build
+// as a cell that must fail (supporttable.RunKnownBug), so a classification that
+// outlives its fix fails the run.
+func mcKnownBug(_ celmc.Protocol, _ int) string {
 	return ""
+}
+
+// mcClassifiedOn lists the server versions the classifications were made on (the
+// versions of the Drivers workflow, each run in Docker). On any other server a
+// classified cell that passes is reported, not failed.
+var mcClassifiedOn = []string{"1.6.29", "1.6.36", "1.6.41"}
+
+// mcFlaky lists the classified cells whose outcome varies from run to run, by
+// full test name, with the reason. They are reported, never failed.
+var mcFlaky = map[string]string{}
+
+func mcKnownBugRunner(t *testing.T, c *celmc.Client) *supporttable.KnownBugs {
+	t.Helper()
+	v, err := c.Version(ctxWithTimeout(t, 5*time.Second))
+	if err != nil {
+		t.Fatalf("Version: %v", err)
+	}
+	return supporttable.NewKnownBugs(t, strings.TrimSpace(v), mcClassifiedOn, mcFlaky, mcGaps)
 }
 
 // TestRoundTripValues: byte-exact values, including the ones that look like
@@ -116,17 +134,26 @@ func TestRoundTripValues(t *testing.T) {
 						t.Fatalf("GetMultiBytes: %d entries, %v", len(m), err)
 					}
 				})
-				if mcKnownBug(proto, len(tc.v)) != "" && !mcKnownBugs {
-					continue
-				}
 				t.Run(tc.name+"_gets", func(t *testing.T) {
-					if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
-						t.Fatalf("SetBytes: %v", err)
+					gets := func(t supporttable.T) {
+						if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
+							supporttable.Err(t, err, "SetBytes: %v", err)
+						}
+						it, err := c.Gets(ctx, key)
+						if err != nil {
+							supporttable.Err(t, err, "Gets: %v", err)
+						}
+						if !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
+							t.Fatalf("Gets: %d bytes, cas %d", len(it.Value), it.CAS)
+						}
 					}
-					it, err := c.Gets(ctx, key)
-					if err != nil || !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
-						t.Fatalf("Gets: %d bytes, cas %d, %v", len(it.Value), it.CAS, err)
+					if bug := mcKnownBug(proto, len(tc.v)); bug != "" {
+						// A classified cell must still fail: when it passes, the bug is
+						// fixed and the classification is stale.
+						mcKnownBugRunner(t, c).Run(t, bug, mcKnownBugs, gets)
+						return
 					}
+					gets(t)
 				})
 			}
 			for _, tc := range tooLarge {
@@ -289,6 +316,12 @@ func TestRoundTripMissingKey(t *testing.T) {
 			if err := c.Delete(ctx, k); !errors.Is(err, celmc.ErrCacheMiss) {
 				t.Errorf("Delete = %v, want ErrCacheMiss", err)
 			}
+			if err := c.Replace(ctx, k, "x", 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCacheMiss) {
+				t.Errorf("Replace = %v, want ErrNotStored", err)
+			}
+			if err := c.ReplaceBytes(ctx, k, []byte("x"), 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCacheMiss) {
+				t.Errorf("ReplaceBytes = %v, want ErrNotStored", err)
+			}
 			if err := c.Append(ctx, k, "x"); !errors.Is(err, celmc.ErrNotStored) {
 				t.Errorf("Append = %v, want ErrNotStored", err)
 			}
@@ -300,6 +333,39 @@ func TestRoundTripMissingKey(t *testing.T) {
 			}
 			if m, err := c.GetMulti(ctx); err != nil || len(m) != 0 {
 				t.Errorf("GetMulti() = %v, %v; want an empty map and no error", m, err)
+			}
+		})
+	}
+}
+
+// TestRoundTripAdd: Add and AddBytes store a key that is not there, and a key
+// that is already stored is ErrNotStored on both protocols (on the binary
+// protocol the server answers KEY_EXISTS, which is not a CAS conflict here;
+// celeris#1451). The stored value is left as it was.
+func TestRoundTripAdd(t *testing.T) {
+	for _, proto := range mcProtocols {
+		t.Run(proto.String(), func(t *testing.T) {
+			c := newClient(t, celmc.WithProtocol(proto))
+			ctx := ctxWithTimeout(t, 20*time.Second)
+			k := uniqueKey(t, "add")
+			if err := c.Add(ctx, k, "first", 0); err != nil {
+				t.Fatalf("Add of a key that is not there = %v, want nil", err)
+			}
+			if err := c.Add(ctx, k, "second", 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCASConflict) {
+				t.Errorf("Add of a stored key = %v, want ErrNotStored", err)
+			}
+			if v, err := c.Get(ctx, k); err != nil || v != "first" {
+				t.Errorf("Get after a refused Add = %q, %v; want %q, nil", v, err, "first")
+			}
+			kb := uniqueKey(t, "addb")
+			if err := c.AddBytes(ctx, kb, []byte("first"), 0); err != nil {
+				t.Fatalf("AddBytes of a key that is not there = %v, want nil", err)
+			}
+			if err := c.AddBytes(ctx, kb, []byte("second"), 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCASConflict) {
+				t.Errorf("AddBytes of a stored key = %v, want ErrNotStored", err)
+			}
+			if v, err := c.GetBytes(ctx, kb); err != nil || string(v) != "first" {
+				t.Errorf("GetBytes after a refused AddBytes = %q, %v; want %q, nil", v, err, "first")
 			}
 		})
 	}

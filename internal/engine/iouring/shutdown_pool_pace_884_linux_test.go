@@ -115,7 +115,7 @@ func poolGateWalks884(fset *token.FileSet, f *ast.File, fn string) (walks []stri
 }
 
 // TestPoolWaitGateWalksPaced884: the behaviour test cannot tell the paced
-// walk from the raw one (both end the producers), so the branch of Worker.run
+// walk from the raw one (both end the producers), so the branch of Worker.runLoop
 // that gates the pool wait is pinned to call stopProducersPaced, once, and not
 // stopDetachedProducers.
 func TestPoolWaitGateWalksPaced884(t *testing.T) {
@@ -124,9 +124,9 @@ func TestPoolWaitGateWalksPaced884(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	walks, found := poolGateWalks884(fset, f, "run")
+	walks, found := poolGateWalks884(fset, f, "runLoop")
 	if !found {
-		t.Fatal("Worker.run has no if reading h2DrainStart: the scan or the loop changed")
+		t.Fatal("Worker.runLoop has no if reading h2DrainStart: the scan or the loop changed")
 	}
 	if len(walks) != 1 || walks[0] != "stopProducersPaced" {
 		t.Errorf("the pool wait's gate walks the detached conns with %v, want exactly [stopProducersPaced]", walks)
@@ -136,7 +136,7 @@ func TestPoolWaitGateWalksPaced884(t *testing.T) {
 // TestPoolGateScanSeesARawWalk884 is the scan's own control.
 func TestPoolGateScanSeesARawWalk884(t *testing.T) {
 	const src = `package iouring
-func (w *Worker) run() {
+func (w *Worker) runLoop() {
 	if now > w.h2DrainStart+1 {
 		w.refuseRecv = true
 		w.stopDetachedProducers()
@@ -148,7 +148,7 @@ func (w *Worker) run() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	walks, found := poolGateWalks884(fset, f, "run")
+	walks, found := poolGateWalks884(fset, f, "runLoop")
 	if !found || len(walks) != 1 || walks[0] != "stopDetachedProducers" {
 		t.Errorf("the scan saw found=%v walks=%v, want the raw walk", found, walks)
 	}

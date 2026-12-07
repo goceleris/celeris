@@ -16,6 +16,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/epoll"
 	"github.com/goceleris/celeris/internal/engine/iouring"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
@@ -141,7 +142,7 @@ type Engine struct {
 	userFreezes     atomic.Int32  // calls to FreezeSwitching not yet matched by UnfreezeSwitching
 	driverFDs       atomic.Int32  // driver FDs currently registered via the provider
 	cooldownFreezes atomic.Int32  // post-switch cooldown timers currently holding the freeze
-	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs
+	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
 
 	// listenWait counts what performSwitch's wait for the incoming engine's
 	// listener did (celeris#683, listenwait.go).
@@ -173,6 +174,17 @@ type Engine struct {
 	// are closed in a switch (DisableDeferAccept). nil on the pre-bound-listener
 	// path, after releasePortHold, and when New could not bind the address.
 	portHold atomic.Pointer[os.File]
+
+	// limiter is the one server-wide connection limiter of Config.MaxConns,
+	// handed to both sub-engines (the standby is built later by a closure that
+	// holds the same pointer), so that a switch can neither reset nor double the
+	// count. Nil when the user set no limit.
+	limiter *limit.Limiter
+
+	// limitDeferLogged: the Info line of a switch deferred at Config.MaxConns
+	// was written for the episode in progress (one line per episode, not one per
+	// recommendation). Cleared once a switch finds headroom.
+	limitDeferLogged atomic.Bool
 }
 
 // ioUringViable reports whether io_uring is worth running at all on this host:
@@ -344,6 +356,11 @@ func chooseStartEngine(p engine.CapabilityProfile, cfg resource.Config) engine.E
 // CPUUtilization=0 in the snapshot.
 func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) (*Engine, error) {
 	cfg = cfg.WithDefaults()
+	// The one server-wide connection limiter of Config.MaxConns, handed to both
+	// sub-engines (the standby is built later by a closure that holds the same
+	// pointer), so that a switch can neither reset nor double the count. Nil
+	// when the user set no limit.
+	lim := cfg.ConnLimit()
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
 	}
@@ -448,14 +465,14 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// does not take cpuMon (iouring.New has no such parameter); cpuMon already
 	// feeds the shared sampler via newLiveSampler above.
 	buildEpoll := func(c resource.Config) (engine.Engine, error) {
-		eng, err := epoll.New(c, handler)
+		eng, err := epoll.NewWithLimiter(c, handler, lim)
 		if err != nil {
 			return nil, fmt.Errorf("epoll sub-engine: %w", err)
 		}
 		return eng, nil
 	}
 	buildIOUring := func(c resource.Config) (engine.Engine, error) {
-		eng, err := iouring.New(c, handler)
+		eng, err := iouring.NewWithLimiter(c, handler, lim)
 		if err != nil {
 			return nil, fmt.Errorf("io_uring sub-engine: %w", err)
 		}
@@ -469,6 +486,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		handler:   handler,
 		logger:    logger,
 		startType: startType,
+		limiter:   lim,
 	}
 
 	var startEngine engine.Engine
@@ -706,16 +724,24 @@ func (e *Engine) runEvalLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			e.switchMu.Lock()
-			shouldSwitch := e.ctrl.evaluate(now, e.frozen.Load())
-			if adaptiveDebugEnabled {
-				e.logTickDebug(now, shouldSwitch)
-			}
-			e.switchMu.Unlock()
-			if shouldSwitch {
-				e.performSwitch()
-			}
+			e.evalTick(now)
 		}
+	}
+}
+
+// evalTick is one tick of the eval loop: the controller decides, and a switch
+// it recommends is performed. fault says the recommendation is a fall back from
+// an erroring engine, which never waits for the connection limit.
+func (e *Engine) evalTick(now time.Time) {
+	e.switchMu.Lock()
+	shouldSwitch := e.ctrl.evaluate(now, e.frozen.Load())
+	fault := e.ctrl.state.faultSwitch
+	if adaptiveDebugEnabled {
+		e.logTickDebug(now, shouldSwitch)
+	}
+	e.switchMu.Unlock()
+	if shouldSwitch {
+		e.performSwitchFor(fault)
 	}
 }
 
@@ -854,6 +880,14 @@ func (e *Engine) abortStandbyBuild(standby engine.EngineType, err error) {
 }
 
 func (e *Engine) performSwitch() {
+	e.performSwitchFor(false)
+}
+
+// performSwitchFor is performSwitch for a switch the controller recommended
+// because of load (fault false) or because the active engine is erroring (fault
+// true). Only the first waits for the connection limit (Config.MaxConns): a
+// server must never be held on an engine that is erroring.
+func (e *Engine) performSwitchFor(fault bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -894,6 +928,26 @@ func (e *Engine) performSwitch() {
 		)
 		e.freezeState.Unlock()
 		return
+	}
+	// At the connection limit (Config.MaxConns) clients wait in the outgoing
+	// engine's accept queue, and the pause that ends its listener cannot take
+	// them past the limit: they would be reset. The switch waits for a slot,
+	// which it finds as soon as the load is under the limit again, and the
+	// controller recommends it again. Not under a user's PauseAccept: the
+	// listeners are closed then and nobody waits in a queue, and never for a
+	// fault-driven fallback, which may reset clients queued for a slot rather
+	// than keep the server on an engine that is erroring.
+	if lim := e.limiter; lim != nil && lim.Headroom() == 0 && !e.userPaused && !fault {
+		e.switchRejected.Add(1)
+		if e.limitDeferLogged.CompareAndSwap(false, true) {
+			e.logger.Info("deferring engine switch: Config.MaxConns is reached, and clients waiting for a slot could be reset",
+				"max_conns", lim.Max(),
+			)
+		}
+		e.freezeState.Unlock()
+		return
+	} else if lim != nil {
+		e.limitDeferLogged.Store(false)
 	}
 	// Release freezeState across the (possibly slow) lazy standby build +
 	// Listen + bind-wait below; re-acquired before the active.Store commit.
@@ -1575,6 +1629,9 @@ func (e *Engine) Metrics() engine.EngineMetrics {
 		TransplantResidualPinned:    pm.TransplantResidualPinned + sm.TransplantResidualPinned,
 		TransplantResidualUnstarted: pm.TransplantResidualUnstarted + sm.TransplantResidualUnstarted,
 		TransplantResidualBusy:      pm.TransplantResidualBusy + sm.TransplantResidualBusy,
+		// The connection limit's residue: an event on the one sub-engine
+		// whose accept completed (io_uring only), so the sum counts it once.
+		ConnLimitRejected: pm.ConnLimitRejected + sm.ConnLimitRejected,
 
 		// The celeris#607 recv-stall and linked-recv ledger. io_uring-only,
 		// so the epoll half contributes zero and a switch simply moves which
@@ -1693,7 +1750,8 @@ func (e *Engine) DriverFDCount() int {
 }
 
 // SwitchRejectedCount reports how many engine-switch attempts were blocked
-// by outstanding driver FDs since the engine started. Monotonic; useful for
+// by outstanding driver FDs, or deferred at the connection limit, since the
+// engine started. Monotonic; useful for
 // tests asserting that a switch actually happened (or did not).
 func (e *Engine) SwitchRejectedCount() uint64 {
 	return e.switchRejected.Load()
@@ -1709,6 +1767,10 @@ func (e *Engine) SetFreezeCooldown(d time.Duration) {
 func (e *Engine) ActiveEngine() engine.Engine {
 	return *e.active.Load()
 }
+
+// ConnLimiter returns the server-wide connection limiter of Config.MaxConns
+// that both sub-engines share, nil when the user set none.
+func (e *Engine) ConnLimiter() *limit.Limiter { return e.limiter }
 
 // ForceSwitch triggers an immediate engine switch (for testing).
 func (e *Engine) ForceSwitch() {

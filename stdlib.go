@@ -25,6 +25,13 @@ const maxToHandlerBodySize = maxBodySize
 // (r.Context()), on HTTP/1 and HTTP/2: a client that goes away, a stream the
 // client resets, or an http.TimeoutHandler above ToHandler cancels it.
 //
+// An error the handler returns before it has written a response is answered as
+// the celeris server's default error handling answers it: an [HTTPError] with
+// its code and message, a binding or decode error with 400, [ErrEmptyBody] with
+// 400, anything else with 500, with the response headers the handler set before
+// returning it. There is no Server here, so no custom error handler
+// ([Server.OnError]) runs. A panic is answered 500 as before.
+//
 // This is the reverse of [Adapt] / [AdaptFunc] which wrap net/http handlers
 // for use inside celeris.
 func ToHandler(h HandlerFunc) http.Handler {
@@ -105,7 +112,10 @@ func ToHandler(h HandlerFunc) http.Handler {
 		c.handlers = []HandlerFunc{h}
 		if err := c.Next(); err != nil {
 			if !rw.flushed {
-				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				// ToHandler has no Server, so no custom error handler: the
+				// error is answered as the default error handling answers it,
+				// headers set before the error included.
+				writeErrorResponse(c, s, err)
 			}
 		}
 	})

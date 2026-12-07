@@ -17,6 +17,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine/internal/abandon"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
@@ -133,10 +134,27 @@ type Engine struct {
 	// (conn.H1State.Shutdown): from then on each HTTP/1 response carries
 	// Connection: close and ends its conn (celeris#884, celeris#885).
 	shutdownBegun atomic.Bool
+
+	// limiter is the server-wide connection limit (celeris.Config.MaxConns),
+	// nil when the user set none. It is held here and handed to every worker,
+	// and it is not part of cfg: see resource.Config.ConnLimit.
+	limiter *limit.Limiter
+
+	// connLimitRejected counts accepts closed at once for want of a slot of
+	// Config.MaxConns (EngineMetrics.ConnLimitRejected). Kept outside metrics,
+	// last in the struct, so that no older field of Engine moves.
+	connLimitRejected atomic.Uint64
 }
 
 // New creates a new io_uring engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
+	return NewWithLimiter(cfg, handler, cfg.ConnLimit())
+}
+
+// NewWithLimiter is New with the server-wide connection limiter of
+// Config.MaxConns given: the adaptive engine hands in the one limiter both its
+// sub-engines share. A nil limiter is no limit.
+func NewWithLimiter(cfg resource.Config, handler stream.Handler, lim *limit.Limiter) (*Engine, error) {
 	cfg = cfg.WithDefaults()
 	if errs := cfg.Validate(); len(errs) > 0 {
 		return nil, fmt.Errorf("config validation: %w", errs[0])
@@ -272,6 +290,7 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		handler:          handler,
 		asyncCancelFlags: asyncCancelFlags,
 		multishotRecv:    multishotRecv,
+		limiter:          lim,
 	}
 	// Snapshot the static AsyncRoutes count from the handler so
 	// Metrics() doesn't pay a type-assertion per call (#300 G3).
@@ -570,7 +589,7 @@ func (e *Engine) createWorkers(tier TierStrategy, cpus []int,
 			&e.metrics.reqCount, &e.metrics.activeConns, &e.metrics.errs,
 			&e.metrics.asyncPromoted, &e.acceptPaused,
 			&e.metrics.acceptCount, &e.metrics.closeCount,
-			&e.metrics.bytesRead, &e.metrics.bytesWritten)
+			&e.metrics.bytesRead, &e.metrics.bytesWritten, e.limiter)
 		if err != nil {
 			// Clean up already-created workers.
 			for _, prev := range workers[:i] {
@@ -592,6 +611,7 @@ func (e *Engine) createWorkers(tier TierStrategy, cpus []int,
 		w.closeMissingConnState = &e.metrics.closeMissingConnState
 		w.transplantHandoffRefused = &e.metrics.transplantHandoffRefused
 		w.transplantAdoptRefused = &e.metrics.transplantAdoptRefused
+		w.connLimitRejected = &e.connLimitRejected
 		w.handoffLoss = &e.metrics.handoffLoss // celeris#657 witnesses
 		w.sweepCnt = &e.metrics.sweep          // celeris#657 P9 sweep witnesses
 		w.asyncCancelFlags = e.asyncCancelFlags
@@ -743,6 +763,7 @@ func (e *Engine) Metrics() engine.EngineMetrics {
 		TransplantAdoptSlotOccupied: e.metrics.transplantSlotOccupied.Load(),
 		TransplantHandoffRefused:    e.metrics.transplantHandoffRefused.Load(),
 		TransplantAdoptRefused:      e.metrics.transplantAdoptRefused.Load(),
+		ConnLimitRejected:           e.connLimitRejected.Load(),
 		CloseMissingConnState:       e.metrics.closeMissingConnState.Load(),
 
 		StaleRecvDataClosed:       e.metrics.handoffLoss.staleRecvDataClosed.Load(),
