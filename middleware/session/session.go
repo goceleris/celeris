@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/middleware/store"
 	"github.com/goceleris/celeris/validation"
 )
@@ -81,7 +82,7 @@ type Session struct {
 	// sessionDataPool; retained so returnToPool can Put the same pointer
 	// back, avoiding the classic Put(&localMap) heap alloc trap.
 	dataPoolPtr *map[string]any
-	modified    bool
+	modified    bool // changes the store does not hold yet (see persist)
 	fresh       bool // true for newly created sessions
 	destroyed   bool
 	readOnly    bool // true when session was obtained via Handler.GetByID
@@ -105,6 +106,18 @@ type Session struct {
 	// carrying this id only refreshes Max-Age: failing to send it is not a
 	// drop, and a failed save does not retract it.
 	presentedID string
+
+	// Saving before the response leaves. The store write is made by persist,
+	// from the before-send function the first mutation registers on the
+	// Context (so it runs just before the first byte of a response can reach
+	// the client) or, for a request that mutates after its response left or
+	// writes none, after the chain. mu serialises the two: a detached handler's
+	// goroutine can answer while the middleware's own goroutine is still saving.
+	mu          sync.Mutex
+	wb          *writeBehindWriter // non-nil only when Config.WriteBehind is set
+	hooked      bool               // the before-send function was registered this request
+	saveErr     error              // the write persist made failed; the response was refused
+	beforeSendF func() error       // pre-bound beforeSend, so registering allocates nothing
 }
 
 // returnToPool is the cleanup hook registered with c.OnRelease on the
@@ -141,16 +154,109 @@ func (s *Session) returnToPool() {
 	s.clearSent = false
 	s.cookieDrop = false
 	s.presentedID = ""
+	s.wb = nil
+	s.hooked = false
+	s.saveErr = nil
 	sessionPool.Put(s)
 }
 
-// markModified flags the session for the post-chain save and puts the
-// session cookie on the response if it is not there yet. Every mutator
-// funnels through here so the cookie goes out at the first mutation, while
-// the handler can still add headers.
+// markModified flags the session for saving and puts the session cookie on the
+// response if it is not there yet. Every mutator funnels through here so the
+// cookie goes out at the first mutation, while the handler can still add
+// headers, and so the store write is registered to run before the response can
+// leave (see persist).
 func (s *Session) markModified() {
 	s.modified = true
 	s.emitSessionCookie()
+	s.armBeforeSend()
+}
+
+// armBeforeSend registers persist with the Context, once per request, as the
+// function that runs before the first byte of the response can leave. A
+// request that never mutates the session registers nothing.
+func (s *Session) armBeforeSend() {
+	if s.hooked || s.releaseCtx == nil || s.readOnly {
+		return
+	}
+	s.hooked = true
+	ctxkit.BeforeSend(s.releaseCtx, &s.beforeSendF)
+}
+
+// beforeSend is the function registered with the Context (ctxkit.BeforeSend).
+// The first send that finds the write failing is refused with its error:
+// nothing is written, the response method returns the error, and the handler
+// (or the middleware, for a handler that dropped it) hands it to the
+// ErrorHandler. Later sends are let through: the answer the ErrorHandler
+// writes is the one response that may leave, and the cookie is already taken
+// back.
+func (s *Session) beforeSend() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saveErr != nil {
+		return nil
+	}
+	return s.persistLocked(true)
+}
+
+// persist writes the session to the store if it holds changes the store lacks,
+// and makes sure the response carries the session cookie for that id. It is
+// the before-send function: the Context calls it before the first byte of the
+// response can leave, so a client that has the cookie finds the session in the
+// store. The middleware calls it again after the chain, where it writes what
+// the handler changed after its response left, or all of a session a handler
+// that wrote nothing changed. A second call with nothing new is a no-op.
+//
+// A failed write is remembered and returned from every later call: the cookie
+// is taken back (retractCookie) and the middleware answers through the
+// ErrorHandler (see beforeSend for the send that was about to leave).
+func (s *Session) persist() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.persistLocked(false)
+}
+
+// persistLocked is persist with s.mu held. sending says the caller is the
+// before-send function, so nothing of the response has left.
+func (s *Session) persistLocked(sending bool) error {
+	if s.saveErr != nil {
+		return s.saveErr
+	}
+	if s.destroyed || !s.modified {
+		return nil
+	}
+	expiry := s.expiry
+	if s.idleOverride > 0 {
+		expiry = s.idleOverride
+	}
+	buf, err := store.EncodeJSON(s.data)
+	if err == nil {
+		if s.wb != nil {
+			// Write-behind: buf is a fresh json.Marshal snapshot, independent
+			// of s.data (which returnToPool recycles), so handing it to the
+			// background worker cannot race the next request's reuse of the
+			// pooled map. The store write moves off the response critical path
+			// by the caller's choice (Config.WriteBehind); the cookie is
+			// emitted here, synchronously. s.id is safe to queue: it is the
+			// copy made when the session loaded, or a KeyGenerator result,
+			// never a view of the request.
+			s.wb.enqueue(s.id, buf, expiry)
+		} else {
+			err = s.store.Set(s.ctx, s.id, buf, expiry)
+		}
+	}
+	if err != nil {
+		// Nothing was persisted: an id emitted at the first mutation must not
+		// reach the client (see retractCookie).
+		s.saveErr = err
+		s.retractCookie(sending)
+		return err
+	}
+	s.modified = false
+	// A no-op when the cookie for this id is already on the response (the
+	// usual case: the first mutation put it there), and a counted no-op when
+	// the body is already on the wire.
+	s.emitSessionCookie()
+	return nil
 }
 
 // emitSessionCookie emits the cookie carrying the current id unless the
@@ -207,15 +313,18 @@ func (s *Session) emitCookie(value string, clearing bool) {
 
 // retractCookie takes back a session cookie (or session-id header) emitted
 // earlier in the request whose id the store never received, because the
-// post-chain save failed. Without it the error response would hand the
+// save failed. Without it the error response would hand the
 // client an id that does not exist server-side; with it the failed response
 // carries no session cookie, exactly as it did before the cookie moved to
 // the first mutation. A cookie carrying the id the request arrived with is
 // left alone — that id is still valid in the store and the client holds it
 // anyway — and nothing can be taken back once the headers are on the wire.
-func (s *Session) retractCookie() {
+// sending says the caller refuses a send that has not happened, so the
+// response, even a "written" one (a StreamWriter taken and not used yet), has
+// not left.
+func (s *Session) retractCookie(sending bool) {
 	c := s.releaseCtx
-	if s.emittedID == "" || s.emittedID == s.presentedID || c.IsWritten() {
+	if s.emittedID == "" || s.emittedID == s.presentedID || (c.IsWritten() && !sending) {
 		return
 	}
 	s.removeSessionCookie(c)
@@ -335,7 +444,10 @@ func (s *Session) GetFloat64(key string) float64 {
 // The first mutation of a request also puts the session cookie on the
 // response, so call Set (or any other mutator) BEFORE writing the response
 // body: once c.JSON/String/Blob has run, the headers are on the wire and the
-// cookie can no longer be sent (see [DroppedCookies]).
+// cookie can no longer be sent (see [DroppedCookies]). The store write is made
+// just before the response is sent, so the client's next request finds the
+// session; a change made after the response was sent is saved after the
+// handler chain returns.
 func (s *Session) Set(key string, value any) {
 	if key == absExpKey {
 		return
@@ -406,8 +518,8 @@ func (s *Session) Len() int {
 	return n
 }
 
-// Save persists the session data to the store. This is called automatically
-// after the handler chain when the session has been modified; call it
+// Save persists the session data to the store. This is called automatically,
+// before the response is sent, when the session has been modified; call it
 // explicitly only if you need to guarantee persistence mid-handler. A
 // successful Save also puts the session cookie on the response if no
 // earlier mutation has done so already.
@@ -430,7 +542,10 @@ func (s *Session) Save() error {
 	if err := s.store.Set(s.ctx, s.id, buf, expiry); err != nil {
 		return err
 	}
-	s.markModified()
+	// The store holds everything now; what is left to do is the cookie. A
+	// later change registers the pre-send save again.
+	s.modified = false
+	s.emitSessionCookie()
 	return nil
 }
 
@@ -734,6 +849,9 @@ func newMiddleware(cfg Config) (celeris.HandlerFunc, *writeBehindWriter) {
 		sess.clearSent = false
 		sess.cookieDrop = false
 		sess.presentedID = ""
+		sess.wb = wb
+		sess.hooked = false
+		sess.saveErr = nil
 
 		// Register cleanup callback to return session to pool on all exit
 		// paths — including panics (issue #12: pool leak on error paths).
@@ -747,6 +865,7 @@ func newMiddleware(cfg Config) (celeris.HandlerFunc, *writeBehindWriter) {
 		// inside sessionPool.New since returnToPool references the pool.
 		if sess.onReleaseFn == nil {
 			sess.onReleaseFn = sess.returnToPool
+			sess.beforeSendF = sess.beforeSend
 		}
 		c.OnRelease(sess.onReleaseFn)
 
@@ -838,18 +957,25 @@ func newMiddleware(cfg Config) (celeris.HandlerFunc, *writeBehindWriter) {
 
 		c.Set(ContextKey, sess)
 
-		// Cookie timing: celeris writes the response headers to the wire
-		// the moment the handler calls c.JSON/String/Blob, so the session
-		// cookie has to be on the response BEFORE that. Every mutator
-		// (Set, Delete, Clear, SetIdleTimeout, Save, Regenerate, Destroy)
-		// emits it at the first mutation via markModified/emitCookie; a
-		// fresh session under SaveUnmodified is persisted no matter what
-		// the handler does, so its cookie goes out right here, before the
-		// handler runs. The post-chain emission below only remains as the
-		// fallback for handlers that write no body (the router materialises
-		// the headers afterwards) — it never emits a second header.
+		// Cookie and save timing. celeris can put the response on the wire
+		// the moment the handler calls c.JSON/String/Blob (always on the std
+		// engine; on the native engines for a large body, an HTTP/2 stream on
+		// the worker pool, a detached handler), so the session cookie has to be
+		// on the response BEFORE that, and the store has to hold the session
+		// before it. Every mutator (Set, Delete, Clear, SetIdleTimeout,
+		// Save, Regenerate, Destroy) emits the cookie at the first mutation
+		// via markModified/emitCookie and registers persist with the Context
+		// as the function that runs before the first byte of the response can
+		// leave. A fresh session under SaveUnmodified is persisted no matter
+		// what the handler does, so it is marked and registered, and its cookie
+		// goes out, right here, before the handler runs. The save after the
+		// chain below writes what is still unsaved: a handler that wrote no
+		// body (the router materialises the headers afterwards), and changes
+		// made after the response left.
 		if sess.fresh && cfg.SaveUnmodified {
+			sess.modified = true
 			sess.emitSessionCookie()
+			sess.armBeforeSend()
 		}
 
 		chainErr := c.Next()
@@ -866,55 +992,29 @@ func newMiddleware(cfg Config) (celeris.HandlerFunc, *writeBehindWriter) {
 			if !sess.clearSent {
 				sess.emitCookie("", true)
 			}
-		} else if sess.modified || (sess.fresh && cfg.SaveUnmodified) {
-			expiry := idleTimeout
-			if sess.idleOverride > 0 {
-				expiry = sess.idleOverride
+		} else if saveErr := sess.persist(); saveErr != nil {
+			// A StreamWriter the handler took and never used (its first
+			// send was refused) is given back, so the ErrorHandler can
+			// answer, and the cookie that went with it is taken back.
+			if ctxkit.ReclaimUnusedStreamWriter(c) {
+				sess.retractCookie(true)
 			}
-			buf, encErr := store.EncodeJSON(sess.data)
-			if encErr != nil {
-				// Nothing was persisted: an id emitted at the first
-				// mutation must not reach the client (see retractCookie).
-				sess.retractCookie()
-				if chainErr != nil {
-					return errorHandler(c, fmt.Errorf("%w; handler chain error: %w", encErr, chainErr))
-				}
-				return errorHandler(c, encErr)
+			// Issue #11: wrap chainErr with save error so neither is
+			// swallowed, unless the handler returned the save error itself
+			// (the write that failed was made by the response method it
+			// called, before the response left, and refused to send). The
+			// cookie was taken back by persist, so the failed response
+			// carries no session cookie. (The write-behind branch cannot fail
+			// here: its store errors surface later through ErrorHandler, and
+			// the cookie stays, by design.)
+			switch {
+			case chainErr == nil:
+				return errorHandler(c, saveErr)
+			case errors.Is(chainErr, saveErr):
+				return errorHandler(c, chainErr)
+			default:
+				return errorHandler(c, fmt.Errorf("%w; handler chain error: %w", saveErr, chainErr))
 			}
-			if wb != nil {
-				// Write-behind path: buf is a fresh json.Marshal snapshot,
-				// independent of sess.data (which returnToPool recycles), so
-				// handing it to the background worker cannot race the next
-				// request's reuse of the pooled map. The store write is moved
-				// off the response critical path; the cookie is still emitted
-				// synchronously (at the first mutation, or below) so the
-				// client's next request carries the (already-snapshotted)
-				// session ID. sess.id is safe to queue: it is the copy made
-				// when the session loaded, or a KeyGenerator result (fresh
-				// session, Regenerate), never a view of the request.
-				wb.enqueue(sess.id, buf, expiry)
-			} else {
-				saveErr := kv.Set(reqCtx, sess.id, buf, expiry)
-				if saveErr != nil {
-					// Issue #11: wrap chainErr with save error so neither
-					// is swallowed. A cookie emitted at the first mutation
-					// would point at a session the store never received;
-					// take it back so the failed response carries no
-					// session cookie, as before early emission. (The
-					// write-behind branch above cannot fail here: its store
-					// errors surface later through ErrorHandler, and the
-					// cookie stays, by design.)
-					sess.retractCookie()
-					if chainErr != nil {
-						return errorHandler(c, fmt.Errorf("%w; handler chain error: %w", saveErr, chainErr))
-					}
-					return errorHandler(c, saveErr)
-				}
-			}
-			// Fallback for no-body handlers; a no-op when the cookie for
-			// this id is already on the response, and a counted no-op when
-			// the body is already on the wire.
-			sess.emitSessionCookie()
 		}
 
 		return chainErr
