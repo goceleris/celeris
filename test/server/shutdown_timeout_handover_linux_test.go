@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,7 +330,7 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 					start2()
 					sd := make(chan error, 1)
 					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 						defer cancel()
 						sd <- s1.Shutdown(ctx)
 					}()
@@ -362,8 +363,8 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 	}
 }
 
-// TestShutdownTimeoutBlueGreenStress hands one address over a hundred times in
-// one process: each server is replaced by the next, which is bound before the
+// TestShutdownTimeoutBlueGreenStress hands one address over many times (30 per
+// engine, 100 with CELERIS_HANDOVER_ROUNDS=100) in one process: each server is replaced by the next, which is bound before the
 // old one's Shutdown, while the old one has idle connections (their numbers
 // are reissued to the new one's) and a handler that holds past its deadline.
 // Several clients of the new server are checked before, at and after the old
@@ -373,7 +374,13 @@ func TestShutdownTimeoutBlueGreenStress(t *testing.T) {
 	if err := os.WriteFile(file, make([]byte, 20<<10), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rounds := 100
+	// 30 hand-overs per engine keep this test inside the shared budget of the
+	// package's CI steps (about 25 s under -race for the three engines);
+	// CELERIS_HANDOVER_ROUNDS=100 runs the hundred of the release check.
+	rounds := 30
+	if v, err := strconv.Atoi(os.Getenv("CELERIS_HANDOVER_ROUNDS")); err == nil && v > 0 {
+		rounds = v
+	}
 	if testing.Short() {
 		rounds = 10
 	}
