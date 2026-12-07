@@ -737,22 +737,20 @@ func New(config ...Config) celeris.HandlerFunc {
 					return err
 				}
 			}
-			// The headers under the Client's lock, as for GET: a Broker the
-			// Client joined in OnConnect writes nothing before them. A HEAD
-			// response has no body, so what the Client held is dropped.
+			// The headers and the end of the response under the Client's lock,
+			// the Client going from starting to closed in one step: a Broker the
+			// Client joined in OnConnect writes nothing to a response this
+			// thread still owns. A HEAD response has no body, so what the
+			// Client held is dropped (celeris#1595).
 			client.mu.Lock()
 			err := sw.WriteHeader(200, sseHeaders)
 			client.held = nil
-			if client.state == clientStarting {
-				client.state = clientOpen
-			} else if cerr := sw.Close(); err == nil {
-				// Closed in OnConnect: Close left the StreamWriter alone.
+			client.state = clientClosed
+			cancel()
+			if cerr := sw.Close(); err == nil {
 				err = cerr
 			}
 			client.mu.Unlock()
-			if cerr := client.Close(); err == nil {
-				err = cerr
-			}
 			if onDisconnect != nil {
 				onDisconnect(c, client)
 			}

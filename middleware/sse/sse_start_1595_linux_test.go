@@ -87,34 +87,36 @@ func startDial(t *testing.T, addr, method, lastID string) (net.Conn, *bufio.Read
 	return conn, bufio.NewReader(conn)
 }
 
-// startReadUntil reads the stream until the data line done (or the end of the
-// headers for done == ""), and returns what it saw. It fails the test if that
-// does not come within 5 s.
-func startReadUntil(t *testing.T, conn net.Conn, br *bufio.Reader, done string) startRead {
+// startReadUntil reads the stream until it has seen a data line for each value
+// of done, and returns what it saw. It fails the test if that does not come
+// within 5 s. A status line that comes after body lines (the defect) still
+// starts the headers, so the read goes on and check reports it.
+func startReadUntil(t *testing.T, conn net.Conn, br *bufio.Reader, done ...string) startRead {
 	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	want := map[string]bool{}
+	for _, d := range done {
+		want["data: "+d] = true
+	}
 	var r startRead
 	inHead := false
 	headDone := false
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
-			t.Fatalf("stream read: %v; so far %+v", err, r)
+			t.Fatalf("stream read: %v; still waiting for %v; so far %+v", err, want, r)
 		}
 		if r.first == "" {
 			r.first = line
-			inHead = strings.HasPrefix(line, "HTTP/1.1 ")
-			if inHead {
-				continue
-			}
+		}
+		if !headDone && !inHead && strings.HasPrefix(line, "HTTP/1.1 ") {
+			inHead = true
+			continue
 		}
 		l := strings.TrimRight(line, "\r\n")
 		if inHead {
 			if l == "" {
 				inHead, headDone = false, true
-				if done == "" {
-					return r
-				}
 				continue
 			}
 			if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(k, "content-type") {
@@ -127,10 +129,11 @@ func startReadUntil(t *testing.T, conn net.Conn, br *bufio.Reader, done string) 
 		}
 		if !headDone {
 			r.before = append(r.before, l)
-			continue
+		} else {
+			r.body = append(r.body, l)
 		}
-		r.body = append(r.body, l)
-		if l == "data: "+done {
+		delete(want, l)
+		if len(want) == 0 {
 			return r
 		}
 	}
@@ -370,7 +373,7 @@ func TestStartReplayOrder1595(t *testing.T) {
 				}))
 			})
 			conn, br := startDial(t, addr, "GET", "1")
-			r := startReadUntil(t, conn, br, "late")
+			r := startReadUntil(t, conn, br, "late", "broker")
 			r.check(t)
 			var ids []string
 			for _, l := range r.body {
@@ -451,11 +454,11 @@ func TestStartOnSlowSubscriberSend1595(t *testing.T) {
 				t.Fatal("OnConnect did not run")
 			}
 			startPublish(b, "pub", 3) // returns once the callback has run
-			r := startReadUntil(t, conn, br, "late")
-			r.check(t)
 			if callbacks.Load() == 0 {
 				t.Fatal("the OnSlowSubscriber callback did not run")
 			}
+			r := startReadUntil(t, conn, br, "late", "slow", "pub1")
+			r.check(t)
 			startWant(t, "callback's Send", r.data("slow"), "slow")
 			startWant(t, "Handler's Send", r.data("late"), "late")
 			if p := r.data("pub"); len(p) == 0 || p[0] != "pub1" {
@@ -493,9 +496,10 @@ func TestStartHeadAndRejectWithBroker1595(t *testing.T) {
 						return nil
 					},
 					Handler: func(c *sse.Client) {
-						if c.Context().Err() == nil {
-							handlerRuns.Add(1)
-						}
+						// None of the three requests runs it: HEAD and a
+						// rejection never do, and a Client closed in OnConnect
+						// gets the headers and the end of the response only.
+						handlerRuns.Add(1)
 						<-c.Context().Done()
 					},
 				}))
@@ -540,7 +544,7 @@ func TestStartHeadAndRejectWithBroker1595(t *testing.T) {
 				t.Errorf("GET closed in OnConnect: %q, want the event-stream headers and no event", closed)
 			}
 			if n := handlerRuns.Load(); n != 0 {
-				t.Errorf("Handler ran %d times with a live context for a Client closed in OnConnect, want 0", n)
+				t.Errorf("Handler ran %d times for HEAD, a rejection and a Client closed in OnConnect, want 0", n)
 			}
 		})
 	}
