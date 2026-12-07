@@ -26,7 +26,12 @@ func BenchmarkH1StreamDetach1577(b *testing.B) {
 				if side == "post" {
 					state.UpdateWriteFn(hook) // what OnDetach does
 				}
-				var a stream.Streamer = &state.rw // the engines' callers reach the adapter through the interface
+				// The engines' callers reach the adapter through the interface, but
+				// here the compiler devirtualizes the call (the value does not
+				// escape), and on a tree without the stream gate it also inlines
+				// Flush into this loop. So a Flush row against such a tree compares
+				// an inlined body with a call, not the gate's cost alone.
+				var a stream.Streamer = &state.rw
 				var s *stream.Stream
 				chunk := make([]byte, 1024)
 				if arm == "write64" {
