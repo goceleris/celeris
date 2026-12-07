@@ -1,5 +1,5 @@
 # NAME SHA PATCH  (pass run: P = PR head ab/1529-lookup-cost-20261207, A = main now, A2 = its control, B = main before #1529, C = v1.5.11)
-P ba70be6f376377523f1ce6aa854531d5b18ca4d7 -
+P 5305df4a57c9e82cbabd1ba96e5d29fc8b524636 -
 A 098dad0cccf41f511edd9595b439de1635702c63 -
 A2 098dad0cccf41f511edd9595b439de1635702c63 -
 B 1d4b7af1573eea174b01f48f6c2c2624e54101aa -
