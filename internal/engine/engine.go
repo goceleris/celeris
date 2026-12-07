@@ -25,8 +25,8 @@ type Engine interface {
 	// ctx. An HTTP/1 handler runs to completion on every engine whatever
 	// ctx (celeris#753): it is never stopped, so one that is still running
 	// when the budget ends is left running. The Server then stops waiting for
-	// Listen and calls Abandon on an engine that has it (std closes its
-	// connections itself, at the end of the drain); a handler of an HTTP/2
+	// Listen and calls Abandon on an engine that has it (std has none: its
+	// drain ends at the budget and net/http leaves the connections open); a handler of an HTTP/2
 	// stream on the shared worker pool can still be running when the native
 	// engines close its connection at the end of the budget. On std overlapping calls share
 	// one drain and the shortest budget governs; a call whose own ctx is

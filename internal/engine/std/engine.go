@@ -289,16 +289,6 @@ func (e *Engine) drain() error {
 		if err == nil {
 			err = e.waitH2Streams(e.drainCtx)
 		}
-		if err != nil {
-			// The budget ran out with requests still in flight. Their
-			// handlers are not stopped (nothing can), but their connections
-			// are closed now, as the native engines shut theirs down
-			// (engine.Abandoner), so a handler that writes after this fails,
-			// and its client sees the end of the stream at the deadline.
-			// Hijacked connections (WebSocket, h2c) are the application's and
-			// are left alone, as in the drain.
-			_ = e.server.Close()
-		}
 		e.drainErr = err
 		e.drained.Store(true)
 	})

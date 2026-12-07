@@ -269,7 +269,9 @@ func TestShutdownTimeoutStartReturnsAtDeadline(t *testing.T) {
 			}
 			r.releaseHandler()
 			<-r.handlerEnd
-			if got := <-res; got.err == nil && got.body == "late" {
+			// std leaves the connection open (net/http): the late response
+			// reaches its client. The native engines shut the connection down.
+			if got := <-res; cell.eng != celeris.Std && got.err == nil && got.body == "late" {
 				t.Errorf("the client of the abandoned request got the late response %+v", got)
 			}
 		})
@@ -544,7 +546,7 @@ func TestShutdownTimeoutLateWrite(t *testing.T) {
 			if wrong.Load() > 0 {
 				t.Errorf("%d answers of the second server were not its own", wrong.Load())
 			}
-			if got.err == nil && got.body == "late" {
+			if cell.eng != celeris.Std && got.err == nil && got.body == "late" {
 				t.Errorf("the late write reached the client of the abandoned request: %+v", got)
 			}
 			if okCount.Load() == 0 {

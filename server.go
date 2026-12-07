@@ -620,12 +620,13 @@ func (s *Server) cancelListen() {
 // returns nil: nil at the deadline does not mean nothing was cut,
 // celeris#1225). The engine does not wait for the handler either: at ctx's end
 // it releases its listeners, so the address can be bound again at once, and
-// shuts down the connections still open, and the Start* call that the server
-// was started with returns after the hooks, with the handler still running. A
+// (epoll, io_uring and adaptive; std leaves them open, as net/http does) shuts
+// down the connections still open, and the Start* call that the server was
+// started with returns after the hooks, with the handler still running. A
 // handler that outlives the shutdown keeps its [Context], request and response
-// (nothing recycles them under it), its connection is shut down (a write it
-// makes is an error or is discarded, and never reaches another connection),
-// and what the hooks released is gone: see [Config.ShutdownTimeout]. Because it
+// (nothing recycles them under it), a write it makes on a native engine is an
+// error or is discarded and never reaches another connection, and what the
+// hooks released is gone: see [Config.ShutdownTimeout]. Because it
 // waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
 // call it from another goroutine (celeris#703). The Start* call that the
@@ -749,9 +750,8 @@ func (s *Server) cancelListen() {
 //     net/http until it is about five seconds old (closeIdleConns, as for a
 //     silent one below), so Shutdown on std waits for it until the head
 //     completes, ReadHeaderTimeout cuts it, it is five seconds old, or ctx is
-//     done, when Shutdown returns ctx's error and std closes the connection with
-//     every other one still open (a connection hijacked by the application
-//     excepted).
+//     done, when Shutdown returns ctx's error and leaves the connection open
+//     (still open 4 s later when measured).
 //   - A request head that has reached the kernel without the server having read
 //     it is answered, with Connection: close, on epoll, io_uring and adaptive, as
 //     a request in progress is (also for a connection whose head arrived while
