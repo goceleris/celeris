@@ -830,6 +830,11 @@ type Config struct {
 	// can complete accepts before the loop reacts; those connections are closed
 	// at once and counted in [observe.EngineMetrics].ConnLimitRejected, which
 	// stays 0 on the other path.
+	//
+	// With MaxConns set close to the number of open connections and connections
+	// opening and closing all the time, new-connection throughput on io_uring is
+	// about 5 % lower (measured on amd64: 0.951 and 0.950 of the same server with
+	// no limit).
 	MaxConns int
 
 	// MemoryLimitBytes is an OPTIONAL soft heap ceiling applied via
