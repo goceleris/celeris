@@ -73,7 +73,10 @@ func dw1577Start(t *testing.T, e dw1577Engine, proto celeris.Protocol, async boo
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		select {
 		case err := <-sdone:
-			if e.eng != celeris.Epoll && os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
+			if e.eng == celeris.Epoll {
+				t.Fatalf("the epoll engine did not start on linux: %v", err)
+			}
+			if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
 				t.Fatalf("%s engine did not start: %v (CELERIS_REQUIRE_IOURING_WORKERS=1 forbids skipping)", e.name, err)
 			}
 			t.Skipf("%s engine did not start here: %v", e.name, err)
