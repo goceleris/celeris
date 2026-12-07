@@ -34,8 +34,8 @@ var ErrSwitchingNotFrozen = errors.New("celeris/engine: adaptive engine switchin
 type EventLoopProvider interface {
 	// NumWorkers returns the number of worker event loops available for
 	// driver FD registration. This is the loops the engine started: the
-	// configured worker count (one per CPU by default), and fewer on a
-	// big.LITTLE host or under an io_uring memlock cap.
+	// configured worker count (one per allowed CPU by default), and fewer
+	// under an io_uring memlock cap.
 	NumWorkers() int
 	// WorkerLoop returns the WorkerLoop for worker n, where 0 <= n < NumWorkers().
 	// Calling WorkerLoop with an out-of-range index panics.

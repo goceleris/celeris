@@ -4,60 +4,30 @@ package platform
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
-	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
-// fakeHost builds a sysfs/procfs tree in a temp dir and a planSource over it.
+// fakeHost is a machine for the planner: the CPUs the process may run on
+// (its mask) and, optionally, the CPU lists of its NUMA nodes.
 type fakeHost struct {
 	t       *testing.T
-	dir     string
 	allowed []int
 	nodes   [][]int
 }
 
 func newFakeHost(t *testing.T, allowed []int) *fakeHost {
 	t.Helper()
-	return &fakeHost{t: t, dir: t.TempDir(), allowed: allowed}
-}
-
-// capacity writes cpuN/cpu_capacity.
-func (h *fakeHost) capacity(cpu int, val string) {
-	h.t.Helper()
-	d := filepath.Join(h.dir, "cpu", "cpu"+strconv.Itoa(cpu))
-	if err := os.MkdirAll(d, 0o755); err != nil {
-		h.t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(d, "cpu_capacity"), []byte(val+"\n"), 0o644); err != nil {
-		h.t.Fatal(err)
-	}
-}
-
-// cpuinfo writes /proc/cpuinfo blocks, one "implementer:part" per CPU index.
-func (h *fakeHost) cpuinfo(parts []string) {
-	h.t.Helper()
-	var b strings.Builder
-	for i, ip := range parts {
-		impl, part, _ := strings.Cut(ip, ":")
-		b.WriteString("processor\t: " + strconv.Itoa(i) + "\nBogoMIPS\t: 2000.00\nFeatures\t: fp asimd\n")
-		b.WriteString("CPU implementer\t: " + impl + "\nCPU architecture: 8\nCPU variant\t: 0x1\nCPU part\t: " + part + "\nCPU revision\t: 1\n\n")
-	}
-	if err := os.WriteFile(filepath.Join(h.dir, "cpuinfo"), []byte(b.String()), 0o644); err != nil {
-		h.t.Fatal(err)
-	}
+	return &fakeHost{t: t, allowed: allowed}
 }
 
 func (h *fakeHost) src() planSource {
 	return planSource{
 		allowed:  func() ([]int, error) { return h.allowed, nil },
-		cpuDir:   filepath.Join(h.dir, "cpu"),
-		cpuinfo:  filepath.Join(h.dir, "cpuinfo"),
 		nodeCPUs: h.nodes,
 	}
 }
@@ -70,23 +40,6 @@ func rng(lo, hi int) []int {
 	return out
 }
 
-// msr1 is the shape of the arm64 host the stalls were seen on: CPUs 0-1 and
-// 6-11 are Cortex-A720s (capacity 866 to 1024, not one value), CPUs 2-5 are
-// Cortex-A520s (279).
-func msr1(t *testing.T, allowed []int) *fakeHost {
-	t.Helper()
-	h := newFakeHost(t, allowed)
-	big := map[int]string{0: "1024", 1: "1024", 6: "866", 7: "866", 8: "909", 9: "909", 10: "960", 11: "1024"}
-	for c := 0; c < 12; c++ {
-		if v, ok := big[c]; ok {
-			h.capacity(c, v)
-		} else {
-			h.capacity(c, "279")
-		}
-	}
-	return h
-}
-
 func eq(t *testing.T, what string, got, want any) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
@@ -94,110 +47,137 @@ func eq(t *testing.T, what string, got, want any) {
 	}
 }
 
-func TestPlanMSR1LikeAvoidsLittleCPUs(t *testing.T) {
-	h := msr1(t, rng(0, 11))
-	// 12 requested (the default, GOMAXPROCS): one loop per big CPU, 8 of them,
-	// every one pinned, none on a little CPU and none unpinned (celeris#1036).
-	p := planWorkerCPUs(12, false, h.src())
-	eq(t, "cpus(12)", p.CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11})
-	eq(t, "little", p.Little, []int{2, 3, 4, 5})
-	if !p.Heterogeneous || p.Note == "" {
-		t.Errorf("heterogeneous=%v note=%q, want true and a reason", p.Heterogeneous, p.Note)
-	}
-	if p.Pinned() != 8 || p.Requested != 12 {
-		t.Errorf("Pinned() = %d, Requested = %d, want 8 and 12", p.Pinned(), p.Requested)
-	}
-	// Fewer loops than big CPUs: all pinned, none on an A520.
-	eq(t, "cpus(4)", planWorkerCPUs(4, false, h.src()).CPUs, []int{0, 1, 6, 7})
-	eq(t, "cpus(8)", planWorkerCPUs(8, false, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11})
-	// One more worker than big CPUs is not a loop: there is no ninth CPU to pin it to.
-	eq(t, "cpus(9)", planWorkerCPUs(9, false, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11})
-	eq(t, "cpus(0)", planWorkerCPUs(0, false, h.src()).CPUs, []int{})
-	// A user-set count above the big CPUs is honoured and wraps over them, each
-	// loop pinned (the extras are never left to float onto the little CPUs).
-	eq(t, "explicit cpus(9)", planWorkerCPUs(9, true, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11, 0})
-	eq(t, "explicit cpus(12)", planWorkerCPUs(12, true, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11, 0, 1, 6, 7})
-	// ... and below or at it, the user-set count is what a default one is.
-	eq(t, "explicit cpus(5)", planWorkerCPUs(5, true, h.src()).CPUs, []int{0, 1, 6, 7, 8})
-	eq(t, "explicit cpus(8)", planWorkerCPUs(8, true, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11})
-}
+// msr1 is the arm64 big.LITTLE host the loop plan was decided on: 12 CPUs,
+// 0-1 and 6-11 Cortex-A720s, 2-5 Cortex-A520s (celeris#1036 kept loops off
+// those four; v1.6.0 puts one pinned loop on every allowed CPU again, as
+// v1.5.11 did). The planner reads no capacity: the CPUs' kinds are not an
+// input, so the tests name only the mask.
+const msr1CPUs = 12
 
-// The A720s of msr1 read 866 to 1024. A planner that took "little" to mean
-// "not equal to the maximum" would call 866 and 909 little.
-func TestPlanCapacityVariationAmongBigCPUsIsNotLittle(t *testing.T) {
-	h := newFakeHost(t, rng(0, 7))
-	for c, v := range []string{"1024", "866", "909", "960", "1024", "866", "880", "1000"} {
-		h.capacity(c, v)
+// The decision: on the 12-CPU big.LITTLE host with the whole mask the default
+// plan (12 workers, GOMAXPROCS) is 12 loops, one on each of the CPUs 0-11, the
+// little ones 2-5 included, every one pinned.
+func TestPlanMSR1LikeOneLoopPerCPU(t *testing.T) {
+	h := newFakeHost(t, rng(0, msr1CPUs-1))
+	p := planWorkerCPUs(12, h.src())
+	eq(t, "cpus(12)", p.CPUs, rng(0, 11))
+	eq(t, "allowed", p.Allowed, rng(0, 11))
+	for i, c := range p.CPUs {
+		if c < 0 {
+			t.Errorf("loop %d is unpinned (%d)", i, c)
+		}
 	}
-	p := planWorkerCPUs(8, true, h.src())
-	if p.Heterogeneous {
-		t.Fatalf("capacities 866..1024 planned as heterogeneous: little %v", p.Little)
-	}
-	eq(t, "cpus", p.CPUs, rng(0, 7))
-}
-
-func TestPlanLittleThresholdIsBelowHalf(t *testing.T) {
-	for _, tc := range []struct {
-		small      string
-		wantLittle bool
-	}{
-		{"511", true},
-		{"512", false}, // exactly 50% is not below 50%
-		{"600", false},
-	} {
-		h := newFakeHost(t, rng(0, 3))
-		h.capacity(0, "1024")
-		h.capacity(1, "1024")
-		h.capacity(2, tc.small)
-		h.capacity(3, tc.small)
-		p := planWorkerCPUs(4, false, h.src())
-		if p.Heterogeneous != tc.wantLittle {
-			t.Errorf("capacity %s next to 1024: heterogeneous=%v, want %v", tc.small, p.Heterogeneous, tc.wantLittle)
+	// Fewer workers than CPUs: the first CPUs in order, one loop each.
+	eq(t, "cpus(4)", planWorkerCPUs(4, h.src()).CPUs, []int{0, 1, 2, 3})
+	eq(t, "cpus(8)", planWorkerCPUs(8, h.src()).CPUs, rng(0, 7))
+	eq(t, "cpus(0)", planWorkerCPUs(0, h.src()).CPUs, []int{})
+	// More workers than CPUs (a user-set Config.Workers): every CPU holds a
+	// loop before any holds a second, then the order repeats.
+	eq(t, "cpus(13)", planWorkerCPUs(13, h.src()).CPUs, append(rng(0, 11), 0))
+	eq(t, "cpus(16)", planWorkerCPUs(16, h.src()).CPUs, append(rng(0, 11), rng(0, 3)...))
+	// The plan has one entry per worker asked for, whatever the count.
+	for n := 0; n <= 30; n++ {
+		if got := len(planWorkerCPUs(n, h.src()).CPUs); got != n {
+			t.Errorf("%d workers: %d loops planned", n, got)
 		}
 	}
 }
 
-func TestPlanMaskedAllowedSetStaysInsideTheMask(t *testing.T) {
-	// The probe's fast8 child: mask 0-1,6-11 of msr1. Only A720s are allowed, so
-	// the set is homogeneous and the 8 loops take the 8 members in order, never
-	// CPUs 2-5 (celeris#909: the old code pinned CPUs 0-7).
-	allowed := append(rng(0, 1), rng(6, 11)...)
-	h := msr1(t, allowed)
-	p := planWorkerCPUs(8, true, h.src())
-	eq(t, "cpus", p.CPUs, allowed)
-	if p.Heterogeneous {
-		t.Errorf("heterogeneous = true for an all-A720 mask")
+// A mask smaller than the machine (a container with a CPU set, taskset, a
+// cgroup cpuset): the plan is over the allowed CPUs only. The same 12-CPU
+// machine with the mask 0-5 gets 6 loops on those six CPUs, and no loop is
+// planned on a CPU outside the mask (celeris#909 keeps that; v1.5.11 did not).
+func TestPlanMaskSmallerThanTheMachine(t *testing.T) {
+	h := newFakeHost(t, rng(0, 5))
+	p := planWorkerCPUs(6, h.src()) // GOMAXPROCS is 6 under that mask
+	eq(t, "cpus(6)", p.CPUs, rng(0, 5))
+	eq(t, "allowed", p.Allowed, rng(0, 5))
+	// A mask that holds only the CPUs of one kind of a big.LITTLE machine, and
+	// one that mixes them, are the same to the planner: the mask is the set.
+	for name, mask := range map[string][]int{
+		"little only 2-5":          rng(2, 5),
+		"big only 0-1,6-11":        append(rng(0, 1), rng(6, 11)...),
+		"mixed 0-1,4-5,7":          {0, 1, 4, 5, 7},
+		"high half 6-11":           rng(6, 11),
+		"not contiguous, unsorted": {9, 3, 0, 11, 5},
+	} {
+		h := newFakeHost(t, mask)
+		want := slices.Clone(mask)
+		slices.Sort(want)
+		eq(t, name+": one loop per allowed CPU", planWorkerCPUs(len(mask), h.src()).CPUs, want)
+		for _, workers := range []int{1, len(mask), len(mask) + 1, 2*len(mask) + 3} {
+			for i, c := range planWorkerCPUs(workers, h.src()).CPUs {
+				if !slices.Contains(mask, c) {
+					t.Errorf("%s: %d workers: loop %d planned on CPU %d, outside the mask %v", name, workers, i, c, mask)
+				}
+			}
+		}
 	}
-	// More loops than members wrap inside the set.
-	eq(t, "cpus(10)", planWorkerCPUs(10, true, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11, 0, 1})
+}
+
+// A mask that is a single CPU: every loop the plan holds is on that CPU.
+func TestPlanSingleCPUMaskOnABigLittleMachine(t *testing.T) {
+	for _, cpu := range []int{0, 3, 7, 11} {
+		h := newFakeHost(t, []int{cpu})
+		eq(t, "1 worker", planWorkerCPUs(1, h.src()).CPUs, []int{cpu})
+		// Config.Workers has a minimum of 2: two loops share the one CPU.
+		eq(t, "2 workers", planWorkerCPUs(2, h.src()).CPUs, []int{cpu, cpu})
+		eq(t, "5 workers", planWorkerCPUs(5, h.src()).CPUs, []int{cpu, cpu, cpu, cpu, cpu})
+	}
+}
+
+// An explicit Config.Workers larger than the mask: the plan fills each allowed
+// CPU once before it repeats one (so the loops per CPU differ by at most one),
+// and never leaves the mask.
+func TestPlanWorkersLargerThanTheMask(t *testing.T) {
+	h := newFakeHost(t, rng(0, 5))
+	eq(t, "7 workers", planWorkerCPUs(7, h.src()).CPUs, []int{0, 1, 2, 3, 4, 5, 0})
+	eq(t, "12 workers", planWorkerCPUs(12, h.src()).CPUs, append(rng(0, 5), rng(0, 5)...))
+	eq(t, "13 workers", planWorkerCPUs(13, h.src()).CPUs, append(append(rng(0, 5), rng(0, 5)...), 0))
+	h = newFakeHost(t, []int{4, 9})
+	eq(t, "5 workers on {4,9}", planWorkerCPUs(5, h.src()).CPUs, []int{4, 9, 4, 9, 4})
+	// The first n entries of a plan are the plan for n workers.
+	for n := 0; n <= 20; n++ {
+		full := planWorkerCPUs(20, newFakeHost(t, rng(0, 5)).src()).CPUs
+		eq(t, "prefix", planWorkerCPUs(n, newFakeHost(t, rng(0, 5)).src()).CPUs, full[:n])
+	}
+}
+
+// A host with two NUMA nodes (here a 12-CPU host of 0-5 and 6-11): the loops
+// take the nodes in turn, every CPU holds a loop before any holds a second.
+func TestPlanTwoNodeMachine(t *testing.T) {
+	h := newFakeHost(t, rng(0, 11))
+	h.nodes = [][]int{rng(0, 5), rng(6, 11)}
+	eq(t, "12 loops", planWorkerCPUs(12, h.src()).CPUs, []int{0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11})
+	eq(t, "5 loops", planWorkerCPUs(5, h.src()).CPUs, []int{0, 6, 1, 7, 2})
+	eq(t, "14 loops", planWorkerCPUs(14, h.src()).CPUs, []int{0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11, 0, 6})
+	// The mask 0-5 covers one node: the plan is the plain order of the mask.
+	h = newFakeHost(t, rng(0, 5))
+	h.nodes = [][]int{rng(0, 5), rng(6, 11)}
+	eq(t, "mask on one node", planWorkerCPUs(6, h.src()).CPUs, rng(0, 5))
+	// The mask 0-2,9-11 covers both: 3 from each node, in turn.
+	h = newFakeHost(t, append(rng(0, 2), rng(9, 11)...))
+	h.nodes = [][]int{rng(0, 5), rng(6, 11)}
+	eq(t, "mask on both nodes", planWorkerCPUs(6, h.src()).CPUs, []int{0, 9, 1, 10, 2, 11})
 }
 
 func TestPlanTasksetOnAHomogeneousHost(t *testing.T) {
-	h := newFakeHost(t, rng(4, 7)) // taskset -c 4-7 on an 8-CPU x86 host, no cpu_capacity files
-	eq(t, "cpus(4)", planWorkerCPUs(4, true, h.src()).CPUs, []int{4, 5, 6, 7})
-	eq(t, "cpus(6)", planWorkerCPUs(6, true, h.src()).CPUs, []int{4, 5, 6, 7, 4, 5})
+	h := newFakeHost(t, rng(4, 7)) // taskset -c 4-7 on an 8-CPU x86 host
+	eq(t, "cpus(4)", planWorkerCPUs(4, h.src()).CPUs, []int{4, 5, 6, 7})
+	eq(t, "cpus(6)", planWorkerCPUs(6, h.src()).CPUs, []int{4, 5, 6, 7, 4, 5})
 	h = newFakeHost(t, []int{1, 2, 3})
-	eq(t, "cpus(3)", planWorkerCPUs(3, true, h.src()).CPUs, []int{1, 2, 3})
+	eq(t, "cpus(3)", planWorkerCPUs(3, h.src()).CPUs, []int{1, 2, 3})
 }
 
 func TestPlanX86LikeHomogeneousIsTheOldRule(t *testing.T) {
 	h := newFakeHost(t, rng(0, 7))
-	p := planWorkerCPUs(10, true, h.src())
-	eq(t, "cpus", p.CPUs, []int{0, 1, 2, 3, 4, 5, 6, 7, 0, 1})
-	if p.Heterogeneous || p.Note != "" || len(p.Little) != 0 {
-		t.Errorf("homogeneous host: %+v", p)
-	}
-	// Equal capacities (arm64 host with one core type) are homogeneous too.
-	for c := 0; c < 8; c++ {
-		h.capacity(c, "1024")
-	}
-	eq(t, "equal caps", planWorkerCPUs(10, true, h.src()).CPUs, p.CPUs)
+	eq(t, "cpus", planWorkerCPUs(10, h.src()).CPUs, []int{0, 1, 2, 3, 4, 5, 6, 7, 0, 1})
 }
 
 func TestPlanSingleCPU(t *testing.T) {
 	h := newFakeHost(t, []int{5})
-	eq(t, "one worker", planWorkerCPUs(1, true, h.src()).CPUs, []int{5})
-	eq(t, "three workers", planWorkerCPUs(3, true, h.src()).CPUs, []int{5, 5, 5})
+	eq(t, "one worker", planWorkerCPUs(1, h.src()).CPUs, []int{5})
+	eq(t, "three workers", planWorkerCPUs(3, h.src()).CPUs, []int{5, 5, 5})
 }
 
 // A default count (Workers not set) on a host of alike CPUs is one loop per
@@ -205,89 +185,7 @@ func TestPlanSingleCPU(t *testing.T) {
 func TestPlanDefaultIsOneLoopPerCPU(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 4, 8, 16, 32} {
 		h := newFakeHost(t, rng(0, n-1))
-		eq(t, strconv.Itoa(n)+" CPUs", planWorkerCPUs(n, false, h.src()).CPUs, rng(0, n-1))
-	}
-}
-
-func TestPlanMissingOrBrokenCapacityIsHomogeneous(t *testing.T) {
-	// No cpu_capacity files at all.
-	h := newFakeHost(t, rng(0, 3))
-	eq(t, "missing", planWorkerCPUs(4, true, h.src()).CPUs, rng(0, 3))
-	// One allowed CPU has no file: not enough to classify, assume homogeneous.
-	h = newFakeHost(t, rng(0, 3))
-	h.capacity(0, "1024")
-	h.capacity(1, "1024")
-	h.capacity(2, "100")
-	eq(t, "one file missing", planWorkerCPUs(4, true, h.src()).CPUs, rng(0, 3))
-	// Garbage, zero and negative values.
-	for _, bad := range []string{"", "abc", "0", "-5"} {
-		h = newFakeHost(t, rng(0, 3))
-		h.capacity(0, "1024")
-		h.capacity(1, "1024")
-		h.capacity(2, bad)
-		h.capacity(3, "100")
-		if p := planWorkerCPUs(4, false, h.src()); p.Heterogeneous {
-			t.Errorf("capacity %q: planned as heterogeneous: %+v", bad, p)
-		}
-	}
-	// Capacity files of CPUs outside the allowed set are not read.
-	h = newFakeHost(t, rng(0, 1))
-	h.capacity(0, "1024")
-	h.capacity(1, "1024")
-	h.capacity(2, "100")
-	if p := planWorkerCPUs(2, false, h.src()); p.Heterogeneous {
-		t.Errorf("a little CPU outside the mask made the plan heterogeneous: %+v", p)
-	}
-}
-
-func TestPlanCPUInfoFallback(t *testing.T) {
-	const a720, a520 = "0x41:0xd81", "0x41:0xd80"
-	parts := []string{a720, a720, a520, a520, a520, a520, a720, a720, a720, a720, a720, a720}
-	// No cpu_capacity files: the CPU parts of /proc/cpuinfo decide.
-	h := newFakeHost(t, rng(0, 11))
-	h.cpuinfo(parts)
-	p := planWorkerCPUs(12, false, h.src())
-	eq(t, "cpus", p.CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11})
-	eq(t, "little", p.Little, []int{2, 3, 4, 5})
-	eq(t, "explicit cpus", planWorkerCPUs(10, true, h.src()).CPUs, []int{0, 1, 6, 7, 8, 9, 10, 11, 0, 1})
-	// A mask of the A520s only is homogeneous.
-	h = newFakeHost(t, rng(2, 5))
-	h.cpuinfo(parts)
-	if p := planWorkerCPUs(4, false, h.src()); p.Heterogeneous {
-		t.Errorf("all-A520 mask: %+v", p)
-	}
-	// A mask without them is homogeneous.
-	h = newFakeHost(t, append(rng(0, 1), rng(6, 11)...))
-	h.cpuinfo(parts)
-	if p := planWorkerCPUs(8, false, h.src()); p.Heterogeneous {
-		t.Errorf("all-A720 mask: %+v", p)
-	}
-	// A host with one known-little part only (an all-A55 board) is homogeneous.
-	h = newFakeHost(t, rng(0, 3))
-	h.cpuinfo([]string{"0x41:0xd05", "0x41:0xd05", "0x41:0xd05", "0x41:0xd05"})
-	if p := planWorkerCPUs(4, false, h.src()); p.Heterogeneous {
-		t.Errorf("all-A55: %+v", p)
-	}
-	// Two unknown parts: no table entry, so no guess.
-	h = newFakeHost(t, rng(0, 1))
-	h.cpuinfo([]string{"0x41:0xd81", "0x41:0xd82"})
-	if p := planWorkerCPUs(2, false, h.src()); p.Heterogeneous {
-		t.Errorf("two big parts: %+v", p)
-	}
-	// An allowed CPU the file does not describe: homogeneous.
-	h = newFakeHost(t, rng(0, 5))
-	h.cpuinfo(parts[:4])
-	if p := planWorkerCPUs(4, false, h.src()); p.Heterogeneous {
-		t.Errorf("short cpuinfo: %+v", p)
-	}
-	// A capacity file wins over cpuinfo: all capacities equal, parts mixed.
-	h = newFakeHost(t, rng(0, 3))
-	h.cpuinfo([]string{a720, a720, a520, a520})
-	for c := 0; c < 4; c++ {
-		h.capacity(c, "1024")
-	}
-	if p := planWorkerCPUs(4, false, h.src()); p.Heterogeneous {
-		t.Errorf("equal capacities with mixed parts: %+v", p)
+		eq(t, strconv.Itoa(n)+" CPUs", planWorkerCPUs(n, h.src()).CPUs, rng(0, n-1))
 	}
 }
 
@@ -295,8 +193,8 @@ func TestPlanAllowedErrorFallsBackToTheCPUCount(t *testing.T) {
 	h := newFakeHost(t, nil)
 	src := h.src()
 	src.allowed = func() ([]int, error) { return nil, errors.New("boom") }
-	p := planWorkerCPUs(3, true, src)
-	if len(p.CPUs) != 3 || p.CPUs[0] != 0 || p.Heterogeneous {
+	p := planWorkerCPUs(3, src)
+	if len(p.CPUs) != 3 || p.CPUs[0] != 0 {
 		t.Errorf("fallback plan: %+v", p)
 	}
 }
@@ -308,21 +206,21 @@ func TestPlanNUMAIntersectsTheMask(t *testing.T) {
 	// CPU gets a loop before one gets a second, and none leaves the mask.
 	h := newFakeHost(t, []int{2, 3, 4, 5, 6})
 	h.nodes = [][]int{rng(0, 3), rng(4, 7)}
-	eq(t, "interleave", planWorkerCPUs(5, true, h.src()).CPUs, []int{2, 4, 3, 5, 6})
-	eq(t, "wrap", planWorkerCPUs(7, true, h.src()).CPUs, []int{2, 4, 3, 5, 6, 2, 4})
+	eq(t, "interleave", planWorkerCPUs(5, h.src()).CPUs, []int{2, 4, 3, 5, 6})
+	eq(t, "wrap", planWorkerCPUs(7, h.src()).CPUs, []int{2, 4, 3, 5, 6, 2, 4})
 	// A node the mask excludes entirely contributes nothing: its turns do not
 	// fall back to CPUs the other node already used.
 	h = newFakeHost(t, []int{4, 5, 6, 7})
 	h.nodes = [][]int{rng(0, 3), rng(4, 7)}
-	eq(t, "one node of two", planWorkerCPUs(4, true, h.src()).CPUs, []int{4, 5, 6, 7})
+	eq(t, "one node of two", planWorkerCPUs(4, h.src()).CPUs, []int{4, 5, 6, 7})
 	// No node list intersects the mask (stale sysfs): plain round-robin on the set.
 	h = newFakeHost(t, []int{8, 9})
 	h.nodes = [][]int{rng(0, 3), rng(4, 7)}
-	eq(t, "no intersection", planWorkerCPUs(3, true, h.src()).CPUs, []int{8, 9, 8})
+	eq(t, "no intersection", planWorkerCPUs(3, h.src()).CPUs, []int{8, 9, 8})
 	// A member no node lists (stale sysfs) comes after the nodes' CPUs.
 	h = newFakeHost(t, []int{2, 3, 9})
 	h.nodes = [][]int{rng(0, 3), rng(4, 7)}
-	eq(t, "unlisted member", planWorkerCPUs(4, true, h.src()).CPUs, []int{2, 3, 9, 2})
+	eq(t, "unlisted member", planWorkerCPUs(4, h.src()).CPUs, []int{2, 3, 9, 2})
 }
 
 // celeris#909 (review of #973): a cpuset or taskset that covers one NUMA node,
@@ -351,7 +249,7 @@ func TestPlanNUMARestrictedShapesBalanceTheLoops(t *testing.T) {
 			h := newFakeHost(t, tc.allowed)
 			h.nodes = tc.nodes
 			for workers := 0; workers <= 2*len(tc.allowed)+3; workers++ {
-				plan := planWorkerCPUs(workers, false, h.src()).CPUs
+				plan := planWorkerCPUs(workers, h.src()).CPUs
 				count := map[int]int{}
 				for _, c := range plan {
 					count[c]++
@@ -393,7 +291,7 @@ func TestPlanWorkerCPUsOnTheRealHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sched_getaffinity: %v", err)
 	}
-	p := PlanWorkerCPUs(len(allowed)+3, true)
+	p := PlanWorkerCPUs(len(allowed) + 3)
 	if len(p.CPUs) != len(allowed)+3 {
 		t.Fatalf("plan has %d entries", len(p.CPUs))
 	}
@@ -410,7 +308,7 @@ func TestPlanWorkerCPUsOnTheRealHost(t *testing.T) {
 			t.Errorf("worker %d planned on CPU %d, outside the allowed set %v", i, c, allowed)
 		}
 	}
-	t.Logf("real host: allowed %s, heterogeneous=%v, plan %v", FormatCPUs(allowed), p.Heterogeneous, p.CPUs)
+	t.Logf("real host: allowed %s, plan %v", FormatCPUs(allowed), p.CPUs)
 }
 
 // oldDistributeWorkers is DistributeWorkers as it was before celeris#909, kept
@@ -454,7 +352,7 @@ func TestPlanUnrestrictedHomogeneousEqualsTheOldPlan(t *testing.T) {
 		"four nodes":             {rng(0, 3), rng(4, 7), rng(8, 11), rng(12, 15)},
 	}
 	for name, nodes := range topologies {
-		for _, ncpu := range []int{1, 2, 4, 8, 16} {
+		for _, ncpu := range []int{1, 2, 4, 8, 12, 16} {
 			for _, workers := range []int{0, 1, 3, 4, 8, 16, 20, 33} {
 				h := newFakeHost(t, rng(0, ncpu-1))
 				if nodes != nil {
@@ -466,13 +364,9 @@ func TestPlanUnrestrictedHomogeneousEqualsTheOldPlan(t *testing.T) {
 					h.nodes = nodes
 				}
 				want := oldDistributeWorkers(workers, ncpu, nodes)
-				// A homogeneous host ignores whether the count was user-set.
-				for _, explicit := range []bool{false, true} {
-					got := planWorkerCPUs(workers, explicit, h.src()).CPUs
-					if !reflect.DeepEqual(got, want) {
-						t.Errorf("%s, %d CPUs, %d workers (explicit=%v): got %v, old plan %v",
-							name, ncpu, workers, explicit, got, want)
-					}
+				got := planWorkerCPUs(workers, h.src()).CPUs
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%s, %d CPUs, %d workers: got %v, old plan %v", name, ncpu, workers, got, want)
 				}
 			}
 		}

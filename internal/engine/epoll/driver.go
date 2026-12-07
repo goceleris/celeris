@@ -510,7 +510,7 @@ func (l *Loop) flushDriverSendLocked(dc *driverConn) error {
 
 // CPUID returns the CPU the worker is pinned to, or -1 if the worker was
 // not successfully pinned (the kernel refused the pin, or a test plan left it
-// out; the planner plans none unpinned since celeris#1036).
+// out; the planner plans none unpinned).
 // The loop thread settles it as it starts, so the value is valid only once
 // Listen has reported the engine ready; before that it may still change.
 func (l *Loop) CPUID() int {

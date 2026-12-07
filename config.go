@@ -122,125 +122,41 @@ type Config struct {
 
 	// Workers is the number of I/O worker goroutines (the loops of the native
 	// engines). Default: GOMAXPROCS, one loop per CPU: with Workers unset the
-	// native engines (epoll, io_uring, adaptive) start GOMAXPROCS loops, fewer
-	// on a big.LITTLE host (see below) and under an io_uring RLIMIT_MEMLOCK
-	// cap. A Workers you set is honoured as asked (on a big.LITTLE host a
-	// Workers above the non-little CPUs wraps loops over them). The minimum of
-	// a Workers you set is 2: a 1 is refused when the server starts (Start
-	// returns a config validation error, "workers must be >= 2 if set, got 1",
-	// on every engine), while Workers unset starts 2 loops on a host with one
-	// CPU. What follows the loop count follows the loops started:
-	// Metrics.Workers, the server-wide limit of MaxConns, and a driver pool
-	// sized from the engine's NumWorkers (a PostgreSQL pool opened with
-	// WithEngine, whose default is 4*NumWorkers). A pool sized from
-	// GOMAXPROCS or the standalone driver loop (Redis commands, Memcached with
-	// the native engines) is unchanged.
+	// native engines (epoll, io_uring, adaptive) start GOMAXPROCS loops on every
+	// host, whether its CPUs are alike or differ in capacity (arm64 big.LITTLE),
+	// fewer only under an io_uring RLIMIT_MEMLOCK cap. A Workers you set is
+	// honoured as asked. The minimum of a Workers you set is 2: a 1 is refused
+	// when the server starts (Start returns a config validation error, "workers
+	// must be >= 2 if set, got 1", on every engine), while Workers unset starts 2
+	// loops on a host with one CPU. What follows the loop count follows the loops
+	// started: Metrics.Workers, the server-wide limit of MaxConns, and a driver
+	// pool sized from the engine's NumWorkers (a PostgreSQL pool opened with
+	// WithEngine, whose default is 4*NumWorkers, as are the Redis and Memcached
+	// pools of an engine's loops). A pool sized from GOMAXPROCS or the standalone
+	// driver loop (Redis commands, Memcached with no engine) is unchanged.
 	//
-	// On Linux the native engines (epoll, io_uring) pin each loop to one CPU
-	// the process is allowed to use. On a host whose allowed CPUs differ in
-	// capacity (arm64 big.LITTLE) the default is at most one loop per CPU that
-	// is not little, min(GOMAXPROCS, non-little CPUs): 8 loops on a 12-CPU host
-	// with 4 little CPUs, which is fewer than GOMAXPROCS. Every one is pinned:
-	// a loop left unpinned drifted onto the little CPUs and a loop pinned to
-	// one stalled its connections. A Workers set above the non-little CPU
-	// count is honoured and never left unpinned: the extra loops wrap
-	// round-robin over the non-little CPUs, each pinned, so the CPUs that get a
-	// second loop (4 of 8 for Workers 12) take about twice the connections of
-	// the others, which get one. On io_uring a count is still capped by
-	// RLIMIT_MEMLOCK. The loops started are Metrics.Workers of
+	// On Linux the native engines (epoll, io_uring) pin each loop to one CPU the
+	// process is allowed to use: loop i to the i-th CPU of the thread's
+	// sched_getaffinity mask, taking the NUMA nodes the mask covers in turn. The
+	// plan is the same on every host: the capacities of the CPUs do not enter
+	// it, so on a big.LITTLE host (12 CPUs, 4 of them little) the default is 12
+	// loops, one pinned to each CPU, the little ones included, as in v1.5.11.
+	// The kernel spreads new connections over the loops without regard for the
+	// capacity of a loop's CPU.
+	//
+	// Under a mask smaller than the machine (a container with a CPU set, taskset,
+	// a cgroup cpuset) the plan is over the allowed CPUs only, and a loop is never
+	// pinned to a CPU outside the mask: with the mask 0-5 on a 12-CPU host the
+	// default is 6 loops on CPUs 0 to 5 (GOMAXPROCS follows the mask), and with a
+	// mask of one CPU every loop is on that CPU. A Workers larger than the number
+	// of allowed CPUs fills every allowed CPU with a loop before any CPU gets a
+	// second one, then wraps in the same order, so no CPU holds more than one loop
+	// above any other. On io_uring a count is still capped by RLIMIT_MEMLOCK
+	// (each worker locks memory for its ring and buffers), and the cap keeps the
+	// first loops of the plan. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
-	// engines), and the engine logs one line saying how many it started and
-	// why. [Config.MaxConns] is per loop, so the server-wide limit follows the
-	// count. Measured on one big.LITTLE host (arm64, 8 big and 4 little CPUs,
-	// the NIC interrupt pinned to a big CPU; two dispatches, 35 s windows with
-	// 5 repetitions per cell, 90 s windows with 4 at io_uring with 512
-	// connections), against celeris v1.5.11 (all 12 loops pinned, 4 of them on
-	// the little CPUs): 1.43 times the
-	// requests per second at io_uring with 256 connections, 1.09 times at
-	// adaptive with 128 connections, 1.51 times at io_uring with 512
-	// connections, 1.04 times for epoll with 4 KiB POST bodies, and 0.95
-	// times for epoll with 512 connections. The behaviour before this change
-	// (4 floating loops) served those POST bodies at 0.47 times v1.5.11 in an
-	// earlier run. The tail costs something: for epoll with 4 KiB POST bodies
-	// the median p99.99 was 99 ms against 48 ms for v1.5.11, and at io_uring
-	// with 512 connections a 90 s run had a median of 61 requests of 1 s or
-	// more and its longest took 1.0 to 2.5 s, against 664 and 12 to 21 s for
-	// v1.5.11. A Workers above the non-little CPU count is wrapped over the
-	// pinned big CPUs; it ran once, in an earlier run (35 s windows, 3 repetitions), and showed a worse tail
-	// than the default at io_uring with 512 connections (0.10% to 0.20% of
-	// requests at about 208 ms, maxima of 2.1 to 2.2 s in two of three cells,
-	// against 0.01% to 0.02% and 0.6 to 1.1 s for the default).
-	//
-	// With Workers unset on that kind of host, and a default count of at least one
-	// loop for each non-little CPU (a lower GOMAXPROCS, such as the default under
-	// a Kubernetes CPU limit, is planned as above: 7 default loops are 0, 1, 6, 7,
-	// 8, 9 and 10, more than the 6 loops of 8), the loops also stay off the
-	// non-little CPUs that service the busy interrupt vectors of the NIC port that
-	// received the traffic (celeris#1036 item 1): the port that took at least 60%
-	// of the packets received since boot, and at least a million, by the physical
-	// ports behind the listen address, as read from /sys/class/net and
-	// /proc/interrupts when the engine starts (vectors with at least 1000
-	// interrupts since boot count as busy). At most a quarter of the non-little
-	// CPUs go (2 of 8, so 6 loops), the count is never raised, a CPU that also
-	// services a busy vector of another port keeps its loop, and at least one busy
-	// vector of a port with at least 10% of the packets pooled over the listener's
-	// ports (a choice, not measured) must stay on a CPU that keeps its loop: with
-	// one port, or with a data NIC beside a management NIC that carries less, the
-	// plan is the one without the rule. Nothing changes either when a file cannot
-	// be read, when a port has a million packets and no busy vector, when the load
-	// is spread over more CPUs than that quarter, or when a busy vector of another
-	// port sits on a CPU that runs no loop. A Workers you set is planned as above,
-	// whatever the NIC does. The engine's Info line names the CPUs, the port and
-	// its share.
-	//
-	// Validated on one cluster host (msr1, arm64 big.LITTLE; probatorium runs
-	// 39355553598 and 39367858847): the rule planned the loops 0, 1, 7, 9, 10 and
-	// 11 by itself and matched the hand-pinned set within 1% requests per second
-	// on io256, ad128, ep512 and post4k; against v1.5.11 io256 gained 35%, ad128
-	// 5%, io512 45%, with the io512 maximum at 34 ms (v1.5.11: 14.1 s) and post4k
-	// p99.99 at 3.4 ms (v1.5.11: 48 ms; throughput within 1% of the hand-pinned
-	// set). The cost: ep512 throughput is about 0.845 times that of v1.5.11 (15%
-	// lower; the 8 loops alone: 0.948 times). The pre-registered test came out
-	// FAIL by its letter on the io256 p99.99 (5.59 times the hand-pinned set at
-	// the medians; overlapping ranges, 3.2 to 32.8 ms against 3.6 to 28.3 ms). A
-	// re-run of that cell on one commit (probatorium run 39396052154, 8
-	// repetitions per arm) had the rule plan the same six loops by itself, with
-	// 0.995 times the requests per second and a p99.99 median of 16.8 ms against
-	// 6.0 ms for the same loops forced by a knob (2.83 times; 6 of 8 against 3 of
-	// 8 repetitions over 10 ms); the one-sided exact Mann-Whitney test does not
-	// reject (p=0.080) and the registered outcome is NOISE-ONLY, but at 8
-	// repetitions its power is low and a modest p99.99 tail cost at io256 in the
-	// 10 to 30 ms range is not excluded. The rule is fitted to that one host after
-	// its data was seen; its counts are since boot (a fresh boot steps aside, a
-	// wrapped 32-bit interrupt counter can hide a vector), a LAG rehash that moves
-	// the traffic leaves the plan until the next start, a wildcard listener pools
-	// every physical port that is up, ports that share all their vectors (mlx4)
-	// never let the rule act, io_uring's RLIMIT_MEMLOCK cap keeps the first loops
-	// of the plan in CPU order and can drop the CPU the rule meant to keep (a
-	// memlock of 4 gives 0, 1, 7 and 9), and the adaptive engine's io_uring
-	// standby is planned when it first switches, from the counts of that moment,
-	// so it can pick another loop set than the primary.
-	//
-	// On such a host, once its loops have started, the engine also finds the CPUs
-	// that service the interrupt vectors of the listener's NIC (the vectors that
-	// carry traffic: at least 1000 interrupts and 5% of the NICs' since boot) and
-	// logs one Warn when a serviced CPU of the allowed set runs no loop and is
-	// either a little CPU or a big one while no vector found has a loop beside
-	// it (the premise of the rule above: CPUs 6 and 8 of that host run no loop
-	// and are fine while CPU 1 keeps one beside IRQ 167). It only reports: it
-	// adds no loop, moves no loop and moves no interrupt, and it does not name
-	// the CPUs the rule above left free on purpose. At that host's standing
-	// state nothing is logged, with Workers 4 nothing is logged, and with the
-	// vector of the other port on little CPU 4, the boot placement (the rule
-	// steps aside), the Warn names CPU 4. On one bonded Realtek r8127 arm64
-	// big.LITTLE host, with a TX-completion interrupt serviced by a CPU without a
-	// celeris loop, whole-port TX silences of about 200 ms were seen, and they
-	// were not seen after the interrupt was moved onto a CPU with a loop (one
-	// host, one observation); an automatic extra loop on the little CPU was
-	// tried and rejected because it raised tail latency on other workloads.
-	// Moving the interrupt is the host operator's call (README, "NIC interrupts
-	// on big.LITTLE hosts"). Hosts whose CPUs are alike read no
-	// NIC file.
+	// engines). [Config.MaxConns] is per loop, so the server-wide limit follows
+	// the count.
 	Workers int
 
 	// WorkloadHint optionally declares the expected steady-state concurrency.
@@ -752,6 +668,23 @@ type Config struct {
 	// there. The stall result is indicative, not firm. The gain measured is
 	// small and in one place, and one host showed stalls with it on.
 	//
+	// A limit of the option, from every run read on that arm64 big.LITTLE host
+	// (one kernel, 7.0.0-38): every stall of a second or more ever seen on it
+	// came from a run with busy polling on. In October the main branch, which
+	// had it on by default then, stalled in 2 of 8, 2 of 16, 4 of 16, 3 of 16 and
+	// 2 of 16 runs, and v1.5.11, which also had it on, in 7 of 16 runs on 4
+	// December. No run with it off had one: 0 of 16 with it off in October, 0 of
+	// 16 on 4 December and 0 of 16 on 7 December with the default plan of that
+	// day, and 0 of 16 with one loop on each of the 12 CPUs. In the runs of
+	// October with it on, the stalls came only with a loop on CPU 8 as well (5 of
+	// 32 runs with one, 0 of 32 without). With one pinned loop per allowed CPU,
+	// the default, there is a loop on every CPU of such a host, CPU 8 included.
+	// These are the runs that were read: they do not show why busy polling stalls
+	// there, and a host with another NIC, kernel or CPU layout was not seen to
+	// stall either way. Treat busy polling as a risk of stalls of a second or
+	// more on a big.LITTLE host with a single-queue NIC until you have measured
+	// otherwise on it.
+	//
 	// Busy polling spends CPU: a read that finds a socket empty runs a pass of
 	// device polling on the calling CPU instead of returning at once. What that
 	// costs was not measured here. Set it only where you have measured a gain
@@ -862,9 +795,7 @@ type Config struct {
 	// thread, until a timed run of it blocks, and returns to inline when the
 	// promotion expires. A thread that cgo code called from an inline handler
 	// creates (pthread_create) inherits the pin the same way. Threads Go
-	// starts itself do not. On a host whose CPUs differ in capacity (arm64
-	// big.LITTLE) the loops pin to the non-little CPUs only (README, "CPU
-	// pinning").
+	// starts itself do not (README, "CPU pinning").
 	//
 	// AsyncHandlers is the SERVER-LEVEL default. Individual routes and
 	// groups can override it per handler with [Route.Async] /

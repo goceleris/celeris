@@ -30,12 +30,11 @@ const (
 // Zero values mean "use engine default".
 type Resources struct {
 	// Workers is the number of I/O worker goroutines (0 = GOMAXPROCS; Resolve
-	// raises it to MinWorkers). Zero is also what tells the native engines the
-	// count was not user-set: on a host whose CPUs differ in capacity they then
-	// start at most one pinned loop per non-little CPU, min(GOMAXPROCS,
-	// non-little CPUs) (celeris#1036): the loops started are what the engines
-	// report, not Resolve's figure. A count set here is honoured, wrapping over
-	// those CPUs, every loop pinned (io_uring still caps it by RLIMIT_MEMLOCK).
+	// raises it to MinWorkers). The native engines start that many loops on
+	// every host, one pinned loop per allowed CPU by default, whatever the
+	// capacities of the CPUs (big.LITTLE hosts included). A count above the
+	// allowed CPUs fills every CPU once before it repeats one (io_uring still
+	// caps it by RLIMIT_MEMLOCK).
 	Workers int
 	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default).
 	BufferSize int
