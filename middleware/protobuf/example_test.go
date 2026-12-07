@@ -43,3 +43,23 @@ func ExampleNew() {
 	fmt.Println("ok")
 	// Output: ok
 }
+
+// A Config that sets other fields still discards unknown fields in a request
+// body. Set KeepUnknownFields to let UnmarshalOptions.DiscardUnknown decide
+// (false keeps them in the message). It is not a rejection: a body with
+// unknown fields is never an error.
+func ExampleNew_keepUnknownFields() {
+	s := celeris.New(celeris.Config{})
+	s.Use(protobuf.New(protobuf.Config{KeepUnknownFields: true}))
+
+	s.POST("/echo", func(c *celeris.Context) error {
+		var in wrapperspb.StringValue
+		if err := protobuf.FromContext(c).Bind(&in); err != nil {
+			return celeris.NewHTTPError(400, "invalid protobuf body")
+		}
+		return protobuf.Write(c, 200, &in)
+	})
+
+	fmt.Println("ok")
+	// Output: ok
+}

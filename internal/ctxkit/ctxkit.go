@@ -23,6 +23,15 @@ var ReleaseContext func(c any)
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
 
+// JoinedHeader is registered by the celeris package at init time: it is
+// Context.joinedHeader for the proxy middleware. c is the *celeris.Context and
+// key a lowercase header name. It returns every non-empty line of the header,
+// in order, joined with ",": the one line unchanged (no allocation) when the
+// request has one, "" when it has none. A header list built from several lines
+// (X-Forwarded-For) reads as one list, where Context.Header returns the first
+// line only.
+var JoinedHeader func(c any, key string) string
+
 // FileFromDir is registered by the celeris package at init time: it is
 // Context.FileFromDir for the static middleware, which must set the validators
 // of the file it serves from the descriptor that is then served, not from a

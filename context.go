@@ -27,6 +27,9 @@ func init() {
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
 	}
+	ctxkit.JoinedHeader = func(c any, key string) string {
+		return c.(*Context).joinedHeader(key)
+	}
 }
 
 // The functions below give the module's test infrastructure (celeristest,
@@ -129,11 +132,13 @@ type Context struct {
 
 	queryCache  url.Values
 	queryCached bool
+	queryErr    error // what url.ParseQuery reported for rawQuery, kept for BindQuery
 
 	cookieCache  [][2]string
 	cookieCached bool
 
 	formParsed    bool
+	formErr       error // the error parseForm returned, kept for the next call
 	formValues    url.Values
 	multipartForm *multipart.Form
 	maxFormSize   int64
@@ -712,6 +717,7 @@ func (c *Context) reset() {
 		}
 		c.queryCache = nil
 		c.queryCached = false
+		c.queryErr = nil
 		c.cookieCache = c.cookieCache[:0]
 		c.cookieCached = false
 		if c.multipartForm != nil {
@@ -719,6 +725,7 @@ func (c *Context) reset() {
 			c.multipartForm = nil
 		}
 		c.formParsed = false
+		c.formErr = nil
 		c.formValues = nil
 		c.captureBody = false
 		// Retain the capturedBody backing array across pool cycles so the
