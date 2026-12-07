@@ -479,9 +479,13 @@ func (p *Pool) dial(ctx context.Context, workerID int) (*pgConn, error) {
 // runs returns ErrPoolClosed too, and opens no new connection: a call waiting
 // at MaxOpen when a connection comes back, a call waiting at the server's
 // connection limit at once (within 2 s when a negative [WithHealthCheck] turned
-// the health check off). Before v1.6.0 such a call opened a new connection
-// after Close and ran its query. A call that already holds a connection
-// finishes, and the connection is closed when it comes back.
+// the health check off). Before v1.6.0 a call queued at MaxOpen opened a new
+// connection after Close and ran its query (nothing waited at the server's
+// limit then). A call that already holds a connection finishes, and the
+// connection is closed when it comes back after Close has returned; one given
+// back while Close is still running can stay open in the closed pool's idle
+// list with nothing to close it (a race of Release and Close, as before
+// v1.6.0).
 func (p *Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil

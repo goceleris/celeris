@@ -490,8 +490,11 @@ func TestCeilingContextEndsWhileWaiting(t *testing.T) {
 // TestCeilingCloseReturnsErrPoolClosed: a call waiting for a connection when
 // the Pool closes gets ErrPoolClosed (errors.Is), whether it waits at the
 // server's limit (a role's CONNECTION LIMIT 1, MaxOpen 4) or at MaxOpen (1, on
-// a role with no limit), and it opens no connection: once the call holding
-// the only connection ends, no session of the role is left on the server.
+// a role with no limit), and no session of the role is left on the server
+// once the call holding the only connection ends. The session count passes on
+// main too (a connection opened after Close was closed when it came back): the
+// test's check is errors.Is; that no dial happens after Close is shown by the
+// async test TestCeilingCloseReturnsTheDriversError's dial count.
 func TestCeilingCloseReturnsErrPoolClosed(t *testing.T) {
 	dsn := ceilingDSN(t)
 	a := ceilingAdmin(t, dsn)
