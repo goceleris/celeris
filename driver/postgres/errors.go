@@ -197,6 +197,18 @@ var ErrDirectModeUnsupported = errors.New("celeris-postgres: LISTEN and UNLISTEN
 // code.
 type PGError = protocol.PGError
 
+// isConnLimitRefusal reports whether err is the server refusing a new
+// connection at a connection limit: SQLSTATE 53300 (too_many_connections),
+// which PostgreSQL sends for max_connections ("sorry, too many clients
+// already"), for a role's or a database's CONNECTION LIMIT and for the slots
+// reserved for superusers. The Pool waits for a pooled connection on it
+// (async.WaitAtRefusal). PgBouncer's refusal at max_client_conn is not
+// one: it is SQLSTATE 08P01 (see the Pool godoc).
+func isConnLimitRefusal(err error) bool {
+	var pgErr *protocol.PGError
+	return errors.As(err, &pgErr) && pgErr.Code == "53300"
+}
+
 // isPreparedStatementNotFound reports whether err is a PG error with SQLSTATE
 // 26000 (invalid_sql_statement_name), which the server returns when a Bind
 // references a prepared statement that has been deallocated (e.g. by DISCARD

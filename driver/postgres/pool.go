@@ -103,7 +103,13 @@ func WithEngine(sp ServerProvider) Option {
 	}
 }
 
-// WithMaxOpen sets the total connection cap. Default: NumWorkers * 4.
+// WithMaxOpen sets the total connection cap. Default: NumWorkers * 4. At the
+// cap, a call waits for a connection under its context. The server's
+// connection limit can hold the pool below the cap: a new connection the server
+// refuses with SQLSTATE 53300 while the pool has at least one open makes the
+// call wait the same way (see [Pool], "Connection limit of the server"). A
+// negative n means no cap; the pool then does not wait, and a refusal is
+// returned to the call.
 func WithMaxOpen(n int) Option { return func(o *options) { o.cfg.MaxOpen = n } }
 
 // WithMaxIdlePerWorker bounds each worker's idle list. Default: 2.
@@ -176,6 +182,32 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // server before it has started the statement, the server ignores it, and the
 // call waits for the statement to finish or for the 30 second bound, whichever
 // comes first.
+//
+// # Connection limit of the server
+//
+// The pool opens connections on demand, up to MaxOpen ([WithMaxOpen]); at
+// MaxOpen a call waits for a connection to come back, under its context. A new
+// connection the server refuses with SQLSTATE 53300 (too_many_connections:
+// max_connections reached, "sorry, too many clients already", or a role's or a
+// database's CONNECTION LIMIT) is not the call's error while the pool has at
+// least one connection open or being opened: the call waits for a pooled
+// connection exactly as at MaxOpen, under the same context, and a time-out
+// returns an error that starts "celeris/pool: acquire blocked and timed out"
+// and matches both the context's error and the server's *[PGError] with
+// errors.Is and errors.As. The pool then treats the number it has open as its ceiling, and tries to grow
+// again: 100 ms after the refusal it lets one call open a new connection; a
+// refused try doubles the wait before the next one, up to 2 s, and a try that
+// succeeds lets the next one go at once, so the pool grows back while the
+// server has room. With no connection open or being opened, the server's error
+// is returned to the call at once, as before. MaxOpen does not change. A call
+// waiting at that ceiling when the Pool is closed returns within 2 s.
+//
+// PgBouncer refuses a client over its max_client_conn (and over
+// max_db_client_connections and max_user_client_connections) with FATAL
+// SQLSTATE 08P01, "no more connections allowed (max_client_conn)", not 53300:
+// the pool returns that error to the call. Size MaxOpen within PgBouncer's
+// client limits; PgBouncer's own pool (default_pool_size) queues clients and
+// does not refuse them.
 //
 // # Session state
 //
@@ -331,6 +363,7 @@ func Open(dsnStr string, opts ...Option) (*Pool, error) {
 		cfg:         o.cfg,
 	}
 	p.inner = async.NewPool[*pgConn](asyncCfg, p.dial)
+	async.WaitAtRefusal(p.inner, isConnLimitRefusal)
 	return p, nil
 }
 
