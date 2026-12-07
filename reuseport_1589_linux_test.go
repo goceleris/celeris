@@ -178,9 +178,6 @@ func checkRefused1589(t *testing.T, b EngineType, addr string, err error) {
 	if !errors.Is(err, syscall.EADDRINUSE) {
 		t.Errorf("%v on %s: error %q does not match syscall.EADDRINUSE", b, addr, err)
 	}
-	if b == Std {
-		return
-	}
 	if !errors.Is(err, ErrAddrInUse) {
 		t.Errorf("%v on %s: error %q does not match ErrAddrInUse", b, addr, err)
 	}
@@ -245,6 +242,17 @@ func TestSecondServerOnTheAddressIsRefused1589(t *testing.T) {
 					rb.stop(t)
 				}
 				checkRefused1589(t, b, addr, err)
+				// The advice: a std A (net.Listen, no SO_REUSEPORT) cannot share,
+				// a native A can (its loops set SO_REUSEPORT).
+				if err != nil {
+					cannot := strings.Contains(err.Error(), "Config.ReusePort cannot help")
+					if a == Std && !cannot {
+						t.Errorf("beside std, the error should say ReusePort cannot help: %v", err)
+					}
+					if a != Std && cannot {
+						t.Errorf("beside a native server, ReusePort would share, but the error says it cannot help: %v", err)
+					}
+				}
 				if got := names1589(t, ra.addr, 16); got["A"] != 16 {
 					t.Errorf("after the refused start, A answered %d of 16 new connections: %v", got["A"], got)
 				}
@@ -295,9 +303,6 @@ func TestSecondServerInAnotherProcessIsRefused1589(t *testing.T) {
 				}
 				t.Logf("celeris1589 other process: A=%v B=%v %s", a, b, line)
 				want := "CHILD1589 started=false addrinuse=true eaddrinuse=true "
-				if b == Std {
-					want = "CHILD1589 started=false addrinuse=false eaddrinuse=true "
-				}
 				if !strings.HasPrefix(line, want) {
 					t.Errorf("child B (%v) beside A (%v) on %s: %s; want %q...", b, a, addr, line, want)
 				}
@@ -312,9 +317,11 @@ func TestSecondServerInAnotherProcessIsRefused1589(t *testing.T) {
 // TestReusePortLetsServersShare1589: with ReusePort on both, two servers start
 // on one address and both serve new connections. With it on the second only,
 // the second starts beside the first (no check, the behaviour before
-// celeris#1589). With it on the first only, the second is refused.
+// celeris#1589). With it on the first only, the second is refused. std
+// shares only when both set it: its listener has SO_REUSEPORT only with the
+// option, where a native engine's loops always set it.
 func TestReusePortLetsServersShare1589(t *testing.T) {
-	for _, e := range nativeEngines1589 {
+	for _, e := range allEngines1589 {
 		t.Run(e.String(), func(t *testing.T) {
 			requireEngine1589(t, e)
 			for _, c := range []struct {
@@ -329,7 +336,7 @@ func TestReusePortLetsServersShare1589(t *testing.T) {
 				t.Run(c.name, func(t *testing.T) {
 					addr := "127.0.0.1:" + strconv.Itoa(port1589(t))
 					ra := mustStart1589(t, e, "A", Config{Addr: addr, ReusePort: c.first}, nil)
-					if !c.shared {
+					if !c.shared || (e == Std && !c.first) {
 						rb, err := start1589(t, e, "B", Config{Addr: addr, ReusePort: c.secnd}, nil)
 						if rb != nil {
 							rb.stop(t)

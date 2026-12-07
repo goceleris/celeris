@@ -131,7 +131,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// If a listener was provided (StartWithListener), use its bound address
 	// and close the Go-managed listener so our raw epoll sockets can bind
 	// with SO_REUSEPORT. Log the ownership transfer so users see it.
+	var handedInode uint64
 	if e.cfg.Listener != nil {
+		// celeris#1589: the socket's inode, to tell after the close below
+		// whether the same socket still listens (its descriptor open in
+		// another process).
+		handedInode = portcheck.ListenerInode(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		if e.cfg.Logger != nil {
 			e.cfg.Logger.Info("epoll: closing supplied listener to rebind via SO_REUSEPORT",
@@ -164,6 +169,13 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// check; a port 0 was given a port nothing is bound to and is not
 	// checked. Never at a resume or a listener re-create: those bind beside
 	// this engine's other loops, which are listening.
+	// A handed-over listener whose socket still listens after the close is
+	// open in another process: no socket of this engine can bind beside it,
+	// whatever ReusePort says, and the error says so and names the way that
+	// works (celeris#1589).
+	if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
+		return fmt.Errorf("epoll: %w", err)
+	}
 	releaseCheck := func() {}
 	if !e.cfg.ReusePort {
 		release, err := portcheck.Start(e.cfg.Addr, parseAddr)

@@ -31,6 +31,9 @@ import (
 // CELERIS_LISTENER_FD in its environment; the new process takes it with
 // InheritListener and starts the same way. Once the new process serves, the
 // old one drains and exits. A client opens new connections the whole time.
+// That works on std only; on the native engines the old process's own start
+// is refused with an error that says why and names the restart that works
+// there (TestNativeRestartWithReusePort1589).
 
 const handoffEnv1589 = "CELERIS_LISTENER_FD"
 
@@ -234,8 +237,26 @@ func TestInheritedListenerHandOff1589(t *testing.T) {
 					}
 				}
 			}
-			if l, ok := wait("HANDOFF old pid=", 30*time.Second); !ok || !strings.HasSuffix(l, "READY") {
-				t.Fatalf("the old process did not start (%s): %v", l, seen)
+			l0, ok := wait("HANDOFF old pid=", 30*time.Second)
+			if name != "std" {
+				// The descriptor hand-off cannot work on the native engines: the
+				// old process's kept copy of its listener keeps a socket without
+				// SO_REUSEPORT listening, and no loop can bind beside it (the same
+				// on main and v1.5.11). The start must fail and say so, naming
+				// the restart that works (celeris#1589).
+				if ok && strings.HasSuffix(l0, "READY") {
+					t.Fatalf("the old process started on %s although it keeps a copy of its listener: %s", name, l0)
+				}
+				for _, want := range []string{"still open elsewhere", "start the new process with Config.ReusePort", "std engine only"} {
+					if !strings.Contains(l0, want) {
+						t.Errorf("the start error does not say %q: %s", want, l0)
+					}
+				}
+				t.Logf("celeris1589 handoff: engine=%s old start refused as designed: %s", name, l0)
+				return
+			}
+			if !ok || !strings.HasSuffix(l0, "READY") {
+				t.Fatalf("the old process did not start (%s): %v", l0, seen)
 			}
 
 			var load handoffLoad1589

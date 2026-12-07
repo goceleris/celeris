@@ -378,6 +378,10 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		logger = slog.Default()
 	}
 	var hold *os.File
+	// exclusiveHold: New holds the port with the exclusive hold, which refuses
+	// every later probe, so the start engine need not check again
+	// (celeris#1589).
+	exclusiveHold := false
 	defer func() {
 		if hold != nil {
 			_ = hold.Close()
@@ -420,6 +424,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 				"addr", resolved)
 		}
 		cfg.Addr, hold = resolved, h
+		exclusiveHold = exclusive
 	}
 
 	// probe.Probe() reads kernel version + io_uring setup feature bits WITHOUT
@@ -460,8 +465,17 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// start engine given a pre-bound Listener: New took no hold and ran no
 	// check for it, and the start engine's Listen closes the listener first,
 	// then checks as a standalone engine does, with the caller's ReusePort.
+	//
+	// The other exception closes the gap of a shared hold (or none): taken
+	// beside the TIME_WAIT ends of a listener without SO_REUSEPORT, the hold
+	// has SO_REUSEADDR and does not refuse another server's probe, so a second
+	// server could pass its check between this New and this engine's Listen.
+	// There the start engine checks again in its Listen, under the process's
+	// lock of the port and right before its loops bind (a probe binds beside
+	// the shared hold, so the hold never trips it): another server that
+	// started listening since New is found then, and this start is refused.
 	standbyCfg.ReusePort = true
-	if cfg.Listener == nil {
+	if cfg.Listener == nil && (exclusiveHold || cfg.ReusePort) {
 		startCfg.ReusePort = true
 	}
 

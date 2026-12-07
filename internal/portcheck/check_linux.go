@@ -166,7 +166,32 @@ func Probe(addr string, sa unix.Sockaddr) error {
 		return nil
 	}
 	if err := unix.Bind(fd, sa); errors.Is(err, unix.EADDRINUSE) {
-		return &InUseError{Addr: addr, Err: err}
+		return &InUseError{Addr: addr, Err: err, Share: ShareProbe(sa)}
 	}
 	return nil
+}
+
+// ShareProbe tells, on the error path only, whether Config.ReusePort could
+// help: it binds one socket to sa with SO_REUSEADDR and SO_REUSEPORT, never
+// listening, and closes it. The kernel lets it bind beside a listener only
+// when that listener set SO_REUSEPORT too and belongs to the same user, which
+// is exactly when the engines' loops would share the port (ShareOK);
+// otherwise ShareNo. Any failure but EADDRINUSE proves nothing (ShareUnknown).
+func ShareProbe(sa unix.Sockaddr) int {
+	fd, err := unix.Socket(family(sa), unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return ShareUnknown
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1) != nil ||
+		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1) != nil {
+		return ShareUnknown
+	}
+	switch err := unix.Bind(fd, sa); {
+	case err == nil:
+		return ShareOK
+	case errors.Is(err, unix.EADDRINUSE):
+		return ShareNo
+	}
+	return ShareUnknown
 }

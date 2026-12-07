@@ -145,3 +145,49 @@ func TestAdaptivePreBoundListenerChecksAfterTheClose1589(t *testing.T) {
 		t.Fatalf("GET after the switch: %d %v", st, err)
 	}
 }
+
+// TestAdaptiveSharedHoldGapIsClosed1589: on a port that still has the
+// TIME_WAIT ends of a listener without SO_REUSEPORT, New can take only the
+// shared hold, which does not refuse another server's probe, so two engines
+// both pass New. The start engine checks again in Listen: of the two, exactly
+// one starts, and the other is refused with ErrAddrInUse.
+func TestAdaptiveSharedHoldGapIsClosed1589(t *testing.T) {
+	for _, se := range startEngines {
+		t.Run(se.env, func(t *testing.T) {
+			if se.want == engine.IOUring && !probe.Probe().IOUringTier.Available() {
+				skipOrFailUpswitch662(t, "io_uring unavailable here: cannot start adaptive on it")
+			}
+			t.Setenv("CELERIS_ADAPTIVE_START", se.env)
+			port := leaveTimeWait(t)
+			in := ":" + strconv.Itoa(port)
+			a, err := New(cfg1589(in, false), respHandler{}, nil)
+			if err != nil {
+				t.Fatalf("first New: %v", err)
+			}
+			b, err := New(cfg1589(in, false), respHandler{}, nil)
+			if err != nil {
+				_ = a.Shutdown(context.Background())
+				t.Fatalf("second New beside the first's shared hold: %v (want it to pass New: the gap this test closes is at Listen)", err)
+			}
+			stopA, errA := startAndServe(t, a)
+			stopB, errB := startAndServe(t, b)
+			t.Logf("celeris1589 shared hold: start=%s first=%v second=%v", se.env, errA, errB)
+			if stopA != nil {
+				defer stopA()
+			} else {
+				_ = a.Shutdown(context.Background())
+			}
+			if stopB != nil {
+				defer stopB()
+			} else {
+				_ = b.Shutdown(context.Background())
+			}
+			if errA != nil {
+				t.Fatalf("the first engine did not start: %v", errA)
+			}
+			if !errors.Is(errB, portcheck.ErrAddrInUse) {
+				t.Errorf("the second engine on %s: %v, want ErrAddrInUse (both started beside the TIME_WAIT ends)", in, errB)
+			}
+		})
+	}
+}
