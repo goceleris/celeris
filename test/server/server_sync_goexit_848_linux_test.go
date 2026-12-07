@@ -494,7 +494,8 @@ func TestNormalPathsDoNotReportALoopExit848(t *testing.T) {
 				}
 				defer func() { _ = hold.Close() }()
 				logs := &capture848{}
-				s := celeris.New(celeris.Config{Engine: a.eng, Workers: 2, Addr: hold.Addr().String(), Logger: slog.New(logs)})
+				// ReusePort skips the start check (celeris#1589): the loops' own bind is what fails here.
+				s := celeris.New(celeris.Config{Engine: a.eng, Workers: 2, Addr: hold.Addr().String(), Logger: slog.New(logs), ReusePort: true})
 				s.GET("/ok", func(c *celeris.Context) error { return c.String(200, "ok") })
 				done := make(chan error, 1)
 				go func() { done <- s.Start() }()

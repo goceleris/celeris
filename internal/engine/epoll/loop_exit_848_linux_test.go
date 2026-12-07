@@ -257,6 +257,8 @@ func TestNormalLoopReturnsAreNotCounted848(t *testing.T) {
 		e, err := New(resource.Config{
 			Addr: hold.Addr().String(), Engine: celerisengine.Epoll, Protocol: celerisengine.HTTP1,
 			Logger: slog.New(logs), Resources: resource.Resources{Workers: 2},
+			// Skip the start check (celeris#1589): the loops' own bind is what fails here.
+			ReusePort: true,
 		}, goexitHandler848{})
 		if err != nil {
 			t.Fatal(err)

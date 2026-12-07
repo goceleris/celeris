@@ -436,6 +436,8 @@ func TestEveryExitPathClosesEachDescriptorOnce1242(t *testing.T) {
 		}
 		defer func() { _ = hold.Close() }()
 		e := newEngine656(t, hold.Addr().String(), workers1242(t))
+		// Skip the start check (celeris#1589): the workers' own bind is what fails here.
+		e.cfg.ReusePort = true
 		if err := e.Listen(t.Context()); err == nil || !strings.Contains(err.Error(), "address already in use") {
 			t.Fatalf("PREMISE: Listen on a held port returned %v, want address already in use", err)
 		}

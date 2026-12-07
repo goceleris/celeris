@@ -326,6 +326,8 @@ func TestNormalWorkerReturnsAreNotCounted848(t *testing.T) {
 		e, err := New(resource.Config{
 			Addr: hold.Addr().String(), Engine: engine.IOUring, Protocol: engine.HTTP1,
 			Logger: slog.New(logs), Resources: resource.Resources{Workers: 2},
+			// Skip the start check (celeris#1589): the workers' own bind is what fails here.
+			ReusePort: true,
 		}, goexitHandler848{})
 		if err != nil {
 			skipOrFail656(t, "New: %v", err)

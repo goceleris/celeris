@@ -39,6 +39,8 @@ func TestFailedListenSocketLeavesNoClosedEpollFD1377(t *testing.T) {
 		Protocol:  celerisengine.HTTP1,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Resources: resource.Resources{Workers: 2},
+		// Skip the start check (celeris#1589): the loop's own bind is what fails here.
+		ReusePort: true,
 	}, respondingHandler{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
