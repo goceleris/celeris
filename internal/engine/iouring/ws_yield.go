@@ -71,15 +71,19 @@ func (w *Worker) wrapWSDelivery(cs *connState, deliver func([]byte)) func([]byte
 // the yield never holds anything back: the combined submit-and-wait the loop
 // makes next would otherwise run after it. That is the one extra syscall a
 // yielding batch costs, and the wait that follows is then the timed one
-// (nothing is pending). The submit also lets the kernel run the ring's
-// deferred task work (io_uring_enter with GETEVENTS and no minimum, see
-// Ring.SubmitRun): the completions of the recvs armed on sockets that had no
-// data come from that work. After a plain submit the loop sees completions
-// ready and nothing pending and skips its wait, and a worker that kept
-// yielding for connections whose data was already there never ran that work,
-// so the other connections' recvs waited (10 s and more in
-// TestBackpressurePauseDoesNotCancelInflightSend). A submit that fails skips
-// the yield and leaves the error to the wait below, which meets it again.
+// (nothing is pending). That is one extra io_uring_enter per yielding batch,
+// made with GETEVENTS and no minimum number of completions (Ring.SubmitRun):
+// it submits, runs the ring's deferred task work and does not wait. That work
+// exists on a DEFER_TASKRUN ring (kernel 6.1 and later, the default tier): the
+// completions of the recvs armed on sockets that had no data come from it, and
+// only an enter with GETEVENTS runs it. After a plain submit the loop sees
+// completions ready and nothing pending and skips its wait, so a worker that
+// kept yielding for connections whose data was already there never ran that
+// work, and the other connections' recvs waited (10 s and more in
+// TestBackpressurePauseDoesNotCancelInflightSend). On a COOP_TASKRUN ring or
+// the base tier any syscall already runs the deferred work, and a plain submit
+// would do. A submit that fails skips the yield and leaves the error to the
+// wait below, which meets it again.
 // SQPOLL needs no submit: the kernel thread takes the SQEs.
 //
 // The flag is cleared here, so one batch yields at most once, and a batch with
