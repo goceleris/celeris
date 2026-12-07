@@ -25,10 +25,10 @@
 // with all celeris engines and handles stream lifecycle internally.
 //
 // An SSE stream is a detached stream, so the server's ReadTimeout does not end
-// it as a whole on any engine and neither does WriteTimeout (celeris#855): it
-// stays open for as long as the client keeps reading, without setting
-// WriteTimeout to -1. A client that stays connected and stops reading is dealt
-// with per engine:
+// it as a whole on any engine (HTTP/1) and neither does WriteTimeout
+// (celeris#855): it stays open for as long as the client keeps reading,
+// without setting WriteTimeout to -1. A client that stays connected and stops
+// reading is dealt with per engine:
 //
 //   - std: each write of the stream is bounded by WriteTimeout. A write that
 //     has not finished within WriteTimeout fails, so [Client.Send] returns an
@@ -101,17 +101,13 @@
 // async route does not need one: its headers and events are not waiting for a
 // flush.
 //
-// The native engines do not exempt an HTTP/2 stream from ReadTimeout and
-// IdleTimeout, as they do a detached HTTP/1.1 one. Their sweep applies both to
-// an HTTP/2 connection whatever streams it has open (internal/engine/epoll
-// loop.go and the io_uring worker, measured from the last frame the client
-// sent), so a connection whose client sends no frame for the smaller of the
-// two (60 s and 10 min by default) is closed, an SSE stream's with it. Measured
-// on epoll and Adaptive with ReadTimeout 1 s and an async route, the stream was
-// closed 1.0 s after the request, which is after the client's last frame; the
-// IdleTimeout case is from the code and not measured, and io_uring is not
-// measured. std is not affected. This is a defect of the engines, found while
-// probing celeris#889 item 34 and tracked there; no release is promised for it.
+// The native engines do not end an HTTP/2 stream at ReadTimeout or IdleTimeout
+// while the stream's request is whole, as an SSE GET is (celeris#889, #1134;
+// the rules are in [celeris.Config.ReadTimeout]). Measured with an event every
+// 3 s and a client that sent no frame after its request, with ReadTimeout 2 s
+// on epoll, io_uring and Adaptive and with IdleTimeout 2 s on epoll and
+// io_uring: the stream ran the whole 8 s probe. Before #1134 the same probe
+// closed it at 2.0 s. std is not affected.
 //
 // A client of an async-route stream that stays connected and reads nothing more
 // than the headers is disconnected as well. With the default flow-control
