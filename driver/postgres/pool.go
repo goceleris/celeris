@@ -191,16 +191,21 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // max_connections reached, "sorry, too many clients already", or a role's or a
 // database's CONNECTION LIMIT) is not the call's error while the pool has at
 // least one connection open or being opened: the call waits for a pooled
-// connection exactly as at MaxOpen, under the same context, and a time-out
-// returns an error that starts "celeris/pool: acquire blocked and timed out"
-// and matches both the context's error and the server's *[PGError] with
-// errors.Is and errors.As. The pool then treats the number it has open as its ceiling, and tries to grow
-// again: 100 ms after the refusal it lets one call open a new connection; a
-// refused try doubles the wait before the next one, up to 2 s, and a try that
-// succeeds lets the next one go at once, so the pool grows back while the
-// server has room. With no connection open or being opened, the server's error
-// is returned to the call at once, as before. MaxOpen does not change. A call
-// waiting at that ceiling when the Pool is closed returns within 2 s.
+// connection exactly as at MaxOpen, under the same context. A call whose
+// context ends while it waits returns at once with an error that starts
+// "celeris/pool: acquire blocked and timed out" and matches the context's error
+// with errors.Is (and, for the call the server refused, the server's *[PGError]
+// with errors.As). The pool then treats the number it has open as its ceiling
+// and tries to grow again, one connection at a time: a try that succeeds lets
+// the next one go at once, so the pool grows back while the server has room.
+// While calls wait at the server's limit, the pool asks the server for a new
+// connection after 100 ms and then at intervals that double up to 2 s, so a
+// pool held at the limit makes about one refused connection every 2 s, and
+// each refusal is a line in the server's log. With no connection open or being
+// opened, the server's error is returned to the call at once, as before.
+// MaxOpen does not change. When the Pool is closed, a call waiting at the
+// ceiling returns at once while the health check runs (the default); with the
+// health check turned off by a negative [WithHealthCheck], within 2 s.
 //
 // PgBouncer refuses a client over its max_client_conn (and over
 // max_db_client_connections and max_user_client_connections) with FATAL

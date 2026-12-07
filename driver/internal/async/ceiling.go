@@ -31,7 +31,8 @@ import (
 //     dials again or returns an error.
 //
 // Growing again: a probe lifts the ceiling by one connection
-// ceilingProbeFirst after it forms: it releases one held token (or, when every
+// ceilingProbeFirst after it forms (the intervals run 100, 200, 400, 800,
+// 1600 ms, then 2 s while each probe is refused): it releases one held token (or, when every
 // held token is owned by a waiter, wakes one waiter to dial). A refused dial
 // after a probe doubles the interval, up to ceilingProbeMax; a dial that
 // succeeds after a probe resets it and runs the next probe at once, so the
@@ -49,10 +50,13 @@ const (
 // type share one dictionary per instantiation, and a new method or a generic
 // call in one would add entries that move the ones Acquire, acquireInner and
 // Release load; so WaitAtRefusal is a function and the rest are methods of
-// ceiling[C]. Close does not reach the ceiling: the probe timer sees the pool
-// closed at its next run (within ceilingProbeMax) and releases the waiters,
-// each of which returns ErrPoolClosed, as an acquirer blocked at MaxOpen gets
-// in only when a connection comes back.
+// ceiling[C]. Close does not call the ceiling, but it closes p.hcStop when the
+// pool runs a health check (HealthCheck > 0): one goroutine per ceiling waits
+// on it and releases the ceiling at once (closeLocked). Without a health check
+// the probe timer sees the pool closed at its next run (within
+// ceilingProbeMax). Either way the waiters return ErrPoolClosed, and the
+// callers queued in Acquire behind the held tokens get in and return it too
+// (dialAtCeiling checks p.closed before it dials).
 
 type ceiling[C Conn] struct {
 	p       *Pool[C]
@@ -100,6 +104,14 @@ func waitAtRefusal[C Conn](p *Pool[C], refused func(error) bool) *ceiling[C] {
 		interval: ceilingProbeFirst,
 	}
 	p.dial = c.dialAtCeiling
+	if p.hcStop != nil {
+		go func() {
+			<-p.hcStop
+			c.mu.Lock()
+			c.closeLocked()
+			c.mu.Unlock()
+		}()
+	}
 	return c
 }
 
@@ -110,6 +122,9 @@ func waitAtRefusal[C Conn](p *Pool[C], refused func(error) bool) *ceiling[C] {
 func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error) {
 	var zero C
 	p := c.p
+	if p.closed.Load() {
+		return zero, ErrPoolClosed
+	}
 	for {
 		conn, err := c.dial(ctx, workerID)
 		if err == nil {
@@ -132,8 +147,20 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 		select {
 		case p.sem <- struct{}{}:
 			c.leave(p, false)
+			if closedChan(wakeAll) {
+				// Nothing open after all, in the same instant: no dial
+				// again. The token this caller held is unowned now; one
+				// unowned token goes, and Acquire releases the new slot.
+				c.giveBack(p)
+				atomic.AddInt64(&p.openCount, 1)
+				return zero, err
+			}
 		case <-c.wakeOne:
 			c.leave(p, true)
+			if closedChan(wakeAll) {
+				atomic.AddInt64(&p.openCount, 1)
+				return zero, err
+			}
 		case <-wakeAll:
 			// Nothing open and no dial in flight any more: the server's
 			// error, as with nothing open from the start.
@@ -163,6 +190,25 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 			return zero, fmt.Errorf("celeris/pool: acquire blocked and timed out (MaxOpen=%d, held at %d open by the server's connection limit): %w (the server refused a new connection: %w)", p.cfg.MaxOpen, open, ctx.Err(), err)
 		}
 	}
+}
+
+// closedChan reports whether ch is closed (it is only ever closed, never sent
+// on).
+func closedChan(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// giveBack releases one unowned held token: a waiter that got a new slot and
+// leaves with an error gives its old token back.
+func (c *ceiling[C]) giveBack(p *Pool[C]) {
+	c.mu.Lock()
+	c.releaseFree(p, 1)
+	c.mu.Unlock()
 }
 
 // popAnyIdle takes an idle connection, the hinted worker's first.

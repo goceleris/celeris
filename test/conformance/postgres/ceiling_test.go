@@ -376,7 +376,15 @@ func TestCeilingGrowsWhenAnotherClientLeaves(t *testing.T) {
 
 // TestCeilingNothingObtainableReturnsTheError: a role with CONNECTION LIMIT 0
 // gets no connection at all; with none open, the server's error comes back at
-// once, for one call and for many at once.
+// once, for one call and for 16 at once. The 16 dials are in flight together
+// (each a TCP connect and a SCRAM exchange before the server refuses it), so a
+// refusal that sees the others in flight waits for their outcome (a
+// connection being opened counts as open), and the last one finds nothing
+// open and returns every caller the refusal. The bound: the slowest of those
+// dials plus at most one dial a probe starts; asserted as 5 s, well under the
+// calls' 30 s context. (driver/internal/async's
+// TestCeilingAllDialsInFlightAreRefused forces the overlap with a fake
+// server.)
 func TestCeilingNothingObtainableReturnsTheError(t *testing.T) {
 	dsn := ceilingDSN(t)
 	a := ceilingAdmin(t, dsn)
@@ -407,23 +415,74 @@ func TestCeilingNothingObtainableReturnsTheError(t *testing.T) {
 	check(err, time.Since(start))
 	t.Logf("one call: %v in %v", err, time.Since(start).Round(time.Millisecond))
 
+	p16, err := postgres.Open(dsnAs(t, dsn, role, "ceiling"), postgres.WithMaxOpen(16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p16.Close() }()
 	var wg sync.WaitGroup
-	errs := make([]error, 8)
-	durs := make([]time.Duration, 8)
+	errs := make([]error, 16)
+	durs := make([]time.Duration, 16)
 	for i := range errs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			s := time.Now()
-			_, errs[i] = p.ExecContext(ctx, "SELECT 1")
+			_, errs[i] = p16.ExecContext(ctx, "SELECT 1")
 			durs[i] = time.Since(s)
 		}()
 	}
 	wg.Wait()
+	var hi time.Duration
 	for i := range errs {
 		check(errs[i], durs[i])
+		hi = max(hi, durs[i])
 	}
-	if st := p.Stats(); st.Open != 0 {
+	t.Logf("16 calls at once: each got SQLSTATE 53300, the slowest in %v", hi.Round(time.Millisecond))
+	if st := p16.Stats(); st.Open != 0 {
 		t.Fatalf("pool open %d, want 0", st.Open)
 	}
+}
+
+// TestCeilingContextEndsWhileWaiting: a role with CONNECTION LIMIT 1, its one
+// connection held by an open transaction of the same pool; a call with a 1 s
+// context is refused at once (53300), waits at the ceiling, and returns at
+// once when its context ends: the error matches the context's error and the
+// server's refusal.
+func TestCeilingContextEndsWhileWaiting(t *testing.T) {
+	dsn := ceilingDSN(t)
+	a := ceilingAdmin(t, dsn)
+	const role = "celeris_ceiling_d"
+	ceilingRole(t, a, role, 1)
+	p, err := postgres.Open(dsnAs(t, dsn, role, "ceiling"), postgres.WithMaxOpen(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = p.Close()
+		waitNoSessions(t, a, "usename", role)
+	}()
+	bg, cancelBG := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelBG()
+	tx, err := p.BeginTx(bg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = p.ExecContext(ctx, "SELECT 1")
+	el := time.Since(start)
+	var pgErr *postgres.PGError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pgErr) || pgErr.Code != "53300" {
+		t.Fatalf("err = %v, want the context's error and the server's SQLSTATE 53300", err)
+	}
+	if !strings.HasPrefix(err.Error(), "celeris/pool: acquire blocked and timed out") {
+		t.Fatalf("err = %q, want the MaxOpen time-out family", err)
+	}
+	if el < 900*time.Millisecond || el > 1500*time.Millisecond {
+		t.Fatalf("returned after %v, want at the context's end (1 s)", el)
+	}
+	t.Logf("returned after %v (context 1 s): %v", el.Round(time.Millisecond), err)
 }

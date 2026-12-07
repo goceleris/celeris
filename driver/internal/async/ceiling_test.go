@@ -18,6 +18,9 @@ type limitServer struct {
 	peak     atomic.Int64
 	refusals atomic.Int64
 	dials    atomic.Int64
+	// delay, when set, is how long the n-th dial (from 1) takes before the
+	// server answers it.
+	delay func(n int64) time.Duration
 }
 
 var errLimit = errors.New("too many clients already (53300)")
@@ -36,7 +39,10 @@ func (c *limitConn) Close() error {
 }
 
 func (s *limitServer) dial(ctx context.Context, w int) (*limitConn, error) {
-	s.dials.Add(1)
+	n := s.dials.Add(1)
+	if s.delay != nil {
+		time.Sleep(s.delay(n))
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -224,10 +230,17 @@ func TestCeilingContextEndsWhileWaiting(t *testing.T) {
 				time.AfterFunc(250*time.Millisecond, cancel)
 			}
 			defer cancel()
+			start := time.Now()
 			_, err = p.Acquire(ctx, 0)
+			el := time.Since(start)
 			if err == nil {
 				t.Fatal("Acquire at the server's limit returned a conn with none free")
 			}
+			// At once: within 100 ms of the context's end (250 ms).
+			if el > 350*time.Millisecond {
+				t.Fatalf("returned %v after the call, want within 100 ms of the context's end at 250 ms", el)
+			}
+			t.Logf("returned after %v (context ends at 250 ms)", el.Round(time.Millisecond))
 			if !errors.Is(err, ctx.Err()) || !errors.Is(err, errLimit) {
 				t.Fatalf("err = %v: want it to match the context's error and the refusal", err)
 			}
@@ -468,4 +481,161 @@ func TestCeilingNeedsMaxOpen(t *testing.T) {
 		t.Fatalf("err = %v, want the refusal", err)
 	}
 	p.Release(a)
+}
+
+// TestCeilingContextEndsWhileQueuedBehindTheCeiling: a caller that arrives
+// while the pool is held at the server's limit queues in Acquire behind the
+// held tokens (not in the dial); its context ending returns it at once with
+// the context's error.
+func TestCeilingContextEndsWhileQueuedBehindTheCeiling(t *testing.T) {
+	srv := &limitServer{}
+	srv.limit.Store(1)
+	p := newCeilingPool(t, srv, 2, 1)
+	a, err := p.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan *limitConn, 1)
+	go func() {
+		c, err := p.Acquire(context.Background(), 0)
+		if err != nil {
+			t.Error(err)
+		}
+		got <- c
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.refusals.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	dials := srv.dials.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = p.Acquire(ctx, 0)
+	el := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the context's error", err)
+	}
+	if el > 350*time.Millisecond {
+		t.Fatalf("returned %v after the call, want within 100 ms of the context's end at 250 ms", el)
+	}
+	t.Logf("queued caller: %v after %v", err, el.Round(time.Millisecond))
+	if d := srv.dials.Load() - dials; d > 3 {
+		t.Fatalf("%d dials while it waited, want only the probes' (at most 3 in 250 ms)", d)
+	}
+	p.Release(a)
+	c := <-got
+	p.Release(c)
+	checkTokens(t, p, 0)
+}
+
+// TestCeilingAllDialsInFlightAreRefused: nothing is open, 16 callers dial at
+// once, every dial is in flight together (the server answers after 10 to 150
+// ms) and every one is refused. A refusal that sees the others in flight
+// waits for their outcome (a connection being opened counts as open); the
+// last refusal finds nothing open and every caller returns the server's
+// error. The bound: the slowest in-flight dial's answer plus at most one dial
+// a probe started (here 150 + 150 ms); asserted with a margin for -race.
+func TestCeilingAllDialsInFlightAreRefused(t *testing.T) {
+	srv := &limitServer{delay: func(n int64) time.Duration {
+		return 10*time.Millisecond + time.Duration(n%8)*20*time.Millisecond
+	}}
+	srv.limit.Store(0)
+	p := newCeilingPool(t, srv, 16, 4)
+	const callers = 16
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	durs := make([]time.Duration, callers)
+	start := time.Now()
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			s := time.Now()
+			_, errs[i] = p.Acquire(ctx, i)
+			durs[i] = time.Since(s)
+		}()
+	}
+	wg.Wait()
+	total := time.Since(start)
+	var lo, hi time.Duration = time.Hour, 0
+	for i, err := range errs {
+		if !errors.Is(err, errLimit) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller %d: err = %v, want the server's refusal", i, err)
+		}
+		lo, hi = min(lo, durs[i]), max(hi, durs[i])
+	}
+	if total > 2*time.Second {
+		t.Fatalf("the callers took %v, want the bound (300 ms, 2 s with the margin)", total)
+	}
+	if d := srv.dials.Load(); d > callers+2 {
+		t.Fatalf("%d dials for %d callers: a cascade of dials again", d, callers)
+	}
+	t.Logf("16 callers, every dial refused: fastest return %v, slowest %v, dials %d", lo.Round(time.Millisecond), hi.Round(time.Millisecond), srv.dials.Load())
+	checkTokens(t, p, 0)
+	if held, _ := ceilState(p); held != 0 {
+		t.Fatalf("held = %d after nothing could open, want 0", held)
+	}
+}
+
+// TestCeilingCloseReleasesEveryCallerAtOnce: with a health check (the
+// PostgreSQL Pool always has one unless it is turned off), Close releases at
+// once both a caller waiting at the ceiling in the dial and the callers queued
+// in Acquire behind the held tokens: well before the first probe, which runs
+// 100 ms after the ceiling forms.
+func TestCeilingCloseReleasesEveryCallerAtOnce(t *testing.T) {
+	srv := &limitServer{}
+	srv.limit.Store(1)
+	p := NewPool[*limitConn](PoolConfig{NumWorkers: 1, MaxOpen: 4, HealthCheck: time.Hour}, srv.dial)
+	waitAtRefusal(p, isErrLimit)
+	a, err := p.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 4)
+	go func() {
+		_, err := p.Acquire(context.Background(), 0)
+		errc <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.refusals.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	held := time.Now()
+	// MaxOpen 4, one open: three held tokens (one the waiter's), so these
+	// queue in Acquire.
+	for i := 0; i < 3; i++ {
+		go func() {
+			_, err := p.Acquire(context.Background(), 0)
+			errc <- err
+		}()
+	}
+	time.Sleep(10 * time.Millisecond)
+	dials := srv.dials.Load()
+	closed := time.Now()
+	_ = p.Close()
+	for i := 0; i < 4; i++ {
+		select {
+		case err := <-errc:
+			if !errors.Is(err, ErrPoolClosed) {
+				t.Fatalf("caller err = %v, want ErrPoolClosed", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d of 4 callers still waiting 5 s after Close", 4-i)
+		}
+	}
+	back := time.Now()
+	if back.Sub(held) >= ceilingProbeFirst {
+		t.Fatalf("the callers returned %v after the ceiling formed: not before the first probe", back.Sub(held))
+	}
+	t.Logf("4 callers back %v after Close", back.Sub(closed).Round(time.Microsecond))
+	if d := srv.dials.Load() - dials; d != 0 {
+		t.Fatalf("%d dials after Close", d)
+	}
+	p.Release(a)
+	if got := len(p.sem); got != 0 {
+		t.Fatalf("len(sem) = %d after Close and the last release, want 0", got)
+	}
 }
