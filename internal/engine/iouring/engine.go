@@ -14,6 +14,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/engine/internal/abandon"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/platform"
@@ -623,6 +624,48 @@ func fallbackTier(current TierStrategy) TierStrategy {
 		return &baseTier{}
 	default:
 		return nil
+	}
+}
+
+// Abandon implements engine.Abandoner: the shutdown has run out of time with
+// handlers still running. A worker whose handler (or whose wait for its async
+// handlers) has not returned cannot close anything, so from here each worker's
+// listener and HTTP connections are shut down from this goroutine: the
+// listener leaves the SO_REUSEPORT group and frees the address at once, and
+// the connections' peers see the end of the stream. They are shut down, not
+// closed: the descriptor numbers stay the worker's until it closes them itself,
+// after the handlers have returned, so a write a handler makes after this
+// fails with EPIPE and cannot reach a socket that was given the same number.
+// The listener is found by its inode (Worker.listenIno), the connections
+// through the conn table under connsMu. Driver connections are not touched.
+// Idempotent; never waits for a worker or a handler.
+func (e *Engine) Abandon() {
+	var port int
+	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
+		port = tcp.Port
+	}
+	if port == 0 {
+		return // not listening (yet): Listen's own unwind needs no handler
+	}
+	e.mu.Lock()
+	workers := e.workers
+	e.mu.Unlock()
+	inodes := make(map[uint64]struct{}, len(workers))
+	var total abandon.Counts
+	for _, w := range workers {
+		if w == nil {
+			continue
+		}
+		if ino := w.listenIno.Load(); ino != 0 {
+			inodes[ino] = struct{}{}
+		}
+		total = total.Add(w.abandonConns(port))
+	}
+	l, ok := abandon.ShutdownByInode(inodes, port)
+	total = total.Add(l)
+	if e.cfg.Logger != nil {
+		e.cfg.Logger.Warn("io_uring: the shutdown deadline passed with handlers still running; the listeners are released and the connections shut down, the handlers are not stopped",
+			"listeners", total.Listeners, "connections", total.Conns, "procfs_readable", ok)
 	}
 }
 

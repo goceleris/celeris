@@ -38,6 +38,22 @@ type Engine interface {
 	Addr() net.Addr
 }
 
+// Abandoner is implemented by engines that can stop waiting for the handlers
+// of a shutdown that has run out of time. Abandon is called once the ctx of a
+// Shutdown is done while Listen has not returned, and the Server then stops
+// waiting for Listen. It releases what can be released without a running
+// handler's help: the listening sockets, so that the address can be bound at
+// once, and the connections still open, shut down for reading and writing but
+// not closed, because a handler that is still running writes to its connection
+// and the descriptor number must not be reused under it. The engine's own
+// teardown (Listen) finishes, in the goroutine the Server runs it in, when the
+// handlers have returned. Abandon never blocks on a handler and never waits for
+// Listen. It may be called from any goroutine, more than once, and before,
+// during or after Listen.
+type Abandoner interface {
+	Abandon()
+}
+
 // AcceptController is implemented by engines that support dynamic accept
 // control, used by the adaptive engine to pause/resume individual sub-engines
 // during switches.

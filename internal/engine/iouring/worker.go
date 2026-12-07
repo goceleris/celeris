@@ -1010,6 +1010,13 @@ type Worker struct {
 	ringWaitRunStart int64
 	ringWaitRunLast  int64
 	ringWaitRunTick  uint32
+	// listenIno is the inode of the listen socket the worker last created
+	// (noteListenInode), for Engine.Abandon: it names the socket, not the
+	// descriptor number, which the worker closes and the process reissues on
+	// its own schedule, so a listener already closed is simply not found.
+	// Written on the worker thread when a listener is created, read by Abandon.
+	// Declared last, cold, so that no field moves.
+	listenIno atomic.Uint64
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1450,6 +1457,7 @@ func (w *Worker) run(ctx context.Context) {
 		return
 	}
 	w.listenFD = listenFD
+	w.noteListenInode(listenFD)
 	w.deferCapable = !w.cfg.DisableDeferAccept
 
 	// celeris#656: from here until ready, a failure must close what this
@@ -1747,6 +1755,7 @@ func (w *Worker) run(ctx context.Context) {
 				return
 			}
 			w.listenFD = fd
+			w.noteListenInode(fd)
 			w.prepareAccept()
 			if _, err := w.ring.Submit(); err != nil {
 				w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)

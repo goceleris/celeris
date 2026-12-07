@@ -13,6 +13,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/engine/internal/abandon"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/platform"
@@ -291,6 +292,48 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// Abandon implements engine.Abandoner: the shutdown has run out of time with
+// handlers still running. A loop whose handler (or whose wait for its async
+// handlers) has not returned cannot close anything, so from here the sockets
+// each loop's epoll set holds on the server's port, its listener and its
+// connections, are shut down: the listener leaves the SO_REUSEPORT group and
+// frees the address at once, and the connections' peers see the end of the
+// stream. They are shut down, not closed: the descriptor numbers stay the
+// loop's until it closes them itself, after the handlers have returned, so a
+// write a handler makes after this fails with EPIPE and cannot reach a socket
+// that was given the same number.
+//
+// The epoll descriptor is read under ctlMu, which the loop takes to close it.
+// Driver connections registered in the same set are not touched (they are not
+// bound to the server's port). Idempotent; never waits for a loop or a handler.
+func (e *Engine) Abandon() {
+	var port int
+	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
+		port = tcp.Port
+	}
+	if port == 0 {
+		return // not listening (yet): Listen's own unwind needs no handler
+	}
+	var total abandon.Counts
+	supported := true
+	for _, l := range e.loopSnapshot() {
+		if l == nil {
+			continue
+		}
+		l.ctlMu.RLock()
+		if !l.ctlClosed && l.epollFD >= 0 {
+			c, ok := abandon.ShutdownEpollSet(l.epollFD, port)
+			total = total.Add(c)
+			supported = supported && ok
+		}
+		l.ctlMu.RUnlock()
+	}
+	if e.cfg.Logger != nil {
+		e.cfg.Logger.Warn("epoll: the shutdown deadline passed with handlers still running; the listeners are released and the connections shut down, the handlers are not stopped",
+			"listeners", total.Listeners, "connections", total.Conns, "procfs_readable", supported)
+	}
+}
+
 // Sendfile implements engine.SendfileCapable using sendfile(2) (celeris#317).
 // Writes `headers` via write(2) then transfers the file body to the socket
 // via the kernel's zero-copy path. Returns the number of body bytes sent.
@@ -503,6 +546,7 @@ func (l *Loop) wakeIfSuspended() {
 var (
 	_ engine.Engine           = (*Engine)(nil)
 	_ engine.AcceptController = (*Engine)(nil)
+	_ engine.Abandoner        = (*Engine)(nil)
 )
 
 // Addr returns the bound listener address.

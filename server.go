@@ -128,6 +128,13 @@ type Server struct {
 	// so the atomic orders it.
 	listenDone chan struct{}
 
+	// abandoned is closed, once (abandonOnce), by a shutdown whose ctx ended
+	// before Listen had returned: the Start* call that is waiting for Listen
+	// stops waiting and returns, once the hooks have run (see listen).
+	// publishEngine makes it together with listenDone.
+	abandoned   chan struct{}
+	abandonOnce sync.Once
+
 	notFoundHandler         HandlerFunc
 	methodNotAllowedHandler HandlerFunc
 	errorHandler            func(*Context, error)
@@ -498,10 +505,26 @@ func (s *Server) Start() error {
 // wait on each other.
 func (s *Server) listen(parent context.Context, eng engine.Engine) error {
 	defer s.waitDirectShutdown()
-	defer close(s.listenDone)
 	ctx, cancel := s.listenContext(parent)
 	defer cancel()
-	return eng.Listen(ctx)
+	listenDone, abandoned := s.listenDone, s.abandoned
+	result := make(chan error, 1)
+	go func() {
+		err := eng.Listen(ctx)
+		cancel()
+		close(listenDone)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-abandoned:
+		// The shutdown that stopped the server gave up waiting for Listen at
+		// its deadline (abandonListen): a handler was still running, and no
+		// handler can be stopped. Listen returns when it ends, in the
+		// goroutine above, which nothing waits for.
+		return nil
+	}
 }
 
 // waitDirectShutdown waits for the first direct Shutdown call to return, if
@@ -520,6 +543,7 @@ func (s *Server) waitDirectShutdown() {
 // listenDone channel its Listen will close.
 func (s *Server) publishEngine(eng engine.Engine) {
 	s.listenDone = make(chan struct{})
+	s.abandoned = make(chan struct{})
 	s.engineRef.Store(&eng)
 }
 
@@ -815,8 +839,14 @@ func (s *Server) shutdown(ctx context.Context) error {
 	// for Listen, never for the Start call. The Start call waits for the
 	// watcher, and for a direct Shutdown, only after Listen has returned and
 	// listenDone is closed (see listen).
-	if werr := s.waitListen(ctx); err == nil {
-		err = werr
+	if werr := s.waitListen(ctx); werr != nil {
+		// ctx ended with Listen still running: stop waiting for it, release
+		// what can be released without a handler's help, and let the Start*
+		// call return once the hooks below have run.
+		s.abandonListen(eng)
+		if err == nil {
+			err = werr
+		}
 	}
 	s.closeCPUMonitor()
 	s.gc.restore()
@@ -827,6 +857,20 @@ func (s *Server) shutdown(ctx context.Context) error {
 		}()
 	}
 	return err
+}
+
+// abandonListen is what a shutdown does when its ctx is done and Listen has
+// not returned: the engine releases its listeners and connections without
+// waiting for the handlers still running (engine.Abandoner), then the Start*
+// call is let go, which waits for the hooks as it does after any shutdown. Safe
+// to call more than once.
+func (s *Server) abandonListen(eng engine.Engine) {
+	if a, ok := eng.(engine.Abandoner); ok {
+		a.Abandon()
+	}
+	if s.abandoned != nil {
+		s.abandonOnce.Do(func() { close(s.abandoned) })
+	}
 }
 
 // waitListen waits for listenDone, bounded by ctx, and returns ctx's error if

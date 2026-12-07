@@ -26,6 +26,7 @@ var (
 	_ engine.Engine           = (*Engine)(nil)
 	_ engine.SwitchFreezer    = (*Engine)(nil)
 	_ engine.AcceptController = (*Engine)(nil)
+	_ engine.Abandoner        = (*Engine)(nil)
 )
 
 // Engine is an adaptive meta-engine that switches between io_uring and epoll.
@@ -1128,6 +1129,23 @@ func beginPause(eng engine.Engine) {
 func (e *Engine) maybeThawLocked() {
 	if e.userFreezes.Load() == 0 && e.driverFDs.Load() == 0 && e.cooldownFreezes.Load() == 0 {
 		e.frozen.Store(false)
+	}
+}
+
+// Abandon implements engine.Abandoner: the shutdown has run out of time with
+// handlers still running. It abandons both sub-engines (a standby that a switch
+// built is one), reading the two slots under slotsMu, the leaf that never waits
+// behind a switch, and releases the port hold, so that the address can be bound
+// at once. It never waits for Listen or a handler. Idempotent.
+func (e *Engine) Abandon() {
+	e.releasePortHold()
+	e.slotsMu.Lock()
+	subs := [2]engine.Engine{e.primary, e.secondary}
+	e.slotsMu.Unlock()
+	for _, sub := range subs {
+		if a, ok := sub.(engine.Abandoner); ok {
+			a.Abandon()
+		}
 	}
 }
 

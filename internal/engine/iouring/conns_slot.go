@@ -2,6 +2,12 @@
 
 package iouring
 
+import (
+	"golang.org/x/sys/unix"
+
+	"github.com/goceleris/celeris/internal/engine/internal/abandon"
+)
+
 // The conn table, w.conns, is the worker goroutine's: it reads and writes it
 // with no lock, and everything the worker does with a slot (the dispatch of a
 // CQE, the timeout sweep, the close paths) stays that way. One reader is not
@@ -63,4 +69,38 @@ func (w *Worker) connSlotBusy(fd int) bool {
 	busy := ownsDescriptorNumber(w.conns[fd])
 	w.connsMu.Unlock()
 	return busy
+}
+
+// noteListenInode records the inode of the listen socket fd, for
+// Engine.Abandon. Worker thread, when a listener is created (cold).
+func (w *Worker) noteListenInode(fd int) {
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) == nil {
+		w.listenIno.Store(st.Ino)
+	}
+}
+
+// abandonConns duplicates, under connsMu, the descriptor of every HTTP
+// connection this worker holds, and hands each duplicate to
+// abandon.ShutdownDup after the lock is released. A slot is cleared before its
+// descriptor is closed (clearConnSlot's order), so a descriptor whose slot is
+// set under connsMu is open and the worker's own for that instant, and its
+// duplicate names that connection whatever the worker does next. Any other
+// goroutine: the worker may be inside a handler.
+func (w *Worker) abandonConns(port int) abandon.Counts {
+	var dups []int
+	w.connsMu.Lock()
+	for fd, cs := range w.conns {
+		if ownsDescriptorNumber(cs) {
+			if nfd, err := abandon.Dup(fd); err == nil {
+				dups = append(dups, nfd)
+			}
+		}
+	}
+	w.connsMu.Unlock()
+	var c abandon.Counts
+	for _, nfd := range dups {
+		c = c.Add(abandon.ShutdownDup(nfd, 0, port))
+	}
+	return c
 }
