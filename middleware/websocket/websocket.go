@@ -252,7 +252,7 @@ func tryEngineUpgrade(c *celeris.Context, acceptKey, subproto string,
 
 	c.SetWSErrorHandler(func(err error) {
 		if err != nil {
-			ws.writeErr.Store(storedWriteErr{err})
+			err = ws.setWriteErr(err)
 		}
 		reader.closeWith(err)
 	})
