@@ -1055,23 +1055,30 @@ type Config struct {
 	// ReusePort lets several servers or processes listen on [Config.Addr]:
 	// the kernel shares new connections among them, and each server counts
 	// and drains only its own (its metrics, MaxConns and Shutdown see only
-	// the connections it accepted). The default, false, makes the epoll,
-	// io_uring and adaptive engines refuse to start on an address another
-	// socket already listens on ([ErrAddrInUse]); with ReusePort set they do
-	// not check, and bind beside the other listeners as they did before
-	// v1.6.0.
+	// the connections it accepted). The default, false, makes a server refuse
+	// to start on an address another socket already listens on
+	// ([ErrAddrInUse], on every engine); with ReusePort set the epoll,
+	// io_uring and adaptive engines do not check and bind beside the other
+	// listeners as they did before v1.6.0, and the std engine listens with
+	// SO_REUSEPORT.
 	//
-	// Set it on every process of a deliberate group: several processes that
-	// serve one port side by side, one per core or one per container sharing
-	// a network namespace, and blue/green or rolling restarts in which the
-	// new process starts while the old one still listens. A restart that
-	// hands the socket over through [InheritListener] and
-	// [Server.StartWithListener] needs no ReusePort for its first start. The
-	// group is a SO_REUSEPORT group, so it forms only among the native
-	// engines' listeners of one user; a listener of another kind (net.Listen,
-	// the std engine) on the address still makes the start fail. The std
-	// engine ignores the field: it listens with net.Listen, which refuses an
-	// address that has a listener.
+	// Set it on a process that joins a deliberate group: several processes
+	// that serve one port side by side, one per core or one per container
+	// sharing a network namespace, and the restart of a native server without
+	// refusing connections: start the new process with ReusePort while the
+	// old one serves, then stop the old one. The native engines' listeners
+	// always have SO_REUSEPORT, so on them only the joining process needs the
+	// option; the std engine's listener has it only with the option, so a std
+	// group needs it on every process. A restart that hands the socket over
+	// through [InheritListener] and [Server.StartWithListener] (std) needs no
+	// ReusePort for its first start. The group is a SO_REUSEPORT group, so it
+	// forms only among listeners of one user that set SO_REUSEPORT; when the
+	// listener on the address does not (net.Listen's, std without the
+	// option) the start fails and the error says the option cannot help.
+	//
+	// Linux only: on other platforms a server with ReusePort set fails to
+	// start with an error that says so, because their kernels do not split new
+	// connections among listeners of one port the way Linux does.
 	ReusePort bool
 }
 

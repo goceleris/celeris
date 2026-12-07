@@ -78,18 +78,18 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 // they report their own errors.
 var ErrStreamRefused = conn.ErrWriteRefused
 
-// ErrAddrInUse is what a start error of the epoll, io_uring and adaptive
-// engines matches ([errors.Is]) when another socket already listens on
-// [Config.Addr], or on an address that overlaps it, and [Config.ReusePort]
-// is not set. The error names the address and the option. It also matches
-// [syscall.EADDRINUSE], as the std engine's error (from net.Listen) does on
-// the same address; the std engine's error does not match ErrAddrInUse.
+// ErrAddrInUse is what a start error matches ([errors.Is]) when another
+// socket already listens on [Config.Addr], or on an address that overlaps it,
+// on every engine: the epoll, io_uring and adaptive engines check the address
+// before they bind (unless [Config.ReusePort] is set), and the std engine's
+// net.Listen refuses it. The error names the address and says whether
+// [Config.ReusePort] could share it. It also matches [syscall.EADDRINUSE].
 //
 // A sentinel of its own and not EADDRINUSE alone, because EADDRINUSE also
-// comes from a bind that fails for other reasons (a socket of another user
-// in the port's SO_REUSEPORT group, a bound socket that set no reuse option),
-// while this error means the check found a listener and the server did not
-// bind at all.
+// comes from a bind of the native loops that fails for other reasons (a
+// socket of another user in the port's SO_REUSEPORT group, a bound socket
+// that set no reuse option), while this error means a listener holds the
+// address and the server did not start on it.
 var ErrAddrInUse = portcheck.ErrAddrInUse
 
 // ErrWaitOnLoop is what [StreamWriter.WaitDrain] returns, at once and without
