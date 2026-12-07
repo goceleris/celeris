@@ -13,6 +13,7 @@ import (
 	"time"
 
 	celmc "github.com/goceleris/celeris/driver/memcached"
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // This file reads back what the memcached driver writes, and what a server
@@ -76,15 +77,32 @@ var mcTooLargeCases = []struct {
 	n    int
 }{{"1MiB", 1 << 20}, {"2MiB", 2 << 20}}
 
-// mcKnownBug classifies a Gets round trip that fails today: M1, the binary
-// protocol drops an empty value from a GET reply (state.go dispatchBinary
-// appends an item only when the value is non-empty), so Gets reports a miss for
-// an item that exists. The cell runs only with the mcrtbugs tag.
-func mcKnownBug(proto celmc.Protocol, valueLen int) string {
-	if proto == celmc.ProtocolBinary && valueLen == 0 {
-		return "M1 binary Gets on an empty value reports a cache miss"
-	}
+// mcKnownBug classifies a Gets round trip that fails today. There is none: M1
+// (the binary protocol dropped an empty value from a GET reply, so Gets reported
+// a miss for an item that exists) was fixed by #1354. The classifier stays, with
+// its build tags, for the next one: a classified cell runs in the default build
+// as a cell that must fail (supporttable.RunKnownBug), so a classification that
+// outlives its fix fails the run.
+func mcKnownBug(_ celmc.Protocol, _ int) string {
 	return ""
+}
+
+// mcClassifiedOn lists the server versions the classifications were made on (the
+// versions of the Drivers workflow, each run in Docker). On any other server a
+// classified cell that passes is reported, not failed.
+var mcClassifiedOn = []string{"1.6.29", "1.6.36", "1.6.41"}
+
+// mcFlaky lists the classified cells whose outcome varies from run to run, by
+// full test name, with the reason. They are reported, never failed.
+var mcFlaky = map[string]string{}
+
+func mcKnownBugRunner(t *testing.T, c *celmc.Client) *supporttable.KnownBugs {
+	t.Helper()
+	v, err := c.Version(ctxWithTimeout(t, 5*time.Second))
+	if err != nil {
+		t.Fatalf("Version: %v", err)
+	}
+	return supporttable.NewKnownBugs(t, strings.TrimSpace(v), mcClassifiedOn, mcFlaky, mcGaps)
 }
 
 // TestRoundTripValues: byte-exact values, including the ones that look like
@@ -116,17 +134,26 @@ func TestRoundTripValues(t *testing.T) {
 						t.Fatalf("GetMultiBytes: %d entries, %v", len(m), err)
 					}
 				})
-				if mcKnownBug(proto, len(tc.v)) != "" && !mcKnownBugs {
-					continue
-				}
 				t.Run(tc.name+"_gets", func(t *testing.T) {
-					if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
-						t.Fatalf("SetBytes: %v", err)
+					gets := func(t supporttable.T) {
+						if err := c.SetBytes(ctx, key, tc.v, 0); err != nil {
+							supporttable.Err(t, err, "SetBytes: %v", err)
+						}
+						it, err := c.Gets(ctx, key)
+						if err != nil {
+							supporttable.Err(t, err, "Gets: %v", err)
+						}
+						if !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
+							t.Fatalf("Gets: %d bytes, cas %d", len(it.Value), it.CAS)
+						}
 					}
-					it, err := c.Gets(ctx, key)
-					if err != nil || !bytes.Equal(it.Value, tc.v) || it.CAS == 0 {
-						t.Fatalf("Gets: %d bytes, cas %d, %v", len(it.Value), it.CAS, err)
+					if bug := mcKnownBug(proto, len(tc.v)); bug != "" {
+						// A classified cell must still fail: when it passes, the bug is
+						// fixed and the classification is stale.
+						mcKnownBugRunner(t, c).Run(t, bug, mcKnownBugs, gets)
+						return
 					}
+					gets(t)
 				})
 			}
 			for _, tc := range tooLarge {

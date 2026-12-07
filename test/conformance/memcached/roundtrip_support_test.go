@@ -101,9 +101,6 @@ func mcSupportRows() []supporttable.Row {
 
 // mcGaps is the one hand-maintained part of the table; see rtGaps in the
 // postgres and redis packages. TestSupportTable fails for an entry no row
-// refers to, so drop an entry when its classification leaves mcKnownBug.
-var mcGaps = []supporttable.Gap{
-	{ID: "M1", Release: supporttable.V160,
-		Summary: "With the binary protocol, `Gets` on an item whose value is empty reports a cache miss, and the item's flags and CAS token are lost, so it cannot be updated with `CAS`. The text protocol is correct.",
-		Error:   "celeris-memcached: cache miss"},
-}
+// refers to, so drop an entry when its classification leaves mcKnownBug. There
+// is none today (M1 was fixed by #1354).
+var mcGaps = []supporttable.Gap{}

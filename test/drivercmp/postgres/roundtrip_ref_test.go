@@ -15,6 +15,7 @@ import (
 	_ "github.com/lib/pq"
 
 	_ "github.com/goceleris/celeris/driver/postgres"
+	"github.com/goceleris/celeris/test/internal/supporttable"
 )
 
 // TestRoundTripAgainstReferenceDrivers reads the common column types through
@@ -32,7 +33,10 @@ import (
 // session's zone for pgx), then compared.
 //
 // Cells where celeris is wrong today (the ids are those of the conformance
-// package's failures list) run only with -tags pgrtbugs.
+// package's gap list) run in the default build as cells that must fail
+// (supporttable.RunKnownBug): one that passes fails the run, so a fix cannot
+// leave its classification behind. With -tags pgrtbugs each wrong read-back is
+// a FAIL line of the run.
 func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 	dsnStr := strings.TrimSpace(os.Getenv(envDSN))
 	if dsnStr == "" {
@@ -58,10 +62,11 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = cel.ExecContext(context.Background(), "DROP TYPE IF EXISTS "+enum) })
 
-	const (
-		bNoCodec = "B3 no codec: celeris returns binary wire bytes on the extended protocol"
-		bBC      = "B5 celeris cannot parse a BC date in a text result"
-	)
+	// time, interval, inet and cidr have no binary decoder in celeris. The
+	// extended reads here run on the default DSN, where the query is cached and
+	// celeris asks for those columns in text, so they agree with pgx and lib/pq
+	// and are not classified (B3 remains for auto_cache_statements=false, which
+	// test/conformance/postgres covers).
 	type refCase struct {
 		name string
 		expr string // SELECT expression
@@ -94,14 +99,14 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 		{name: "json", expr: `'{"a": [1, 2, {"b": null}], "c": "d"}'::json`, kind: "text"},
 		{name: "uuid", expr: "'550e8400-e29b-41d4-a716-446655440000'::uuid", kind: "text"},
 		{name: "date", expr: "'2025-01-15'::date", kind: "date"},
-		{name: "date_bc", expr: "'0044-03-15 BC'::date", kind: "date", bugS: bBC},
-		{name: "time", expr: "'12:34:56.789'::time", kind: "tod", bugX: bNoCodec},
+		{name: "date_bc", expr: "'0044-03-15 BC'::date", kind: "date"},
+		{name: "time", expr: "'12:34:56.789'::time", kind: "tod"},
 		{name: "timestamp", expr: "'2025-01-15 12:34:56.789123'::timestamp", kind: "wall"},
 		{name: "timestamptz", expr: "'2025-01-15 12:34:56.789123+00'::timestamptz", kind: "instant"},
 		{name: "timestamptz_offset", expr: "'2025-01-15 12:34:56+05:30'::timestamptz", kind: "instant"},
-		{name: "interval", expr: "'1 year 2 mons 3 days 04:05:06.789'::interval", kind: "text", bugX: bNoCodec},
-		{name: "inet", expr: "'192.168.1.5/24'::inet", kind: "text", bugX: bNoCodec},
-		{name: "cidr", expr: "'10.0.0.0/8'::cidr", kind: "text", bugX: bNoCodec},
+		{name: "interval", expr: "'1 year 2 mons 3 days 04:05:06.789'::interval", kind: "text"},
+		{name: "inet", expr: "'192.168.1.5/24'::inet", kind: "text"},
+		{name: "cidr", expr: "'10.0.0.0/8'::cidr", kind: "text"},
 		{name: "enum", expr: "'happy'::" + enum, kind: "text"},
 		{name: "null_int4", expr: "NULL::int4", kind: "null"},
 		{name: "null_text", expr: "NULL::text", kind: "null"},
@@ -175,6 +180,15 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 		return "", fmt.Errorf("unexpected %T(%v) for kind %s", v, v, kind)
 	}
 
+	// The classifications were made on the PostgreSQL versions of the Drivers
+	// workflow (see rtClassifiedOn in test/conformance/postgres); on another
+	// server a classified cell that passes is reported, not failed.
+	var version string
+	if err := cel.QueryRowContext(ctx, "SHOW server_version").Scan(&version); err != nil {
+		t.Fatalf("SHOW server_version: %v", err)
+	}
+	known := supporttable.NewKnownBugs(t, strings.Fields(version)[0], []string{"14", "15", "16", "17", "18"}, nil, nil)
+
 	read := func(db *sql.DB, q string, args ...any) (any, error) {
 		var v any
 		err := db.QueryRowContext(ctx, q, args...).Scan(&v)
@@ -190,28 +204,29 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 				q += " WHERE $1::int = 1"
 				args = []any{1}
 			}
-			if bug != "" && !rtKnownBugs {
-				continue
-			}
 			t.Run(c.name+"/"+proto, func(t *testing.T) {
+				check := func(t supporttable.T) {
+					got := map[string]string{}
+					for name, db := range map[string]*sql.DB{"celeris": cel, "pgx": pgx, "pq": pq} {
+						v, err := read(db, q, args...)
+						if err != nil {
+							supporttable.Err(t, err, "%s: %v", name, err)
+						}
+						s, err := canon(c.kind, v)
+						if err != nil {
+							t.Fatalf("%s: %v", name, err)
+						}
+						got[name] = s
+					}
+					if got["celeris"] != got["pgx"] || got["celeris"] != got["pq"] {
+						t.Fatalf("drivers disagree on %s: celeris=%q pgx=%q lib/pq=%q", c.expr, got["celeris"], got["pgx"], got["pq"])
+					}
+				}
 				if bug != "" {
-					t.Logf("known bug: %s", bug)
+					known.Run(t, bug, rtKnownBugs, check)
+					return
 				}
-				got := map[string]string{}
-				for name, db := range map[string]*sql.DB{"celeris": cel, "pgx": pgx, "pq": pq} {
-					v, err := read(db, q, args...)
-					if err != nil {
-						t.Fatalf("%s: %v", name, err)
-					}
-					s, err := canon(c.kind, v)
-					if err != nil {
-						t.Fatalf("%s: %v", name, err)
-					}
-					got[name] = s
-				}
-				if got["celeris"] != got["pgx"] || got["celeris"] != got["pq"] {
-					t.Fatalf("drivers disagree on %s: celeris=%q pgx=%q lib/pq=%q", c.expr, got["celeris"], got["pgx"], got["pq"])
-				}
+				check(t)
 			})
 		}
 	}

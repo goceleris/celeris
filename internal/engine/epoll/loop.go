@@ -451,7 +451,18 @@ func newLoop(id, cpuID int, handler stream.Handler,
 	}
 }
 
+// run is the loop: runLoop, with its thread registered as an event loop's. A
+// handler that runs inline on this thread must not wait for the conn it serves
+// to drain (conn.OnLoopThread, StreamWriter.WaitDrain). The registration is
+// here and not a defer of runLoop, whose own defers would then no longer be
+// open-coded (a larger frame and a runtime call at start and exit).
 func (l *Loop) run(ctx context.Context) {
+	runtime.LockOSThread() // runLoop never unlocks it; the registration is of this thread
+	defer conn.RegisterLoopThread()()
+	l.runLoop(ctx)
+}
+
+func (l *Loop) runLoop(ctx context.Context) {
 	// Publish the run context for the loop-thread paths that need to build
 	// a connState but are not called from this frame — reclaimTransplant
 	// (celeris#624). Written and read on this thread only.
@@ -465,7 +476,6 @@ func (l *Loop) run(ctx context.Context) {
 	// the runtime parks it for good instead, and a loop often runs on it, so
 	// the affinity and the policy are also put back on the way out.
 	runtime.LockOSThread()
-
 	// The save reads the whole mask, however many CPUs the kernel has
 	// (platform.SaveThreadAffinity). It fails only on a syscall error or a
 	// mask past 8 KiB, and the pin below still goes ahead: a main thread the

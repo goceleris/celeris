@@ -211,7 +211,7 @@ func TestExtendedQueryUnexpectedMessageFailsConn(t *testing.T) {
 			})
 			t.Run(name+"/query", func(t *testing.T) {
 				c := dsDial(t, func(c net.Conn) { dsWrite(c, split, tc.parts...) })
-				rows, err := c.extendedQuery(dsCtx(t), "", "COPY t TO STDOUT", nil)
+				rows, err := c.extendedQuery(dsCtx(t), "", "COPY t TO STDOUT", nil, nil)
 				if err == nil {
 					// The error may come from the rows: read them out.
 					dest := make([]driver.Value, len(rows.Columns()))

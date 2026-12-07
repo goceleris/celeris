@@ -16,8 +16,20 @@ type RouteGroup struct {
 	async asyncSetting
 }
 
+// joinPath joins a group prefix and a path (or a sub-group prefix) into one
+// path. When the prefix ends in "/" and the path starts with "/", the two
+// slashes become one: Group("/h/").GET("/x") registers /h/x, the same route as
+// Group("/h").GET("/x"). Nothing else is rewritten: a path that ends in "/"
+// keeps it, and an empty path leaves the prefix as it is.
+func joinPath(prefix, path string) string {
+	if len(prefix) > 0 && prefix[len(prefix)-1] == '/' && len(path) > 0 && path[0] == '/' {
+		return prefix + path[1:]
+	}
+	return prefix + path
+}
+
 func (g *RouteGroup) handle(method, path string, handlers ...HandlerFunc) *Route {
-	fullPath := g.prefix + path
+	fullPath := joinPath(g.prefix, path)
 	chain := make([]HandlerFunc, 0, len(g.server.middleware)+len(g.middleware)+len(handlers))
 	chain = append(chain, g.server.middleware...)
 	chain = append(chain, g.middleware...)
@@ -149,7 +161,7 @@ func (g *RouteGroup) Static(prefix, root string) *Route {
 // middleware from the parent group.
 func (g *RouteGroup) Group(prefix string, middleware ...HandlerFunc) *RouteGroup {
 	return &RouteGroup{
-		prefix:     g.prefix + prefix,
+		prefix:     joinPath(g.prefix, prefix),
 		middleware: append(g.combineMiddleware(), middleware...),
 		server:     g.server,
 		async:      g.async, // inherit parent's dispatch override

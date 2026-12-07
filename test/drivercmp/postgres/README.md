@@ -40,7 +40,9 @@ are literals.
 
 ```sh
 CELERIS_PG_DSN=... go test -run '^TestRoundTripAgainstReferenceDrivers$' -v .
-# also the cells where celeris is known to be wrong today:
+# the cells where celeris is known to be wrong today must fail in the default
+# build (one that passes fails the run); with the tag each wrong read-back is a
+# FAIL line:
 CELERIS_PG_DSN=... go test -tags pgrtbugs -run '^TestRoundTripAgainstReferenceDrivers$' -v .
 ```
 
