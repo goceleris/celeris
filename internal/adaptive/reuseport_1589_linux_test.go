@@ -1,0 +1,147 @@
+//go:build linux
+
+package adaptive
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strconv"
+	"syscall"
+	"testing"
+
+	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
+	"github.com/goceleris/celeris/internal/probe"
+	"github.com/goceleris/celeris/internal/resource"
+)
+
+// celeris#1589 inside the adaptive engine: New refuses an address another
+// socket listens on, before it takes the port hold; the sub-engines never
+// check, so a switch, both ways and back, is never refused by the check.
+
+func cfg1589(addr string, share bool) resource.Config {
+	return resource.Config{Addr: addr, Protocol: engine.HTTP1, Resources: resource.Resources{Workers: 2}, ReusePort: share}
+}
+
+// TestAdaptiveNewRefusesAListenedAddress1589: New on an address a net.Listen
+// listener or another adaptive engine listens on returns the refusal
+// (ErrAddrInUse, EADDRINUSE), takes no hold and builds nothing; with
+// ReusePort it does not check.
+func TestAdaptiveNewRefusesAListenedAddress1589(t *testing.T) {
+	t.Run("net.Listen", func(t *testing.T) {
+		owner, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = owner.Close() }()
+		in := owner.Addr().String()
+		e, err := New(cfg1589(in, false), respHandler{}, nil)
+		if e != nil {
+			_ = e.Shutdown(context.Background())
+		}
+		if !errors.Is(err, portcheck.ErrAddrInUse) || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("New(%q) beside a net.Listen listener: %v, want ErrAddrInUse and EADDRINUSE", in, err)
+		}
+	})
+	for _, se := range startEngines {
+		t.Run("adaptive-on-"+se.env, func(t *testing.T) {
+			if se.want == engine.IOUring && !probe.Probe().IOUringTier.Available() {
+				skipOrFailUpswitch662(t, "io_uring unavailable here: cannot start adaptive on it")
+			}
+			t.Setenv("CELERIS_ADAPTIVE_START", se.env)
+			a, err := New(cfg1589("127.0.0.1:0", false), respHandler{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop, err := startAndServe(t, a)
+			if err != nil {
+				_ = a.Shutdown(context.Background())
+				t.Fatalf("first engine: %v", err)
+			}
+			defer stop()
+			in := a.Addr().String()
+			b, err := New(cfg1589(in, false), respHandler{}, nil)
+			if b != nil {
+				_ = b.Shutdown(context.Background())
+			}
+			if !errors.Is(err, portcheck.ErrAddrInUse) {
+				t.Errorf("New(%q) beside a running adaptive engine: %v, want ErrAddrInUse", in, err)
+			}
+			if st, err := getStatus(in); st != 200 {
+				t.Errorf("the first engine after the refusal: %d %v", st, err)
+			}
+		})
+	}
+}
+
+// TestAdaptiveSwitchesWithTheCheck1589: an adaptive engine with the check on
+// switches to the other sub-engine and back, twice, and serves after every
+// switch: the incoming sub-engine binds beside the outgoing one's listeners
+// and is never refused. A second engine is still refused after the switches.
+func TestAdaptiveSwitchesWithTheCheck1589(t *testing.T) {
+	t.Setenv("CELERIS_ADAPTIVE_START", "epoll")
+	e, err := New(cfg1589("127.0.0.1:0", false), respHandler{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := startAndServe(t, e)
+	if err != nil {
+		_ = e.Shutdown(context.Background())
+		t.Fatal(err)
+	}
+	defer stop()
+	addr := e.Addr().String()
+	for i, want := range []engine.EngineType{engine.IOUring, engine.Epoll, engine.IOUring, engine.Epoll} {
+		forceSwitchTo(t, e, want)
+		for k := range 8 {
+			if st, err := getStatus(addr); st != 200 {
+				t.Fatalf("switch %d to %v, request %d: %d %v", i+1, want, k, st, err)
+			}
+		}
+	}
+	m := e.Metrics()
+	t.Logf("celeris1589 adaptive switches: %d, ErrorListenerRecreate %d", m.AdaptiveSwitches, m.ErrorListenerRecreate)
+	if m.ErrorListenerRecreate != 0 {
+		t.Errorf("ErrorListenerRecreate = %d after the switches", m.ErrorListenerRecreate)
+	}
+	b, err := New(cfg1589(addr, false), respHandler{}, nil)
+	if b != nil {
+		_ = b.Shutdown(context.Background())
+	}
+	if !errors.Is(err, portcheck.ErrAddrInUse) {
+		t.Errorf("a second engine on %s after the switches: %v, want ErrAddrInUse", addr, err)
+	}
+}
+
+// TestAdaptivePreBoundListenerChecksAfterTheClose1589: with a pre-bound
+// listener New checks nothing; the start sub-engine closes the listener and
+// then checks, so the listener never trips the check, and a listener whose
+// address another engine still listens on is refused at Listen.
+func TestAdaptivePreBoundListenerChecksAfterTheClose1589(t *testing.T) {
+	t.Setenv("CELERIS_ADAPTIVE_START", "epoll")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg1589("", false)
+	c.Listener = ln
+	e, err := New(c, respHandler{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := startAndServe(t, e)
+	if err != nil {
+		_ = e.Shutdown(context.Background())
+		t.Fatalf("a pre-bound listener tripped the check: %v", err)
+	}
+	defer stop()
+	port := e.Addr().(*net.TCPAddr).Port
+	if st, err := getStatus("127.0.0.1:" + strconv.Itoa(port)); st != 200 {
+		t.Fatalf("GET: %d %v", st, err)
+	}
+	forceSwitchTo(t, e, engine.IOUring)
+	if st, err := getStatus("127.0.0.1:" + strconv.Itoa(port)); st != 200 {
+		t.Fatalf("GET after the switch: %d %v", st, err)
+	}
+}

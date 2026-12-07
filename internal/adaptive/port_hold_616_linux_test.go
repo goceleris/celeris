@@ -718,6 +718,10 @@ func TestAdaptiveTimeWaitStealFailsLoudly616(t *testing.T) {
 // New must hand the sub-engines the address unchanged, which is what it did
 // before celeris#616 because net.Listen fails there too. The start engine's
 // bind then reports the conflict.
+//
+// Since celeris#1589 New refuses such an address itself, before the holds
+// (TestAdaptiveNewRefusesAListenedAddress1589), so the path this test pins
+// is reached only with ReusePort set, which skips that check.
 func TestAdaptiveNoHoldOnlyWhereNetListenFails616(t *testing.T) {
 	t.Setenv("CELERIS_ADAPTIVE_START", "epoll")
 	for _, f := range []struct{ owner, in string }{
@@ -735,7 +739,7 @@ func TestAdaptiveNoHoldOnlyWhereNetListenFails616(t *testing.T) {
 				_ = ln.Close()
 				t.Fatalf("fixture: net.Listen(%q) succeeded beside the owner", in)
 			}
-			e, err := New(resource.Config{Addr: in, Protocol: engine.HTTP1, Resources: resource.Resources{Workers: 2}}, respHandler{}, nil)
+			e, err := New(resource.Config{Addr: in, Protocol: engine.HTTP1, Resources: resource.Resources{Workers: 2}, ReusePort: true}, respHandler{}, nil)
 			if err != nil {
 				t.Fatalf("adaptive.New(%q): %v", in, err)
 			}
