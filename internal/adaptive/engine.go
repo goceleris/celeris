@@ -239,11 +239,15 @@ func ioUringViable(p engine.CapabilityProfile, cfg resource.Config) bool {
 }
 
 // memlockHoldsIOUringOff reports whether the only thing that keeps io_uring out
-// of the adaptive engine on this host is RLIMIT_MEMLOCK: the kernel has the
-// fast tier and the limit funds fewer workers (funded) than the engines start
-// (want). It reads what ioUringViable reads and answers the same way for the
-// memlock gate.
+// of the adaptive engine on this host is RLIMIT_MEMLOCK: the protocol is one
+// that uses io_uring (an h2c server never does, whatever the limit), the kernel
+// has the fast tier and the limit funds fewer workers (funded) than the engines
+// start (want). It reads what ioUringViable reads and answers the same way for
+// the memlock gate.
 func memlockHoldsIOUringOff(p engine.CapabilityProfile, cfg resource.Config) (funded, want int, held bool) {
+	if cfg.Protocol == engine.H2C {
+		return 0, 0, false
+	}
 	if !p.IOUringTier.Available() {
 		return 0, 0, false
 	}

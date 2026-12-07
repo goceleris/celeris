@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/resource"
 )
 
@@ -54,6 +55,16 @@ func TestMemlockHeldIOUringOffIsLogged(t *testing.T) {
 		withMemlock(t, -1)
 		if out := logOf(t); out != "" {
 			t.Errorf("logged: %s", out)
+		}
+	})
+	t.Run("an h2c server logs nothing", func(t *testing.T) {
+		t.Setenv("CELERIS_ADAPTIVE_START", "")
+		withMemlock(t, 8)
+		h2c := resource.Config{Protocol: engine.H2C, Resources: resource.Resources{Workers: 12}}
+		var buf bytes.Buffer
+		logMemlockHeldIOUringOff(slog.New(slog.NewTextHandler(&buf, nil)), viableProfile(), h2c)
+		if out := buf.String(); out != "" {
+			t.Errorf("h2c logged: %s", out)
 		}
 	})
 	t.Run("the operator chose the engine", func(t *testing.T) {
