@@ -161,7 +161,9 @@ func insertStatic(parent *node, text string) *node {
 }
 
 func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) {
-	for _, ch := range n.children {
+	children := n.children
+siblings:
+	for i, ch := range children {
 		switch ch.nType {
 		case static:
 			if len(path) >= len(ch.path) && path[:len(ch.path)] == ch.path {
@@ -180,7 +182,17 @@ func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) 
 					// shared prefix of two longer static routes does ("se" of
 					// "settings" and "search"). The siblings that follow, a
 					// parameter or a catch-all, still get their turn.
-					continue
+					//
+					// The loop starts again over the siblings after ch instead of
+					// a continue: a continue makes the compiler take this rare
+					// block for the likely one and lay out the recursive call
+					// below behind a taken jump, which every static match that
+					// recurses paid (celeris#1529 lookup cost). Leaving the loop
+					// here, as the return before celeris#1529 did, keeps the call
+					// on the fall-through path. The three-index slice needs no
+					// capacity, so nothing more stays live across the loop.
+					children = children[i+1 : len(children) : len(children)]
+					goto siblings
 				}
 				if handlers, fp, as := search(ch, remaining, params); handlers != nil {
 					return handlers, fp, as
