@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -131,28 +132,34 @@ func WithValidMethods(methods []string) ParserOption {
 	}
 }
 
-// WithLeeway adds a time leeway for exp/nbf/iat validation.
+// WithLeeway adds a time leeway for exp/nbf/iat validation. It applies to
+// MapClaims, RegisteredClaims and a claims struct that embeds RegisteredClaims.
 func WithLeeway(d time.Duration) ParserOption {
 	return func(p *Parser) {
 		p.leeway = d
 	}
 }
 
-// WithIssuer requires the token to have the specified issuer.
+// WithIssuer requires the token to have the specified issuer. This check needs
+// a claims type that embeds jwt.RegisteredClaims (or MapClaims); with any
+// other claims type the middleware refuses to be constructed and the parser
+// refuses every token.
 func WithIssuer(iss string) ParserOption {
 	return func(p *Parser) {
 		p.issuer = iss
 	}
 }
 
-// WithAudience requires the token to contain the specified audience.
+// WithAudience requires the token to contain the specified audience. This
+// check needs a claims type that embeds jwt.RegisteredClaims (or MapClaims).
 func WithAudience(aud string) ParserOption {
 	return func(p *Parser) {
 		p.audience = aud
 	}
 }
 
-// WithSubject requires the token to have the specified subject.
+// WithSubject requires the token to have the specified subject. This check
+// needs a claims type that embeds jwt.RegisteredClaims (or MapClaims).
 func WithSubject(sub string) ParserOption {
 	return func(p *Parser) {
 		p.subject = sub
@@ -331,8 +338,16 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 	if err := method.Verify(signingInput, sig, key); err != nil {
 		return token, &wrapErr{outer: ErrTokenSignatureInvalid, inner: err}
 	}
-	// 9. Validate claims with leeway support.
-	if err := claims.Valid(); err != nil {
+	// 9. Validate claims with leeway support. A claims struct whose embedded
+	// *RegisteredClaims is nil (the token carried no registered claim) has
+	// its Valid called under a recover; see validNilEmbedded.
+	var verr error
+	if embeddedRegisteredNil(claims) {
+		verr = validNilEmbedded(claims)
+	} else {
+		verr = claims.Valid()
+	}
+	if err := verr; err != nil {
 		if p.leeway > 0 && isTimeError(err) {
 			if rerr := validateClaimsWithLeeway(claims, p.leeway); rerr != nil {
 				return token, rerr
@@ -342,25 +357,162 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 		}
 	}
 
-	// 10. Parser-level issuer/audience checks.
-	if p.issuer != "" {
-		if !p.checkIssuer(claims) {
-			return token, ErrInvalidIssuer
+	// 10. Parser-level issuer/audience checks. checkIssuer, checkAudience and
+	// checkSubject are the small checks for the built-in claims types, inlined
+	// here as before (false for any other type); the *Error functions run only
+	// when they say no: they read the caller's own struct and build the error.
+	if p.issuer != "" && !p.checkIssuer(claims) {
+		if err := p.issuerError(claims); err != nil {
+			return token, err
 		}
 	}
-	if p.audience != "" {
-		if !p.checkAudience(claims) {
-			return token, ErrInvalidAudience
+	if p.audience != "" && !p.checkAudience(claims) {
+		if err := p.audienceError(claims); err != nil {
+			return token, err
 		}
 	}
-	if p.subject != "" {
-		if !p.checkSubject(claims) {
-			return token, ErrInvalidSubject
+	if p.subject != "" && !p.checkSubject(claims) {
+		if err := p.subjectError(claims); err != nil {
+			return token, err
 		}
 	}
 
 	token.Valid = true
 	return token, nil
+}
+
+// registeredPointer and registeredValue are satisfied by every claims type
+// that embeds [RegisteredClaims], by value or by pointer, at any depth: the
+// methods are promoted from the embedded field. They are unexported so no type
+// outside this package can implement them any other way, which makes embedding
+// RegisteredClaims the one rule for reading the registered claims from a
+// caller's own struct.
+//
+// RegisteredOf uses them only when no pointer lies between the claims value
+// and its RegisteredClaims (a promoted method would dereference such a
+// pointer). registeredPointer is tried first: through an embedded
+// *RegisteredClaims that is nil it returns nil, and it copies nothing.
+// registeredValue only serves a struct that embeds RegisteredClaims by value
+// and is itself passed by value, which the pointer method set does not reach.
+type registeredPointer interface {
+	registeredClaimsPtr() *RegisteredClaims
+}
+
+type registeredValue interface {
+	registeredClaims() RegisteredClaims
+}
+
+// RegisteredOf returns the embedded registered claims of a claims type. The
+// result is nil, with ok true, when a pointer on the way to them is nil (the
+// embedded *RegisteredClaims, or a pointer to a struct that embeds it): the
+// token has no registered claims and every claim is absent. ok is false when
+// the type embeds nothing readable.
+//
+// When no pointer lies between the claims value and its RegisteredClaims, the
+// promoted methods are used. Otherwise the path is walked with reflect, so a
+// nil intermediate pointer is seen instead of dereferenced.
+func RegisteredOf(claims Claims) (rc *RegisteredClaims, ok bool) {
+	p := registeredPathOf(reflect.TypeOf(claims))
+	if !p.ok {
+		return nil, false
+	}
+	if p.throughPointer {
+		return walkRegistered(claims, p), true
+	}
+	if c, isPtr := claims.(registeredPointer); isPtr {
+		return c.registeredClaimsPtr(), true
+	}
+	if c, isVal := claims.(registeredValue); isVal {
+		v := c.registeredClaims()
+		return &v, true
+	}
+	return nil, false
+}
+
+// errUnreadableClaims is returned when a claims type is neither one of the
+// built-in types nor embeds RegisteredClaims, so the check cannot read the
+// claim. It stays a match for the check's sentinel (errors.Is) and says how to
+// fix the type.
+func errUnreadableClaims(sentinel error, claims Claims, option string) error {
+	return &wrapErr{outer: sentinel, inner: unreadableClaims(claims, option)}
+}
+
+func unreadableClaims(claims Claims, option string) error {
+	return fmt.Errorf("claims type %T does not embed RegisteredClaims, so %s cannot read the claim; embed jwt.RegisteredClaims in it", claims, option)
+}
+
+// embeddedRegisteredNil reports whether claims is a struct that embeds a
+// *RegisteredClaims left nil by decoding (the token has none of the
+// registered claims). The built-in types are never in this state.
+func embeddedRegisteredNil(claims Claims) bool {
+	switch claims.(type) {
+	case *RegisteredClaims, RegisteredClaims, MapClaims:
+		return false
+	}
+	rc, ok := RegisteredOf(claims)
+	return ok && rc == nil
+}
+
+// validNilEmbedded calls Valid on a claims struct whose embedded
+// *RegisteredClaims is nil. If Valid returns, it is the struct's own Valid
+// (or one that is safe on the nil pointer) and its answer stands. If it
+// panics, which the Valid promoted from the nil *RegisteredClaims does, the
+// token is refused with an error that says why. Only this case is recovered:
+// a panic in Valid for any other claims value is not caught here.
+func validNilEmbedded(claims Claims) (err error) {
+	defer func() {
+		// A Valid that panics with http.ErrAbortHandler here also becomes
+		// this refusal (a 401) rather than an aborted response.
+		if r := recover(); r != nil {
+			err = fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims) and Valid panicked: %v", claims, r)
+		}
+	}()
+	return claims.Valid()
+}
+
+// errAbsentRegistered is the issuer, audience or subject refusal for a claims
+// struct whose embedded *RegisteredClaims is nil: the claim is absent, as for
+// any other type, and the text says why.
+func errAbsentRegistered(sentinel error, claims Claims) error {
+	return &wrapErr{outer: sentinel, inner: fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims)", claims)}
+}
+
+// ChecksRegisteredClaims reports whether the parser has an issuer, audience
+// or subject option, that is, whether it needs to read registered claims
+// from the caller's claims type. A function, not a method, so Parser's
+// exported method set (and api/) does not change.
+func ChecksRegisteredClaims(p *Parser) bool {
+	return p.issuer != "" || p.audience != "" || p.subject != ""
+}
+
+// CheckClaimsType returns an error when the parser has an issuer, audience or
+// subject option and claims is of a type those checks cannot read: not
+// MapClaims, not RegisteredClaims and not a struct embedding RegisteredClaims.
+// The middleware calls it once at construction so the misconfiguration fails
+// there rather than as a refusal on every request. The text matches the
+// per-request error.
+func CheckClaimsType(p *Parser, claims Claims) error {
+	if claims == nil {
+		return nil
+	}
+	switch claims.(type) {
+	case *RegisteredClaims, RegisteredClaims, MapClaims:
+		return nil
+	}
+	// The type decides, not the value: a typed nil template or a struct whose
+	// embedded pointers are still nil is checked the same way.
+	if registeredPathOf(reflect.TypeOf(claims)).ok {
+		return nil
+	}
+	switch {
+	case p.issuer != "":
+		return unreadableClaims(claims, "WithIssuer")
+	case p.audience != "":
+		return unreadableClaims(claims, "WithAudience")
+	case p.subject != "":
+		return unreadableClaims(claims, "WithSubject")
+	}
+	return nil
 }
 
 func (p *Parser) checkIssuer(claims Claims) bool {
@@ -416,6 +568,111 @@ func (p *Parser) checkSubject(claims Claims) bool {
 		return sub == p.subject
 	}
 	return false
+}
+
+func (p *Parser) issuerError(claims Claims) error {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		if c.Issuer == p.issuer {
+			return nil
+		}
+	case RegisteredClaims:
+		if c.Issuer == p.issuer {
+			return nil
+		}
+	case MapClaims:
+		if iss, _ := c["iss"].(string); iss == p.issuer {
+			return nil
+		}
+	default:
+		rc, ok := RegisteredOf(claims)
+		if !ok {
+			return errUnreadableClaims(ErrInvalidIssuer, claims, "WithIssuer")
+		}
+		if rc == nil {
+			return errAbsentRegistered(ErrInvalidIssuer, claims)
+		}
+		if rc.Issuer == p.issuer {
+			return nil
+		}
+	}
+	return ErrInvalidIssuer
+}
+
+func (p *Parser) audienceError(claims Claims) error {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		if p.hasAudience(c.Audience) {
+			return nil
+		}
+	case RegisteredClaims:
+		if p.hasAudience(c.Audience) {
+			return nil
+		}
+	case MapClaims:
+		switch aud := c["aud"].(type) {
+		case string:
+			if aud == p.audience {
+				return nil
+			}
+		case []any:
+			for _, a := range aud {
+				if s, ok := a.(string); ok && s == p.audience {
+					return nil
+				}
+			}
+		}
+	default:
+		rc, ok := RegisteredOf(claims)
+		if !ok {
+			return errUnreadableClaims(ErrInvalidAudience, claims, "WithAudience")
+		}
+		if rc == nil {
+			return errAbsentRegistered(ErrInvalidAudience, claims)
+		}
+		if p.hasAudience(rc.Audience) {
+			return nil
+		}
+	}
+	return ErrInvalidAudience
+}
+
+func (p *Parser) hasAudience(aud Audience) bool {
+	for _, a := range aud {
+		if a == p.audience {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Parser) subjectError(claims Claims) error {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		if c.Subject == p.subject {
+			return nil
+		}
+	case RegisteredClaims:
+		if c.Subject == p.subject {
+			return nil
+		}
+	case MapClaims:
+		if sub, _ := c["sub"].(string); sub == p.subject {
+			return nil
+		}
+	default:
+		rc, ok := RegisteredOf(claims)
+		if !ok {
+			return errUnreadableClaims(ErrInvalidSubject, claims, "WithSubject")
+		}
+		if rc == nil {
+			return errAbsentRegistered(ErrInvalidSubject, claims)
+		}
+		if rc.Subject == p.subject {
+			return nil
+		}
+	}
+	return ErrInvalidSubject
 }
 
 // SignToken creates a signed JWT string from a method, claims, and key.
@@ -500,7 +757,28 @@ func validateClaimsWithLeeway(claims Claims, leeway time.Duration) error {
 			}
 		}
 	default:
-		// Unknown claims type; re-run Valid() which already failed.
+		// The caller's own struct. When it embeds RegisteredClaims, run its
+		// Valid again with the registered times moved by the leeway, so the
+		// struct's own checks all run and only the time claims are relaxed.
+		// The times are put back before this returns.
+		reg, ok := RegisteredOf(claims)
+		if !ok {
+			return claims.Valid()
+		}
+		if reg == nil {
+			return validNilEmbedded(claims)
+		}
+		saved := *reg
+		defer func() { *reg = saved }()
+		if saved.ExpiresAt != nil {
+			reg.ExpiresAt = &NumericDate{Time: saved.ExpiresAt.Add(leeway)}
+		}
+		if saved.NotBefore != nil {
+			reg.NotBefore = &NumericDate{Time: saved.NotBefore.Add(-leeway)}
+		}
+		if saved.IssuedAt != nil {
+			reg.IssuedAt = &NumericDate{Time: saved.IssuedAt.Add(-leeway)}
+		}
 		return claims.Valid()
 	}
 	return nil

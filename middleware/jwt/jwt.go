@@ -76,6 +76,7 @@ func New(config ...Config) celeris.HandlerFunc {
 	parserOpts = append(parserOpts, jwtparse.WithValidMethods(validMethods))
 	parserOpts = append(parserOpts, cfg.ParseOptions...)
 	parser := jwtparse.NewParser(parserOpts...)
+	checkClaimsType(parser, claimsFactory, claimsTemplate)
 
 	errorHandler := cfg.ErrorHandler
 	if errorHandler == nil {
@@ -166,6 +167,24 @@ func New(config ...Config) celeris.HandlerFunc {
 		validateAdmission(token.Claims, parser.Leeway())
 
 		return c.Next()
+	}
+}
+
+// checkClaimsType fails construction when WithIssuer, WithAudience or
+// WithSubject is set and the claims type cannot carry registered claims, so
+// the misconfiguration surfaces at start-up rather than as a 401 on every
+// request. With a ClaimsFactory it calls the factory once; without options it
+// calls nothing.
+func checkClaimsType(parser *jwtparse.Parser, factory func() jwtparse.Claims, template jwtparse.Claims) {
+	if !jwtparse.ChecksRegisteredClaims(parser) {
+		return
+	}
+	claims := template
+	if factory != nil {
+		claims = factory()
+	}
+	if err := jwtparse.CheckClaimsType(parser, claims); err != nil {
+		panic("jwt: " + err.Error())
 	}
 }
 
