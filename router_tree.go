@@ -162,7 +162,6 @@ func insertStatic(parent *node, text string) *node {
 
 func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) {
 	children := n.children
-siblings:
 	for i, ch := range children {
 		switch ch.nType {
 		case static:
@@ -183,22 +182,60 @@ siblings:
 					// "settings" and "search"). The siblings that follow, a
 					// parameter or a catch-all, still get their turn.
 					//
-					// The loop starts again over the siblings after ch instead of
-					// a continue: a continue makes the compiler take this rare
-					// block for the likely one and lay out the recursive call
-					// below behind a taken jump, which every static match that
-					// recurses paid (celeris#1529 lookup cost). Leaving the loop
-					// here, as the return before celeris#1529 did, keeps the call
-					// on the fall-through path. The three-index slice needs no
-					// capacity, so nothing more stays live across the loop.
-					children = children[i+1 : len(children) : len(children)]
-					goto siblings
+					// They get it in searchAfterStatic, and this block returns
+					// rather than continuing the loop: a block that continues the
+					// loop is taken by the compiler for the likely successor of the
+					// remaining == "" test, which then lays out the recursive call
+					// below behind a taken jump that every static match pays
+					// (celeris#1529's lookup cost). A block that leaves the loop, as
+					// the return before celeris#1529 did, keeps the call on the
+					// fall-through path. The three-index slice needs no capacity,
+					// so nothing more stays live in the loop.
+					return searchAfterStatic(children[i+1:len(children):len(children)], path, params)
 				}
 				if handlers, fp, as := search(ch, remaining, params); handlers != nil {
 					return handlers, fp, as
 				}
 			}
 
+		case param:
+			end := findSegmentEnd(path)
+			if end == 0 {
+				continue
+			}
+			*params = append(*params, Param{Key: ch.paramKey, Value: path[:end]})
+			remaining := path[end:]
+			if remaining == "" {
+				if ch.handlers != nil {
+					return ch.handlers, ch.fullPath, ch.async
+				}
+				*params = (*params)[:len(*params)-1]
+				continue
+			}
+			if handlers, fp, as := search(ch, remaining, params); handlers != nil {
+				return handlers, fp, as
+			}
+			*params = (*params)[:len(*params)-1]
+
+		case catchAll:
+			*params = append(*params, Param{Key: ch.paramKey, Value: "/" + path})
+			return ch.handlers, ch.fullPath, ch.async
+		}
+	}
+	return nil, "", false
+}
+
+// searchAfterStatic finishes search's loop for the siblings that follow a
+// static child that took the whole of path and holds no route: it tries their
+// parameter and catch-all children for path, in order, exactly as search's loop
+// would. A static child among them cannot match: the static children of one
+// node start with distinct bytes (insertStatic adds a static child only when no
+// static sibling shares its first byte, and a split keeps the first byte), and
+// path starts with the first byte of the static child that took it, so search
+// would pass over each of them.
+func searchAfterStatic(siblings []*node, path string, params *Params) ([]HandlerFunc, string, bool) {
+	for _, ch := range siblings {
+		switch ch.nType {
 		case param:
 			end := findSegmentEnd(path)
 			if end == 0 {
