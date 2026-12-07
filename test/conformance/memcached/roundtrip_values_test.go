@@ -289,6 +289,12 @@ func TestRoundTripMissingKey(t *testing.T) {
 			if err := c.Delete(ctx, k); !errors.Is(err, celmc.ErrCacheMiss) {
 				t.Errorf("Delete = %v, want ErrCacheMiss", err)
 			}
+			if err := c.Replace(ctx, k, "x", 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCacheMiss) {
+				t.Errorf("Replace = %v, want ErrNotStored", err)
+			}
+			if err := c.ReplaceBytes(ctx, k, []byte("x"), 0); !errors.Is(err, celmc.ErrNotStored) || errors.Is(err, celmc.ErrCacheMiss) {
+				t.Errorf("ReplaceBytes = %v, want ErrNotStored", err)
+			}
 			if err := c.Append(ctx, k, "x"); !errors.Is(err, celmc.ErrNotStored) {
 				t.Errorf("Append = %v, want ErrNotStored", err)
 			}

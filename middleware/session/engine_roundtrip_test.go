@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -81,6 +83,14 @@ func tryLoginServer(t *testing.T, engine celeris.EngineType, cfg Config) (string
 			return c.JSON(401, map[string]string{"error": "unauthenticated"})
 		}
 		return c.JSON(200, map[string]string{"user": user})
+	})
+	// /visits is a visit counter written with GetInt: the number is stored
+	// in one request and read back, from the store, in the next.
+	srv.GET("/visits", func(c *celeris.Context) error {
+		sess := FromContext(c)
+		n := sess.GetInt("visits") + 1
+		sess.Set("visits", n)
+		return c.String(200, "%d", n)
 	})
 	srv.POST("/logout", func(c *celeris.Context) error {
 		_ = FromContext(c).Destroy()
@@ -227,6 +237,37 @@ func runLoginRoundTrip(t *testing.T, engine celeris.EngineType) {
 	if resp.StatusCode != 401 {
 		t.Fatalf("GET /me after logout: status %d, want 401", resp.StatusCode)
 	}
+}
+
+// runVisitCounter calls the visit counter route over a real TCP connection
+// with a cookie jar and checks the count goes up. The count is stored with
+// the default JSON encoding, which hands the number back as float64.
+func runVisitCounter(t *testing.T, engine celeris.EngineType) {
+	t.Helper()
+	base := startLoginServer(t, engine, Config{Store: NewMemoryStore()})
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	for want := 1; want <= 3; want++ {
+		resp, err := client.Get(base + "/visits")
+		if err != nil {
+			t.Fatalf("GET /visits: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if got := string(body); got != strconv.Itoa(want) {
+			t.Fatalf("visit %d: body %q, want %d", want, got, want)
+		}
+	}
+}
+
+// TestVisitCounterStdEngine is the portable wire-level guard for GetInt on a
+// session that went through the store.
+func TestVisitCounterStdEngine(t *testing.T) {
+	runVisitCounter(t, celeris.Std)
 }
 
 // TestLoginRoundTripStdEngine is the portable (every OS) wire-level guard

@@ -27,6 +27,25 @@ func BenchmarkSessionNew(b *testing.B) {
 	}
 }
 
+// BenchmarkSessionNewWrite is a login: the handler changes the session and then
+// answers, so the store write is made at the response.
+func BenchmarkSessionNewWrite(b *testing.B) {
+	mw := New()
+	h := func(c *celeris.Context) error {
+		s := FromContext(c)
+		s.Set("user", "admin")
+		return c.String(200, "ok")
+	}
+	opts := []celeristest.Option{celeristest.WithHandlers(mw, h)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ctx, _ := celeristest.NewContext("GET", "/", opts...)
+		_ = ctx.Next()
+		celeristest.ReleaseContext(ctx)
+	}
+}
+
 func BenchmarkSessionAnonymous(b *testing.B) {
 	mw := New()
 	noop := func(c *celeris.Context) error {
