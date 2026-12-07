@@ -229,3 +229,29 @@ func TestLeewayWithOwnClaimsStruct(t *testing.T) {
 		t.Fatalf("outside the leeway: got %v, want 401", err)
 	}
 }
+
+type userClaimsPtrOwnValid struct {
+	*jwt.RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (c *userClaimsPtrOwnValid) Valid() error { return nil }
+
+// The same token with a struct that has a Valid of its own: accepted without
+// options (its Valid decides, as before), refused by an option that reads the
+// absent claim.
+func TestNilEmbeddedRegisteredClaimsOwnValid(t *testing.T) {
+	factory := func() jwt.Claims { return &userClaimsPtrOwnValid{} }
+	rec, err := serveWithClaims(t, jwt.Config{ClaimsFactory: factory}, jwt.MapClaims{"role": "admin"})
+	if err != nil || rec.StatusCode != 204 {
+		t.Fatalf("no options: %v, status %d, want 204", err, rec.StatusCode)
+	}
+	_, err = serveWithClaims(t, jwt.Config{ClaimsFactory: factory, ParseOptions: []jwt.ParserOption{jwt.WithIssuer("x")}}, jwt.MapClaims{"role": "admin"})
+	var he *celeris.HTTPError
+	if !errors.As(err, &he) || he.Code != 401 || !errors.Is(err, jwt.ErrInvalidIssuer) {
+		t.Fatalf("issuer option: got %v, want 401 ErrInvalidIssuer", err)
+	}
+	if !strings.Contains(err.Error(), "the token has no registered claims") {
+		t.Errorf("error does not say the claim is absent: %v", err)
+	}
+}

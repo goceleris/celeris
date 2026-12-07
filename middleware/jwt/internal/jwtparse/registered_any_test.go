@@ -234,39 +234,120 @@ type nilEmbedPromoted struct {
 	Role string `json:"role"`
 }
 
-// The parser refuses such a token with an error that says what is wrong, for
-// each option and with none, whether or not the struct has its own Valid. It
-// never reaches the promoted Valid, which would dereference the nil pointer.
-func TestParseRefusesNilEmbeddedRegisteredClaims(t *testing.T) {
-	opts := map[string]ParserOption{
-		"issuer":   WithIssuer("https://auth.example"),
-		"subject":  WithSubject("ada"),
-		"audience": WithAudience("api"),
-		"leeway":   WithLeeway(time.Minute),
-		"none":     WithValidMethods([]string{"HS256"}),
+// nestedOwnValid declares Valid on the struct it embeds on the way to the
+// nil pointer: that is a Valid of the caller's own too.
+type nestedOwnBase struct {
+	*RegisteredClaims
+}
+
+func (b *nestedOwnBase) Valid() error { return nil }
+
+type nestedOwnValid struct {
+	nestedOwnBase
+	Role string `json:"role"`
+}
+
+// valueOwnValid declares Valid with a value receiver.
+type valueOwnValid struct {
+	*RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (valueOwnValid) Valid() error { return nil }
+
+// A token with none of the registered claims leaves the embedded
+// *RegisteredClaims nil. The three cases:
+//   - no Valid of the struct's own: refused before Valid (which would
+//     dereference nil), whatever the options, with the reason;
+//   - a Valid of its own and no option that reads a registered claim:
+//     accepted, the struct's Valid decides (as before);
+//   - a Valid of its own and an issuer, audience or subject option: refused by
+//     that check, as an absent claim, with the reason.
+func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
+	payload := MapClaims{"role": "admin"}
+	readers := map[string]struct {
+		opt  ParserOption
+		want error
+	}{
+		"issuer":   {WithIssuer("https://auth.example"), ErrInvalidIssuer},
+		"subject":  {WithSubject("ada"), ErrInvalidSubject},
+		"audience": {WithAudience("api"), ErrInvalidAudience},
 	}
-	types := map[string]func() Claims{
-		"own Valid":      func() Claims { return &nilEmbed{} },
-		"promoted Valid": func() Claims { return &nilEmbedPromoted{} },
+	others := map[string]ParserOption{
+		"leeway": WithLeeway(time.Minute),
+		"none":   WithValidMethods([]string{"HS256"}),
 	}
-	for tn, fresh := range types {
-		for on, opt := range opts {
-			t.Run(tn+"/"+on, func(t *testing.T) {
-				err := parseWith(t, opt, fresh(), MapClaims{"role": "admin"})
+
+	t.Run("no own Valid", func(t *testing.T) {
+		all := map[string]ParserOption{}
+		for n, r := range readers {
+			all[n] = r.opt
+		}
+		for n, o := range others {
+			all[n] = o
+		}
+		for n, opt := range all {
+			t.Run(n, func(t *testing.T) {
+				err := parseWith(t, opt, &nilEmbedPromoted{}, payload)
 				if err == nil {
 					t.Fatal("token accepted")
 				}
-				if !strings.Contains(err.Error(), "nil *RegisteredClaims") || !strings.Contains(err.Error(), "no registered claims") {
+				if !strings.Contains(err.Error(), "has no Valid of its own: the token has no registered claims") {
 					t.Errorf("error does not say what is wrong: %v", err)
 				}
 			})
 		}
+	})
+
+	owns := map[string]func() Claims{
+		"pointer receiver": func() Claims { return &nilEmbed{} },
+		"value receiver":   func() Claims { return &valueOwnValid{} },
+		"nested":           func() Claims { return &nestedOwnValid{} },
 	}
+	for on, fresh := range owns {
+		t.Run("own Valid, "+on, func(t *testing.T) {
+			for n, opt := range others {
+				t.Run(n, func(t *testing.T) {
+					if err := parseWith(t, opt, fresh(), payload); err != nil {
+						t.Fatalf("refused, the struct's own Valid accepts it: %v", err)
+					}
+				})
+			}
+			for n, r := range readers {
+				t.Run(n, func(t *testing.T) {
+					err := parseWith(t, r.opt, fresh(), payload)
+					if !errors.Is(err, r.want) {
+						t.Fatalf("got %v, want %v", err, r.want)
+					}
+					if !strings.Contains(err.Error(), "the token has no registered claims") || strings.Contains(err.Error(), "no Valid of its own") {
+						t.Errorf("error does not say it is the absent claim: %v", err)
+					}
+				})
+			}
+		})
+	}
+
 	// With one registered claim present the pointer is allocated and the
 	// token goes through.
-	c := &nilEmbedPromoted{}
-	if err := parseWith(t, WithSubject("ada"), c, MapClaims{"sub": "ada"}); err != nil {
+	if err := parseWith(t, WithSubject("ada"), &nilEmbedPromoted{}, MapClaims{"sub": "ada"}); err != nil {
 		t.Fatalf("token with a registered claim refused: %v", err)
+	}
+}
+
+func TestHasOwnValid(t *testing.T) {
+	cases := map[Claims]bool{
+		&nilEmbedPromoted{}: false,
+		&embedValue{}:       false,
+		&embedNested{}:      false,
+		&nilEmbed{}:         true,
+		&valueOwnValid{}:    true,
+		&nestedOwnValid{}:   true,
+		&leewayOwnValid{}:   true,
+	}
+	for c, want := range cases {
+		if got := hasOwnValid(c); got != want {
+			t.Errorf("%T: hasOwnValid %v, want %v", c, got, want)
+		}
 	}
 }
 

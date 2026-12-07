@@ -421,17 +421,27 @@ func unreadableClaims(claims Claims, option string) error {
 }
 
 // checkEmbeddedRegistered refuses a claims struct whose embedded
-// *RegisteredClaims is nil, which json leaves behind when the token has none
-// of the registered claims. The built-in types are never in this state.
+// *RegisteredClaims is nil (json leaves it nil when the token has none of the
+// registered claims) and that has no Valid of its own: its Valid is the one
+// promoted from the nil pointer, and calling it would dereference nil. A
+// struct with a Valid of its own is left to that Valid. The built-in types
+// are never in this state.
 func checkEmbeddedRegistered(claims Claims) error {
 	switch claims.(type) {
 	case *RegisteredClaims, RegisteredClaims, MapClaims:
 		return nil
 	}
-	if c, ok := claims.(registeredPointer); ok && c.registeredClaimsPtr() == nil {
-		return fmt.Errorf("claims type %T embeds a nil *RegisteredClaims: the token has no registered claims", claims)
+	if c, ok := claims.(registeredPointer); ok && c.registeredClaimsPtr() == nil && !hasOwnValid(claims) {
+		return fmt.Errorf("claims type %T embeds a nil *RegisteredClaims and has no Valid of its own: the token has no registered claims", claims)
 	}
 	return nil
+}
+
+// errAbsentRegistered is the issuer, audience or subject refusal for a claims
+// struct whose embedded *RegisteredClaims is nil: the claim is absent, as for
+// any other type, and the text says why.
+func errAbsentRegistered(sentinel error, claims Claims) error {
+	return &wrapErr{outer: sentinel, inner: fmt.Errorf("the token has no registered claims (claims type %T embeds a nil *RegisteredClaims)", claims)}
 }
 
 // ChecksRegisteredClaims reports whether the parser has an issuer, audience
@@ -489,7 +499,10 @@ func (p *Parser) checkIssuer(claims Claims) error {
 		if !ok {
 			return errUnreadableClaims(ErrInvalidIssuer, claims, "WithIssuer")
 		}
-		if rc != nil && rc.Issuer == p.issuer {
+		if rc == nil {
+			return errAbsentRegistered(ErrInvalidIssuer, claims)
+		}
+		if rc.Issuer == p.issuer {
 			return nil
 		}
 	}
@@ -524,7 +537,10 @@ func (p *Parser) checkAudience(claims Claims) error {
 		if !ok {
 			return errUnreadableClaims(ErrInvalidAudience, claims, "WithAudience")
 		}
-		if rc != nil && p.hasAudience(rc.Audience) {
+		if rc == nil {
+			return errAbsentRegistered(ErrInvalidAudience, claims)
+		}
+		if p.hasAudience(rc.Audience) {
 			return nil
 		}
 	}
@@ -559,7 +575,10 @@ func (p *Parser) checkSubject(claims Claims) error {
 		if !ok {
 			return errUnreadableClaims(ErrInvalidSubject, claims, "WithSubject")
 		}
-		if rc != nil && rc.Subject == p.subject {
+		if rc == nil {
+			return errAbsentRegistered(ErrInvalidSubject, claims)
+		}
+		if rc.Subject == p.subject {
 			return nil
 		}
 	}
