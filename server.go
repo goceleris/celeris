@@ -1118,6 +1118,12 @@ func (s *Server) logger() *slog.Logger {
 func (s *Server) prepareWithListener(ln net.Listener) (engine.Engine, error) {
 	eng, err := s.doPrepare(func(cfg *resource.Config) {
 		cfg.Listener = ln
+		// celeris#1589: a listener InheritListener returned, still listening on
+		// its own address, is a hand-off from a process that still listens
+		// there: its address is shared on purpose for this start.
+		if sharedByHandOff(ln) {
+			cfg.ReusePort = true
+		}
 	})
 	// celeris#737: the caller handed ln over and may not close it, so a start
 	// that fails before any engine runs closes it here. Otherwise it stays
@@ -1299,9 +1305,10 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 //
 // On the native engines the address is checked after ln is closed, as for
 // [Server.Start]: when another socket still listens on it, the start fails
-// with [ErrAddrInUse], so a restart that starts the new process while the
-// old one still listens sets [Config.ReusePort]. Handing over a listener
-// does not by itself share the address.
+// with [ErrAddrInUse] unless [Config.ReusePort] is set. A listener from
+// [InheritListener] is the exception: it is a hand-off, and its address is
+// shared on purpose for the first start on it, while it is a listening socket
+// on that address. Any other listener does not share the address by itself.
 //
 // As with [Server.Start], when [Server.Shutdown] stops it, StartWithListener
 // returns only after that Shutdown call has returned, hooks included.
@@ -1397,9 +1404,11 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 
 // InheritListener returns a [net.Listener] from the file descriptor in the
 // named environment variable. Returns nil, nil if the variable is not set.
-// Used for zero-downtime restart patterns. On the epoll, io_uring and adaptive
-// engines a new process that starts while the old one still listens on the
-// address sets [Config.ReusePort] (see [Server.StartWithListener]).
+// Used for zero-downtime restart patterns. A server started on the returned
+// listener through [Server.StartWithListener] treats its address as shared on
+// purpose for that one start, without [Config.ReusePort], while the
+// descriptor is a listening socket on exactly that address: the process that
+// handed it over may still listen there.
 func InheritListener(envVar string) (net.Listener, error) {
 	fdStr := os.Getenv(envVar)
 	if fdStr == "" {
@@ -1414,7 +1423,12 @@ func InheritListener(envVar string) (net.Listener, error) {
 		return nil, fmt.Errorf("celeris: invalid fd %d", fd)
 	}
 	defer func() { _ = f.Close() }()
-	return net.FileListener(f)
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return nil, err
+	}
+	recordInherited(ln)
+	return ln, nil
 }
 
 // StartWithContext starts the server with the given context for lifecycle management.

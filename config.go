@@ -1064,8 +1064,9 @@ type Config struct {
 	// Set it on every process of a deliberate group: several processes that
 	// serve one port side by side, one per core or one per container sharing
 	// a network namespace, and blue/green or rolling restarts in which the
-	// new process starts while the old one still listens, including a
-	// socket-inheritance restart through [Server.StartWithListener]. The
+	// new process starts while the old one still listens. A restart that
+	// hands the socket over through [InheritListener] and
+	// [Server.StartWithListener] needs no ReusePort for its first start. The
 	// group is a SO_REUSEPORT group, so it forms only among the native
 	// engines' listeners of one user; a listener of another kind (net.Listen,
 	// the std engine) on the address still makes the start fail. The std
