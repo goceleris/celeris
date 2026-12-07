@@ -17,19 +17,20 @@ func TestErrPoolClosedMatchesARegisteredAlias(t *testing.T) {
 	t.Cleanup(func() { closedAliases = saved })
 	AliasClosedError(driverClosed)
 
-	if !errors.Is(ErrPoolClosed, ErrPoolClosed) {
+	var err error = ErrPoolClosed // what a closed pool's Acquire returns
+	if !errors.Is(err, ErrPoolClosed) {
 		t.Fatal("ErrPoolClosed does not match itself")
 	}
 	if got := ErrPoolClosed.Error(); got != "celeris/async: pool is closed" {
 		t.Fatalf("message %q changed", got)
 	}
-	if !errors.Is(ErrPoolClosed, driverClosed) {
+	if !errors.Is(err, driverClosed) {
 		t.Fatal("ErrPoolClosed does not match the registered driver sentinel")
 	}
 	if !errors.Is(errors.Join(errors.New("ctx"), ErrPoolClosed), driverClosed) {
 		t.Fatal("a wrapped ErrPoolClosed does not match the registered driver sentinel")
 	}
-	if errors.Is(ErrPoolClosed, other) {
+	if errors.Is(err, other) {
 		t.Fatal("ErrPoolClosed matches an unregistered error")
 	}
 	p := NewPool[*fakeConn](PoolConfig{NumWorkers: 1, MaxOpen: 1}, func(context.Context, int) (*fakeConn, error) { return newFake(0), nil })
