@@ -36,19 +36,27 @@ import (
 // shows only if the requests overlapped); /cached is sequential.
 
 func cookieReq889(addr, path, sid string, upgrade bool) (string, error) {
+	return linesReq889(addr, path, []string{"Cookie: lang=en", "Cookie: sid=" + sid}, upgrade)
+}
+
+// linesReq889 sends one GET with the header lines given, each as its own line,
+// plainly over HTTP/1.1 or as the RFC 7540 §3.2 h2c Upgrade request, and
+// returns the response.
+func linesReq889(addr, path string, lines []string, upgrade bool) (string, error) {
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = conn.Close() }()
+	hdrs := strings.Join(lines, "\r\n")
 	if !upgrade {
 		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-		_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: x\r\nCookie: lang=en\r\nCookie: sid=%s\r\nConnection: close\r\n\r\n", path, sid)
+		_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: x\r\n%s\r\nConnection: close\r\n\r\n", path, hdrs)
 		b, _ := io.ReadAll(conn)
 		return string(b), nil
 	}
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\nCookie: lang=en\r\nCookie: sid=%s\r\n\r\n", path, sid)
+	_, _ = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n%s\r\n\r\n", path, hdrs)
 	br := bufio.NewReader(conn)
 	status, err := br.ReadString('\n')
 	if err != nil {
