@@ -39,6 +39,19 @@ import (
 // The adapted handler receives a reconstructed *http.Request
 // with headers, body, and context from the celeris Context. Response body
 // is buffered in memory, capped at 100MB.
+//
+// The request's RemoteAddr is the connection's peer address in "host:port"
+// form, as net/http sets it on a server request, and it is the same value
+// [Context.RemoteAddr] returns. It is the address of the TCP peer, not of the
+// client behind a proxy: Config.TrustedProxies, the proxy middleware and
+// [Context.SetClientIP] change what [Context.ClientIP] returns and leave
+// RemoteAddr alone. A handler that needs the resolved client address runs as a
+// celeris handler and calls [Context.ClientIP]. RemoteAddr is empty only when
+// the connection has no peer address.
+//
+// Proto, ProtoMajor and ProtoMinor follow the connection's protocol (HTTP/1.1
+// or HTTP/2.0) and Body is never nil (http.NoBody when the request has none).
+// TLS is nil: the bridge does not see the connection's TLS state.
 func Adapt(h http.Handler) HandlerFunc {
 	return func(c *Context) error {
 		rw := &bridgeResponseWriter{}
@@ -120,22 +133,25 @@ func noContentLength0(c *Context, code int) error {
 }
 
 // AdaptFunc wraps a standard net/http handler function. It is a convenience
-// wrapper equivalent to Adapt(http.HandlerFunc(h)).
+// wrapper equivalent to Adapt(http.HandlerFunc(h)); the request the handler
+// receives is the one Adapt describes, RemoteAddr included.
 func AdaptFunc(h http.HandlerFunc) HandlerFunc {
 	return Adapt(h)
 }
 
 // buildHTTPRequest builds the *http.Request an adapted handler receives.
 //
-// Every string it hands to net/http is a copy. On epoll and io_uring the
-// method, path, query and header strings are views of the connection's
-// receive buffer, which the engine reuses for the connection's next request
+// Every string it hands to net/http is a copy, except RemoteAddr. On epoll and
+// io_uring the method, path, query and header strings are views of the
+// connection's receive buffer, which the engine reuses for the connection's next request
 // and, once the connection closes, for another connection. net/http lets a
 // handler keep the request's strings after ServeHTTP returns (a log line
 // queued for later, a map key, a value handed to a goroutine), so a kept view
 // would read other request bytes (celeris#732). The copies share one
 // allocation. The body is not copied: net/http forbids reading it after
-// ServeHTTP returns.
+// ServeHTTP returns. RemoteAddr is not copied: it is the connection's own
+// string, built when the connection was accepted, and no engine writes into
+// its bytes, so it is no view of a reused buffer and costs no allocation.
 func buildHTTPRequest(c *Context) (*http.Request, error) {
 	// The H1 parser of the native engines defers the header slice until
 	// something reads a header. Without this, a route with no header read
@@ -193,6 +209,16 @@ func buildHTTPRequest(c *Context) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(c.Context(), method, next(urlLen), body)
 	if err != nil {
 		return nil, err
+	}
+	// What net/http sets on every server request and NewRequest leaves unset:
+	// the connection's peer address (the TCP peer, not the client ClientIP
+	// resolves behind Config.TrustedProxies) and a non-nil Body.
+	req.RemoteAddr = c.RemoteAddr()
+	if body == nil {
+		req.Body = http.NoBody
+	}
+	if c.Protocol() == "2" {
+		req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
 	}
 
 	for _, h := range hdrs {
