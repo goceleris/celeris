@@ -53,16 +53,54 @@ func (w *wrapErr) Is(target error) bool {
 func (w *wrapErr) Unwrap() error { return w.outer }
 
 // Config controls protobuf marshaling and unmarshaling options.
+//
+// A field left at its zero value keeps the default, so a Config that sets
+// only MarshalOptions, or only some fields of UnmarshalOptions, still
+// discards unknown fields when it unmarshals.
 type Config struct {
 	// MarshalOptions controls proto marshaling behavior.
 	// Default: proto.MarshalOptions{} (non-deterministic for performance).
 	MarshalOptions proto.MarshalOptions
 
 	// UnmarshalOptions controls proto unmarshaling behavior.
-	// Default: proto.UnmarshalOptions{DiscardUnknown: true} (safe default).
+	// Default: proto.UnmarshalOptions{DiscardUnknown: true}.
+	//
+	// Unless KeepUnknownFields is true, [Helper.Bind] unmarshals with
+	// DiscardUnknown true whatever this field holds, so leaving
+	// UnmarshalOptions.DiscardUnknown false has no effect on its own. Its
+	// other fields (Merge, AllowPartial, RecursionLimit, Resolver and the
+	// rest) apply as given.
 	UnmarshalOptions proto.UnmarshalOptions
+
+	// KeepUnknownFields lets UnmarshalOptions.DiscardUnknown decide what
+	// happens to the fields of a request body that the message does not
+	// define. Default: false.
+	//
+	// When false, [Helper.Bind] discards those fields (DiscardUnknown true),
+	// as the documented default does, whatever else the Config sets and
+	// whatever UnmarshalOptions.DiscardUnknown holds. When true, the
+	// middleware uses UnmarshalOptions exactly as given: with
+	// UnmarshalOptions.DiscardUnknown false (its zero value) the unknown
+	// fields are kept in the message, and are written out again if the message
+	// is marshaled.
+	//
+	// This is not a rejection. On the binary wire format a body with unknown
+	// fields is never an error, whichever way this field is set.
+	//
+	// The package-level [BindProtoBuf] and [Bind] always discard unknown
+	// fields and are not affected by it.
+	KeepUnknownFields bool
 }
 
 var defaultConfig = Config{
 	UnmarshalOptions: proto.UnmarshalOptions{DiscardUnknown: true},
+}
+
+// applyDefaults returns cfg with the default unmarshal behavior applied:
+// unless KeepUnknownFields is set, DiscardUnknown is true.
+func applyDefaults(cfg Config) Config {
+	if !cfg.KeepUnknownFields {
+		cfg.UnmarshalOptions.DiscardUnknown = true
+	}
+	return cfg
 }

@@ -1524,8 +1524,20 @@ func (c *pgConn) doStartup(ctx context.Context) error {
 	}
 	c.pid = st.PID
 	c.secret = st.Secret
+	// dispatch stores every ParameterStatus the server sends, the startup's own
+	// included (it consumes them before the startup state sees them), so the
+	// conn's map already holds the startup values: keep them. The startup state's
+	// copy only fills what dispatch did not see. Replacing the map, as v1.5.11
+	// did, dropped every value ParameterStatus had stored (ServerParam returned "").
 	c.serverParamsMu.Lock()
-	c.serverParams = st.ServerParams
+	if c.serverParams == nil {
+		c.serverParams = map[string]string{}
+	}
+	for k, v := range st.ServerParams {
+		if _, ok := c.serverParams[k]; !ok {
+			c.serverParams[k] = v
+		}
+	}
 	c.serverParamsMu.Unlock()
 	return nil
 }

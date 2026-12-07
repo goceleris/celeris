@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/goceleris/celeris"
 )
 
 const (
@@ -32,9 +35,23 @@ const (
 	BinaryMessage = OpBinary
 )
 
-// Conn represents a WebSocket connection. It is safe for one goroutine to
-// read and another to write concurrently, but not for multiple readers or
-// multiple writers.
+// Conn represents a WebSocket connection.
+//
+// Any number of goroutines may call the write methods ([Conn.WriteMessage],
+// [Conn.WriteText], [Conn.WriteBinary], [Conn.WriteJSON],
+// [Conn.WritePreparedMessage], [Conn.WritePing], [Conn.WriteControl], and
+// the [Hub] broadcasts) at the same time, because each message or control
+// frame is written whole under a per-connection lock, so frames never
+// interleave; the order between goroutines is not defined. One goroutine may
+// read while others write. The exception is [Conn.NextWriter], which builds
+// one message from several writes: only one writer may be open at a time
+// (a second NextWriter returns an error), and while it is open
+// [Conn.WriteMessage] and [Conn.WritePreparedMessage] return an error and
+// only control frames go out. Reading is not safe for multiple goroutines:
+// use one reader. [Conn.GracefulClose] reads until the peer's close frame, so
+// it is a reader: call it from the reading goroutine, or from a writer
+// goroutine send [Conn.WriteControl] with [OpClose] and let the reader see the
+// peer's close.
 type Conn struct {
 	conn net.Conn
 	br   *bufio.Reader
@@ -73,6 +90,7 @@ type Conn struct {
 	// Close state.
 	closeMu   sync.Mutex
 	closeSent atomic.Bool
+	closeErr  error // result of the first close frame write; guarded by the write lock
 	closeRecv bool
 	closed    atomic.Bool
 
@@ -81,6 +99,7 @@ type Conn struct {
 	engineReader  *chanReader  // non-nil for engine path; receives chunks from event loop
 	engineWriteFn func([]byte) // non-nil for engine path; routes writes through guarded writeFn
 	writeErr      atomic.Value // engine-reported I/O error (sticky); read by Write
+	writeErrMu    sync.Mutex   // serializes setWriteErr; never taken on the write path
 
 	// Sticky idle deadline (engine path). Updated after each successful read,
 	// honored by the engine's checkTimeouts sweep via SetWSIdleDeadline.
@@ -176,6 +195,50 @@ type engineWriter struct {
 // stored dynamic type constant.
 type storedWriteErr struct{ err error }
 
+// errWriteRefused is what a write returns once the engine has refused the
+// connection's output: the peer stopped reading and more than the engine's
+// limit (64 MiB) was unsent, so it dropped a write and is closing the
+// connection. It wraps [celeris.ErrStreamRefused], the error a StreamWriter or
+// an SSE client gets for the same refusal, and [ErrWriteClosed], which is what
+// a write on the closed connection returns: errors.Is matches both. The write
+// that was refused returned nil (the engine's write hook has no error return);
+// the next write returns this, and so does every one after it, before and after
+// the engine has finished the close.
+var errWriteRefused = fmt.Errorf("%w: %w", ErrWriteClosed, celeris.ErrStreamRefused)
+
+// setWriteErr records the engine's error for the writes that follow and
+// returns the error the writes will return: the engine's refusal as
+// errWriteRefused, and a refusal once recorded is kept: a later error (the
+// peer's reset while the connection is closing, a failed send of the queue it
+// still flushes) does not replace it, so that every write after the refusal
+// returns it. Called from the engine's OnError, never on the write path.
+func (c *Conn) setWriteErr(err error) error {
+	if errors.Is(err, celeris.ErrStreamRefused) {
+		err = errWriteRefused
+	}
+	c.writeErrMu.Lock()
+	defer c.writeErrMu.Unlock()
+	if v := c.writeErr.Load(); v != nil && v.(storedWriteErr).err == errWriteRefused {
+		return errWriteRefused
+	}
+	c.writeErr.Store(storedWriteErr{err})
+	return err
+}
+
+// closedErr is the error of a write that finds the connection closed:
+// [ErrWriteClosed], or the refusal that closed it (errWriteRefused), so that a
+// write that comes after the engine finished the close returns the same error
+// as one that came before. It is read on the closed path only, and kept out of
+// line so that the write functions' fast path is the code it was.
+//
+//go:noinline
+func (c *Conn) closedErr() error {
+	if v := c.writeErr.Load(); v != nil && v.(storedWriteErr).err == errWriteRefused {
+		return errWriteRefused
+	}
+	return ErrWriteClosed
+}
+
 func (w *engineWriter) Write(p []byte) (int, error) {
 	if v := w.conn.writeErr.Load(); v != nil {
 		return 0, v.(storedWriteErr).err
@@ -229,7 +292,9 @@ func (c *Conn) getWriter() {
 // putWriter returns a borrowed pool writer. No-op when no pool is
 // configured, on the engine path, or when the current bw is not pooled.
 // Must be called under the write lock, after Flush. The per-conn bw is
-// restored to nil so the next getWriter borrows fresh.
+// restored to nil so the next getWriter borrows fresh. A caller that defers
+// putWriter must register it after the deferred unlockWrite, so that it runs
+// before the lock is released.
 func (c *Conn) putWriter() {
 	if c.writePool == nil || c.engine || !c.bwPooled {
 		return
@@ -596,13 +661,21 @@ func (c *Conn) defaultPingHandler(data []byte) error {
 }
 
 // WriteMessage writes a complete message to the connection.
+//
+// On the native engines a peer that stops reading is refused at the engine's
+// unsent limit (64 MiB): the engine drops the write that finds that much
+// unsent and closes the connection. That write returns nil, because the
+// engine's write hook has no error return; the next write, and every one after
+// it, returns an error that wraps [celeris.ErrStreamRefused] (the error a
+// StreamWriter or an SSE client gets) and [ErrWriteClosed], so errors.Is
+// matches both, and a [Conn.ReadMessage] in progress returns it too.
 // If compression is negotiated and the payload exceeds the compression
 // threshold, the message is compressed transparently. Compression runs
 // before the write lock is taken so that ping/pong control frames can
 // interleave with large compressed data writes.
 func (c *Conn) WriteMessage(messageType MessageType, data []byte) error {
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	if c.fragWriting.Load() {
 		return errors.New("websocket: cannot call WriteMessage while NextWriter is active")
@@ -633,7 +706,12 @@ func (c *Conn) WriteMessage(messageType MessageType, data []byte) error {
 	defer c.putWriter()
 
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
+	}
+	// Tested again under the lock: a NextWriter opened since the check above
+	// has fragments on the wire, and a whole message must not land between them.
+	if c.fragWriting.Load() {
+		return errors.New("websocket: cannot call WriteMessage while NextWriter is active")
 	}
 
 	// Build frame header byte 0.
@@ -701,11 +779,11 @@ func (c *Conn) ReadJSON(v any) error {
 // Use this with [Conn.SetPongHandler] to implement keepalive.
 func (c *Conn) WritePing(data []byte) error {
 	c.lockWrite()
+	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	defer c.unlockWrite()
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	err := writeFrame(c.bw, true, OpPing, data, c.writeHdr[:])
 	if err != nil {
@@ -727,6 +805,13 @@ func (c *Conn) WritePing(data []byte) error {
 //
 // messageType must be a control opcode ([OpClose], [OpPing], [OpPong]).
 // data must be <= 125 bytes.
+//
+// A connection sends at most one close frame. A WriteControl with [OpClose]
+// when a close frame has already been written (an earlier call,
+// [Conn.GracefulClose], or the echo of the peer's close) sends nothing and
+// returns what that first write returned: nil, or its error, so a close that
+// failed to go out is not reported as sent. Data frames written after a close
+// frame are not refused.
 func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) error {
 	op := Opcode(messageType)
 	if !op.IsControl() {
@@ -736,7 +821,7 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		return ErrControlTooLarge
 	}
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 
 	timer := time.NewTimer(time.Until(deadline))
@@ -760,23 +845,26 @@ func (c *Conn) WriteControl(messageType int, data []byte, deadline time.Time) er
 		defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 	}
 
-	if op == OpClose {
-		c.closeSent.Store(true)
+	if op == OpClose && c.closeSent.Swap(true) {
+		return c.closeErr // a close frame was already tried: no second one, same result
 	}
 	err := writeFrame(c.bw, true, op, data, c.writeHdr[:])
-	if err != nil {
-		return err
+	if err == nil {
+		err = c.bw.Flush()
 	}
-	return c.bw.Flush()
+	if op == OpClose {
+		c.closeErr = err
+	}
+	return err
 }
 
 func (c *Conn) writePong(data []byte) error {
 	c.lockWrite()
+	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	defer c.unlockWrite()
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	err := writeFrame(c.bw, true, OpPong, data, c.writeHdr[:])
 	if err != nil {
@@ -787,15 +875,18 @@ func (c *Conn) writePong(data []byte) error {
 
 func (c *Conn) writeCloseFrame(code int, text string) error {
 	c.lockWrite()
+	defer c.unlockWrite()
 	c.getWriter()
 	defer c.putWriter()
-	defer c.unlockWrite()
-	c.closeSent.Store(true)
-	err := writeCloseFrame(c.bw, code, text, c.writeHdr[:])
-	if err != nil {
-		return err
+	if c.closeSent.Swap(true) {
+		return c.closeErr // a close frame was already tried: no second one, same result
 	}
-	return c.bw.Flush()
+	err := writeCloseFrame(c.bw, code, text, c.writeHdr[:])
+	if err == nil {
+		err = c.bw.Flush()
+	}
+	c.closeErr = err
+	return err
 }
 
 func (c *Conn) writeCloseProtocol(code int, text string) {
@@ -803,6 +894,11 @@ func (c *Conn) writeCloseProtocol(code int, text string) {
 }
 
 // GracefulClose sends a close frame and waits for the peer's response.
+//
+// It reads until the peer's close frame arrives, so it is a reader: call it
+// from the goroutine that reads, never while another goroutine reads the
+// connection. From a writer goroutine use [Conn.WriteControl] with [OpClose]
+// instead and let the reader see the peer's close frame.
 //
 // On the hijack path the deadline is enforced via net.Conn.SetReadDeadline.
 // On the engine path (chanReader-backed reads) net.Conn is nil, so a
