@@ -337,13 +337,16 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 	if err := method.Verify(signingInput, sig, key); err != nil {
 		return token, &wrapErr{outer: ErrTokenSignatureInvalid, inner: err}
 	}
-	// 9. Validate claims with leeway support. A claims struct that embeds a
-	// nil *RegisteredClaims (the token carried no registered claim) is refused
-	// first: the promoted Valid would dereference the nil pointer.
-	if err := checkEmbeddedRegistered(claims); err != nil {
-		return token, err
+	// 9. Validate claims with leeway support. A claims struct whose embedded
+	// *RegisteredClaims is nil (the token carried no registered claim) has
+	// its Valid called under a recover; see validNilEmbedded.
+	var verr error
+	if embeddedRegisteredNil(claims) {
+		verr = validNilEmbedded(claims)
+	} else {
+		verr = claims.Valid()
 	}
-	if err := claims.Valid(); err != nil {
+	if err := verr; err != nil {
 		if p.leeway > 0 && isTimeError(err) {
 			if rerr := validateClaimsWithLeeway(claims, p.leeway); rerr != nil {
 				return token, rerr
@@ -420,21 +423,31 @@ func unreadableClaims(claims Claims, option string) error {
 	return fmt.Errorf("claims type %T does not embed RegisteredClaims, so %s cannot read the claim; embed jwt.RegisteredClaims in it", claims, option)
 }
 
-// checkEmbeddedRegistered refuses a claims struct whose embedded
-// *RegisteredClaims is nil (json leaves it nil when the token has none of the
-// registered claims) and that has no Valid of its own: its Valid is the one
-// promoted from the nil pointer, and calling it would dereference nil. A
-// struct with a Valid of its own is left to that Valid. The built-in types
-// are never in this state.
-func checkEmbeddedRegistered(claims Claims) error {
+// embeddedRegisteredNil reports whether claims is a struct that embeds a
+// *RegisteredClaims left nil by decoding (the token has none of the
+// registered claims). The built-in types are never in this state.
+func embeddedRegisteredNil(claims Claims) bool {
 	switch claims.(type) {
 	case *RegisteredClaims, RegisteredClaims, MapClaims:
-		return nil
+		return false
 	}
-	if c, ok := claims.(registeredPointer); ok && c.registeredClaimsPtr() == nil && !hasOwnValid(claims) {
-		return fmt.Errorf("claims type %T embeds a nil *RegisteredClaims and has no Valid of its own: the token has no registered claims", claims)
-	}
-	return nil
+	c, ok := claims.(registeredPointer)
+	return ok && c.registeredClaimsPtr() == nil
+}
+
+// validNilEmbedded calls Valid on a claims struct whose embedded
+// *RegisteredClaims is nil. If Valid returns, it is the struct's own Valid
+// (or one that is safe on the nil pointer) and its answer stands. If it
+// panics, which the Valid promoted from the nil *RegisteredClaims does, the
+// token is refused with an error that says why. Only this case is recovered:
+// a panic in Valid for any other claims value is not caught here.
+func validNilEmbedded(claims Claims) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked: %v", r)
+		}
+	}()
+	return claims.Valid()
 }
 
 // errAbsentRegistered is the issuer, audience or subject refusal for a claims
@@ -677,7 +690,7 @@ func validateClaimsWithLeeway(claims Claims, leeway time.Duration) error {
 		}
 		reg := rc.registeredClaimsPtr()
 		if reg == nil {
-			return claims.Valid()
+			return validNilEmbedded(claims)
 		}
 		saved := *reg
 		defer func() { *reg = saved }()

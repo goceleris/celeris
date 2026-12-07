@@ -257,8 +257,9 @@ func (valueOwnValid) Valid() error { return nil }
 
 // A token with none of the registered claims leaves the embedded
 // *RegisteredClaims nil. The three cases:
-//   - no Valid of the struct's own: refused before Valid (which would
-//     dereference nil), whatever the options, with the reason;
+//   - no Valid of the struct's own: the promoted Valid panics on the nil
+//     pointer; the panic is recovered and the token refused, whatever the
+//     options, with the reason;
 //   - a Valid of its own and no option that reads a registered claim:
 //     accepted, the struct's Valid decides (as before);
 //   - a Valid of its own and an issuer, audience or subject option: refused by
@@ -292,7 +293,7 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 				if err == nil {
 					t.Fatal("token accepted")
 				}
-				if !strings.Contains(err.Error(), "has no Valid of its own: the token has no registered claims") {
+				if !strings.Contains(err.Error(), "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked") {
 					t.Errorf("error does not say what is wrong: %v", err)
 				}
 			})
@@ -319,7 +320,7 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 					if !errors.Is(err, r.want) {
 						t.Fatalf("got %v, want %v", err, r.want)
 					}
-					if !strings.Contains(err.Error(), "the token has no registered claims") || strings.Contains(err.Error(), "no Valid of its own") {
+					if !strings.Contains(err.Error(), "the token has no registered claims") || strings.Contains(err.Error(), "Valid panicked") {
 						t.Errorf("error does not say it is the absent claim: %v", err)
 					}
 				})
@@ -334,21 +335,48 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 	}
 }
 
-func TestHasOwnValid(t *testing.T) {
-	cases := map[Claims]bool{
-		&nilEmbedPromoted{}: false,
-		&embedValue{}:       false,
-		&embedNested{}:      false,
-		&nilEmbed{}:         true,
-		&valueOwnValid{}:    true,
-		&nestedOwnValid{}:   true,
-		&leewayOwnValid{}:   true,
+// derefOwnValid has a Valid of its own that reads the embedded pointer
+// without a nil check: with a token that has no registered claims it panics
+// itself. The token is refused with the message, not a panic.
+type derefOwnValid struct {
+	*RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (c *derefOwnValid) Valid() error {
+	if c.Issuer == "" { // dereferences the nil embedded pointer
+		return nil
 	}
-	for c, want := range cases {
-		if got := hasOwnValid(c); got != want {
-			t.Errorf("%T: hasOwnValid %v, want %v", c, got, want)
+	return nil
+}
+
+func TestParseNilEmbeddedOwnValidThatPanics(t *testing.T) {
+	err := parseWith(t, WithValidMethods([]string{"HS256"}), &derefOwnValid{}, MapClaims{"role": "admin"})
+	if err == nil {
+		t.Fatal("token accepted")
+	}
+	want := "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked: "
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not contain %q", err, want)
+	}
+}
+
+// Outside the nil case nothing is recovered: a panic in a struct's own Valid
+// reaches the caller as before.
+type panickyValid struct {
+	RegisteredClaims
+}
+
+func (c *panickyValid) Valid() error { panic("own Valid") }
+
+func TestParseDoesNotRecoverOtherPanics(t *testing.T) {
+	defer func() {
+		if r := recover(); r != "own Valid" {
+			t.Fatalf("recovered %v, want the struct's own panic to reach the caller", r)
 		}
-	}
+	}()
+	_ = parseWith(t, WithValidMethods([]string{"HS256"}), &panickyValid{}, MapClaims{"role": "admin"})
+	t.Fatal("no panic")
 }
 
 // Called directly, an absent claim behind a nil embedded pointer is a wrong

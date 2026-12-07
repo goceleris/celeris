@@ -255,3 +255,26 @@ func TestNilEmbeddedRegisteredClaimsOwnValid(t *testing.T) {
 		t.Errorf("error does not say the claim is absent: %v", err)
 	}
 }
+
+type userClaimsDerefValid struct {
+	*jwt.RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (c *userClaimsDerefValid) Valid() error {
+	_ = c.Subject // dereferences the nil embedded pointer
+	return nil
+}
+
+// A Valid of the caller's own that dereferences the nil embedded pointer: 401
+// with the reason, no panic reaching the chain.
+func TestNilEmbeddedOwnValidThatPanicsIs401(t *testing.T) {
+	_, err := serveWithClaims(t, jwt.Config{ClaimsFactory: func() jwt.Claims { return &userClaimsDerefValid{} }}, jwt.MapClaims{"role": "admin"})
+	var he *celeris.HTTPError
+	if !errors.As(err, &he) || he.Code != 401 {
+		t.Fatalf("got %v, want a 401 HTTPError", err)
+	}
+	if !strings.Contains(err.Error(), "the embedded *RegisteredClaims is nil (the token has no registered claims) and Valid panicked") {
+		t.Errorf("error does not say what is wrong: %v", err)
+	}
+}
