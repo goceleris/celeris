@@ -1,0 +1,53 @@
+# Stress run of the #1584 reproduction (TestRepro1584SharedPort, build tag repro1584) on the fix branch.
+# Runs only on a push to the branch ab/stress-1584-fix; never on main, never on a pull request.
+name: Stress TestRepro1584SharedPort (#1584 fix)
+
+on:
+  push:
+    branches: [ab/stress-1584-fix]
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: repro ${{ matrix.arm }} tier ${{ matrix.tier }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [base, default]
+        arm: [shared-port, own-port]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: TestRepro1584SharedPort/${{ matrix.arm }}, -race, 50 attempts
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          if [ "${{ matrix.tier }}" = "base" ]; then export CELERIS_MAX_IOURING_TIER=base; fi
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc), arch: $(uname -m), kernel: $(uname -r), CELERIS_MAX_IOURING_TIER=${CELERIS_MAX_IOURING_TIER:-unset}"
+          rc=0
+          REPRO1584_N=50 go test -p 1 -race -tags repro1584 -count=1 -timeout=40m -v -run '^TestRepro1584SharedPort$/^${{ matrix.arm }}$' ./test/server > /tmp/stress.log 2>&1 || rc=$?
+          echo "go test exit code: $rc"
+          echo "engine lines (first 4):"
+          { grep -E 'io_uring engine selected|engine listening' /tmp/stress.log | sed -E 's/addr=[^ ]+ //' | sort | uniq -c | head -4; } || true
+          echo "summary:"
+          grep -E '^REPRO1584' /tmp/stress.log || true
+          echo "subtest results:"
+          grep -E -- '--- (PASS|FAIL): TestRepro1584SharedPort' /tmp/stress.log || true
+          echo "data races: $(grep -c 'WARNING: DATA RACE' /tmp/stress.log || true)"
+          exit $rc
+      - name: Full test output of a failing job
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-1584-fix-${{ matrix.tier }}-${{ matrix.arm }}
+          path: /tmp/stress.log
+          retention-days: 30
