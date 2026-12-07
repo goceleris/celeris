@@ -169,7 +169,11 @@ type Config struct {
 	// mask of one CPU every loop is on that CPU. A Workers larger than the number
 	// of allowed CPUs fills every allowed CPU with a loop before any CPU gets a
 	// second one, then wraps in the same order, so no CPU holds more than one loop
-	// above any other. On io_uring a count is still capped by RLIMIT_MEMLOCK
+	// above any other. A CPU quota (a container's cpu.max) with the whole mask
+	// lowers GOMAXPROCS and not the mask: the default is then GOMAXPROCS loops on
+	// the first CPUs of the mask, which on a big.LITTLE host can be little CPUs
+	// (a quota of 4 CPUs on the 12-CPU host above gives 4 loops on CPUs 0 to 3).
+	// On io_uring a count is still capped by RLIMIT_MEMLOCK
 	// (each worker locks memory for its ring and buffers), and the cap keeps the
 	// first loops of the plan. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two

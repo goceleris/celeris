@@ -475,7 +475,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// capacities (big.LITTLE) do not enter it, and a worker is never planned
 	// outside the allowed set.
 	//
-	// RLIMIT_MEMLOCK bounds the plan, not the request. Each worker locks ~12 MB
+	// RLIMIT_MEMLOCK bounds the request before it is planned. Each worker locks ~12 MB
 	// for its ring + buffers; the systemd / kernel default of 8 MB only fits
 	// one. Without a cap, the engine would error out on the first worker past
 	// the limit with ENOMEM; capping lets a default-ulimit cloud VM keep
