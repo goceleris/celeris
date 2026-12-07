@@ -1309,6 +1309,10 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // [InheritListener] is the exception: it is a hand-off, and its address is
 // shared on purpose for the first start on it, while it is a listening socket
 // on that address. Any other listener does not share the address by itself.
+// A listener whose socket is still open elsewhere (a copy the handing process
+// kept, or one [net.TCPListener.File] made) cannot be served by the native
+// engines: the start fails with [ErrAddrInUse] and an error that says so; the
+// descriptor hand-off of [InheritListener] works on the std engine only.
 //
 // As with [Server.Start], when [Server.Shutdown] stops it, StartWithListener
 // returns only after that Shutdown call has returned, hooks included.
@@ -1404,11 +1408,18 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 
 // InheritListener returns a [net.Listener] from the file descriptor in the
 // named environment variable. Returns nil, nil if the variable is not set.
-// Used for zero-downtime restart patterns. A server started on the returned
+// Used for zero-downtime restart patterns.
+//
+// The descriptor hand-off works on the std engine, which serves the inherited
+// socket itself. The epoll, io_uring and adaptive engines close the listener
+// they are given and bind sockets of their own, which cannot share a port with
+// a socket that stays open in the process that handed it over; on them
+// [Server.StartWithListener] refuses such a listener with an error that says
+// so, and a restart starts the new process with [Config.ReusePort] while the
+// old one serves, then stops the old one. A server started on the returned
 // listener through [Server.StartWithListener] treats its address as shared on
 // purpose for that one start, without [Config.ReusePort], while the
-// descriptor is a listening socket on exactly that address: the process that
-// handed it over may still listen there.
+// descriptor is a listening socket on exactly that address.
 func InheritListener(envVar string) (net.Listener, error) {
 	fdStr := os.Getenv(envVar)
 	if fdStr == "" {
