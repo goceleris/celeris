@@ -15,7 +15,7 @@ var pinThreadToCPU = platform.PinToCPU
 // planWorkerCPUs chooses the CPU of every worker for a listener bound to addr
 // (the concrete address the engine binds). A variable so a test can stand in a
 // plan.
-var planWorkerCPUs = platform.PlanWorkerCPUsFor
+var planWorkerCPUs = platform.PlanWorkerCPUsAllAllowed // ZLOOP12IO (cost lane of the io_uring 512-connection stall run, never merged): one loop per allowed CPU as in v1.5.11; main has platform.PlanWorkerCPUsFor
 
 // annotateNICIRQs adds the report of the CPUs that service the interrupts of
 // the NIC the listener is reachable through to a plan that is already decided
