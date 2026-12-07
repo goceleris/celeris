@@ -22,7 +22,9 @@
 // (LevelDefault, LevelFastest, LevelBest, LevelNone) or an integer in the
 // encoding's valid range. Use [Config].Skip, [Config].SkipPaths,
 // [Config].MinLength, and [Config].ExcludedContentTypes to control what gets
-// compressed.
+// compressed. A [Config] field left at its zero value keeps the default, so
+// a Config that sets only Encodings still has MinLength 256 and the default
+// excluded content types; MinLength 1 compresses every non-empty response.
 //
 // # ETag
 //

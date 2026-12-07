@@ -169,3 +169,94 @@ func TestBridgeResponseOverflow(t *testing.T) {
 		t.Fatalf("expected errBridgeResponseTooLarge, got %v", err)
 	}
 }
+
+// The request Adapt and AdaptFunc build carries the connection's peer address
+// in RemoteAddr (celeris#1545), as net/http sets it on a server request. The
+// address is the TCP peer: a client address the proxy middleware resolved
+// (SetClientIP) does not replace it.
+func TestAdaptRequestFields1545(t *testing.T) {
+	const peer = "192.0.2.7:51234"
+	type seen struct {
+		remote, proto, rawQuery string
+		major, minor            int
+		bodyNil, tlsNil         bool
+		length                  int64
+	}
+	var got seen
+	record := func(_ http.ResponseWriter, r *http.Request) {
+		got = seen{
+			remote: r.RemoteAddr, proto: r.Proto, rawQuery: r.URL.RawQuery,
+			major: r.ProtoMajor, minor: r.ProtoMinor,
+			bodyNil: r.Body == nil, tlsNil: r.TLS == nil, length: r.ContentLength,
+		}
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		adapt func(http.HandlerFunc) HandlerFunc
+	}{
+		{"Adapt", func(h http.HandlerFunc) HandlerFunc { return Adapt(h) }},
+		{"AdaptFunc", AdaptFunc},
+	} {
+		for _, proto := range []uint8{1, 2} {
+			t.Run(tc.name+"/h"+string(rune('0'+proto)), func(t *testing.T) {
+				got = seen{}
+				s, _ := newTestStream("GET", "/items/7?a=1")
+				defer s.Release()
+				s.RemoteAddr = peer
+				s.SetProtoMajor(proto)
+				c := acquireContext(s)
+				defer releaseContext(c)
+				c.SetClientIP("203.0.113.9")
+				c.handlers = []HandlerFunc{tc.adapt(record)}
+				if err := c.Next(); err != nil {
+					t.Fatal(err)
+				}
+				if got.remote != peer {
+					t.Errorf("RemoteAddr = %q, want the peer %q", got.remote, peer)
+				}
+				if c.ClientIP() != "203.0.113.9" {
+					t.Fatalf("ClientIP = %q, the test needs the override in place", c.ClientIP())
+				}
+				if got.rawQuery != "a=1" {
+					t.Errorf("RawQuery = %q, want a=1", got.rawQuery)
+				}
+				wantProto, wantMajor := "HTTP/1.1", 1
+				wantMinor := 1
+				if proto == 2 {
+					wantProto, wantMajor, wantMinor = "HTTP/2.0", 2, 0
+				}
+				if got.proto != wantProto || got.major != wantMajor || got.minor != wantMinor {
+					t.Errorf("Proto = %q %d.%d, want %q %d.%d", got.proto, got.major, got.minor, wantProto, wantMajor, wantMinor)
+				}
+				if got.bodyNil {
+					t.Error("Body is nil on a request without a body; net/http gives http.NoBody")
+				}
+				if !got.tlsNil {
+					t.Error("TLS is set; the bridge does not see the connection's TLS state")
+				}
+				if got.length != 0 {
+					t.Errorf("ContentLength = %d, want 0", got.length)
+				}
+			})
+		}
+	}
+}
+
+// A connection with no peer address gives an empty RemoteAddr, not a made-up one.
+func TestAdaptRemoteAddrEmptyWithoutPeer1545(t *testing.T) {
+	got := "unset"
+	s, _ := newTestStream("GET", "/x")
+	defer s.Release()
+	c := acquireContext(s)
+	defer releaseContext(c)
+	c.handlers = []HandlerFunc{Adapt(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.RemoteAddr }))}
+	if err := c.Next(); err != nil {
+		t.Fatal(err)
+	}
+	if got != "" {
+		t.Fatalf("RemoteAddr = %q, want empty", got)
+	}
+}

@@ -122,21 +122,10 @@ func ownTag888(c *celeris.Context) error {
 	return handler888(c)
 }
 
-// newCompress888 is New over the defaults, with the fields cfg sets (a zero
-// Config means the defaults, not MinLength 0).
+// newCompress888 is New over cfg: a field cfg leaves at its zero value keeps
+// the default.
 func newCompress888(cfg Config) celeris.HandlerFunc {
-	c := defaultConfig
-	c.Skip, c.SkipPaths = cfg.Skip, cfg.SkipPaths
-	if cfg.MinLength != 0 {
-		c.MinLength = cfg.MinLength
-	}
-	if cfg.Encodings != nil {
-		c.Encodings = cfg.Encodings
-	}
-	if cfg.ExcludedContentTypes != nil {
-		c.ExcludedContentTypes = cfg.ExcludedContentTypes
-	}
-	return New(c)
+	return New(cfg)
 }
 
 type chain888 struct {
