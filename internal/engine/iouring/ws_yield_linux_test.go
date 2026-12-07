@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,18 @@ import (
 	"github.com/goceleris/celeris/middleware/sse"
 	"github.com/goceleris/celeris/middleware/websocket"
 )
+
+// skipOrFailIOUring skips when io_uring is not available, and fails when
+// CELERIS_REQUIRE_IOURING_WORKERS=1 declares these tests mandatory (the
+// convention of the package's other io_uring tests).
+func skipOrFailIOUring(t *testing.T, format string, args ...any) {
+	t.Helper()
+	msg := fmt.Sprintf(format, args...)
+	if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
+		t.Fatal(msg + " -- CELERIS_REQUIRE_IOURING_WORKERS=1 forbids skipping")
+	}
+	t.Skip(msg)
+}
 
 // yieldCount counts the yields of the loops that listen on one address: the
 // test's own server, whatever else the test binary has started.
@@ -153,11 +166,11 @@ func startWSYieldServer(t *testing.T, async bool, yc *yieldCount) string {
 	}
 	if p := startErr.Load(); p != nil {
 		cancel()
-		t.Skipf("io_uring is not available here (needs the cluster): %v", *p)
+		skipOrFailIOUring(t, "io_uring is not available here (needs the cluster): %v", *p)
 	}
 	if info := srv.EngineInfo(); info == nil || info.Type != celeris.IOUring {
 		cancel()
-		t.Skip("the engine that started is not io_uring (needs the cluster)")
+		skipOrFailIOUring(t, "the engine that started is not io_uring (needs the cluster)")
 	}
 	t.Cleanup(func() {
 		cancel()
@@ -201,21 +214,10 @@ func wsUpgrade(t *testing.T, addr, path string) (net.Conn, *bufio.Reader) {
 	}
 }
 
-// maskedTextFrame is one masked client text frame carrying payload (under 65536 bytes).
+// maskedTextFrame is one masked client text frame carrying payload, in the
+// shortest length form (7, 16 or 64 bits).
 func maskedTextFrame(payload string) []byte {
-	key := [4]byte{1, 2, 3, 4}
-	f := []byte{0x81}
-	switch n := len(payload); {
-	case n < 126:
-		f = append(f, 0x80|byte(n))
-	default:
-		f = append(f, 0x80|126, byte(n>>8), byte(n))
-	}
-	f = append(f, key[:]...)
-	for i := 0; i < len(payload); i++ {
-		f = append(f, payload[i]^key[i%4])
-	}
-	return f
+	return maskedFrame(true, 1, []byte(payload))
 }
 
 // readEcho reads one unmasked server text frame and returns its payload.
@@ -551,5 +553,25 @@ func TestWSYieldBoundary(t *testing.T) {
 			}
 			expect("the piece that completes a frame written in three", 1)
 		})
+	}
+}
+
+// The frames the tests send carry their real length: a payload of 126 bytes or
+// more uses the 16-bit form up to 65535 bytes and the 64-bit form above, so the
+// 1 MiB row of TestWSYieldBoundary sends 1 MiB.
+func TestMaskedFrameLengthForms(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		b1   byte
+		hdr  int
+		name string
+	}{{125, 0x80 | 125, 2, "7-bit"}, {126, 0x80 | 126, 4, "16-bit"}, {65535, 0x80 | 126, 4, "16-bit top"}, {65536, 0x80 | 127, 10, "64-bit"}, {1 << 20, 0x80 | 127, 10, "1 MiB"}} {
+		f := maskedTextFrame(strings.Repeat("x", c.n))
+		if f[1] != c.b1 || len(f) != c.hdr+4+c.n {
+			t.Fatalf("%s: second byte %#x, %d bytes in all; want %#x and %d", c.name, f[1], len(f), c.b1, c.hdr+4+c.n)
+		}
+		if c.hdr == 10 && binary.BigEndian.Uint64(f[2:10]) != uint64(c.n) {
+			t.Fatalf("%s: 64-bit length %d, want %d", c.name, binary.BigEndian.Uint64(f[2:10]), c.n)
+		}
 	}
 }

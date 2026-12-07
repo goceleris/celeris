@@ -186,21 +186,10 @@ func wsUpgrade(t *testing.T, addr, path string) (net.Conn, *bufio.Reader) {
 	}
 }
 
-// maskedTextFrame is one masked client text frame carrying payload (under 65536 bytes).
+// maskedTextFrame is one masked client text frame carrying payload, in the
+// shortest length form (7, 16 or 64 bits).
 func maskedTextFrame(payload string) []byte {
-	key := [4]byte{1, 2, 3, 4}
-	f := []byte{0x81}
-	switch n := len(payload); {
-	case n < 126:
-		f = append(f, 0x80|byte(n))
-	default:
-		f = append(f, 0x80|126, byte(n>>8), byte(n))
-	}
-	f = append(f, key[:]...)
-	for i := 0; i < len(payload); i++ {
-		f = append(f, payload[i]^key[i%4])
-	}
-	return f
+	return maskedFrame(true, 1, []byte(payload))
 }
 
 // readEcho reads one unmasked server text frame and returns its payload.
@@ -536,5 +525,25 @@ func TestWSYieldBoundary(t *testing.T) {
 			}
 			expect("the piece that completes a frame written in three", 1)
 		})
+	}
+}
+
+// The frames the tests send carry their real length: a payload of 126 bytes or
+// more uses the 16-bit form up to 65535 bytes and the 64-bit form above, so the
+// 1 MiB row of TestWSYieldBoundary sends 1 MiB.
+func TestMaskedFrameLengthForms(t *testing.T) {
+	for _, c := range []struct {
+		n    int
+		b1   byte
+		hdr  int
+		name string
+	}{{125, 0x80 | 125, 2, "7-bit"}, {126, 0x80 | 126, 4, "16-bit"}, {65535, 0x80 | 126, 4, "16-bit top"}, {65536, 0x80 | 127, 10, "64-bit"}, {1 << 20, 0x80 | 127, 10, "1 MiB"}} {
+		f := maskedTextFrame(strings.Repeat("x", c.n))
+		if f[1] != c.b1 || len(f) != c.hdr+4+c.n {
+			t.Fatalf("%s: second byte %#x, %d bytes in all; want %#x and %d", c.name, f[1], len(f), c.b1, c.hdr+4+c.n)
+		}
+		if c.hdr == 10 && binary.BigEndian.Uint64(f[2:10]) != uint64(c.n) {
+			t.Fatalf("%s: 64-bit length %d, want %d", c.name, binary.BigEndian.Uint64(f[2:10]), c.n)
+		}
 	}
 }
