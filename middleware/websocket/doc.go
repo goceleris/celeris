@@ -61,7 +61,10 @@
 // once. It does so only for a read that completes a message small enough to
 // arrive in one read buffer; the reads of a larger message, and a read that
 // completes no message, do not, and a connection whose handler runs on a
-// dispatch goroutine (an async route) is not affected. It has no setting.
+// dispatch goroutine (an async route) is not affected. The loop times it:
+// when giving up the processor took long, because many goroutines were
+// waiting to run, the loop stops doing it for a growing number of batches
+// and then tries once more. It has no setting.
 //
 // For broadcasting one message to many connections, register each [*Conn]
 // with a [Hub] and publish via [Hub.Broadcast], [Hub.BroadcastFilter], or

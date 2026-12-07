@@ -300,6 +300,11 @@ type Loop struct {
 	// cleared by the yield before the loop waits. It sits in the padding after
 	// fdCapWarned: no other field of Loop has moved.
 	wsPending bool
+	// wsBackoff is the yield's bound (engine.WSYieldBackoff): how many of the
+	// next batches that ask skip the yield after one that took too long. Loop
+	// thread only. Four bytes in the same padding, after wsPending: no other
+	// field of Loop has moved.
+	wsBackoff engine.WSYieldBackoff
 
 	dirtyHead      *connState // head of intrusive doubly-linked dirty list
 	h2Conns        []int      // FDs of H2 connections (for write queue polling)
