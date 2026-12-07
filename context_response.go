@@ -1701,6 +1701,10 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // progress for WriteTimeout" on the bytes the engine has queued for the peer
 // (see [Config.WriteTimeout]).
 //
+// On epoll, io_uring and Adaptive over HTTP/1, start the goroutines that write
+// to a [StreamWriter] after Detach: a write that is in flight while Detach runs
+// races with the engine's switch of the write path (celeris#1577).
+//
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the
 // pool until done is called. The connection is the caller's by then, so no
