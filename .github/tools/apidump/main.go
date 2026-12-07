@@ -27,8 +27,10 @@
 //
 //	go -C .github/tools run ./apidump      # check: print the diff and exit 1 if api/ is stale
 //	go -C .github/tools run ./apidump -w   # rewrite api/
+//	go -C .github/tools run ./apidump -beta-since v1.6.0   # report the API changes of the beta packages since a ref
 //
-// `mage api` runs the second command. CI runs the first.
+// `mage api` runs the second command. CI runs the first, and the third on a
+// pull request, against the base commit.
 package main
 
 import (
@@ -53,9 +55,10 @@ const regenerate = "mage api   (or: go -C .github/tools run ./apidump -w)"
 
 func main() {
 	write := flag.Bool("w", false, "rewrite the files under api/ instead of checking them")
+	betaSince := flag.String("beta-since", "", "report the API changes of the beta packages ("+betaListFile+") since this git ref, and exit 0")
 	root := flag.String("root", "", "repository root (default: the nearest directory at or above the working directory\nwhose go.mod is not this tool's own)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: apidump [-w] [-root dir]\n\n"+
+		fmt.Fprintf(os.Stderr, "usage: apidump [-w | -beta-since ref] [-root dir]\n\n"+
 			"Without -w, apidump checks that api/ matches the exported API and exits 1\n"+
 			"with the diff when it does not. With -w it rewrites api/.\n\n")
 		flag.PrintDefaults()
@@ -68,6 +71,12 @@ func main() {
 	dir, err := findRoot(*root)
 	if err != nil {
 		fatal(err)
+	}
+	if *betaSince != "" {
+		if err := betaReport(os.Stdout, dir, *betaSince); err != nil {
+			fatal(err)
+		}
+		return
 	}
 	start := time.Now()
 	files, err := generate(dir)

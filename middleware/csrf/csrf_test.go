@@ -428,25 +428,61 @@ func TestCookieOptionsAreSet(t *testing.T) {
 	}
 }
 
-func TestSessionCookieMaxAgeZero(t *testing.T) {
-	mw := New(Config{CookieMaxAge: 0})
-	handler := func(c *celeris.Context) error {
-		return c.String(200, "ok")
-	}
-	chain := []celeris.HandlerFunc{mw, handler}
-	rec, err := testutil.RunChain(t, chain, "GET", "/")
+// csrfSetCookie runs one GET through New(cfg) and returns the Set-Cookie
+// header that carries the CSRF token.
+func csrfSetCookie(t *testing.T, cfg ...Config) string {
+	t.Helper()
+	mw := New(cfg...)
+	handler := func(c *celeris.Context) error { return c.String(200, "ok") }
+	rec, err := testutil.RunChain(t, []celeris.HandlerFunc{mw, handler}, "GET", "/")
 	testutil.AssertNoError(t, err)
 	testutil.AssertStatus(t, rec, 200)
-
 	for _, h := range rec.Headers {
 		if h[0] == "set-cookie" {
-			if strings.Contains(h[1], "Max-Age") {
-				t.Fatalf("expected no Max-Age in session cookie, got: %s", h[1])
-			}
-			return
+			return h[1]
 		}
 	}
 	t.Fatal("expected set-cookie header")
+	return ""
+}
+
+// A negative CookieMaxAge is a session cookie: no Max-Age attribute at all
+// (not "Max-Age=0", which would delete the cookie).
+func TestSessionCookieNegativeMaxAge(t *testing.T) {
+	for _, v := range []int{-1, -86400} {
+		if got := csrfSetCookie(t, Config{CookieMaxAge: v}); strings.Contains(got, "Max-Age") {
+			t.Fatalf("CookieMaxAge %d: expected no Max-Age in session cookie, got: %s", v, got)
+		}
+	}
+}
+
+// Zero keeps the default, whether the Config is empty or sets only fields
+// that have nothing to do with the cookie's lifetime.
+func TestCookieMaxAgeZeroKeepsDefault(t *testing.T) {
+	for name, cfg := range map[string][]Config{
+		"no Config":        nil,
+		"Config{}":         {{}},
+		"explicit zero":    {{CookieMaxAge: 0}},
+		"unrelated fields": {{CookieName: "other_csrf", TokenLength: 16}},
+	} {
+		if got := csrfSetCookie(t, cfg...); !strings.Contains(got, "Max-Age=86400") {
+			t.Fatalf("%s: expected Max-Age=86400, got: %s", name, got)
+		}
+	}
+}
+
+func TestCookieMaxAgePositiveIsKept(t *testing.T) {
+	if got := csrfSetCookie(t, Config{CookieMaxAge: 60}); !strings.Contains(got, "Max-Age=60") {
+		t.Fatalf("expected Max-Age=60, got: %s", got)
+	}
+}
+
+func TestApplyDefaultsCookieMaxAge(t *testing.T) {
+	for in, want := range map[int]int{0: 86400, 1: 1, 3600: 3600, -1: -1} {
+		if got := applyDefaults(Config{CookieMaxAge: in}).CookieMaxAge; got != want {
+			t.Fatalf("applyDefaults CookieMaxAge %d: got %d, want %d", in, got, want)
+		}
+	}
 }
 
 // --- defaultConfig tests ---

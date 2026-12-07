@@ -115,10 +115,9 @@
 //
 // # Status
 //
-// Status: beta. The exported API of the driver packages stays under the
-// compatibility check, but behaviour fixes (what a value scans to, which
-// cases return an error) may land in minor releases and are listed in the
-// release notes.
+// The Redis driver is in beta: it is tested and usable, and its API or
+// behaviour may still change in a minor release; the release notes list
+// every such change.
 //
 // The supported types and the known gaps are listed on the supported-types
 // page: https://goceleris.dev/docs/redis-replies

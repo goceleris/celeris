@@ -61,6 +61,7 @@ ignore:
   - "middleware/internal/testutil/**"
   - "middleware/internal/fakeredis/**"
   - "middleware/internal/fakememcached/**"
+  - "middleware/session/internal/storetest/**"
 
 # One flag per Go module, so a sub-module's number is not diluted by the
 # root module's and each can be made blocking on its own later.
