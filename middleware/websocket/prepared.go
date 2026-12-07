@@ -117,7 +117,7 @@ func (c *Conn) WritePreparedMessage(pm *PreparedMessage) error {
 	defer c.putWriter()
 
 	if c.closed.Load() {
-		return ErrWriteClosed
+		return c.closedErr()
 	}
 	if c.fragWriting.Load() {
 		return errors.New("websocket: cannot call WritePreparedMessage while NextWriter is active")

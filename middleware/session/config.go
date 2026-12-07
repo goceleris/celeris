@@ -123,9 +123,12 @@ type Config struct {
 	// is returned up the middleware chain.
 	ErrorHandler func(c *celeris.Context, err error) error
 
-	// WriteBehind moves the post-handler session store write OFF the response
-	// critical path. Default: false (the store write completes before the
-	// response is sent, exactly as it does today).
+	// WriteBehind moves the session store write OFF the response critical path.
+	// Default: false (the store write completes before the response is sent:
+	// the store holds the session before any byte of the response that carries
+	// its cookie can reach the client, on every engine and protocol. What a
+	// handler changes after its response has left is saved after the handler
+	// chain returns).
 	//
 	// When true, the encoded session body is snapshotted and handed to a
 	// single bounded background worker, so the store.Set overlaps the next
@@ -146,6 +149,10 @@ type Config struct {
 	// Concurrency is bounded: one worker goroutine, never a per-request
 	// goroutine fan-out, so a slow store applies backpressure rather than
 	// exploding goroutine count. Writes are serialized in enqueue order.
+	//
+	// With WriteBehind true the write is enqueued when the response is first
+	// sent, and a change made after the response is enqueued again: a request
+	// that changes the session on both sides of its response makes two writes.
 	//
 	// WriteBehind has no effect on [Session.Destroy] (cookie/session removal
 	// stays synchronous) and is independent of the cookie write, which is

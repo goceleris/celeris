@@ -57,7 +57,11 @@ func protoBufWith(c *celeris.Context, code int, v proto.Message, opts proto.Mars
 }
 
 // BindProtoBuf reads the request body and unmarshals it into v as Protocol Buffers.
-// Returns [celeris.ErrEmptyBody] if the body is empty.
+// Returns [celeris.ErrEmptyBody] if the body is empty. A body that does not
+// unmarshal is a [celeris.HTTPError] with status 400 (as the binders of the
+// celeris package report a body that does not decode) that wraps the error
+// [ErrInvalidProtoBuf] pairs with the unmarshal error: errors.Is finds
+// ErrInvalidProtoBuf and the proto error.
 func BindProtoBuf(c *celeris.Context, v proto.Message) error {
 	return bindProtoBufWith(c, v, proto.UnmarshalOptions{DiscardUnknown: true})
 }
@@ -68,7 +72,8 @@ func bindProtoBufWith(c *celeris.Context, v proto.Message, opts proto.UnmarshalO
 		return celeris.ErrEmptyBody
 	}
 	if err := opts.Unmarshal(body, v); err != nil {
-		return &wrapErr{outer: ErrInvalidProtoBuf, inner: err}
+		return celeris.NewHTTPError(400, ErrInvalidProtoBuf.Error()).
+			WithError(&wrapErr{outer: ErrInvalidProtoBuf, inner: err})
 	}
 	return nil
 }
