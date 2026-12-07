@@ -3,8 +3,6 @@
 package iouring
 
 import (
-	"golang.org/x/sys/unix"
-
 	"github.com/goceleris/celeris/internal/engine/internal/abandon"
 )
 
@@ -69,15 +67,6 @@ func (w *Worker) connSlotBusy(fd int) bool {
 	busy := ownsDescriptorNumber(w.conns[fd])
 	w.connsMu.Unlock()
 	return busy
-}
-
-// noteListenInode records the inode of the listen socket fd, for
-// Engine.Abandon. Worker thread, when a listener is created (cold).
-func (w *Worker) noteListenInode(fd int) {
-	var st unix.Stat_t
-	if unix.Fstat(fd, &st) == nil {
-		w.listenIno.Store(st.Ino)
-	}
 }
 
 // abandonConns duplicates, under connsMu, the descriptor of every HTTP

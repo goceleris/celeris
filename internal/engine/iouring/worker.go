@@ -1457,7 +1457,6 @@ func (w *Worker) run(ctx context.Context) {
 		return
 	}
 	w.listenFD = listenFD
-	w.noteListenInode(listenFD)
 	w.deferCapable = !w.cfg.DisableDeferAccept
 
 	// celeris#656: from here until ready, a failure must close what this
@@ -1755,7 +1754,6 @@ func (w *Worker) run(ctx context.Context) {
 				return
 			}
 			w.listenFD = fd
-			w.noteListenInode(fd)
 			w.prepareAccept()
 			if _, err := w.ring.Submit(); err != nil {
 				w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
@@ -8725,6 +8723,9 @@ func (w *Worker) stopProducersPaced(now int64) bool {
 }
 
 func (w *Worker) shutdown() {
+	// The thread's listeners are not this worker's to record any more once it
+	// has ended (see listenSinks).
+	defer w.unregisterListenSink()
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet — and closeAdoptQueue must run before
@@ -8988,6 +8989,7 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
 	}
 
+	noteListenSocket(fd)
 	return fd, nil
 }
 
