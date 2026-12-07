@@ -27,9 +27,23 @@
 // [Conn.NextReader] and [Conn.NextWriter] stream large messages without
 // buffering them whole. [Conn.WriteControl], [Conn.WritePing], and the
 // [Conn.SetPingHandler] / [Conn.SetPongHandler] / [Conn.SetCloseHandler]
-// hooks handle keepalive and shutdown. All write methods are internally
-// serialized and safe for concurrent use; a single goroutine may read while
-// others write.
+// hooks handle keepalive and shutdown.
+//
+// Any number of goroutines may call the write methods ([Conn.WriteMessage],
+// [Conn.WriteText], [Conn.WriteBinary], [Conn.WriteJSON],
+// [Conn.WritePreparedMessage], [Conn.WritePing], [Conn.WriteControl], and
+// the [Hub] broadcasts) at the same time, because each message or control
+// frame is written whole under a per-connection lock, so frames never
+// interleave; the order between goroutines is not defined. One goroutine may
+// read while others write. The exception is [Conn.NextWriter], which builds
+// one message from several writes: only one writer may be open at a time
+// (a second NextWriter returns an error), and while it is open
+// [Conn.WriteMessage] and [Conn.WritePreparedMessage] return an error and
+// only control frames go out. Reading is not safe for multiple goroutines:
+// use one reader. [Conn.GracefulClose] reads until the peer's close frame, so
+// it is a reader: call it from the reading goroutine, or from a writer
+// goroutine send [Conn.WriteControl] with [OpClose] and let the reader see the
+// peer's close.
 //
 // [Config] options control origin checking ([Config.CheckOrigin], default
 // same-origin), subprotocol negotiation ([Config.Subprotocols]),
