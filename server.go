@@ -1257,6 +1257,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 		if lim := cfg.Resources.MemoryLimitBytes; lim > 0 {
 			debug.SetMemoryLimit(lim)
 		}
+		startDiagBurn()  // harness-side diagnostic (CELERIS_DIAG_BURN), a no-op when unset
+		startDiagChurn() // harness-side diagnostic (CELERIS_DIAG_CHURN), a no-op when unset
 		// Optional process-global GC target (celeris#756), opt-in like the
 		// memory limit above; Shutdown puts the previous value back.
 		s.gc.apply(cfg.Resources.GCPercent)
