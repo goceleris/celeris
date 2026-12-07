@@ -124,26 +124,6 @@ type Config struct {
 	// TIME_WAIT do not: a server restarted at once on its port starts. Set
 	// [Config.ReusePort] to share the address on purpose.
 	Addr string
-	// ReusePort lets several servers or processes listen on [Config.Addr]:
-	// the kernel shares new connections among them, and each server counts
-	// and drains only its own (its metrics, MaxConns and Shutdown see only
-	// the connections it accepted). The default, false, makes the epoll,
-	// io_uring and adaptive engines refuse to start on an address another
-	// socket already listens on ([ErrAddrInUse]); with ReusePort set they do
-	// not check, and bind beside the other listeners as they did before
-	// v1.6.0.
-	//
-	// Set it on every process of a deliberate group: several processes that
-	// serve one port side by side, one per core or one per container sharing
-	// a network namespace, and blue/green or rolling restarts in which the
-	// new process starts while the old one still listens, including a
-	// socket-inheritance restart through [Server.StartWithListener]. The
-	// group is a SO_REUSEPORT group, so it forms only among the native
-	// engines' listeners of one user; a listener of another kind (net.Listen,
-	// the std engine) on the address still makes the start fail. The std
-	// engine ignores the field: it listens with net.Listen, which refuses an
-	// address that has a listener.
-	ReusePort bool
 	// Protocol is the HTTP protocol version (default Auto — auto-detect H1/H2).
 	Protocol Protocol
 	// Engine is the I/O engine (default Adaptive on Linux, Std elsewhere).
@@ -1071,6 +1051,27 @@ type Config struct {
 	// not name a path's methods to a client that has not authenticated sets
 	// DisableAutoOPTIONS and answers OPTIONS in its own middleware or routes.
 	DisableAutoOPTIONS bool
+
+	// ReusePort lets several servers or processes listen on [Config.Addr]:
+	// the kernel shares new connections among them, and each server counts
+	// and drains only its own (its metrics, MaxConns and Shutdown see only
+	// the connections it accepted). The default, false, makes the epoll,
+	// io_uring and adaptive engines refuse to start on an address another
+	// socket already listens on ([ErrAddrInUse]); with ReusePort set they do
+	// not check, and bind beside the other listeners as they did before
+	// v1.6.0.
+	//
+	// Set it on every process of a deliberate group: several processes that
+	// serve one port side by side, one per core or one per container sharing
+	// a network namespace, and blue/green or rolling restarts in which the
+	// new process starts while the old one still listens, including a
+	// socket-inheritance restart through [Server.StartWithListener]. The
+	// group is a SO_REUSEPORT group, so it forms only among the native
+	// engines' listeners of one user; a listener of another kind (net.Listen,
+	// the std engine) on the address still makes the start fail. The std
+	// engine ignores the field: it listens with net.Listen, which refuses an
+	// address that has a listener.
+	ReusePort bool
 }
 
 // EngineMetrics is a point-in-time snapshot of engine-level performance counters.
