@@ -37,14 +37,18 @@ type Client struct {
 	lastEventID string
 	buf         []byte
 	mu          sync.Mutex
-	closed      bool
+	// state is clientOpen, clientStarting or clientClosed, under mu. It takes
+	// the byte the closed flag had: a write tests it against zero (open) as it
+	// tested closed, and only a Client that is not open goes further (see
+	// holdEvent and Client.open).
+	state uint8
 	// paced is true for a stream the Client paces against the client's reading
 	// (see waitRoom): HTTP/1.1 on the epoll, io_uring and Adaptive engines,
 	// where Write queues and returns. Set before OnConnect runs (which can start
 	// a Broker's drain goroutine, a reader of it) and never written after, and
 	// false everywhere else: std and HTTP/2 wait in Write itself, and before
 	// Detach a wait cannot help.
-	// It sits beside closed, in its padding, so no other field moves.
+	// It sits beside state, in its padding, so no other field moves.
 	paced bool
 	// waiting is true while a paced write holds mu and waits for the client
 	// (see waitRoom and lockContended). Also in the padding.
@@ -55,8 +59,12 @@ type Client struct {
 	// queueClosed flips to true the instant the handler defer is about to
 	// close c.queue, so a Send racing the defer observes "closed" and
 	// returns ErrClientClosed instead of panicking on send-to-closed-chan.
+	// It is also true before the stream has started, with queueStarting:
+	// then a Send holds its event (sendQueueShut). queueStarting sits in the
+	// padding after queueClosed, so no other field moves.
 	queue         chan Event
 	queueClosed   atomic.Bool
+	queueStarting atomic.Bool
 	drainDone     chan struct{}
 	onSlowClient  func(*Client, Event) ClientPolicy
 	droppedEvents atomic.Uint64
@@ -73,6 +81,38 @@ type Client struct {
 	// never handed to another connection while one of them can still
 	// close it (celeris#926).
 	brokerRefs sync.WaitGroup
+
+	// held is what the Client was given while it was clientStarting, in the
+	// order given, under mu: written right after the stream's headers (see
+	// Client.open) and nil from then on. A pointer, allocated by the first
+	// write it holds, so a Client that holds nothing carries 8 bytes for it.
+	held *[]heldWrite
+}
+
+// The states of a Client (Client.state). The zero value is clientOpen, so a
+// Client built without acquireClient writes at once, as before.
+const (
+	// clientOpen: the stream's headers are written; a write goes to the
+	// stream.
+	clientOpen uint8 = iota
+	// clientClosed: Close ran or the Client was released; a write returns
+	// ErrClientClosed.
+	clientClosed
+	// clientStarting: the stream's headers are not written yet (OnConnect is
+	// running, or the stream's goroutine has not written them). Nothing may
+	// reach the connection before them: a write is held (Client.held) and
+	// written right after them, in order (celeris#1595).
+	clientStarting
+)
+
+// heldWrite is one write a Client held while it was clientStarting.
+type heldWrite struct {
+	// b is the write's bytes, formatted, or nil for e.
+	b []byte
+	// e is an event to append to the ReplayStore when the stream starts, so
+	// that its ID follows those of the events replayed for Last-Event-ID; its
+	// strings are the Client's own copy (ownEvent).
+	e Event
 }
 
 // Send sends a complete SSE event. Thread-safe (serialized with heartbeat writes).
@@ -81,7 +121,8 @@ type Client struct {
 //   - non-nil error: the event was NOT delivered (closed, context cancelled,
 //     or write failed); the caller may retry on a new connection.
 //   - nil error in blocking mode (MaxQueueDepth = 0): the event was handed
-//     to the connection and flushed. On the epoll and io_uring engines over
+//     to the connection and flushed (before the stream has written its
+//     headers: held, to be written right after them; see [Config.OnConnect]). On the epoll and io_uring engines over
 //     HTTP/1.1 that means the engine accepted the bytes for sending, which says
 //     nothing about the peer: a write before the engine has noticed a
 //     reset still returns nil. Once it has, Send returns an error, either
@@ -104,8 +145,11 @@ type Client struct {
 // -1 a client that stays connected and reads nothing holds Send until it leaves
 // or the context ends. A producer faster than its client is slowed to the
 // client's pace and is not cut at 64 MiB unsent ([celeris.ErrStreamRefused]).
-// A Send from [Config.OnConnect] (the stream is not detached yet) does not
-// wait. Nor does one on an event loop thread (a handler the engine runs inline,
+// A Send made before the stream has written its headers (from
+// [Config.OnConnect], or from a goroutine before the stream has started) does
+// not write and does not wait: the Client holds the event, Send returns nil,
+// and the event is written right after the headers, in order (see
+// [Config.OnConnect]). Nor does a Send wait on an event loop thread (a handler the engine runs inline,
 // on another route): it writes as before, and when another Send of the Client
 // is waiting and holds the stream, it returns [celeris.ErrWaitOnLoop] at once
 // instead of queueing behind it, so that Send and SendComment never hold a loop
@@ -151,8 +195,8 @@ func (c *Client) sendBlocking(e Event) error {
 	}
 	defer c.mu.Unlock()
 
-	if c.closed {
-		return ErrClientClosed
+	if c.state != clientOpen {
+		return c.holdEvent(e)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
@@ -211,7 +255,7 @@ func (c *Client) sendQueued(e Event) (err error) {
 		}
 	}()
 	if c.queueClosed.Load() {
-		return ErrClientClosed
+		return c.sendQueueShut(e)
 	}
 	if cerr := c.ctx.Err(); cerr != nil {
 		return cerr
@@ -287,7 +331,8 @@ func (c *Client) drain() {
 	}
 	for e := range c.queue {
 		c.mu.Lock()
-		if c.closed {
+		// The drain starts once the Client is open, so not open is closed.
+		if c.state != clientOpen {
 			c.mu.Unlock()
 			return
 		}
@@ -374,8 +419,8 @@ func (c *Client) SendComment(text string) error {
 	}
 	defer c.mu.Unlock()
 
-	if c.closed {
-		return ErrClientClosed
+	if c.state != clientOpen {
+		return c.holdComment(text)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
@@ -402,12 +447,157 @@ func (c *Client) Close() error {
 		c.mu.Lock()
 	}
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.state == clientClosed {
 		return nil
 	}
-	c.closed = true
+	starting := c.state == clientStarting
+	c.state = clientClosed
 	c.cancel()
+	if starting {
+		// The stream has not written its headers. The StreamWriter is left to
+		// the stream's own goroutine, which writes them and ends the response
+		// (see the start in New); what the Client held is dropped.
+		c.held = nil
+		return nil
+	}
 	return c.sw.Close()
+}
+
+// holdEvent is a Send's event for a Client that is not open, with c.mu held:
+// while it is clientStarting the event is held, to be written right after the
+// stream's headers (see Client.open), and Send returns nil, as in queued mode
+// once the event is taken. With a ReplayStore the event is appended to it then,
+// not now, so that its ID follows those of the events replayed for
+// Last-Event-ID and a replay never sends it twice. A closed Client returns
+// ErrClientClosed, as before.
+func (c *Client) holdEvent(e Event) error {
+	if c.state == clientClosed {
+		return ErrClientClosed
+	}
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	if c.replayStore != nil {
+		c.hold(heldWrite{e: ownEvent(e)})
+	} else {
+		c.hold(heldWrite{b: formatEvent(nil, &e)})
+	}
+	return nil
+}
+
+// holdComment is holdEvent for a comment line.
+func (c *Client) holdComment(text string) error {
+	if c.state == clientClosed {
+		return ErrClientClosed
+	}
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	c.hold(heldWrite{b: formatComment(nil, text)})
+	return nil
+}
+
+// holdPrepared is holdEvent for a PreparedEvent (a Broker's drain, or
+// WritePreparedEvent): its bytes are immutable, so they are held as they are.
+func (c *Client) holdPrepared(pe *PreparedEvent) error {
+	if c.state == clientClosed {
+		return ErrClientClosed
+	}
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	c.hold(heldWrite{b: pe.bytes})
+	return nil
+}
+
+func (c *Client) hold(w heldWrite) {
+	if c.held == nil {
+		c.held = new([]heldWrite)
+	}
+	*c.held = append(*c.held, w)
+}
+
+// sendQueueShut is sendQueued when queueClosed is set: before the stream has
+// started (New sets it and queueStarting until then, so that an event is held
+// in order, as a blocking Send's is, and never waits on a queue that nothing
+// drains yet), or once the handler's teardown or releaseClient has shut the
+// queue, which returns ErrClientClosed at once, without the lock, as before.
+func (c *Client) sendQueueShut(e Event) error {
+	if !c.queueStarting.Load() {
+		// Client.open clears queueClosed before queueStarting: a Send that
+		// finds queueStarting cleared and queueClosed still set has met the
+		// teardown, not the start.
+		if !c.queueClosed.Load() {
+			return c.sendQueued(e)
+		}
+		return ErrClientClosed
+	}
+	if !c.mu.TryLock() {
+		if err := c.lockContended(); err != nil {
+			return err
+		}
+	}
+	if c.state == clientOpen {
+		c.mu.Unlock()
+		// The stream started after the caller looked (Client.open clears
+		// queueClosed under mu); it is set again only by the teardown.
+		if c.queueClosed.Load() {
+			return ErrClientClosed
+		}
+		return c.sendQueued(e)
+	}
+	err := c.holdEvent(e)
+	c.mu.Unlock()
+	return err
+}
+
+// open writes, with c.mu held and right after the stream's headers (and the
+// retry line), the events replayed for the client's Last-Event-ID and then what
+// the Client held, in the order it was given, and opens the Client. A held
+// event bound for the ReplayStore is appended now; if Append fails it is
+// written with the ID it was given, as the queued drain does. A Client closed
+// meanwhile ends the response instead (Close left the StreamWriter alone).
+// After a write error the Client is open all the same, so that Close ends the
+// stream as it did before the hold existed; the error is returned.
+func (c *Client) open(missed []Event) error {
+	sw := c.sw
+	if c.state == clientClosed {
+		c.held = nil
+		return sw.Close()
+	}
+	held := c.held
+	c.held = nil
+	c.state = clientOpen
+	for i := range missed {
+		c.buf = formatEvent(c.buf, &missed[i])
+		if _, err := sw.Write(c.buf); err != nil {
+			return err
+		}
+	}
+	if held != nil {
+		for _, w := range *held {
+			b := w.b
+			if b == nil {
+				e := w.e
+				if id, err := appendQueued(c.ctx, c.replayStore, e); err == nil {
+					e.ID = id
+				}
+				c.buf = formatEvent(c.buf, &e)
+				b = c.buf
+			}
+			if _, err := sw.Write(b); err != nil {
+				return err
+			}
+		}
+	}
+	if err := sw.Flush(); err != nil {
+		return err
+	}
+	if c.queue != nil {
+		c.queueClosed.Store(false)
+		c.queueStarting.Store(false)
+	}
+	return nil
 }
 
 // Context returns a context.Context that is cancelled when the client
@@ -425,9 +615,11 @@ func (c *Client) LastEventID() string {
 // acquireClient makes the Client of one stream. It is not pooled: a goroutine
 // that outlived the handler may still hold it (a misuse the documentation
 // forbids), and a pooled Client would hand that goroutine the next stream's
-// writer. One allocation per stream, nothing per event.
+// writer. One allocation per stream, nothing per event. The Client starts
+// clientStarting: until the stream's headers are written it holds what it is
+// given (celeris#1595).
 func acquireClient(ctx context.Context, sw *celeris.StreamWriter, cancel context.CancelFunc, lastEventID string) *Client {
-	return &Client{sw: sw, ctx: ctx, cancel: cancel, lastEventID: lastEventID, buf: make([]byte, 0, 256)}
+	return &Client{sw: sw, ctx: ctx, cancel: cancel, lastEventID: lastEventID, buf: make([]byte, 0, 256), state: clientStarting}
 }
 
 // releaseClient ends the Client for good: every later call returns
@@ -438,8 +630,10 @@ func acquireClient(ctx context.Context, sw *celeris.StreamWriter, cancel context
 func releaseClient(c *Client) {
 	c.brokerRefs.Wait()
 	c.mu.Lock()
-	// A Client released without a Close (a rejected OnConnect) is closed too.
-	c.closed = true
+	// A Client released without a Close (a rejected OnConnect) is closed too,
+	// and what it held is dropped.
+	c.state = clientClosed
+	c.held = nil
 	c.sw = nil
 	c.mu.Unlock()
 	c.queueClosed.Store(true)
@@ -543,7 +737,19 @@ func New(config ...Config) celeris.HandlerFunc {
 					return err
 				}
 			}
+			// The headers under the Client's lock, as for GET: a Broker the
+			// Client joined in OnConnect writes nothing before them. A HEAD
+			// response has no body, so what the Client held is dropped.
+			client.mu.Lock()
 			err := sw.WriteHeader(200, sseHeaders)
+			client.held = nil
+			if client.state == clientStarting {
+				client.state = clientOpen
+			} else if cerr := sw.Close(); err == nil {
+				// Closed in OnConnect: Close left the StreamWriter alone.
+				err = cerr
+			}
+			client.mu.Unlock()
 			if cerr := client.Close(); err == nil {
 				err = cerr
 			}
@@ -565,6 +771,21 @@ func New(config ...Config) celeris.HandlerFunc {
 		// made after OnConnect returns. A Send from OnConnect does not wait (the
 		// stream is not detached yet).
 		client.paced = c.EngineSupportsAsyncDetach()
+		// What a Send reads without the stream's goroutine is set here too,
+		// before OnConnect, and never written after: OnConnect can hand the
+		// Client to other goroutines (a Broker's drain, an OnSlowSubscriber
+		// callback that Sends), whose reads of these fields the go statements
+		// and the Broker's lock order after these writes (celeris#1595). Until
+		// the stream has started, the queue is shut (queueClosed), so a queued
+		// Send holds its event as a blocking one does (sendQueueShut);
+		// Client.open opens it.
+		client.replayStore = cfg.ReplayStore
+		if cfg.MaxQueueDepth > 0 {
+			client.queue = make(chan Event, cfg.MaxQueueDepth)
+			client.queueClosed.Store(true)
+			client.queueStarting.Store(true)
+			client.onSlowClient = cfg.OnSlowClient
+		}
 
 		if onConnect != nil {
 			if err := onConnect(c, client); err != nil {
@@ -650,7 +871,7 @@ func New(config ...Config) celeris.HandlerFunc {
 		// the primary liveness signal.
 		// heartbeatDone is closed by the heartbeat goroutine on exit so the
 		// defer can wait for it before returning the Client to the pool.
-		// Without this, the goroutine could read client.closed after a
+		// Without this, the goroutine could read client.state after a
 		// future test reused the pooled Client (data race).
 		var heartbeatDone chan struct{}
 
@@ -724,7 +945,32 @@ func New(config ...Config) celeris.HandlerFunc {
 				done()
 			}()
 
+			// The start (celeris#1595). Until the Client is open, a write to it
+			// from anywhere (a Send or SendComment from OnConnect, a Broker the
+			// Client joined there, a goroutine OnConnect started) is held, not
+			// written: nothing reaches the connection before the status line
+			// and the headers. The headers and the retry line are written under
+			// the Client's lock while it is still starting, so that no held
+			// write can be ahead of them; then the store is asked for the
+			// events since Last-Event-ID, without the lock, as before; then,
+			// under the lock again, Client.open writes those events and what
+			// the Client held, in order, and opens it.
+			client.mu.Lock()
+			if client.state == clientClosed {
+				// Closed before its start (Close in OnConnect, or a Broker's
+				// Close policy): the response is the headers and its end.
+				err := sw.WriteHeader(200, sseHeaders)
+				if err == nil {
+					err = sw.Close()
+				}
+				client.mu.Unlock()
+				writeErr = err
+				return
+			}
 			if err := sw.WriteHeader(200, sseHeaders); err != nil {
+				client.held = nil
+				client.state = clientOpen // Close ends the stream, as before
+				client.mu.Unlock()
 				writeErr = err
 				cancel()
 				return
@@ -736,7 +982,6 @@ func New(config ...Config) celeris.HandlerFunc {
 			// handlers that Send right away, but a deadlock for broker
 			// patterns that Subscribe and wait for the next Publish.
 			// The retry line piggybacks on the same flush when set.
-			client.mu.Lock()
 			var err error
 			if len(retryLine) > 0 {
 				_, err = sw.Write(retryLine)
@@ -744,58 +989,58 @@ func New(config ...Config) celeris.HandlerFunc {
 			if err == nil {
 				err = sw.Flush()
 			}
-			client.mu.Unlock()
 			if err != nil {
+				client.held = nil
+				client.state = clientOpen
+				client.mu.Unlock()
 				writeErr = err
 				return
 			}
-
-			// Bind the replay store to the client BEFORE the drain goroutine
-			// starts so an event enqueued the instant the handler runs hits
-			// Append on its way to the wire.
-			client.replayStore = cfg.ReplayStore
+			client.mu.Unlock()
 
 			// Replay missed events from the previous session, if any.
 			// ErrLastIDUnknown is the documented "fresh start" signal:
 			// silently fall through and let Handler decide; the user's
 			// Handler can still consult client.LastEventID() to react to
-			// the unknown cursor itself.
+			// the unknown cursor itself. Another error ends the stream once
+			// what the Client held is written.
 			//
-			// Holding client.mu across the entire replay loop is
-			// load-bearing for Last-Event-ID monotonicity: a concurrent
-			// Send (e.g. via a Broker.Publish that fires before the
-			// handler reaches its Subscribe) would otherwise interleave
-			// a newer event mid-replay; if the client disconnects mid-
-			// replay it would record the newer event's ID and skip the
-			// still-pending replay tail on next reconnect.
+			// The Client is still starting while the store is asked, and
+			// open writes the replay under the lock it holds through the
+			// held writes: that is load-bearing for Last-Event-ID
+			// monotonicity. A concurrent Send (e.g. via a Broker.Publish that
+			// fires before the handler reaches its Subscribe) is held until
+			// the replay is written instead of interleaving a newer event
+			// mid-replay (if the client disconnected mid-replay it would
+			// record the newer event's ID and skip the replay tail on its
+			// next reconnect), and a held Send is appended to the store only
+			// after Since, so the replay never includes it.
+			var missed []Event
+			var replayErr error
 			if cfg.ReplayStore != nil && lastEventID != "" {
-				missed, err := cfg.ReplayStore.Since(ctx, lastEventID)
-				if err != nil && !errors.Is(err, ErrLastIDUnknown) {
-					return
-				}
-				client.mu.Lock()
-				for i := range missed {
-					client.buf = formatEvent(client.buf, &missed[i])
-					_, werr := sw.Write(client.buf)
-					if werr == nil {
-						werr = sw.Flush()
-					}
-					if werr != nil {
-						client.mu.Unlock()
-						return
+				missed, replayErr = cfg.ReplayStore.Since(ctx, lastEventID)
+				if replayErr != nil {
+					missed = nil
+					if errors.Is(replayErr, ErrLastIDUnknown) {
+						replayErr = nil
 					}
 				}
-				client.mu.Unlock()
+			}
+			client.mu.Lock()
+			wasClosed := client.state == clientClosed
+			err = client.open(missed)
+			client.mu.Unlock()
+			if err != nil || replayErr != nil || wasClosed {
+				return
 			}
 
 			// Start per-client drain goroutine when queued-send mode is active.
-			// Stays in lockstep with the handler lifecycle: started after the
-			// retry line so the channel cannot leak events written before the
-			// client even saw the response, joined in the defer above.
-			if cfg.MaxQueueDepth > 0 {
-				client.queue = make(chan Event, cfg.MaxQueueDepth)
+			// Stays in lockstep with the handler lifecycle: started once the
+			// Client is open, so the channel cannot leak events written before
+			// the client even saw the response, joined in the defer above. The
+			// queue itself was made before OnConnect.
+			if client.queue != nil {
 				client.drainDone = make(chan struct{})
-				client.onSlowClient = cfg.OnSlowClient
 				go client.drain()
 			}
 
@@ -812,7 +1057,7 @@ func New(config ...Config) celeris.HandlerFunc {
 							return
 						case <-ticker.C:
 							client.mu.Lock()
-							if client.closed {
+							if client.state != clientOpen {
 								client.mu.Unlock()
 								return
 							}

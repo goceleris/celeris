@@ -145,6 +145,25 @@ type Config struct {
 	// with strings.Clone before the Client, a closure or a map keeps it
 	// (celeris#740). OnDisconnect runs after the detach, and the strings it
 	// reads from the Context are copies.
+	//
+	// The Client can be written to from OnConnect, and subscribed to a [Broker]
+	// there, on every engine: nothing reaches the connection before the
+	// stream's status line and headers. Until the stream has written them,
+	// which is after OnConnect returns, the Client holds what it is given (a
+	// [Client.Send], [Client.SendComment] or [Client.WritePreparedEvent], from
+	// OnConnect or from any goroutine, and the events of a Broker it joined),
+	// and writes it right after them: after the retry line and the events
+	// replayed for Last-Event-ID, in the order it was given. An event a Send
+	// gives it then is appended to [Config.ReplayStore] at that point, so its
+	// ID follows the replayed ones. Such a Send does not wait and returns nil
+	// once the event is held; the event is not written if the stream does not
+	// start (OnConnect rejects the request, or the Client is closed first; a
+	// Client closed in OnConnect gets the headers and the end of the response,
+	// and Handler does not run). What is held stays in memory until then. A
+	// HEAD response has no body: what was held is dropped. Before v1.6.0 such a
+	// write reached the connection ahead of the headers: on epoll, io_uring and
+	// adaptive as a body chunk before the status line, on std after net/http's
+	// own status line with content-type text/plain (celeris#1595).
 	OnConnect func(c *celeris.Context, client *Client) error
 
 	// OnDisconnect is called after the SSE stream closes. For a GET it runs on

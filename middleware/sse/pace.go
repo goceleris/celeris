@@ -49,8 +49,9 @@ func init() {
 // the wait never holds it past the end of the stream.
 //
 // Where a wait cannot help, the answer is nil and the write goes ahead as it
-// did before the wait existed: before Detach, which is a Send from OnConnect,
-// and on an event loop thread, which is a Send from a handler the engine runs
+// did before the wait existed: before Detach (a Send before the stream has
+// started is held and does not come here, celeris#1595), and on an event loop
+// thread, which is a Send from a handler the engine runs
 // inline on another route.
 func (c *Client) waitRoom() error {
 	if c.sw.Unsent() <= int(paceHigh.Load()) {
@@ -139,9 +140,12 @@ func (b *Broker) drainPaced(c *Client, s *brokerSubscriber) {
 // cancels the Client's context as a failed write does, so the handler sees it.
 func (c *Client) waitForClient() bool {
 	c.mu.Lock()
-	if c.closed {
+	if c.state != clientOpen {
+		// Before the start nothing is sent, so there is nothing to wait for:
+		// the drain goes on, and its writes are held (celeris#1595).
+		ok := c.state == clientStarting
 		c.mu.Unlock()
-		return false
+		return ok
 	}
 	err := c.waitRoom()
 	c.mu.Unlock()

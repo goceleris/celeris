@@ -158,7 +158,9 @@
 //     or the context ends. Without OnSlowClient the drain does not wait, a
 //     full queue means drop, and a client that reads more slowly than the
 //     producer writes is cut at 64 MiB unsent. A Send made before the stream
-//     is detached (from [Config.OnConnect]) does not wait. On an event loop
+//     has written its headers (from [Config.OnConnect]) does not wait: the
+//     Client holds the event and writes it right after them (see
+//     [Config.OnConnect]). On an event loop
 //     thread (a handler the engine runs inline, on another route) nothing
 //     waits either: a Send or SendComment writes as before, and returns
 //     [celeris.ErrWaitOnLoop] at once when another Send of the Client holds the

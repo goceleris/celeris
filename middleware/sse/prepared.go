@@ -72,8 +72,8 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.closed {
-		return ErrClientClosed
+	if c.state != clientOpen {
+		return c.holdPrepared(pe)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
@@ -93,8 +93,8 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 // writePreparedHeld is the write of WritePreparedEvent, with c.mu held.
 func (c *Client) writePreparedHeld(pe *PreparedEvent) error {
 
-	if c.closed {
-		return ErrClientClosed
+	if c.state != clientOpen {
+		return c.holdPrepared(pe)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
