@@ -70,9 +70,9 @@ func TestListenSplitsMaxEventsByTheNodesOfThePlan885(t *testing.T) {
 		{"process-spans-all-nodes", seq885(8), 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			planWorkerCPUs = func(n int, _ bool, _ string) platform.CPUPlan {
+			planWorkerCPUs = func(n int) platform.CPUPlan {
 				cpus := make([]int, n)
-				return platform.CPUPlan{CPUs: cpus, Requested: n, Allowed: tc.allowed}
+				return platform.CPUPlan{CPUs: cpus, Allowed: tc.allowed}
 			}
 			r := start895(t, "127.0.0.1:0", 2, false)
 			r.e.mu.Lock()

@@ -131,9 +131,9 @@ func TestLoopsPinInsideTheAllowedSet909(t *testing.T) {
 	})
 }
 
-// A plan entry of -1 (the planner plans none since celeris#1036; a test plan can) is
-// honoured: those loops keep the process's mask, report CPU -1, and the engine
-// says why in one line.
+// A plan entry of -1 (the planner plans none; a test plan can) is honoured:
+// those loops keep the process's mask, report CPU -1, and the engine does not
+// call them a pin failure.
 func TestUnpinnedLoopsStayUnpinned909(t *testing.T) {
 	if !pintest.InOwnProcess(t) {
 		pintest.RunInOwnProcess(t, 2*time.Minute)
@@ -146,9 +146,8 @@ func TestUnpinnedLoopsStayUnpinned909(t *testing.T) {
 	base, _ := pintest.StartupMask()
 	a, b := cpus[len(cpus)-1], cpus[len(cpus)-2]
 	old := planWorkerCPUs
-	planWorkerCPUs = func(n int, _ bool, _ string) platform.CPUPlan {
-		return platform.CPUPlan{CPUs: []int{a, -1, b, -1}[:n], Allowed: cpus, Heterogeneous: true,
-			Note: "test plan: two loops left unpinned"}
+	planWorkerCPUs = func(n int) platform.CPUPlan {
+		return platform.CPUPlan{CPUs: []int{a, -1, b, -1}[:n], Allowed: cpus}
 	}
 	defer func() { planWorkerCPUs = old }()
 
@@ -173,9 +172,6 @@ func TestUnpinnedLoopsStayUnpinned909(t *testing.T) {
 	if len(single) != 2 {
 		t.Errorf("%d thread(s) pinned to one CPU while 2 loops are planned pinned (the others must keep mask %s): %v",
 			len(single), base, pintest.Off(running, base))
-	}
-	if n := strings.Count(log.String(), "capability-aware CPU pinning"); n != 1 {
-		t.Errorf("%d info line(s) about the plan, want exactly 1:\n%s", n, log.String())
 	}
 	if strings.Contains(log.String(), "could not pin") {
 		t.Errorf("an unpinned-by-plan loop was reported as a pin failure:\n%s", log.String())

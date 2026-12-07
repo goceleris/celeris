@@ -17,7 +17,6 @@ import (
 	"github.com/goceleris/celeris/internal/engine/epoll"
 	"github.com/goceleris/celeris/internal/engine/iouring"
 	"github.com/goceleris/celeris/internal/limit"
-	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -217,8 +216,8 @@ type Engine struct {
 //     fast tier (DEFER_TASKRUN + SINGLE_ISSUER + MULTISHOT_RECV + PROVIDED_BUFFERS).
 //   - Memlock: io_uring's provided-buffer rings need locked pages per worker
 //     (minMemlockPerWorker). If RLIMIT_MEMLOCK can't fund the workers the
-//     engines will start (startedLoops: the requested count, or the shorter
-//     big.LITTLE plan), io_uring caps to a fraction of them and its
+//     engines will start (the resolved worker count: one loop per worker on
+//     every host), io_uring caps to a fraction of them and its
 //     throughput collapses; epoll does not memlock buffer rings, so it keeps
 //     all workers. In that case io_uring is never the right engine.
 func ioUringViable(p engine.CapabilityProfile, cfg resource.Config) bool {
@@ -230,34 +229,13 @@ func ioUringViable(p engine.CapabilityProfile, cfg resource.Config) bool {
 	if !bundlesEra && !fastTier {
 		return false
 	}
-	// The loops the engines START, not the request: iouring.planWithinMemlock
-	// caps the plan, and on a big.LITTLE host the plan is shorter than the
-	// request (celeris#886 item 30). Comparing the request kept the engine off
-	// io_uring for a ceiling between the plan and the request.
-	wantWorkers := startedLoops(cfg.Resources.Resolve().Workers, cfg.Resources.Workers > 0)
+	// The loops the engines start: the resolved worker count, one loop per
+	// worker on every host (the CPU plan has one entry per worker).
+	wantWorkers := cfg.Resources.Resolve().Workers
 	if maxW := maxWorkersForMemlock(); maxW != -1 && maxW < wantWorkers {
 		return false
 	}
 	return true
-}
-
-// planLoopCPUs is the platform's CPU plan, the one the sub-engines plan their
-// loops from, behind a var so tests can stand in a big.LITTLE host.
-var planLoopCPUs = platform.PlanWorkerCPUsFor
-
-// startedLoops is how many loops the engines will start for a request of
-// `requested` workers (explicit: Config.Resources.Workers was set by the
-// user): the length of the platform's CPU plan. On a big.LITTLE host that is
-// one loop per non-little CPU, fewer than GOMAXPROCS (celeris#1036, #1049); on
-// a host of alike CPUs it is `requested`. The plan is made without the
-// listen address, so the rx-port rule that may leave a few more CPUs out is
-// not applied: the count is the upper bound of what the engines start, and the
-// memlock test below never says "viable" for fewer loops than they start. It
-// plans on the CPU affinity of the thread that calls New, the sub-engines on
-// the one that calls Listen (sched_getaffinity is per thread): they differ
-// only if an application narrows the mask of one thread.
-func startedLoops(requested int, explicit bool) int {
-	return len(planLoopCPUs(requested, explicit, "").CPUs)
 }
 
 // maxWorkersForMemlock is the io_uring memlock worker-ceiling probe behind a var

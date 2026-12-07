@@ -470,11 +470,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	resolved := e.cfg.Resources.Resolve()
 
 	// celeris#909: the CPU of worker i is the i-th member of the process's
-	// allowed set, and on a big.LITTLE host never a little CPU. The plan sets
-	// the worker count (celeris#1036): on a big.LITTLE host it holds at most
-	// one worker per non-little CPU, fewer than the default GOMAXPROCS, every
-	// one pinned; on a host of alike CPUs it holds the workers asked for,
-	// GOMAXPROCS by default.
+	// allowed set (the NUMA nodes in turn). The plan holds one worker per
+	// worker asked for, GOMAXPROCS by default, on every host: the CPUs'
+	// capacities (big.LITTLE) do not enter it, and a worker is never planned
+	// outside the allowed set.
 	//
 	// RLIMIT_MEMLOCK bounds the plan, not the request. Each worker locks ~12 MB
 	// for its ring + buffers; the systemd / kernel default of 8 MB only fits
@@ -482,7 +481,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// the limit with ENOMEM; capping lets a default-ulimit cloud VM keep
 	// running on fewer workers (and logs the cap, only when it binds, so the
 	// operator can raise the limit if they want full parallelism).
-	plan := planWithinMemlock(resolved.Workers, e.cfg.Resources.Workers > 0, e.cfg.Addr, e.cfg.Logger)
+	plan := planWithinMemlock(resolved.Workers, e.cfg.Logger)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
 
@@ -547,7 +546,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// and is refused.
 	releaseCheck()
 	// Every worker has pinned (or failed to) before it reported ready.
-	platform.LogPinOutcome(e.cfg.Logger, "io_uring", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(workers))
+	platform.LogPinOutcome(e.cfg.Logger, "io_uring", plan, takePinFailures(workers))
 
 	// Every worker has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe

@@ -17,14 +17,13 @@ import (
 	"github.com/goceleris/celeris/internal/platform/pintest"
 )
 
-// celeris#1036: the plan sets the loop count. On a big.LITTLE host the planner
-// returns fewer entries than the workers asked for (one per non-little CPU);
-// the engine must start len(plan.CPUs) loops, not the number it asked for. The
-// test host's CPUs are alike (the planner would return every worker), so the
-// planner is stood in for by one that returns fewer entries.
+// The plan is the loop count: the engine starts len(plan.CPUs) loops, pinned to
+// the plan's CPUs, whatever number of workers it asked for. The planner makes
+// one entry per worker on every host (it holds no loop back for a little CPU),
+// so a plan with fewer entries is stood in for here to show the engine follows
+// the plan and not the request (the same path an io_uring memlock cut takes).
 //
-// Two requests: a user-set count (Config.Workers: the engine tells the planner
-// the count is explicit) and the default (it does not).
+// Two requests: a user-set count (Config.Workers) and the default.
 func TestLoopCountIsThePlanLength1036(t *testing.T) {
 	if !pintest.InOwnProcess(t) {
 		pintest.RunInOwnProcess(t, 2*time.Minute)
@@ -36,60 +35,33 @@ func TestLoopCountIsThePlanLength1036(t *testing.T) {
 	}
 	base, _ := pintest.StartupMask()
 	for _, tc := range []struct {
-		name         string
-		workers      int // Resources.Workers; 0 = the default
-		planLen      int
-		wantExplicit bool
-		rxFree       bool // the plan carries what the rx-port rule decided
+		name    string
+		workers int // Resources.Workers; 0 = the default
+		planLen int
 	}{
-		{"user-set 6, plan holds 3", 6, 3, true, false},
-		{"default, plan holds 2", 0, 2, false, false},
-		// The rx-port rule (celeris#1036 item 1) shortens the default plan by
-		// the CPUs it frees: the engine starts the plan's loops, whatever the
-		// reason it is short, and says what the rule did on its Info line.
-		{"default, the rx-port rule freed two CPUs", 0, 2, false, true},
+		{"user-set 6, plan holds 3", 6, 3},
+		{"default, plan holds 2", 0, 2},
 	} {
 		func() {
 			old := planWorkerCPUs
 			defer func() { planWorkerCPUs = old }()
 			var gotN int
-			var gotExplicit bool
-			var gotAddr string
 			var want []int
 			// The default is GOMAXPROCS (two at least): on a small runner the
 			// plan holds one fewer than it is asked for.
 			planLen := tc.planLen
-			planWorkerCPUs = func(n int, explicit bool, addr string) platform.CPUPlan {
-				gotN, gotExplicit, gotAddr = n, explicit, addr
+			planWorkerCPUs = func(n int) platform.CPUPlan {
+				gotN = n
 				planLen = max(min(tc.planLen, n-1), 1)
 				want = make([]int, planLen)
 				for i := range want {
 					want[i] = cpus[i%len(cpus)]
 				}
-				p := platform.CPUPlan{CPUs: append([]int(nil), want...), Allowed: cpus, Requested: n,
-					Heterogeneous: true, Note: "test plan: fewer loops than asked for"}
-				if tc.rxFree {
-					p.RxFree = platform.RxFree{Port: "enp49s0", SharePercent: 73, Freed: []int{6, 8}}
-				}
-				return p
+				return platform.CPUPlan{CPUs: append([]int(nil), want...), Allowed: cpus}
 			}
 			var log lockedBuf
 			eng, stop := start909(t, tc.workers, &log)
 			defer stop()
-			if gotExplicit != tc.wantExplicit {
-				t.Errorf("%s: the engine told the planner explicit=%v, want %v", tc.name, gotExplicit, tc.wantExplicit)
-			}
-			// The planner is given the concrete address the engine binds.
-			if gotAddr != eng.Addr().String() {
-				t.Errorf("%s: the planner was given the address %q, the engine listens on %q", tc.name, gotAddr, eng.Addr())
-			}
-			if tc.rxFree {
-				for _, w := range []string{"freed_cpus=6,8", "rx_port=enp49s0", "rx_share_pct=73"} {
-					if !strings.Contains(log.String(), w) {
-						t.Errorf("%s: the plan's Info line lacks %q:\n%s", tc.name, w, log.String())
-					}
-				}
-			}
 			if tc.workers > 0 && gotN != tc.workers {
 				t.Errorf("%s: the planner was asked for %d workers, want %d", tc.name, gotN, tc.workers)
 			}
@@ -133,11 +105,9 @@ func TestLoopCountIsThePlanLength1036(t *testing.T) {
 	}
 }
 
-// A default-sized epoll engine whose plan holds ONE CPU (a big.LITTLE cpuset
-// with a single non-little CPU) runs one loop, below resource.MinWorkers. No
-// default epoll engine ran on one loop before celeris#1036 (Resolve clamps to
-// MinWorkers and Validate rejects a user value below it), so it serves
-// keep-alive requests on several connections and stops cleanly here.
+// An epoll engine whose plan holds ONE loop (a stood-in plan: the planner makes
+// one entry per worker, at least resource.MinWorkers by default) runs one loop
+// and serves keep-alive requests on several connections and stops cleanly.
 func TestEpollServesOnOneLoop1036(t *testing.T) {
 	if !pintest.InOwnProcess(t) {
 		pintest.RunInOwnProcess(t, 2*time.Minute)
@@ -149,9 +119,8 @@ func TestEpollServesOnOneLoop1036(t *testing.T) {
 	}
 	old := planWorkerCPUs
 	defer func() { planWorkerCPUs = old }()
-	planWorkerCPUs = func(n int, explicit bool, _ string) platform.CPUPlan {
-		return platform.CPUPlan{CPUs: []int{cpus[len(cpus)-1]}, Allowed: cpus, Requested: n,
-			Heterogeneous: true, Note: "test plan: one non-little CPU"}
+	planWorkerCPUs = func(int) platform.CPUPlan {
+		return platform.CPUPlan{CPUs: []int{cpus[len(cpus)-1]}, Allowed: cpus}
 	}
 	var log lockedBuf
 	eng, stop := start909(t, 0, &log)

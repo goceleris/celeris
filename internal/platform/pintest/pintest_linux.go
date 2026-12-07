@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -408,173 +407,11 @@ func runInOwnProcess(t *testing.T, timeout time.Duration, narrow []int, extraEnv
 }
 
 // MinPinnedLoops returns how many of loops engine loops are pinned to one CPU
-// at least: all of them. Since celeris#1036 the engines start one loop per
-// non-little CPU on a host whose allowed CPUs differ in capacity (loops is
-// what the engine runs, not what it was asked for) and pin every one; before,
-// the loops beyond the big CPUs ran unpinned and this was min(loops, big CPUs).
-// It is a floor because an engine that runs next to another (adaptive) is
-// counted with the other's pinned threads.
+// at least: all of them (the engines start one pinned loop per planned CPU on
+// every host). It is a floor because an engine that runs next to another
+// (adaptive) is counted with the other's pinned threads.
 func MinPinnedLoops(loops int) int {
 	return max(loops, 0)
-}
-
-// bigCapacityPercent is the cpu_capacity, as a percentage of the largest
-// among the members, from which a CPU is not little. It is the planner's
-// threshold written again on purpose: this is the test's own reading.
-const bigCapacityPercent = 50
-
-// cpuSysDir and cpuInfoPath are where LittleCPUs and PinnableCPUs read the
-// machine; variables so the test of this package can point them at a fixture.
-var (
-	cpuSysDir   = "/sys/devices/system/cpu"
-	cpuInfoPath = "/proc/cpuinfo"
-)
-
-// littleParts is the test's own copy (written again on purpose, not shared
-// with the planner) of the Arm CPU implementer:part pairs of efficiency cores
-// far below half the capacity of the cores they pair with: Cortex-A35, A53,
-// A55, A510, A520.
-var littleParts = map[string]bool{
-	"0x41:0xd04": true,
-	"0x41:0xd03": true,
-	"0x41:0xd05": true,
-	"0x41:0xd46": true,
-	"0x41:0xd80": true,
-}
-
-// LittleCPUs returns the members that are little, judged from the machine and
-// not from the planner: those whose /sys/devices/system/cpu/cpuN/cpu_capacity
-// is below half of the largest among the members, provided every member has a
-// readable capacity. A kernel that exports no capacity is read the way the
-// planner reads it: the members whose /proc/cpuinfo CPU part is a known
-// efficiency core, provided every member has the lines and some member is of
-// another part. It returns nothing on a host whose members are alike or whose
-// information is unreadable (a big.LITTLE host that exports neither would make
-// the "no pinned loop sits on a little CPU" check vacuous, which is why
-// PinnableCPUs then gives 1 and not the member count).
-func LittleCPUs(members []int) []int {
-	if caps, top, ok := readCaps(members); ok {
-		var little []int
-		for _, c := range members {
-			if caps[c]*100 < top*bigCapacityPercent {
-				little = append(little, c)
-			}
-		}
-		return little
-	}
-	return littleByParts(members)
-}
-
-// PinnableCPUs returns how many of members an engine may pin a loop to,
-// judged from the machine and not from the planner: every member, unless
-// /sys/devices/system/cpu/cpuN/cpu_capacity of every member is readable and
-// some are below half of the largest (big.LITTLE), in which case the members
-// that are not; with no capacity files, the members that are not a known
-// efficiency core by their /proc/cpuinfo CPU part (LittleCPUs). If the parts
-// differ and none of them is a known efficiency core, at least one member is
-// pinnable (the planner cannot tell which, and neither can this).
-func PinnableCPUs(members []int) int {
-	if len(members) == 0 {
-		return 0
-	}
-	if _, _, ok := readCaps(members); ok {
-		return len(members) - len(LittleCPUs(members))
-	}
-	if little := littleByParts(members); len(little) > 0 {
-		return len(members) - len(little)
-	}
-	if cpuPartsDiffer(members) {
-		return 1
-	}
-	return len(members)
-}
-
-// readCaps reads the cpu_capacity of every member; ok is false unless all of
-// them have a positive one.
-func readCaps(members []int) (caps map[int]int, top int, ok bool) {
-	caps = make(map[int]int, len(members))
-	for _, c := range members {
-		b, err := os.ReadFile(cpuSysDir + "/cpu" + strconv.Itoa(c) + "/cpu_capacity")
-		v, convErr := strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil || convErr != nil || v <= 0 {
-			return nil, 0, false
-		}
-		caps[c] = v
-		top = max(top, v)
-	}
-	return caps, top, len(caps) > 0
-}
-
-// cpuInfoParts reads the "CPU implementer" and "CPU part" lines of
-// /proc/cpuinfo per processor (x86 has none: empty maps).
-func cpuInfoParts() (impl, part map[int]string) {
-	impl, part = map[int]string{}, map[int]string{}
-	b, err := os.ReadFile(cpuInfoPath)
-	if err != nil {
-		return impl, part
-	}
-	cur := -1
-	for line := range strings.SplitSeq(string(b), "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-		switch k {
-		case "processor":
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				n = -1
-			}
-			cur = n
-		case "CPU implementer":
-			if cur >= 0 {
-				impl[cur] = strings.ToLower(v)
-			}
-		case "CPU part":
-			if cur >= 0 {
-				part[cur] = strings.ToLower(v)
-			}
-		}
-	}
-	return impl, part
-}
-
-// littleByParts returns the members whose CPU part is a known efficiency
-// core, or nothing unless every member has both lines and some member is of
-// another part.
-func littleByParts(members []int) []int {
-	impl, part := cpuInfoParts()
-	var little []int
-	other := 0
-	for _, c := range members {
-		i, p := impl[c], part[c]
-		if i == "" || p == "" {
-			return nil
-		}
-		if littleParts[i+":"+p] {
-			little = append(little, c)
-		} else {
-			other++
-		}
-	}
-	if other == 0 {
-		return nil
-	}
-	return little
-}
-
-// cpuPartsDiffer reports whether the "CPU part" lines of /proc/cpuinfo name
-// more than one part among members (x86 has no such line: false).
-func cpuPartsDiffer(members []int) bool {
-	_, part := cpuInfoParts()
-	parts := map[string]bool{}
-	for _, c := range members {
-		if p := part[c]; p != "" {
-			parts[p] = true
-		}
-	}
-	return len(parts) > 1
 }
 
 // StartFunc starts one engine and returns once it serves. It returns the
@@ -675,9 +512,8 @@ func StoppedEnginesLeaveNoPinnedThread(t *testing.T, engine string, cycles int, 
 		pinnedNotMain += len(notMain)
 		t.Logf("cycle %d: %s engine running with %d loop(s); %d of %d threads pinned to one CPU: %v",
 			cycle, engine, loops, len(pinned), len(running), pinned)
-		// Every loop pins (celeris#909, celeris#1036: on a big.LITTLE host the
-		// engine runs one loop per non-little CPU and pins all of them). Several
-		// engines (adaptive) plan independently, so loops is a floor.
+		// Every loop pins (celeris#909). Several engines (adaptive) plan
+		// independently, so loops is a floor.
 		wantPinned := MinPinnedLoops(loops)
 		if loops < 1 || len(pinned) < wantPinned {
 			stop()
@@ -807,14 +643,12 @@ func MaskWithoutTheLowestCPU(t *testing.T) []int {
 //   - the process really started on the mask it was given (the premise);
 //   - every thread pinned to one CPU is pinned to a member of the mask;
 //   - exactly loops threads are pinned to one CPU (loops is what the engine
-//     runs: on a host whose allowed CPUs differ in capacity that is one per
-//     non-little CPU at most unless the count was user-set, and every loop is
-//     pinned, celeris#1036), and none of them is on a little CPU;
-//   - no CPU holds a second loop while another allowed CPU, one a loop may be
-//     pinned to, holds none (the pins are counted per CPU, not as a set), and
-//   - on a host with one NUMA node whose allowed CPUs are alike, the engine's
-//     loops took the first CPUs of the mask, in order, which is "the i-th
-//     member of the allowed set" written out independently of the planner.
+//     runs, and every loop is pinned, whatever the capacities of the CPUs);
+//   - no CPU holds a second loop while another allowed CPU holds none (the
+//     pins are counted per CPU, not as a set), and
+//   - on a host with one NUMA node, the engine's loops took the first CPUs of
+//     the mask, in order, which is "the i-th member of the allowed set"
+//     written out independently of the planner.
 //
 // None of the expected values comes from the planner under test.
 func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
@@ -863,37 +697,30 @@ func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
 				engine, c, base, th)
 		}
 	}
-	pinnable := PinnableCPUs(members)
-	little := LittleCPUs(members)
 	if len(pinned) != loops {
-		t.Errorf("celeris#1036: the %s engine runs %d loop(s), every one pinned (%d of the %d allowed CPUs are not little), "+
-			"but %d thread(s) are pinned to one CPU (mask %s): %v", engine, loops, pinnable, len(members), len(pinned), base, pinned)
+		t.Errorf("the %s engine runs %d loop(s), every one pinned, but %d thread(s) are pinned to one CPU (mask %s): %v",
+			engine, loops, len(pinned), base, pinned)
 	}
-	for c := range perCPU {
-		if slices.Contains(little, c) {
-			t.Errorf("celeris#1036: the %s engine pinned a loop to CPU %d, a little CPU (little: %v)", engine, c, little)
-		}
-	}
-	// Balance. A CPU may hold a second pinned thread only if every pinnable
-	// allowed CPU holds one: with fewer pinned loops than pinnable CPUs the
-	// loops sit on different CPUs, and at most ceil(pinned/pinnable) share one.
+	// Balance. A CPU may hold a second pinned thread only if every allowed CPU
+	// holds one: with fewer pinned loops than allowed CPUs the loops sit on
+	// different CPUs, and at most ceil(pinned/allowed) share one.
 	used := 0
 	for _, c := range members {
 		if perCPU[c] > 0 {
 			used++
 		}
 	}
-	if len(pinned) >= 1 && used < min(len(pinned), pinnable) {
+	if len(pinned) >= 1 && used < min(len(pinned), len(members)) {
 		t.Errorf("celeris#909: the %s engine's %d pinned loop(s) share CPUs while others of the mask %s hold none: "+
 			"%d CPU(s) hold a loop, want %d (loops per CPU %v)",
-			engine, len(pinned), base, used, min(len(pinned), pinnable), perCPU)
+			engine, len(pinned), base, used, min(len(pinned), len(members)), perCPU)
 	}
 	got := map[int]bool{}
 	for c := range perCPU {
 		got[c] = true
 	}
-	// Exact CPUs: only where there is no NUMA interleave and no little CPU.
-	exact := pinnable == len(members) && platform.DetectNUMA().NumNodes <= 1
+	// Exact CPUs: only where there is no NUMA interleave.
+	exact := platform.DetectNUMA().NumNodes <= 1
 	if exact {
 		exp := map[int]bool{}
 		for i := range loops {
@@ -904,8 +731,8 @@ func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
 				engine, loops, platform.FormatCPUs(keys(got)), min(loops, len(members)), base, platform.FormatCPUs(keys(exp)))
 		}
 	}
-	t.Logf("celeris909 RESULT engine=%s mask=%s loops=%d pinned=%d pinned_cpus=%s pinnable=%d exact_order_checked=%v",
-		engine, base, loops, len(pinned), platform.FormatCPUs(keys(got)), pinnable, exact)
+	t.Logf("celeris909 RESULT engine=%s mask=%s loops=%d pinned=%d pinned_cpus=%s exact_order_checked=%v",
+		engine, base, loops, len(pinned), platform.FormatCPUs(keys(got)), exact)
 }
 
 func keys(m map[int]bool) []int {
