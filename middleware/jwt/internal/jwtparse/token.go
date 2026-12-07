@@ -138,21 +138,26 @@ func WithLeeway(d time.Duration) ParserOption {
 	}
 }
 
-// WithIssuer requires the token to have the specified issuer.
+// WithIssuer requires the token to have the specified issuer. It reads the
+// claim from [MapClaims], [RegisteredClaims], or any claims struct that
+// embeds [RegisteredClaims]; with another claims type every token is refused
+// and the error says to embed RegisteredClaims.
 func WithIssuer(iss string) ParserOption {
 	return func(p *Parser) {
 		p.issuer = iss
 	}
 }
 
-// WithAudience requires the token to contain the specified audience.
+// WithAudience requires the token to contain the specified audience. The
+// claims types it reads are the same as for [WithIssuer].
 func WithAudience(aud string) ParserOption {
 	return func(p *Parser) {
 		p.audience = aud
 	}
 }
 
-// WithSubject requires the token to have the specified subject.
+// WithSubject requires the token to have the specified subject. The claims
+// types it reads are the same as for [WithIssuer].
 func WithSubject(sub string) ParserOption {
 	return func(p *Parser) {
 		p.subject = sub
@@ -344,18 +349,18 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 
 	// 10. Parser-level issuer/audience checks.
 	if p.issuer != "" {
-		if !p.checkIssuer(claims) {
-			return token, ErrInvalidIssuer
+		if err := p.checkIssuer(claims); err != nil {
+			return token, err
 		}
 	}
 	if p.audience != "" {
-		if !p.checkAudience(claims) {
-			return token, ErrInvalidAudience
+		if err := p.checkAudience(claims); err != nil {
+			return token, err
 		}
 	}
 	if p.subject != "" {
-		if !p.checkSubject(claims) {
-			return token, ErrInvalidSubject
+		if err := p.checkSubject(claims); err != nil {
+			return token, err
 		}
 	}
 
@@ -363,59 +368,121 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 	return token, nil
 }
 
-func (p *Parser) checkIssuer(claims Claims) bool {
-	switch c := claims.(type) {
-	case *RegisteredClaims:
-		return c.Issuer == p.issuer
-	case RegisteredClaims:
-		return c.Issuer == p.issuer
-	case MapClaims:
-		iss, _ := c["iss"].(string)
-		return iss == p.issuer
-	}
-	return false
+// registeredCarrier is satisfied by every claims type that embeds
+// [RegisteredClaims], by value or by pointer, at any depth: the method is
+// promoted from the embedded field. It is unexported so no type outside this
+// package can implement it any other way, which makes embedding
+// RegisteredClaims the one rule for reading the registered claims from a
+// caller's own struct.
+type registeredCarrier interface {
+	registeredClaims() RegisteredClaims
 }
 
-func (p *Parser) checkAudience(claims Claims) bool {
+// errUnreadableClaims is returned when a claims type is neither one of the
+// built-in types nor embeds RegisteredClaims, so the check cannot read the
+// claim. It stays a match for the check's sentinel (errors.Is) and says how to
+// fix the type.
+func errUnreadableClaims(sentinel error, claims Claims, option string) error {
+	return &wrapErr{
+		outer: sentinel,
+		inner: fmt.Errorf("claims type %T does not embed RegisteredClaims, so %s cannot read the claim; embed jwt.RegisteredClaims in it", claims, option),
+	}
+}
+
+func (p *Parser) checkIssuer(claims Claims) error {
 	switch c := claims.(type) {
 	case *RegisteredClaims:
-		for _, a := range c.Audience {
-			if a == p.audience {
-				return true
-			}
+		if c.Issuer == p.issuer {
+			return nil
 		}
 	case RegisteredClaims:
-		for _, a := range c.Audience {
-			if a == p.audience {
-				return true
-			}
+		if c.Issuer == p.issuer {
+			return nil
+		}
+	case MapClaims:
+		if iss, _ := c["iss"].(string); iss == p.issuer {
+			return nil
+		}
+	default:
+		rc, ok := claims.(registeredCarrier)
+		if !ok {
+			return errUnreadableClaims(ErrInvalidIssuer, claims, "WithIssuer")
+		}
+		if rc.registeredClaims().Issuer == p.issuer {
+			return nil
+		}
+	}
+	return ErrInvalidIssuer
+}
+
+func (p *Parser) checkAudience(claims Claims) error {
+	switch c := claims.(type) {
+	case *RegisteredClaims:
+		if p.hasAudience(c.Audience) {
+			return nil
+		}
+	case RegisteredClaims:
+		if p.hasAudience(c.Audience) {
+			return nil
 		}
 	case MapClaims:
 		switch aud := c["aud"].(type) {
 		case string:
-			return aud == p.audience
+			if aud == p.audience {
+				return nil
+			}
 		case []any:
 			for _, a := range aud {
 				if s, ok := a.(string); ok && s == p.audience {
-					return true
+					return nil
 				}
 			}
+		}
+	default:
+		rc, ok := claims.(registeredCarrier)
+		if !ok {
+			return errUnreadableClaims(ErrInvalidAudience, claims, "WithAudience")
+		}
+		if p.hasAudience(rc.registeredClaims().Audience) {
+			return nil
+		}
+	}
+	return ErrInvalidAudience
+}
+
+func (p *Parser) hasAudience(aud Audience) bool {
+	for _, a := range aud {
+		if a == p.audience {
+			return true
 		}
 	}
 	return false
 }
 
-func (p *Parser) checkSubject(claims Claims) bool {
+func (p *Parser) checkSubject(claims Claims) error {
 	switch c := claims.(type) {
 	case *RegisteredClaims:
-		return c.Subject == p.subject
+		if c.Subject == p.subject {
+			return nil
+		}
 	case RegisteredClaims:
-		return c.Subject == p.subject
+		if c.Subject == p.subject {
+			return nil
+		}
 	case MapClaims:
-		sub, _ := c["sub"].(string)
-		return sub == p.subject
+		if sub, _ := c["sub"].(string); sub == p.subject {
+			return nil
+		}
+	default:
+		rc, ok := claims.(registeredCarrier)
+		if !ok {
+			return errUnreadableClaims(ErrInvalidSubject, claims, "WithSubject")
+		}
+		if rc.registeredClaims().Subject == p.subject {
+			return nil
+		}
 	}
-	return false
+	return ErrInvalidSubject
 }
 
 // SignToken creates a signed JWT string from a method, claims, and key.

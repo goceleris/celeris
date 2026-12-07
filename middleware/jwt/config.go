@@ -119,7 +119,9 @@ type Config struct {
 	// ParseOptions provides additional parser options (e.g., WithLeeway,
 	// WithIssuer, WithAudience) appended after the default ValidMethods
 	// option. This allows fine-grained control over the JWT parser without
-	// needing a custom KeyFunc.
+	// needing a custom KeyFunc. WithIssuer, WithAudience and WithSubject work
+	// with MapClaims, RegisteredClaims and any claims struct that embeds
+	// RegisteredClaims.
 	ParseOptions []jwtparse.ParserOption
 
 	// ErrorHandler handles authentication failures. Receives the error
