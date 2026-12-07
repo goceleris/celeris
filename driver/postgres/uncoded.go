@@ -8,15 +8,18 @@ import (
 )
 
 // binaryOnlyTypes names the PostgreSQL built-in types the driver has no codec
-// for and whose BINARY wire form is not their text: the extended protocol
-// returns them in binary, so a string destination would receive raw
-// wire bytes (an interval is 16 bytes, an inet a family and mask byte plus the
-// address, an array a header and length-prefixed elements). Scanning one into
-// *string is an error that names the type and says to cast it to text
-// in the query, rather than a value that only looks like data. The same holds
-// for **string, sql.NullString and sql.Null[string], which are a string when the
-// value is not NULL. A *[]byte, *any and a custom sql.Scanner receive the raw bytes, as in
-// v1.5.11.
+// for and whose BINARY wire form is not their text. The unnamed statement
+// (auto_cache_statements=false, and a query with arguments the driver does not
+// cache) returns them in binary, so a string destination there would receive
+// raw wire bytes (an interval is 16 bytes, an inet a family and mask byte plus
+// the address, an array a header and length-prefixed elements). With the
+// native Pool, scanning one into *string on that path is an error that names
+// the type and says to cast it to text in the query, rather than a value that
+// only looks like data; the same holds for **string, sql.NullString and
+// sql.Null[string], which are a string when the value is not NULL. Through
+// database/sql the raw bytes reach the string. A *[]byte, *any and a custom
+// sql.Scanner receive the raw bytes there, as in v1.5.11. A cached or prepared
+// statement asks for these columns in text (see the last paragraph).
 //
 // The list is every built-in base, range and multirange type whose send
 // function is not a text one (textsend, varcharsend, bpcharsend, namesend,
