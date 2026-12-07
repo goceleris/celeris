@@ -1398,6 +1398,12 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 //
 // The gate is one word in the padding after hijacked: a sync.Mutex is
 // two words and would move the fields behind it, H1State's among them.
+//
+// Every write to the word after the adapter is allocated is an atomic
+// read-modify-write, so none of them can lose another: the count is changed
+// only by an Add of +1 and the Add of -1 that the same call makes for it, and
+// the flags only by an Or or an And that leaves the count bits as they are
+// (releaseStream says why the roll-back must not store).
 const (
 	gateCount   = 1<<30 - 1
 	gateClosing = 1 << 30
@@ -1458,10 +1464,10 @@ func gateWait(n int) {
 // holdStream closes the gate (no new call enters the pre-Detach side) and waits
 // for the calls inside to leave. They run only the pre-Detach hook and query,
 // and neither can park (see H1State.HoldStream), so the wait ends. A call that is
-// already on the detached side (gateSwapped) is not counted and not waited for:
-// the roll-back of a Detach that panicked, with a goroutine already writing
-// through the detached hook, is the one case this does not order. Holding twice
-// is holding once.
+// already on the detached side (gateSwapped) is not counted and not waited for;
+// the engines never hold a gate that has it, since only the release that ends
+// their one hold sets it and a Detach that completed is not run again. Holding
+// twice is holding once.
 func (a *h1ResponseAdapter) holdStream() {
 	a.gate.Or(gateClosing)
 	for n := 0; a.gate.Load()&gateCount != 0; n++ {
@@ -1484,12 +1490,23 @@ func (a *h1ResponseAdapter) switchStream(write func([]byte), q WriteErrQuery) {
 
 // releaseStream ends holdStream: detached publishes the detached side (what
 // switchStream installed, ordered by the load of gateSwapped that every call
-// makes first); not detached opens the pre-Detach side again.
+// makes first); not detached (the roll-back of a Detach that panicked) opens the
+// pre-Detach side again.
+//
+// The roll-back clears the two flags and keeps the count. During the hold a call
+// that arrives still adds 1 (enterStream) before it sees gateClosing and gives
+// the 1 back (enterStreamSlow): the word holds that transient count between the
+// two adds. A Store(0) landing between them would lose it, and the call's
+// give-back would then wrap the word to 0xFFFFFFFF: gateSwapped and gateClosing
+// set with a count that never drains, so every later call would skip the count
+// and the next Detach on the connection would wait for good (on the loop thread
+// in sync mode). Each count is given back by the call that took it, so the
+// release touches only the flag bits.
 func (a *h1ResponseAdapter) releaseStream(detached bool) {
 	if detached {
 		a.gate.Or(gateSwapped)
 	} else {
-		a.gate.Store(0)
+		a.gate.And(gateCount)
 	}
 }
 
