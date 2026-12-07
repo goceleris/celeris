@@ -348,8 +348,8 @@ func TestDetachWaitsForTheCallInsideAndHoldsTheNextOne1577(t *testing.T) {
 	second := make(chan error, 1)
 	go func() { second <- state.rw.WriteHeader(nil, 200, nil) }()
 	select {
-	case <-second:
-		t.Fatal("a call that began while the swap waited was not held")
+	case err := <-second:
+		t.Fatalf("a call that began while the swap waited was not held (it returned %v)", err)
 	case <-time.After(150 * time.Millisecond):
 	}
 	if oldCalls.Load() != 1 {

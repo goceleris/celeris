@@ -459,14 +459,13 @@ func (s *H1State) UpdateWriteFn(fn func([]byte)) {
 	s.SwapStreamHooks(fn, s.rw.writeErr, true)
 }
 
-// HoldStream, SwitchStreamHooks and ReleaseStream are what an engine's OnDetach
-// does to the response adapter, so that a goroutine that took the StreamWriter
-// and was already inside WriteHeader, Write, Flush or Close when the handler
-// called Detach is ordered against it (#1577).
-//
-// HoldStream, first: no new StreamWriter call starts on the pre-Detach side (a
-// call that arrives waits), and it returns once the calls already inside have
-// left. From then on nothing reads the connection's state through the pre-Detach
+// HoldStream is the first of the three steps an engine's OnDetach takes on the
+// response adapter (HoldStream, SwitchStreamHooks, ReleaseStream), so that a
+// goroutine that took the StreamWriter and was already inside WriteHeader,
+// Write, Flush or Close when the handler called Detach is ordered against it
+// (#1577). From the call on, no new StreamWriter call starts on the pre-Detach
+// side (a call that arrives waits), and it returns once the calls already inside
+// have left. From then on nothing reads the connection's state through the pre-Detach
 // write hook or query, so the hook may change it. The wait ends because what a
 // call holds it off for cannot park: before Detach a call runs the adapter's own
 // code, the engine's write hook (an append to the send buffer; on epoll also a
