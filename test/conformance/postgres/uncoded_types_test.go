@@ -16,7 +16,8 @@ import (
 // Types the driver has no codec for come back in the binary format on the
 // extended protocol, so a *string or *[]byte would receive raw wire bytes. They
 // are an error that names the type and says to cast to text when scanned into a
-// *string; *[]byte and *any keep what v1.5.11 returned (the wire bytes), and the text form through a cast works. The
+// *string, **string, *sql.NullString or *sql.Null[string]; *[]byte, *any and a custom
+// sql.Scanner keep what v1.5.11 returned (the wire bytes), and the text form through a cast works. The
 // simple protocol (no arguments) reads text, where the text IS the value.
 func TestUncodedTypesIntoStringAreAnError(t *testing.T) {
 	cached := openSettingsPool(t, dsnFromEnv(t))
@@ -35,6 +36,8 @@ func TestUncodedTypesIntoStringAreAnError(t *testing.T) {
 		{"numeric[]", "'{1.5,2.50}'", "{1.5,2.50}"},
 		{"date[]", "'{2025-01-15}'", "{2025-01-15}"},
 		{"timestamptz[]", `'{"2025-01-15 12:00:00+00"}'`, `{"2025-01-15 12:00:00+00"}`},
+		{"txid_snapshot", "'10:20:10,14'", "10:20:10,14"},
+		{"pg_snapshot", "'10:20:10,14'", "10:20:10,14"},
 	} {
 		q := "SELECT " + c.lit + "::" + c.typ + " WHERE $1::int = 1"
 		// The cached path asks for these columns in text: see
@@ -55,6 +58,25 @@ func TestUncodedTypesIntoStringAreAnError(t *testing.T) {
 				if err := pool.QueryRow(ctx, q, 1).Scan(&a); err != nil {
 					t.Errorf("*any: %v", err)
 				}
+				var ns sql.NullString
+				err = pool.QueryRow(ctx, q, 1).Scan(&ns)
+				if err == nil || !strings.Contains(err.Error(), baseName) || !strings.Contains(err.Error(), "::text") || ns.Valid {
+					t.Errorf("sql.NullString: got %+v err %v, want an error naming %s and saying to cast to ::text", ns, err, c.typ)
+				}
+				var nt sql.Null[string]
+				err = pool.QueryRow(ctx, q, 1).Scan(&nt)
+				if err == nil || !strings.Contains(err.Error(), baseName) || !strings.Contains(err.Error(), "::text") || nt.Valid {
+					t.Errorf("sql.Null[string]: got %+v err %v, want an error naming %s and saying to cast to ::text", nt, err, c.typ)
+				}
+				var pp *string
+				err = pool.QueryRow(ctx, q, 1).Scan(&pp)
+				if err == nil || !strings.Contains(err.Error(), baseName) || !strings.Contains(err.Error(), "::text") || pp != nil {
+					t.Errorf("**string: got %v err %v, want an error naming %s and saying to cast to ::text", pp, err, c.typ)
+				}
+				var cs uncodedCapture
+				if err := pool.QueryRow(ctx, q, 1).Scan(&cs); err != nil || len(cs.got) == 0 {
+					t.Errorf("custom Scanner: got %q err %v, want the wire bytes (as v1.5.11)", cs.got, err)
+				}
 				// The cast to text works on every path.
 				var txt string
 				if err := pool.QueryRow(ctx, "SELECT ("+c.lit+"::"+c.typ+")::text WHERE $1::int = 1", 1).Scan(&txt); err != nil || txt != c.text {
@@ -70,6 +92,15 @@ func TestUncodedTypesIntoStringAreAnError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// uncodedCapture is a custom sql.Scanner that keeps the bytes it is handed.
+type uncodedCapture struct{ got []byte }
+
+func (u *uncodedCapture) Scan(v any) error {
+	b, _ := v.([]byte)
+	u.got = append([]byte(nil), b...)
+	return nil
 }
 
 // On the cached path (the default for a query with arguments) and the prepared
@@ -102,6 +133,8 @@ func TestUncodedTypesOnTheCachedPathAreText(t *testing.T) {
 		{"numeric[]", "'{1.5,2.50}'", "{1.5,2.50}"},
 		{"date[]", "'{2025-01-15}'", "{2025-01-15}"},
 		{"timestamptz[]", `'{"2025-01-15 12:00:00+00"}'`, `{"2025-01-15 12:00:00+00"}`},
+		{"txid_snapshot", "'10:20:10,14'", "10:20:10,14"},
+		{"pg_snapshot", "'10:20:10,14'", "10:20:10,14"},
 	} {
 		// A codec column on each side of the uncoded one, and a second one at the end:
 		// the vector is per column.
@@ -120,6 +153,25 @@ func TestUncodedTypesOnTheCachedPathAreText(t *testing.T) {
 			}
 			if got, _ := a.([]byte); string(got) != c.text {
 				t.Errorf("native *any: %#v, want the text %q as []byte", a, c.text)
+			}
+			// The destinations that were an error (sql.NullString, sql.Null[string],
+			// **string) or the wire bytes (a custom Scanner) on the cached path
+			// before the columns were asked for in text now get the text, native.
+			var pns sql.NullString
+			if err := pool.QueryRow(ctx, q, 1).Scan(&n, &pns, &txt, &last); err != nil || !pns.Valid || pns.String != c.text {
+				t.Errorf("native sql.NullString: %+v err %v, want the text %q", pns, err, c.text)
+			}
+			var pnt sql.Null[string]
+			if err := pool.QueryRow(ctx, q, 1).Scan(&n, &pnt, &txt, &last); err != nil || !pnt.Valid || pnt.V != c.text {
+				t.Errorf("native sql.Null[string]: %+v err %v, want the text %q", pnt, err, c.text)
+			}
+			var pp *string
+			if err := pool.QueryRow(ctx, q, 1).Scan(&n, &pp, &txt, &last); err != nil || pp == nil || *pp != c.text {
+				t.Errorf("native **string: %v err %v, want the text %q", pp, err, c.text)
+			}
+			var cs uncodedCapture
+			if err := pool.QueryRow(ctx, q, 1).Scan(&n, &cs, &txt, &last); err != nil || string(cs.got) != c.text {
+				t.Errorf("native custom Scanner: %q err %v, want the text %q", cs.got, err, c.text)
 			}
 			var ns sql.NullString
 			if err := db.QueryRowContext(ctx, q, 1).Scan(&n, &s, &txt, &ns); err != nil || s != c.text || !ns.Valid || ns.String != c.text {
@@ -229,6 +281,10 @@ func TestUncodedTypesNullAndMultiDimArray(t *testing.T) {
 	s := "STALE"
 	if err := pool.QueryRow(ctx, "SELECT NULL::interval WHERE $1::int = 1", 1).Scan(&s); err != nil || s != "" {
 		t.Errorf("NULL interval into *string: got %q err %v, want \"\"", s, err)
+	}
+	ns := sql.NullString{String: "STALE", Valid: true}
+	if err := pool.QueryRow(ctx, "SELECT NULL::interval WHERE $1::int = 1", 1).Scan(&ns); err != nil || ns.Valid {
+		t.Errorf("NULL interval into sql.NullString: got %+v err %v, want Valid=false", ns, err)
 	}
 	var a any
 	err := pool.QueryRow(ctx, "SELECT ARRAY[[1,2],[3,4]]::int4[] WHERE $1::int = 1", 1).Scan(&a)

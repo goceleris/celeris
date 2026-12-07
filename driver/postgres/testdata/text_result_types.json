@@ -364,6 +364,11 @@
       "array": true
     },
     {
+      "oid": 2970,
+      "name": "txid_snapshot",
+      "array": false
+    },
+    {
       "oid": 3220,
       "name": "pg_lsn",
       "array": false
@@ -546,6 +551,11 @@
     {
       "oid": 4601,
       "name": "pg_brin_minmax_multi_summary",
+      "array": false
+    },
+    {
+      "oid": 5038,
+      "name": "pg_snapshot",
       "array": false
     },
     {
