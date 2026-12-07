@@ -35,18 +35,24 @@ var testHookWSYield atomic.Pointer[func(listenAddr net.Addr)]
 // write and the pause and resume callbacks installed beside it do: a detached
 // connection never leaves its loop (transplant refuses it).
 //
-// The read size is the length of the data handed over; the per-connection
-// mark of a big read (engine.WSYieldRead, see engine.WSBigReadDiv) lives in
-// the closure, so connState has no field for it.
+// Which deliveries ask is the frame tracker's decision (engine.WSFrameTracker):
+// a delivery that completes a small message, one that fits in a read buffer,
+// asks; a delivery that ends inside a frame, or belongs to a larger message,
+// does not, and the yield is still one per batch however many deliveries ask.
+// The tracker lives in the closure, so connState has no field for it. A
+// promoted connection switches it off for good: its bytes are no longer all
+// seen here in order. The flag is set from engine.WSYieldAsk, true except in the
+// placement control of a measurement build (-tags yieldoff).
 func (l *Loop) wrapWSDelivery(cs *connState, deliver func([]byte)) func([]byte) {
-	var rd engine.WSYieldRead
+	var ft engine.WSFrameTracker
 	return func(data []byte) {
 		deliver(data)
 		if cs.asyncPromoted.Load() {
+			ft.Off()
 			return
 		}
-		if rd.Note(len(data), l.resolved.BufferSize) {
-			l.wsPending = true
+		if ft.Note(data, l.resolved.BufferSize) {
+			l.wsPending = engine.WSYieldAsk
 		}
 	}
 }

@@ -62,11 +62,15 @@ func TestYieldAfterWSBatchGivesUpTheProcessor(t *testing.T) {
 }
 
 // wrapWSDelivery hands every read to the connection's own callback first, and
-// then applies the rule: a read of at least half the buffer does not ask for
-// the yield and marks the connection; the next read that is not big clears the
-// mark and does not ask either; any other read asks. A connection promoted to
-// its dispatch goroutine never asks, and its reads are delivered all the same.
+// then asks for the yield when the read completed a small message (the frame
+// tracker, engine.WSFrameTracker): a read that ends inside a frame does not
+// ask, nor does any read of a message larger than the buffer, whatever its
+// size. A connection promoted to its dispatch goroutine never asks, and its
+// reads are delivered all the same.
 func TestWrapWSDeliveryRule(t *testing.T) {
+	if !engine.WSYieldAsk {
+		t.Skip("built with -tags yieldoff: the placement control never asks")
+	}
 	const buf = 8192
 	l := &Loop{}
 	l.resolved.BufferSize = buf
@@ -79,31 +83,49 @@ func TestWrapWSDeliveryRule(t *testing.T) {
 		}
 	}
 	w := l.wrapWSDelivery(cs, deliver)
-	asks := func(n int) bool {
+	asks := func(b []byte) bool {
 		l.wsPending = false
-		w(make([]byte, n))
+		w(b)
 		return l.wsPending
 	}
+	frame := func(n int) []byte { // a masked client binary frame, zero key
+		var h []byte
+		switch {
+		case n <= 125:
+			h = []byte{0x82, 0x80 | byte(n)}
+		case n <= 0xffff:
+			h = []byte{0x82, 0x80 | 126, byte(n >> 8), byte(n)}
+		default:
+			h = []byte{0x82, 0x80 | 127, 0, 0, 0, 0, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
+		}
+		return append(append(h, 0, 0, 0, 0), make([]byte, n)...)
+	}
+	f4087, f4088, f8185, f16k := frame(4087), frame(4088), frame(8185), frame(16384)
 	steps := []struct {
-		n    int
+		b    []byte
 		asks bool
 		why  string
 	}{
-		{256, true, "a small frame"},
-		{1, true, "a one byte read"},
-		{buf/engine.WSBigReadDiv - 1, true, "one byte under half the buffer"},
-		{buf / engine.WSBigReadDiv, false, "exactly half the buffer is big"},
-		{100, false, "the next small read clears the mark and does not ask"},
-		{100, true, "and the one after it asks"},
-		{buf, false, "a full buffer is big"},
-		{buf, false, "another one"},
-		{buf, false, "and another one"},
-		{8, false, "the tail of the message clears the mark"},
-		{8, true, "the next small frame asks again"},
+		{frame(256), true, "a small frame"},
+		{frame(1), true, "a one byte frame"},
+		{f4087, true, "4087 bytes, one read under half the buffer"},
+		{f4088, true, "4088 bytes, one read of exactly half the buffer: asks too"},
+		{frame(8184), true, "8184 bytes, 8192 on the wire: the largest small message"},
+		{f8185[:buf], false, "8185 bytes is over the buffer: its first read"},
+		{f8185[buf:], false, "and its tail"},
+		{f16k[:buf], false, "a 16 KiB message: full read"},
+		{f16k[buf : 2*buf], false, "full read"},
+		{f16k[2*buf:], false, "the tail of a large message does not ask"},
+		{f4087[:1448], false, "a small frame the kernel cut: first piece"},
+		{f4087[1448:2896], false, "second piece"},
+		{f4087[2896:], true, "the piece that completes it asks"},
+		{append(frame(7), frame(7)...), true, "two small frames in one read"},
+		{append(frame(7), f4088[:100]...), true, "a small frame and the start of the next"},
+		{f4088[100:], true, "the rest of that one"},
 	}
 	for i, s := range steps {
-		if got := asks(s.n); got != s.asks {
-			t.Fatalf("step %d (%s, %d bytes): asks = %v, want %v", i, s.why, s.n, got, s.asks)
+		if got := asks(s.b); got != s.asks {
+			t.Fatalf("step %d (%s, %d bytes): asks = %v, want %v", i, s.why, len(s.b), got, s.asks)
 		}
 	}
 	if delivered != len(steps) {
@@ -115,13 +137,18 @@ func TestWrapWSDeliveryRule(t *testing.T) {
 
 	cs.asyncPromoted.Store(true)
 	before := delivered
-	for _, n := range []int{1, 256, buf} {
-		if asks(n) {
-			t.Fatalf("a promoted connection asked for the yield on a read of %d bytes", n)
+	for _, n := range []int{1, 256, 4088} {
+		if asks(frame(n)) {
+			t.Fatalf("a promoted connection asked for the yield on a frame of %d bytes", n)
 		}
 	}
 	if delivered != before+3 {
 		t.Fatal("a promoted connection's reads must still be delivered")
+	}
+	// Reverted or not, a connection the tracker lost sight of never asks again.
+	cs.asyncPromoted.Store(false)
+	if asks(frame(7)) {
+		t.Fatal("a connection that was promoted asked for the yield after it")
 	}
 }
 

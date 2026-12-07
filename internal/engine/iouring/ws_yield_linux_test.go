@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/iouring"
 	"github.com/goceleris/celeris/middleware/sse"
 	"github.com/goceleris/celeris/middleware/websocket"
@@ -32,6 +33,9 @@ type yieldCount struct {
 // starts when the server's address is given to own.
 func countWSYields(t *testing.T) *yieldCount {
 	t.Helper()
+	if !engine.WSYieldAsk {
+		t.Skip("built with -tags yieldoff: the placement control never yields")
+	}
 	c := &yieldCount{}
 	iouring.SetTestHookWSYield(func(a net.Addr) {
 		if p := c.addr.Load(); p != nil && a != nil && a.String() == *p {
@@ -60,6 +64,20 @@ func (c *yieldCount) await(t *testing.T, want int64, what string) {
 			t.Fatalf("%s: the count is %d after 10 s, want %d", what, c.n.Load(), want)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// settle waits until the count has reached want, gives a late yield a moment
+// to land, and fails if the count is not exactly want. The yield of a batch
+// is made after the echo can be on the wire, so a count read at the echo is
+// early, never late: waiting for the expected count and then looking again
+// catches a yield that was not expected.
+func (c *yieldCount) settle(t *testing.T, want int64, what string) {
+	t.Helper()
+	c.await(t, want, what)
+	time.Sleep(30 * time.Millisecond)
+	if got := c.n.Load(); got != want {
+		t.Fatalf("%s: %d yields, want exactly %d", what, got, want)
 	}
 }
 
@@ -208,12 +226,19 @@ func readEcho(t *testing.T, br *bufio.Reader) string {
 		t.Fatalf("read frame header: %v", err)
 	}
 	n := int(hdr[1] & 0x7f)
-	if n == 126 {
+	switch n {
+	case 126:
 		var ext [2]byte
 		if _, err := io.ReadFull(br, ext[:]); err != nil {
 			t.Fatal(err)
 		}
 		n = int(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			t.Fatal(err)
+		}
+		n = int(binary.BigEndian.Uint64(ext[:]))
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(br, body); err != nil {
@@ -315,10 +340,10 @@ func TestWSYieldSmallFrames(t *testing.T) {
 }
 
 // TestWSYieldLargeMessages: a message of many reads (60000 bytes, seven reads
-// of the default 8 KiB buffer and a tail) does not yield for the reads of half
-// a buffer or more, and the small frames after it yield again. Reads are the
-// kernel's to cut, and a read under half a buffer does yield, so the counts
-// have slack; the exact per-read rule is TestWrapWSDeliveryRule.
+// of the default 8 KiB buffer and a tail, or more if the kernel cuts them) is
+// larger than a buffer and never asks for the yield, whatever the read sizes;
+// the small frames after it ask, one each. The per-read rule is
+// TestWrapWSDeliveryRule.
 func TestWSYieldLargeMessages(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		name := "sync"
@@ -333,21 +358,14 @@ func TestWSYieldLargeMessages(t *testing.T) {
 			for range big {
 				echoOnce(t, c, br, 60000, 'L')
 			}
-			// One yield may still be due for the last read of the last message.
-			if got := yields.Load(); got > big/2+1 {
-				t.Fatalf("%d messages of 60000 bytes caused %d yields, want none (at most %d for reads the kernel cut small)", big, got, big/2+1)
+			if got := yields.Load(); got != 0 {
+				t.Fatalf("%d messages of 60000 bytes caused %d yields, want none: a message over one buffer never asks", big, got)
 			}
-			before := yields.Load()
 			const small = 10
 			for i := range small {
 				echoOnce(t, c, br, 1+i, 's')
 			}
-			// The first small frame may be the tail's successor and not yield,
-			// and a yield of the large phase may land in the count.
-			yields.await(t, before+small-2, fmt.Sprintf("after %d small frames that followed %d large messages (count before them %d)", small, big, before))
-			if got := yields.Load() - before; got > small+1 {
-				t.Fatalf("%d small frames after the large messages caused %d yields, want %d", small, got, small)
-			}
+			yields.settle(t, small, fmt.Sprintf("after %d small frames that followed %d large messages", small, big))
 		})
 	}
 }
@@ -416,5 +434,122 @@ func TestWSYieldAsyncRoute(t *testing.T) {
 	}
 	if got := yields.Load(); got != inline {
 		t.Fatalf("%d frames on the inline route caused %d yields, want exactly %d", inline, got, inline)
+	}
+}
+
+// maskedFrame is one masked client frame of any length, with fin and opcode
+// as given (key 1 2 3 4).
+func maskedFrame(fin bool, op byte, payload []byte) []byte {
+	key := [4]byte{1, 2, 3, 4}
+	b0 := op
+	if fin {
+		b0 |= 0x80
+	}
+	f := []byte{b0}
+	switch n := len(payload); {
+	case n < 126:
+		f = append(f, 0x80|byte(n))
+	case n <= 0xffff:
+		f = append(f, 0x80|126, byte(n>>8), byte(n))
+	default:
+		f = append(f, 0x80|127)
+		f = binary.BigEndian.AppendUint64(f, uint64(n))
+	}
+	f = append(f, key[:]...)
+	for i, b := range payload {
+		f = append(f, b^key[i%4])
+	}
+	return f
+}
+
+// TestWSYieldBoundary: which messages ask for the yield, at the sizes where
+// the old rule had its cliff and above. A message that fits in one read buffer
+// (8192 bytes on the wire: payload up to 8184 with a 4-byte header and the
+// mask) yields exactly once, when it is complete, whether it arrives in one
+// read or is cut; a message over the buffer, in one frame or in fragments each
+// under it, never yields. Every phase waits for the count of the one before
+// it, so a late yield cannot land in a window that expects none.
+func TestWSYieldBoundary(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		name := "sync"
+		if async {
+			name = "async-handlers"
+		}
+		t.Run(name, func(t *testing.T) {
+			yields := countWSYields(t)
+			addr := startWSYieldServer(t, async, yields)
+			c, br := wsUpgrade(t, addr, "/ws")
+			var total int64
+			expect := func(what string, add int64) {
+				t.Helper()
+				total += add
+				yields.settle(t, total, what)
+			}
+			// Whole messages that fit in one buffer: one yield each.
+			for _, n := range []int{4087, 4088, 8184} {
+				echoOnce(t, c, br, n, 'm')
+				expect(fmt.Sprintf("a message of %d bytes", n), 1)
+			}
+			// Messages over a buffer: none. A small frame after them (one
+			// yield) shows that the count is live and that nothing was late.
+			for _, n := range []int{8185, 16384, 1 << 20} {
+				echoOnce(t, c, br, n, 'M')
+				expect(fmt.Sprintf("a message of %d bytes", n), 0)
+				echoOnce(t, c, br, 7, 's')
+				expect(fmt.Sprintf("a small frame after a message of %d bytes", n), 1)
+			}
+			// A message over a buffer in three fragments, each under it: none.
+			for _, f := range [][]byte{
+				maskedFrame(false, 1, []byte(strings.Repeat("f", 5000))),
+				maskedFrame(false, 0, []byte(strings.Repeat("f", 5000))),
+				maskedFrame(true, 0, []byte(strings.Repeat("f", 5000))),
+			} {
+				if _, err := c.Write(f); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got := readEcho(t, br); len(got) != 15000 {
+				t.Fatalf("echo of the fragmented message: %d bytes, want 15000", len(got))
+			}
+			expect("a message of 15000 bytes in fragments of 5000", 0)
+			// A small message in fragments: one yield, at its end.
+			for i, f := range [][]byte{
+				maskedFrame(false, 1, []byte(strings.Repeat("g", 1000))),
+				maskedFrame(false, 0, []byte(strings.Repeat("g", 1000))),
+			} {
+				if _, err := c.Write(f); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(20 * time.Millisecond)
+				expect(fmt.Sprintf("fragment %d of a small message", i+1), 0)
+			}
+			if _, err := c.Write(maskedFrame(true, 0, []byte(strings.Repeat("g", 1000)))); err != nil {
+				t.Fatal(err)
+			}
+			if got := readEcho(t, br); len(got) != 3000 {
+				t.Fatalf("echo of the small fragmented message: %d bytes, want 3000", len(got))
+			}
+			expect("the last fragment of a small message", 1)
+			// A frame of 4087 bytes written in three pieces with a pause:
+			// no yield for the first two, one for the piece that completes it.
+			f := maskedFrame(true, 1, []byte(strings.Repeat("c", 4087)))
+			cuts := []int{1448, 2896, len(f)}
+			prev := 0
+			for i, cut := range cuts {
+				if _, err := c.Write(f[prev:cut]); err != nil {
+					t.Fatal(err)
+				}
+				prev = cut
+				time.Sleep(20 * time.Millisecond)
+				if i < 2 {
+					expect(fmt.Sprintf("piece %d of a frame written in three", i+1), 0)
+				}
+			}
+			if got := readEcho(t, br); len(got) != 4087 {
+				t.Fatalf("echo of the cut frame: %d bytes, want 4087", len(got))
+			}
+			expect("the piece that completes a frame written in three", 1)
+		})
 	}
 }
