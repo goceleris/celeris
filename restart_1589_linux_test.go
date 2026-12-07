@@ -325,8 +325,16 @@ func TestNativeRestartWithReusePort1589(t *testing.T) {
 		rounds = v
 	}
 	strict := os.Getenv("CELERIS_1589_RESTART_STRICT") == "1"
-	for _, eng := range []string{"epoll", "io_uring", "adaptive"} {
-		for _, arm := range []string{"main", "both"} {
+	cells := []string{"epoll/main", "epoll/both", "io_uring/main", "io_uring/both", "adaptive/main", "adaptive/both"}
+	// CELERIS_1589_RESTART_CELLS picks cells, comma-separated; "std/both" is
+	// the control: net/http's listener with SO_REUSEPORT on both processes (std
+	// has no main arm: its listener has SO_REUSEPORT only with the option).
+	if v := os.Getenv("CELERIS_1589_RESTART_CELLS"); v != "" {
+		cells = strings.Split(v, ",")
+	}
+	for _, cell := range cells {
+		eng, arm, _ := strings.Cut(cell, "/")
+		{
 			t.Run(eng+"/"+arm, func(t *testing.T) {
 				if eng == "io_uring" {
 					wdSkipUnlessIOUring(t)
