@@ -473,6 +473,16 @@ func (w *Worker) sendDrainDone(now int64) (done, held bool) {
 		return false, false
 	}
 	if pastFloor := now > w.shutdownDrainStart+shutdownSendDrainNanos; pastFloor || !w.h1UnreadInKernel() {
+		// celeris#1589: a listener still open with connections queued, or a
+		// connection just accepted with its request unread, holds the drain
+		// one more turn: the caller stops accepting, which drains the queue
+		// and takes the snapshot again (inside the floor) or leaves them to
+		// the gate's first pass (past it, in the same iteration), instead of
+		// the shutdown's close dropping them. Once: the listener is closed
+		// after it.
+		if w.leaveOwedAtDone() {
+			return false, true
+		}
 		return true, false
 	}
 	return false, true

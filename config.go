@@ -123,6 +123,15 @@ type Config struct {
 	// on the port have no SO_REUSEPORT (a net/http server's TIME_WAIT ends,
 	// say), the hold it can take is the weaker one: it keeps out the sockets
 	// that do not set SO_REUSEADDR, not those that do (net.Listen's do).
+	//
+	// On the epoll, io_uring and adaptive engines a server refuses to start on
+	// an address another socket already listens on, as the std engine
+	// (net.Listen) does: Start returns an error that names the address and
+	// matches [ErrAddrInUse]. An address that only overlaps (0.0.0.0:8080
+	// beside a listener on 127.0.0.1:8080, or a dual-stack [::]:8080) counts,
+	// as it does for net.Listen. The connections a stopped server left in
+	// TIME_WAIT do not: a server restarted at once on its port starts. Set
+	// [Config.ReusePort] to share the address on purpose.
 	Addr string
 	// Protocol is the HTTP protocol version (default Auto — auto-detect H1/H2).
 	Protocol Protocol
@@ -1127,6 +1136,45 @@ type Config struct {
 	// not name a path's methods to a client that has not authenticated sets
 	// DisableAutoOPTIONS and answers OPTIONS in its own middleware or routes.
 	DisableAutoOPTIONS bool
+
+	// ReusePort lets several servers or processes listen on [Config.Addr]:
+	// the kernel shares new connections among them, and each server counts
+	// and drains only its own (its metrics, MaxConns and Shutdown see only
+	// the connections it accepted). The default, false, makes a server refuse
+	// to start on an address another socket already listens on
+	// ([ErrAddrInUse], on every engine); with ReusePort set the epoll,
+	// io_uring and adaptive engines do not check and bind beside the other
+	// listeners as they did before v1.6.0, and the std engine listens with
+	// SO_REUSEPORT.
+	//
+	// Set it on a process that joins a deliberate group: several processes
+	// that serve one port side by side, one per core or one per container
+	// sharing a network namespace, and the restart of a native server without
+	// refusing connections: start the new process on the same address with
+	// ReusePort while the old one serves, then stop the old one. New
+	// connections are not refused across that restart; a request already on
+	// its way on a kept-alive connection when the old process closes it gets
+	// no answer and must be sent again, as with any HTTP/1.1 server
+	// (celeris#1591; see [Server.Shutdown]). On the native engines only the
+	// process that joins needs the option: their listeners always have
+	// SO_REUSEPORT. On the standard engine every process on the address must
+	// set it: its listener has SO_REUSEPORT only with the option. A restart
+	// that hands the socket over through [InheritListener] and
+	// [Server.StartWithListener] (the standard engine's recipe) needs no
+	// ReusePort for its first start. The group is a SO_REUSEPORT group, so it
+	// forms only among listeners of one user that set SO_REUSEPORT; when the
+	// listener on the address does not (net.Listen's, std without the
+	// option) the start fails and the error says the option cannot help.
+	//
+	// The check is made at start: two servers started within milliseconds of
+	// each other in different processes can both pass it (within one process
+	// the second waits for the first and is refused).
+	//
+	// Linux only. On macOS, Windows and FreeBSD a server with ReusePort set
+	// fails to start with an error that says so: their kernels do not split
+	// new connections among the listeners of one port the way Linux does
+	// (FreeBSD's SO_REUSEPORT_LB would, and is not used today).
+	ReusePort bool
 }
 
 // EngineMetrics is a point-in-time snapshot of engine-level performance counters.
@@ -1168,6 +1216,7 @@ func (c Config) toResourceConfig() resource.Config {
 		DisableKeepAlive:     c.DisableKeepAlive,
 		DisableDeferAccept:   c.DisableDeferAccept,
 		Logger:               c.Logger,
+		ReusePort:            c.ReusePort,
 	}
 
 	// Not behind a "> 0" guard, so that Validate sees a negative value: a
