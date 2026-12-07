@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+
+	"golang.org/x/sys/unix"
 )
 
 // listenReusePort1584 listens on addr with SO_REUSEPORT set, as the native
@@ -22,7 +24,7 @@ func listenReusePort1584(addr string) (net.Listener, error) {
 	lc := net.ListenConfig{Control: func(_, _ string, rc syscall.RawConn) error {
 		var serr error
 		if err := rc.Control(func(fd uintptr) {
-			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEPORT, 1)
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
 		}); err != nil {
 			return err
 		}
