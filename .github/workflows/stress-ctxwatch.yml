@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.4"
-      - name: The test under -race, -count=600, at ${{ matrix.arm }}, load ${{ matrix.load }} (third run: the fix of #1593, bot msg_0827cb18424c)
+      - name: The test under -race, -count=600, at ${{ matrix.arm }}, load ${{ matrix.load }} (third run, the fix of PR 1593, bot msg_0827cb18424c)
         shell: bash
         run: |
           set -o pipefail
