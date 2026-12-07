@@ -74,17 +74,17 @@ func refEnds(b []byte, buf int) []int {
 		if len(b)-pos < hl {
 			return ends
 		}
-		switch {
-		case op == 0:
+		switch op {
+		case 0:
 			if !open {
 				return ends
 			}
-		case op == 1 || op == 2:
+		case 1, 2:
 			if open {
 				return ends
 			}
 			wire = 0
-		case op == 8 || op == 9 || op == 10:
+		case 8, 9, 10:
 			if !fin || n > 125 {
 				return ends
 			}
