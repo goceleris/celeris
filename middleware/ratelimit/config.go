@@ -96,12 +96,18 @@ type Config struct {
 
 	// SkipFailedRequests, when true, refunds the token for requests
 	// whose downstream handler returns a status >= 400, or panics. The
-	// token is refunded after c.Next() completes.
+	// token is refunded after c.Next() completes, which can be after the
+	// response has been sent: with a store whose Undo is slow, a client that
+	// retries at once can still be refused. See the test
+	// TestAfterNextLeaves_RefundFollowsResponseOnSlowStore (celeris#1546).
 	SkipFailedRequests bool
 
 	// SkipSuccessfulRequests, when true, refunds the token for requests
 	// whose downstream handler returns a status < 400. The token is
-	// refunded after c.Next() completes.
+	// refunded after c.Next() completes, which can be after the response has
+	// been sent: with a store whose Undo is slow, a client that retries at
+	// once can still be refused. See the test
+	// TestAfterNextLeaves_RefundFollowsResponseOnSlowStore (celeris#1546).
 	SkipSuccessfulRequests bool
 
 	// ErrorHandler is called when a request is rate-limited. The err

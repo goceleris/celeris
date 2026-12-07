@@ -559,6 +559,11 @@ func (c *Context) Blob(code int, contentType string, data []byte) error {
 		c.buffered = true
 		return nil
 	}
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
+	}
 	c.statusCode = code
 	c.written = true
 	c.bytesWritten = len(data)
@@ -634,6 +639,11 @@ func (c *Context) NoContent(code int) error {
 		c.statusCode = code
 		c.buffered = true
 		return nil
+	}
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
 	}
 	c.statusCode = code
 	c.written = true
@@ -838,6 +848,13 @@ func (c *Context) DeleteCookie(name, path string) {
 func (c *Context) Redirect(code int, url string) error {
 	if code < 300 || code > 308 {
 		return fmt.Errorf("%w: %d", ErrInvalidRedirectCode, code)
+	}
+	// Before the header is set: a refused send leaves no Location behind for
+	// the answer that replaces this one.
+	if c.beforeSend.Load() != nil && !c.written && !c.detached && c.bufferDepth == 0 {
+		if err := c.runBeforeSend(); err != nil {
+			return err
+		}
 	}
 	c.SetHeader("location", url)
 	return c.NoContent(code)
@@ -1107,6 +1124,11 @@ func (c *Context) trySendFile(f *os.File, status int, contentType string, offset
 	// Build the header slice: content-type first, then the user headers
 	// already accumulated on the Context. content-length is injected by
 	// the responder. Mirrors c.Blob's header ordering minus content-length.
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return true, err
+		}
+	}
 	headers := make([][2]string, 0, len(c.respHeaders)+1)
 	headers = append(headers, [2]string{"content-type", contentType})
 	headers = append(headers, c.respHeaders...)
@@ -1526,6 +1548,11 @@ func (c *Context) Hijack() (net.Conn, error) {
 	if !ok {
 		return nil, ErrHijackNotSupported
 	}
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return nil, err
+		}
+	}
 	// Before the engine lets go of the connection, and so of its receive
 	// buffer (celeris#733).
 	c.cloneRequestValues()
@@ -1559,6 +1586,17 @@ func (c *Context) Hijack() (net.Conn, error) {
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	if c.stream.OnWSUpgrade == nil {
 		return false
+	}
+	// The upgrade answer is written by the caller, past this Context's response
+	// methods. A refused send reads as "not supported": the caller falls back
+	// to Hijack, which asks the function again. What the function answers the
+	// second time is its own business: the session's lets a send through after
+	// it refused one, so that the error handler's answer is not refused too,
+	// and a WebSocket opened behind a failing session store carries no cookie.
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			return false
+		}
 	}
 	c.stream.OnWSUpgrade(delivery)
 	return true
@@ -1948,18 +1986,46 @@ type StreamWriter struct {
 	// call returns it and touches nothing (celeris#904).
 	refused      error
 	bytesWritten atomic.Int64
-	// used is the owning Context's streamUsed, shared by every StreamWriter
-	// taken on the request. Set by the first WriteHeader, Write, Flush or
-	// Close: from then on the response may be on the wire (celeris#835).
-	used *atomic.Bool
+	// ctx is the Context the writer was taken from: its streamUsed is shared by
+	// every StreamWriter taken on the request, set by the first WriteHeader,
+	// Write, Flush or Close (from then on the response may be on the wire,
+	// celeris#835), and its before-send functions run at that first use
+	// (ctxkit.BeforeSend). A pointer to the Context, not a field of its own:
+	// StreamWriter stays in its 80-byte allocation class for every streamed
+	// response, and stays comparable.
+	ctx *Context
 }
 
 // markUsed records that this request's response may have reached the wire.
-// A load first, so a stream of writes does not store on every chunk.
-func (sw *StreamWriter) markUsed() {
-	if !sw.used.Load() {
-		sw.used.Store(true)
+// A load first, so a stream of writes does not store on every chunk. The first
+// use runs the Context's before-send functions; one that refuses leaves the
+// writer unused (the error is still answered, celeris#835) and refused for good:
+// every later call on it returns the same error and sends nothing.
+func (sw *StreamWriter) markUsed() error {
+	c := sw.ctx
+	if !c.streamUsed.Load() {
+		// On HTTP/2 a first call that arrives once the stream has ended is
+		// refused: this check comes first, whether or not a function is
+		// pending, or the store of the used flag below would mark the next
+		// request's writer as used and skip its before-send functions
+		// (celeris#904). A call that lands after the Context is reused but
+		// before the stream has ended is not refused; it is the invalid shape
+		// of a call after the request ended without Detach, which is invalid
+		// on every engine.
+		if sw.use != nil {
+			if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
+				return stream.ErrStreamEnded
+			}
+		}
+		if c.beforeSend.Load() != nil {
+			if err := c.runBeforeSend(); err != nil {
+				sw.refused = err
+				return err
+			}
+		}
+		c.streamUsed.Store(true)
 	}
+	return nil
 }
 
 // WriteHeader sends the status line and headers. Must be called once before Write.
@@ -1967,7 +2033,9 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	if sw.use != nil {
 		return sw.use.WriteHeaderUse(sw.stream, sw.gen, status, headers)
 	}
@@ -2005,7 +2073,9 @@ func (sw *StreamWriter) Write(data []byte) (int, error) {
 	if sw.refused != nil {
 		return 0, sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return 0, err
+	}
 	var err error
 	if sw.use != nil {
 		err = sw.use.WriteUse(sw.stream, sw.gen, data)
@@ -2061,7 +2131,9 @@ func (sw *StreamWriter) Flush() error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	return sw.streamer.Flush(sw.stream)
 }
 
@@ -2071,7 +2143,9 @@ func (sw *StreamWriter) Close() error {
 	if sw.refused != nil {
 		return sw.refused
 	}
-	sw.markUsed()
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
 	if sw.use != nil {
 		return sw.use.CloseUse(sw.stream, sw.gen)
 	}
@@ -2145,12 +2219,18 @@ func (c *Context) StreamWriter() *StreamWriter {
 	if c.bufferDepth > 0 {
 		return nil
 	}
+	// A writer whose first use was refused (ctxkit.BeforeSend) is still the
+	// response's writer, and stays refused: asking again hands it back, so
+	// a second writer cannot send what the first was refused.
+	if sw := c.streamWriter; sw != nil && sw.refused != nil {
+		return sw
+	}
 	if c.stream == nil {
 		// A Context used after it was released (done() was called, or a
 		// handler kept a Context it never detached). Not a streaming engine's
 		// answer (nil): a refusal, so a goroutine that writes through it gets
 		// an error rather than a nil pointer.
-		return &StreamWriter{refused: stream.ErrStreamEnded, used: &c.streamUsed}
+		return &StreamWriter{refused: stream.ErrStreamEnded, ctx: c}
 	}
 	var rw stream.ResponseWriter
 	var gen uint64
@@ -2164,7 +2244,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 		// against the release's reset, so it cannot see the next use's.
 		var live bool
 		if rw, live = c.stream.UseResponseWriter(c.detachGen); !live {
-			return &StreamWriter{refused: stream.ErrStreamEnded, used: &c.streamUsed}
+			return &StreamWriter{refused: stream.ErrStreamEnded, ctx: c}
 		}
 		gen = c.detachGen
 	}
@@ -2183,7 +2263,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// as its own (BytesWritten).
 	c.extended = true
 	c.written = true
-	sw := &StreamWriter{streamer: s, stream: c.stream, used: &c.streamUsed}
+	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
 	}

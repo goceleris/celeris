@@ -5,9 +5,12 @@ import (
 	"fmt"
 )
 
-// ErrCacheMiss is returned by Get/GetBytes/Touch/CAS when the requested key
-// does not exist on the server. Matches the "NOT_FOUND\r\n" text reply and
-// the StatusKeyNotFound binary status.
+// ErrCacheMiss is returned when a command that reads or changes an existing
+// key finds it missing: Get, GetBytes, Gets, Touch, Delete, Incr, Decr, CAS and
+// CASBytes. It matches the "NOT_FOUND\r\n" text reply and the StatusKeyNotFound
+// binary status of those commands. Replace, Append and Prepend on a missing key
+// return [ErrNotStored] instead, on both protocols, although the binary protocol
+// answers a REPLACE of a missing key with the same StatusKeyNotFound.
 var ErrCacheMiss = errors.New("celeris-memcached: cache miss")
 
 // ErrNotStored is returned by Add/Replace/Append/Prepend when the server
