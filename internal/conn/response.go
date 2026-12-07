@@ -233,7 +233,7 @@ type h1ResponseAdapter struct {
 	scratchDetached bool
 	hijackFn        func() (net.Conn, error)
 	hijacked        bool
-	gate            atomic.Uint32 // orders a StreamWriter call in flight against Detach's swap (swapStream); in what was padding
+	gate            atomic.Uint32 // orders a StreamWriter call in flight against Detach (holdStream); in what was padding
 	respBuf         []byte        // per-connection reusable response buffer, avoids sync.Pool per request
 }
 
@@ -1378,7 +1378,7 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 // The stream gate: what makes "take the StreamWriter, start a goroutine that
 // writes, then Detach" safe on the native HTTP/1 engines.
 //
-// Context.Detach swaps four things on the adapter (swapStream): the write hook,
+// Context.Detach swaps four things on the adapter (switchStream): the write hook,
 // the write-error query, the chunk scratch and the flag that shrinks it. A
 // goroutine that is inside WriteHeader, Write, Flush or Close then reads them.
 // Before Detach the write hook only appends to the connection's send buffer
@@ -1443,7 +1443,7 @@ func (a *h1ResponseAdapter) leaveStream() {
 	a.gate.Add(^uint32(0))
 }
 
-// gateWait is the pause of the loops above and of swapStream between two looks
+// gateWait is the pause of the loops above and of holdStream between two looks
 // at the gate: it gives the goroutine that is being waited for the processor
 // (GOMAXPROCS may be 1), and after a while sleeps, so that waiting for a long
 // append (one chunk of a large Write is copied twice) does not burn a core.
@@ -1455,20 +1455,22 @@ func gateWait(n int) {
 	time.Sleep(20 * time.Microsecond)
 }
 
-// swapStream is the switch Context.Detach makes (detached: the Detach; not: the
-// roll-back of one that panicked, which opens the gate again). It closes the gate,
-// waits for the calls inside to leave, switches the four things in one step, and
-// publishes the result. The calls it waits for run only the pre-Detach hook
-// and the pre-Detach query, and neither can park (see the gate's comment and
-// H1State.SwapStreamHooks), so the wait ends. A call that was already on the
-// detached side (gateSwapped) is not counted and not waited for: the roll-back
-// of a Detach that panicked, with a goroutine already writing through the
-// detached hook, is the one case this does not order.
-func (a *h1ResponseAdapter) swapStream(write func([]byte), q WriteErrQuery, detached bool) {
+// holdStream closes the gate (no new call enters the pre-Detach side) and waits
+// for the calls inside to leave. They run only the pre-Detach hook and query,
+// and neither can park (see H1State.HoldStream), so the wait ends. A call that is
+// already on the detached side (gateSwapped) is not counted and not waited for:
+// the roll-back of a Detach that panicked, with a goroutine already writing
+// through the detached hook, is the one case this does not order. Holding twice
+// is holding once.
+func (a *h1ResponseAdapter) holdStream() {
 	a.gate.Or(gateClosing)
 	for n := 0; a.gate.Load()&gateCount != 0; n++ {
 		gateWait(n)
 	}
+}
+
+// switchStream installs the hook and the query, under holdStream.
+func (a *h1ResponseAdapter) switchStream(write func([]byte), q WriteErrQuery) {
 	a.write = write
 	a.writeErr = q
 	// The stream is detached from here on: its writer lives as long as the
@@ -1478,6 +1480,12 @@ func (a *h1ResponseAdapter) swapStream(write func([]byte), q WriteErrQuery, deta
 	if cap(a.chunkBuf) > chunkScratchKeep {
 		a.chunkBuf = nil
 	}
+}
+
+// releaseStream ends holdStream: detached publishes the detached side (what
+// switchStream installed, ordered by the load of gateSwapped that every call
+// makes first); not detached opens the pre-Detach side again.
+func (a *h1ResponseAdapter) releaseStream(detached bool) {
 	if detached {
 		a.gate.Or(gateSwapped)
 	} else {
