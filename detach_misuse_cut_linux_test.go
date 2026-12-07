@@ -112,7 +112,7 @@ func cutProbe(t *testing.T, proto string, wt time.Duration, detach bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = conn.Write([]byte("GET /s HTTP/1.1\r\nHost: x\r\n\r\n"))
 		br := bufio.NewReader(conn)
 		_, _ = br.ReadString('\n') // the status line; then nothing is read
@@ -141,7 +141,7 @@ func cutProbe(t *testing.T, proto string, wt time.Duration, detach bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		readRest = func() (bool, error) {
 			_, err := io.Copy(io.Discard, resp.Body)
 			return err == nil, err
