@@ -2,6 +2,7 @@ package jwt_test
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 //     registered claims;
 //   - a struct with a Valid of its own keeps its own answer: one that refuses
 //     on the nil pointer refuses, and one that cannot run on the nil pointer
+//     (including one that panics with a value whose printing panics again)
 //     gets the same 401 as the first case.
 
 type contractPtr struct {
@@ -82,6 +84,32 @@ func (m *ContractOwnMid) Valid() error {
 type contractOuterOwn struct {
 	*ContractOwnMid
 	Role string `json:"role"`
+}
+
+// contractBoom is a panic value whose Error panics again with another
+// contractBoom: printing it (fmt's %v) panics a second time. contractBoomCalls
+// counts how often its Error runs.
+type contractBoom struct{}
+
+var contractBoomCalls int
+
+func (contractBoom) Error() string {
+	contractBoomCalls++
+	panic(contractBoom{})
+}
+
+// contractOwnBoom has a Valid of its own that panics with a contractBoom on
+// the nil pointer.
+type contractOwnBoom struct {
+	*jwt.RegisteredClaims
+	Role string `json:"role"`
+}
+
+func (c *contractOwnBoom) Valid() error {
+	if c.RegisteredClaims == nil {
+		panic(contractBoom{})
+	}
+	return c.RegisteredClaims.Valid()
 }
 
 // isNilEmbeddedRefusal reports whether err carries the refusal of a token
@@ -198,6 +226,50 @@ func TestNoRegisteredClaimsOwnValidKeeps401(t *testing.T) {
 			want401(t, err)
 			if !isNilEmbeddedRefusal(err) {
 				t.Errorf("error does not say what the token lacks and how to accept it: %v", err)
+			}
+		})
+	}
+}
+
+// An own Valid that panics with a value whose printing panics again gets the
+// 401 too: the recovered value is never printed, so no second panic leaves
+// the middleware and the value's Error never runs. (v1.5.x and main before
+// #1624 printed the recovered value with %v; with this value that print
+// panicked again and the panic left ParseWithClaims and jwt.New.)
+func TestNoRegisteredClaimsOwnValidPanicValueIsNotPrinted(t *testing.T) {
+	opts := map[string][]jwt.ParserOption{
+		"no option": nil,
+		"leeway":    {jwt.WithLeeway(time.Minute)},
+		"issuer":    {jwt.WithIssuer("https://auth.example")},
+	}
+	for on, o := range opts {
+		t.Run(on, func(t *testing.T) {
+			contractBoomCalls = 0
+			var (
+				err     error
+				seen    jwt.Claims
+				escaped string
+			)
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						escaped = fmt.Sprintf("%T", r) // never %v: printing it panics
+					}
+				}()
+				_, seen, err = serveNoRegistered(t, func() jwt.Claims { return &contractOwnBoom{} }, o)
+			}()
+			if escaped != "" {
+				t.Fatalf("a panic of type %s left the middleware, want a 401", escaped)
+			}
+			if seen != nil {
+				t.Fatal("the handler was reached")
+			}
+			want401(t, err)
+			if !isNilEmbeddedRefusal(err) {
+				t.Errorf("error does not say what the token lacks and how to accept it: %v", err)
+			}
+			if contractBoomCalls != 0 {
+				t.Errorf("the recovered value's Error ran %d times, want 0", contractBoomCalls)
 			}
 		})
 	}

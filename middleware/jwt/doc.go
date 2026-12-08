@@ -38,11 +38,13 @@
 // claim from [MapClaims], from [RegisteredClaims], or from your own claims
 // struct when it embeds [RegisteredClaims].
 //
-// A claims struct that embeds *[RegisteredClaims] (or reaches it through
-// another pointer) refuses, with a 401 that says why, a token that carries no
-// registered claims, unless it has a Valid of its own that does not read
-// through that nil pointer; embedding [RegisteredClaims] by value accepts such
-// a token.
+// A token that carries no registered claims is refused (401) by every claims
+// type when [WithIssuer], [WithAudience] or [WithSubject] is set; without
+// them, a claims struct's own Valid decides, an own Valid that panics gives a
+// 401, and the Valid promoted from [RegisteredClaims] accepts the token when
+// the struct embeds [RegisteredClaims] by value but refuses it with a 401 that
+// says why when the struct reaches it through a pointer (*[RegisteredClaims]
+// or another embedded pointer).
 //
 // A token without an exp claim is accepted; there is no option to require
 // one yet. Set exp when you issue a token.
