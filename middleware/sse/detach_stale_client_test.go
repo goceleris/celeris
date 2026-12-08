@@ -93,7 +93,7 @@ func TestStaleClientDoesNotReachNextRequest(t *testing.T) {
 		}
 		// a stale Close must not close B's stream either
 		_ = a.Close()
-		if b.closed || ctxB.Err() != nil {
+		if b.state == clientClosed || ctxB.Err() != nil {
 			t.Fatalf("round %d: a stale Close reached B", i)
 		}
 		cancelB()
