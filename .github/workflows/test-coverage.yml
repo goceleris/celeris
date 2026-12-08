@@ -63,7 +63,7 @@ jobs:
     # first invocation took 765 to 866 s of wall time (runs 41259965862, 41262675953 and
     # 41268784922) for binaries of at most 401.0 s (epoll) and 322.8 s (./test/server),
     # the rest being builds and the packages queued behind the slowest. At their own
-    # limits the steps are 600 s and 540 s (the root step's two invocations: the other
+    # limits the steps are 600 s and 780 s (the root step's two invocations: the other
     # packages, then ./test/server), 780 s (iouring) and 4 x 120 s (middleware), 40 min
     # (it was 36 min of 40 before the root step went to 600 s and the iouring step to
     # 780 s, 30 before ./test/server got an invocation of its own, and 40 while the root
@@ -172,7 +172,11 @@ jobs:
           # -timeout applies to each test binary. A new root test that is in no shard lands here until it is listed in
           # .github/root-test-shards.txt. timeout-headroom.sh prints the longest
           # package's share of the timeout and warns above 75% (450 s). Refs #890.
-          # ./test/server, below, took 302.6 to 322.8 s of its 540 s (67% over the longest).
+          # ./test/server, below, took 302.6 to 322.8 s when its limit was set at 540 s. By 8 Dec 2026
+          # it took 430.3 s on main (0b828e45) and about 534 s with #1573's shutdown tests merged in,
+          # so 540 s passed or failed by seconds: the limit is 780 s, about 1.45 times that 534 s.
+          # Sharding ./test/server is the lasting fix (see the issue on it). The step limits still
+          # add up to 44 min (600 + 780 + 780 + 4 x 120 s) inside the job's 45.
           root_timeout=600
           # shellcheck disable=SC2086  # word-splitting is intentional -- `go test` wants one package per arg
           go test -race -count=1 -timeout="${root_timeout}s" -covermode=atomic -skip "$skip" \
@@ -184,7 +188,7 @@ jobs:
           # per package. A second profile of the same upload (the root upload below
           # names both files), so the upload count stays what codecov.yml waits for.
           # -p 1 is moot with one package; the skip regex is the same as above.
-          server_timeout=540
+          server_timeout=780
           go test -race -count=1 -timeout="${server_timeout}s" -covermode=atomic -skip "$skip" \
             -coverpkg=github.com/goceleris/celeris \
             -coverprofile="$RUNNER_TEMP/cover-root-server.out" "$COVER_SERVER_STEP" 2>&1 | tee /tmp/cover-server.log
