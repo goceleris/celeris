@@ -1,9 +1,13 @@
 package memcachedstore
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	celmc "github.com/goceleris/celeris/driver/memcached"
 	"github.com/goceleris/celeris/middleware/internal/fakememcached"
@@ -218,5 +222,105 @@ func TestConcurrentUndoNoErrorUnderCASContention(t *testing.T) {
 	}
 	if spent != undoers {
 		t.Fatalf("after %d Undo calls: %d tokens spendable, want %d", undoers, spent, undoers)
+	}
+}
+
+// runSustained hammers one key from callers goroutines for d and returns
+// how many calls were allowed and how long the run took.
+func runSustained(t *testing.T, s *Store, key string, callers int, d time.Duration) (int64, time.Duration) {
+	t.Helper()
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	deadline := start.Add(d)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				if ok, _, _, err := s.Allow(key); err == nil && ok {
+					allowed.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return allowed.Load(), time.Since(start)
+}
+
+// sustainedCeiling is the most a token bucket may admit over elapsed:
+// the burst plus refill. The slack covers integer rounding only; the
+// check is an upper bound, because CAS losses legitimately over-throttle.
+func sustainedCeiling(burst int, rps float64, elapsed time.Duration) int64 {
+	const slack = 2
+	return int64(float64(burst)+elapsed.Seconds()*rps) + slack
+}
+
+// TestSustainedLoadRespectsRateUpperBound: 16 callers on one key for 2 s
+// at 200 tokens/s with burst 1. Retries must not let the bucket refill
+// more than the configured rate allows.
+func TestSustainedLoadRespectsRateUpperBound(t *testing.T) {
+	c := newTestClient(t)
+	s, err := New(c, Options{RPS: 200, Burst: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
+	if max := sustainedCeiling(1, 200, elapsed); got > max {
+		t.Fatalf("sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, max, s.RetriesTotal())
+	}
+}
+
+// TestAllowNeverMovesBucketLastBackward seeds a bucket whose last is in the
+// future and checks that one Allow does not write last back to an earlier
+// time. A stale now from before a retry would do exactly that.
+func TestAllowNeverMovesBucketLastBackward(t *testing.T) {
+	c := newTestClient(t)
+	s, err := New(c, Options{RPS: 1, Burst: 5})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	full := s.prefix + "lastback"
+	future := time.Now().Add(2 * time.Second).UnixNano()
+	var buf [16]byte
+	if err := c.SetBytes(ctx, full, encodeBucketInto(buf[:], bucketState{last: future, tokens: 3}), s.ttl); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, _, _, err := s.Allow("lastback"); err != nil {
+		t.Fatalf("Allow: %v", err)
+	}
+	item, err := c.Gets(ctx, full)
+	if err != nil {
+		t.Fatalf("Gets: %v", err)
+	}
+	st, err := decodeBucket(item.Value)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if st.last < future {
+		t.Fatalf("bucket last moved backward: %d < seeded %d", st.last, future)
+	}
+}
+
+// TestIsCASRetryCoversVanishedKey: a CAS that finds the key gone (expiry
+// or eviction between Gets and CAS) must retry, like a lost race. The
+// vanished-key case fails if isCASRetry drops ErrCacheMiss.
+func TestIsCASRetryCoversVanishedKey(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"lost race", celmc.ErrCASConflict, true},
+		{"vanished key", celmc.ErrCacheMiss, true},
+		{"wrapped vanished key", fmt.Errorf("cas: %w", celmc.ErrCacheMiss), true},
+		{"not stored is handled elsewhere", celmc.ErrNotStored, false},
+		{"other fault", errors.New("boom"), false},
+	}
+	for _, tc := range cases {
+		if got := isCASRetry(tc.err); got != tc.want {
+			t.Errorf("%s: isCASRetry = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

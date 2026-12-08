@@ -145,6 +145,14 @@ func (s *Store) Allow(key string) (bool, int, time.Time, error) {
 			return false, 0, time.Time{}, err
 		}
 
+		// A retry can read a bucket last written by a caller that started
+		// after this call's now. Refilling from the older now and writing
+		// last back would let that span be refilled a second time, so the
+		// later time wins. Undo does not refill and writes last unchanged.
+		if state.last > now {
+			now = state.last
+		}
+
 		// Refill.
 		if elapsed := float64(now-state.last) / 1e9; elapsed > 0 {
 			state.tokens += elapsed * s.rps
@@ -235,7 +243,7 @@ func (s *Store) Undo(key string) error {
 
 // isCASRetry reports whether a failed CAS means "try again" rather than a
 // store fault. ErrCASConflict is a lost race: another writer changed the
-// bucket between our Gets and CAS. ErrCacheMiss is the key expiring or
+// bucket between the Gets and the CAS. ErrCacheMiss is the key expiring or
 // being evicted in that same window; the next Gets sees the miss and takes
 // the first-write path (Allow) or finds nothing to undo (Undo).
 func isCASRetry(err error) bool {

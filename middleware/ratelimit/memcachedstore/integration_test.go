@@ -146,3 +146,19 @@ func TestRatelimitMemcachedLive_ConcurrentNoErrorUnderCAS(t *testing.T) {
 		t.Fatalf("live after 3 Undo: %d spendable, want 3", spent)
 	}
 }
+
+// TestRatelimitMemcachedLive_SustainedRateUpperBound: sustained contention
+// on one key against a real server must not admit more than the rate
+// allows (upper bound only; CAS losses may over-throttle).
+func TestRatelimitMemcachedLive_SustainedRateUpperBound(t *testing.T) {
+	c := newLiveClient(t)
+	prefix := fmt.Sprintf("rl-live-%d:", time.Now().UnixNano())
+	s, err := New(c, Options{KeyPrefix: prefix, RPS: 200, Burst: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
+	if max := sustainedCeiling(1, 200, elapsed); got > max {
+		t.Fatalf("live sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, max, s.RetriesTotal())
+	}
+}
