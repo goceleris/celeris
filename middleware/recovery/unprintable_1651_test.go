@@ -3,6 +3,7 @@ package recovery
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -87,4 +88,31 @@ func TestRecoveryUnprintablePanicValue1651(t *testing.T) {
 			t.Fatalf("err = %v, want ErrPanicResponseCommitted naming the value's type", err)
 		}
 	})
+}
+
+// formatterError1651 is an error whose Format prints something other than its
+// Error. The middleware logs an error panic value by its Error method, as it
+// did before celeris#1651: the fix for a value that cannot be printed must not
+// change what a printable one prints.
+type formatterError1651 struct{}
+
+func (formatterError1651) Error() string              { return "the Error text" }
+func (formatterError1651) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("the Format text")) }
+
+// TestRecoveryLogsAnErrorByItsErrorMethod1651 pins that an error panic value
+// is logged with its Error text, not fmt's Format text.
+func TestRecoveryLogsAnErrorByItsErrorMethod1651(t *testing.T) {
+	if fmt.Sprint(formatterError1651{}) != "the Format text" {
+		t.Fatal("premise: fmt must print the Format text for formatterError1651")
+	}
+	buf := &bytes.Buffer{}
+	mw := New(Config{Logger: slog.New(slog.NewTextHandler(buf, nil))})
+	chain := []celeris.HandlerFunc{mw, func(*celeris.Context) error { panic(formatterError1651{}) }}
+	rec, err := testutil.RunChain(t, chain, "GET", "/boom")
+	testutil.AssertNoError(t, err)
+	testutil.AssertStatus(t, rec, 500)
+	out := buf.String()
+	if !strings.Contains(out, `error="the Error text"`) || strings.Contains(out, "the Format text") {
+		t.Errorf("the panic record does not carry the Error text alone:\n%s", out)
+	}
 }

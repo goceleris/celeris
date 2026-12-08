@@ -129,7 +129,7 @@ func New(config ...Config) celeris.HandlerFunc {
 						slog.String("path", ls.path),
 						slog.String("error", ls.panicVal),
 					)
-					retErr = fmt.Errorf("%w: %s", ErrPanicContextCancelled, pl.panicVal)
+					retErr = fmt.Errorf("%w: %s", ErrPanicContextCancelled, safefmt.Sprint(r))
 					return
 				}
 
@@ -144,7 +144,7 @@ func New(config ...Config) celeris.HandlerFunc {
 						slog.String("path", ls.path),
 						slog.String("error", ls.panicVal),
 					)
-					retErr = fmt.Errorf("%w: %s", ErrPanicResponseCommitted, pl.panicVal)
+					retErr = fmt.Errorf("%w: %s", ErrPanicResponseCommitted, safefmt.Sprint(r))
 					return
 				}
 
@@ -156,15 +156,21 @@ func New(config ...Config) celeris.HandlerFunc {
 	}
 }
 
-// formatPanic converts a recovered panic value to a string. A value whose
-// Error, String or Format method panics, even while its own panic is being
-// printed, gets a text with its type instead (celeris#1651): the middleware
-// must answer the request, not panic again from its deferred recover.
+// formatPanic converts a recovered panic value to a string: a string as it
+// is, an error by its Error method, anything else as fmt prints it. A value
+// whose Error, String or Format method panics, even while its own panic is
+// being printed, gets a text with its type instead (celeris#1651): the
+// middleware must answer the request, not panic again from its deferred
+// recover. Every value whose methods do not panic reads as before.
 func formatPanic(r any) string {
-	if v, ok := r.(string); ok {
+	switch v := r.(type) {
+	case string:
 		return v
+	case error:
+		return safefmt.Error(v)
+	default:
+		return safefmt.Sprint(r)
 	}
-	return safefmt.Sprint(r)
 }
 
 // panicLog holds what the middleware logs for one panic: the method, the
@@ -225,7 +231,7 @@ func handleBrokenPipe(c *celeris.Context, r any, pl *panicLog, log *slog.Logger,
 	if brokenPipeHandler != nil {
 		return brokenPipeHandler(c, r)
 	}
-	return fmt.Errorf("%w: %s", ErrBrokenPipe, pl.panicVal)
+	return fmt.Errorf("%w: %s", ErrBrokenPipe, safefmt.Sprint(r))
 }
 
 // logPanic logs the panic with a stack trace of up to stackSize bytes

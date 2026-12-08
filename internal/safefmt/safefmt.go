@@ -22,9 +22,28 @@ import "fmt"
 func Sprint(v any) (s string) {
 	defer func() {
 		if recover() != nil {
-			// %T reads the type through reflect and calls no method of v.
-			s = fmt.Sprintf("panic value of type %T (its Error, String or Format method panicked)", v)
+			s = fallback(v)
 		}
 	}()
 	return fmt.Sprint(v)
+}
+
+// Error returns err.Error(): the Error method itself, not fmt's view of err,
+// so an error that is also a fmt.Formatter or a fmt.Stringer reads as its
+// Error says, byte for byte. When Error panics, it returns the same fixed text
+// as Sprint. It is for a site that called err.Error() on a recovered value and
+// must keep printing exactly that.
+func Error(err error) (s string) {
+	defer func() {
+		if recover() != nil {
+			s = fallback(err)
+		}
+	}()
+	return err.Error()
+}
+
+// fallback is the text for a value that cannot be printed. %T reads the type
+// through reflect and calls no method of v.
+func fallback(v any) string {
+	return fmt.Sprintf("panic value of type %T (its Error, String or Format method panicked)", v)
 }

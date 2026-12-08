@@ -68,7 +68,60 @@ func TestSprint1651(t *testing.T) {
 	}
 }
 
-// TestSprintReRepanicsInFmt1651 pins the premise: fmt.Sprint itself panics on
+// formatterError is an error whose Format prints something other than its
+// Error: Error must return the Error text, as err.Error() does.
+type formatterError struct{}
+
+func (formatterError) Error() string              { return "the Error text" }
+func (formatterError) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("the Format text")) }
+func (formatterError) String() string             { return "the String text" }
+
+// errorStringPanic's Error panics with a string: Error recovers it.
+type errorStringPanic struct{}
+
+func (errorStringPanic) Error() string { panic("boom") }
+
+// nilDerefError's Error dereferences its receiver.
+type nilDerefError struct{ s string }
+
+func (e *nilDerefError) Error() string { return e.s }
+
+func TestError1651(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"plain error", errors.New("bad"), "bad"},
+		{"Formatter and Stringer: the Error text", formatterError{}, "the Error text"},
+		{"Error panics with a string", errorStringPanic{}, "panic value of type safefmt.errorStringPanic (its Error, String or Format method panicked)"},
+		{"Error panics with itself", &selfPanic{}, "panic value of type *safefmt.selfPanic (its Error, String or Format method panicked)"},
+		{"nil pointer receiver", (*nilDerefError)(nil), "panic value of type *safefmt.nilDerefError (its Error, String or Format method panicked)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Error(tc.err); got != tc.want {
+				t.Errorf("Error = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// The premise of the Formatter case: fmt would print the Format text.
+	if s := fmt.Sprint(formatterError{}); s != "the Format text" {
+		t.Fatalf("fmt.Sprint(formatterError{}) = %q; the case no longer tells Error from fmt", s)
+	}
+}
+
+// TestErrorAllocsAsMethod1651: Error allocates what err.Error() allocates.
+func TestErrorAllocsAsMethod1651(t *testing.T) {
+	var err error = formatterError{}
+	want := testing.AllocsPerRun(200, func() { _ = err.Error() })
+	got := testing.AllocsPerRun(200, func() { _ = Error(err) })
+	if got != want {
+		t.Errorf("Error allocs = %v, err.Error() = %v", got, want)
+	}
+}
+
+// TestFmtSprintRepanics1651 pins the premise: fmt.Sprint itself panics on
 // the value, so the fallback is what stands between it and the process.
 func TestFmtSprintRepanics1651(t *testing.T) {
 	panicked := func() (p bool) {
