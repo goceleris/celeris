@@ -41,14 +41,14 @@ func TestPlanIsPlannedForTheMemlockCappedCount(t *testing.T) {
 			var asked int
 			old := planWorkerCPUs
 			t.Cleanup(func() { planWorkerCPUs = old })
-			planWorkerCPUs = func(n int) platform.CPUPlan {
+			planWorkerCPUs = func(n int, _ bool) platform.CPUPlan {
 				asked = n
 				return platform.CPUPlan{CPUs: slices.Clone(cpus[:n]), Allowed: cpus}
 			}
 			ceiling(tc.ceiling)
 			var buf bytes.Buffer
 			log := slog.New(slog.NewTextHandler(&buf, nil))
-			plan := planWithinMemlock(12, log)
+			plan := planWithinMemlock(12, false, log)
 			if asked != tc.wantN {
 				t.Errorf("the planner was asked for %d workers, want %d", asked, tc.wantN)
 			}
@@ -76,9 +76,9 @@ func TestMemlockCappedPlanIsThePlanForTheCappedCount(t *testing.T) {
 	for _, c := range []int{1, 2, 3, 5} {
 		old := memlockCeiling
 		memlockCeiling = func() int { return c }
-		got := planWithinMemlock(8, nil)
+		got := planWithinMemlock(8, false, nil)
 		memlockCeiling = old
-		want := platform.PlanWorkerCPUs(c)
+		want := platform.PlanWorkerCPUs(c, false)
 		if !slices.Equal(got.CPUs, want.CPUs) {
 			t.Errorf("ceiling %d: the plan = %v, the plan for the capped count = %v", c, got.CPUs, want.CPUs)
 		}

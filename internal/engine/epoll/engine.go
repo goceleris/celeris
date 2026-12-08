@@ -213,7 +213,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// worker, GOMAXPROCS by default, on every host: the CPUs' capacities
 	// (big.LITTLE) do not enter it, and a loop is never planned outside the
 	// allowed set.
-	plan := planWorkerCPUs(resolved.Workers)
+	plan := planWorkerCPUs(resolved.Workers, false)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
 

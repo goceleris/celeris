@@ -18,6 +18,9 @@ type fakeHost struct {
 	t       *testing.T
 	allowed []int
 	nodes   [][]int
+	// caps, when set, is the capacity each CPU exports (a CPU missing from
+	// it exports none), and the plan is asked to place by capacity.
+	caps map[int]int
 }
 
 func newFakeHost(t *testing.T, allowed []int) *fakeHost {
@@ -26,10 +29,17 @@ func newFakeHost(t *testing.T, allowed []int) *fakeHost {
 }
 
 func (h *fakeHost) src() planSource {
-	return planSource{
+	src := planSource{
 		allowed:  func() ([]int, error) { return h.allowed, nil },
 		nodeCPUs: h.nodes,
 	}
+	if h.caps != nil {
+		src.capacity = func(cpu int) (int, bool) {
+			v, ok := h.caps[cpu]
+			return v, ok && v > 0
+		}
+	}
+	return src
 }
 
 func rng(lo, hi int) []int {
@@ -50,8 +60,8 @@ func eq(t *testing.T, what string, got, want any) {
 // msr1 is the arm64 big.LITTLE host the loop plan was decided on: 12 CPUs,
 // 0-1 and 6-11 Cortex-A720s, 2-5 Cortex-A520s (celeris#1036 kept loops off
 // those four; v1.6.0 puts one pinned loop on every allowed CPU again, as
-// v1.5.11 did). The planner reads no capacity: the CPUs' kinds are not an
-// input, so the tests name only the mask.
+// v1.5.11 did). A plan not asked to place by capacity reads none, so these
+// tests name only the mask; TestPlanByCapacity* give it msr1's capacities.
 const msr1CPUs = 12
 
 // The decision: on the 12-CPU big.LITTLE host with the whole mask the default
@@ -291,7 +301,7 @@ func TestPlanWorkerCPUsOnTheRealHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sched_getaffinity: %v", err)
 	}
-	p := PlanWorkerCPUs(len(allowed) + 3)
+	p := PlanWorkerCPUs(len(allowed)+3, false)
 	if len(p.CPUs) != len(allowed)+3 {
 		t.Fatalf("plan has %d entries", len(p.CPUs))
 	}
@@ -384,4 +394,88 @@ func TestPlanCPUQuotaWithTheWholeMask(t *testing.T) {
 	h := newFakeHost(t, rng(0, msr1CPUs-1))
 	eq(t, "quota of 2 CPUs", planWorkerCPUs(2, h.src()).CPUs, []int{0, 1})
 	eq(t, "quota of 6 CPUs", planWorkerCPUs(6, h.src()).CPUs, rng(0, 5))
+}
+
+// msr1Caps are msr1's CPU capacities as its kernel exports them: 0-1 1024,
+// 10-11 984, 6-7 905, 8-9 866, the little 2-5 279.
+func msr1Caps() map[int]int {
+	return map[int]int{0: 1024, 1: 1024, 2: 279, 3: 279, 4: 279, 5: 279, 6: 905, 7: 905, 8: 866, 9: 866, 10: 984, 11: 984}
+}
+
+// On a host whose CPUs differ in capacity a plan asked to place by capacity is
+// fastest first (capacity descending, then CPU number): the default count puts
+// a loop on every CPU, a lower count (a Workers set lower, a CPU quota) leaves
+// the slowest CPUs without one, and a higher count wraps round-robin in that
+// order, the fastest CPUs taking a second loop first. The plan carries the
+// capacities.
+func TestPlanByCapacityFastestFirst(t *testing.T) {
+	h := newFakeHost(t, rng(0, msr1CPUs-1))
+	h.caps = msr1Caps()
+	order := []int{0, 1, 10, 11, 6, 7, 8, 9, 2, 3, 4, 5}
+	p := planWorkerCPUs(12, h.src())
+	eq(t, "12 workers", p.CPUs, order)
+	if p.Capacity != CapacityDiffer || !reflect.DeepEqual(p.Capacities, msr1Caps()) {
+		t.Errorf("capacity state %v, capacities %v: want differ and msr1's", p.Capacity, p.Capacities)
+	}
+	eq(t, "8 workers: the little CPUs get none", planWorkerCPUs(8, h.src()).CPUs, order[:8])
+	eq(t, "a quota of 4 CPUs: the 4 fastest", planWorkerCPUs(4, h.src()).CPUs, []int{0, 1, 10, 11})
+	eq(t, "13 workers", planWorkerCPUs(13, h.src()).CPUs, append(slices.Clone(order), 0))
+	eq(t, "16 workers", planWorkerCPUs(16, h.src()).CPUs, append(slices.Clone(order), 0, 1, 10, 11))
+	eq(t, "24 workers", planWorkerCPUs(24, h.src()).CPUs, append(slices.Clone(order), order...))
+}
+
+// The mask still bounds the plan: the capacities order the allowed CPUs only.
+func TestPlanByCapacityInsideTheMask(t *testing.T) {
+	h := newFakeHost(t, []int{2, 3, 6, 7})
+	h.caps = msr1Caps()
+	eq(t, "mask 2,3,6,7", planWorkerCPUs(4, h.src()).CPUs, []int{6, 7, 2, 3})
+	eq(t, "mask 2,3,6,7, 2 workers", planWorkerCPUs(2, h.src()).CPUs, []int{6, 7})
+	h = newFakeHost(t, []int{2, 3, 4, 5})
+	h.caps = msr1Caps()
+	p := planWorkerCPUs(4, h.src())
+	eq(t, "the little CPUs alone", p.CPUs, []int{2, 3, 4, 5})
+	if p.Capacity != CapacityAlike || p.Capacities != nil {
+		t.Errorf("a mask of alike CPUs: state %v, capacities %v, want alike and nil", p.Capacity, p.Capacities)
+	}
+}
+
+// Every other host, and a plan not asked, is the ascending order, and the plan
+// says why it carries no capacities.
+func TestPlanByCapacityOnlyWhereTheyDiffer(t *testing.T) {
+	asc := rng(0, msr1CPUs-1)
+	cases := []struct {
+		name string
+		caps map[int]int
+		want CapacityState
+	}{
+		{"not asked", nil, CapacityNotAsked},
+		{"alike", map[int]int{0: 1024, 1: 1024, 2: 1024, 3: 1024, 4: 1024, 5: 1024, 6: 1024, 7: 1024, 8: 1024, 9: 1024, 10: 1024, 11: 1024}, CapacityAlike},
+		{"absent", map[int]int{}, CapacityAbsent},
+		{"partial", map[int]int{0: 1024, 1: 1024, 2: 279}, CapacityPartial},
+		{"a value that does not read", func() map[int]int { m := msr1Caps(); m[4] = 0; return m }(), CapacityPartial},
+	}
+	for _, c := range cases {
+		h := newFakeHost(t, asc)
+		h.caps = c.caps
+		for _, n := range []int{4, 12, 13} {
+			p := planWorkerCPUs(n, h.src())
+			want := make([]int, n)
+			for i := range want {
+				want[i] = asc[i%len(asc)]
+			}
+			eq(t, c.name+": "+strconv.Itoa(n)+" workers", p.CPUs, want)
+			if p.Capacity != c.want || p.Capacities != nil {
+				t.Errorf("%s: state %v, capacities %v, want %v and nil", c.name, p.Capacity, p.Capacities, c.want)
+			}
+		}
+	}
+}
+
+// On a host with several NUMA nodes whose CPUs differ, the capacities order
+// first and the nodes in turn within one capacity.
+func TestPlanByCapacityWithNUMANodes(t *testing.T) {
+	h := newFakeHost(t, rng(0, 7))
+	h.nodes = [][]int{rng(0, 3), rng(4, 7)}
+	h.caps = map[int]int{0: 279, 1: 279, 2: 1024, 3: 1024, 4: 279, 5: 279, 6: 1024, 7: 1024}
+	eq(t, "two nodes", planWorkerCPUs(8, h.src()).CPUs, []int{2, 6, 3, 7, 0, 4, 1, 5})
 }

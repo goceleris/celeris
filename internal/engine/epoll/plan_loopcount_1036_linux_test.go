@@ -50,7 +50,7 @@ func TestLoopCountIsThePlanLength1036(t *testing.T) {
 			// The default is GOMAXPROCS (two at least): on a small runner the
 			// plan holds one fewer than it is asked for.
 			planLen := tc.planLen
-			planWorkerCPUs = func(n int) platform.CPUPlan {
+			planWorkerCPUs = func(n int, _ bool) platform.CPUPlan {
 				gotN = n
 				planLen = max(min(tc.planLen, n-1), 1)
 				want = make([]int, planLen)
@@ -119,7 +119,7 @@ func TestEpollServesOnOneLoop1036(t *testing.T) {
 	}
 	old := planWorkerCPUs
 	defer func() { planWorkerCPUs = old }()
-	planWorkerCPUs = func(int) platform.CPUPlan {
+	planWorkerCPUs = func(int, bool) platform.CPUPlan {
 		return platform.CPUPlan{CPUs: []int{cpus[len(cpus)-1]}, Allowed: cpus}
 	}
 	var log lockedBuf

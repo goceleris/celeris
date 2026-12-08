@@ -19,8 +19,8 @@ var planWorkerCPUs = platform.PlanWorkerCPUs
 // planWithinMemlock plans the workers a start can fund: the request cut to
 // what RLIMIT_MEMLOCK allows (capWorkersToMemlock logs the cut, only when it
 // binds), one loop per worker on the process's allowed CPUs.
-func planWithinMemlock(requested int, logger *slog.Logger) platform.CPUPlan {
-	return planWorkerCPUs(capWorkersToMemlock(requested, logger))
+func planWithinMemlock(requested int, byCapacity bool, logger *slog.Logger) platform.CPUPlan {
+	return planWorkerCPUs(capWorkersToMemlock(requested, logger), byCapacity)
 }
 
 // pinFailures collects the workers whose pin failed until the engine logs them

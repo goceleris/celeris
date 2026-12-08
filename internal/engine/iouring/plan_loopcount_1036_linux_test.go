@@ -47,7 +47,7 @@ func TestLoopCountIsThePlanLength1036(t *testing.T) {
 			defer func() { planWorkerCPUs = old }()
 			var gotN int
 			var stub []int
-			planWorkerCPUs = func(n int) platform.CPUPlan {
+			planWorkerCPUs = func(n int, _ bool) platform.CPUPlan {
 				gotN = n
 				stub = make([]int, max(min(tc.planLen, n-1), 1))
 				for i := range stub {
