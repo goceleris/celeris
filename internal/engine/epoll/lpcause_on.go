@@ -22,14 +22,20 @@ package epoll
 //     held (stream.OutboundBudget is 4 MiB: at or over it, new streams of that
 //     connection run on the shared HTTP/2 goroutine pool, not inline);
 //   - pool_seen: how many samples found a connection of this loop with a
-//     handler running on that pool.
+//     handler running on that pool;
+//   - rq: the longest time an HTTP/2 connection of this loop had request bytes
+//     in its socket that the loop had not read yet (SIOCINQ above 0 at every
+//     sample: the loop is not keeping up with that connection), with the
+//     unread bytes at that moment; inq_max and outq_max are the most bytes
+//     seen unread in a socket of this loop and unsent or unacknowledged in
+//     its send queue (SIOCOUTQ: what the client has not taken yet).
 //
 // The HTTP/2 figures are sampled at most once per millisecond per loop, after
 // the loop's H2 write-queue drain, so an age is known to about a millisecond
 // (plus the loop's own batch time, reported beside it). One line per loop to
 // stderr when the loop shuts down:
 //
-//	LPCAUSE loop=<i> cpu=<c> capacity=<cap|na> accepted=<n> requests=<n> bytes_read=<n> bytes_written=<n> batch_max_us=<n> batch_max_events=<n> batch_max_conns=<n> batches=<n> ob_max_us=<n> ob_max_streams=<n> ob_max_held=<n> wb_max_us=<n> wb_max_streams=<n> wb_max_held=<n> held_max=<n> pool_seen=<n> h2_samples=<n> h2_conns_max=<n>
+//	LPCAUSE loop=<i> cpu=<c> capacity=<cap|na> accepted=<n> requests=<n> bytes_read=<n> bytes_written=<n> batch_max_us=<n> batch_max_events=<n> batch_max_conns=<n> batches=<n> ob_max_us=<n> ob_max_streams=<n> ob_max_held=<n> wb_max_us=<n> wb_max_streams=<n> wb_max_held=<n> held_max=<n> pool_seen=<n> h2_samples=<n> h2_conns_max=<n> rq_max_us=<n> rq_max_inq=<n> inq_max=<n> outq_max=<n>
 //
 // Every counter is written only by its own loop's thread; the line is written
 // by that thread on its way out. The counters live in a package-level array
@@ -41,6 +47,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/mono"
@@ -55,6 +63,7 @@ const lpcMaxLoops = 1024
 type lpcH2Since struct {
 	ob int64
 	wb int64
+	rq int64
 }
 
 type lpcLoopCounts struct {
@@ -81,6 +90,10 @@ type lpcLoopCounts struct {
 	wbMaxHeld    int64
 	heldMax      int64
 	poolSeen     uint64
+	rqMaxNs      int64
+	rqMaxInq     int
+	inqMax       int
+	outqMax      int
 	since        map[*connState]*lpcH2Since
 
 	_ [64]byte // no false sharing between loops
@@ -163,6 +176,14 @@ func lpcH2Sample(l *Loop) {
 		}
 		held, poolRunning, streams, ob := conn.LPCDiagH2(cs.h2State)
 		wb := cs.writePos < len(cs.writeBuf)
+		inq, _ := unix.IoctlGetInt(cs.fd, unix.SIOCINQ)
+		outq, _ := unix.IoctlGetInt(cs.fd, unix.SIOCOUTQ)
+		if inq > c.inqMax {
+			c.inqMax = inq
+		}
+		if outq > c.outqMax {
+			c.outqMax = outq
+		}
 		if held > c.heldMax {
 			c.heldMax = held
 		}
@@ -182,6 +203,15 @@ func lpcH2Sample(l *Loop) {
 			}
 		} else {
 			s.ob = 0
+		}
+		if inq > 0 {
+			if s.rq == 0 {
+				s.rq = now
+			} else if d := now - s.rq; d > c.rqMaxNs {
+				c.rqMaxNs, c.rqMaxInq = d, inq
+			}
+		} else {
+			s.rq = 0
 		}
 		if wb {
 			if s.wb == 0 {
@@ -219,9 +249,9 @@ func lpcReport(l *Loop) {
 	fmt.Fprintf(os.Stderr, "LPCAUSE loop=%d cpu=%d capacity=%s accepted=%d requests=%d bytes_read=%d bytes_written=%d"+
 		" batch_max_us=%d batch_max_events=%d batch_max_conns=%d batches=%d"+
 		" ob_max_us=%d ob_max_streams=%d ob_max_held=%d wb_max_us=%d wb_max_streams=%d wb_max_held=%d"+
-		" held_max=%d pool_seen=%d h2_samples=%d h2_conns_max=%d\n",
+		" held_max=%d pool_seen=%d h2_samples=%d h2_conns_max=%d rq_max_us=%d rq_max_inq=%d inq_max=%d outq_max=%d\n",
 		l.id, l.cpuID, lpcCapacity(l.cpuID), c.accepted, c.requests, c.bytesRead, c.bytesWritten,
 		c.batchMaxNs/1000, c.batchMaxEvents, c.batchMaxConns, c.batches,
 		c.obMaxNs/1000, c.obMaxStreams, c.obMaxHeld, c.wbMaxNs/1000, c.wbMaxStreams, c.wbMaxHeld,
-		c.heldMax, c.poolSeen, c.h2Samples, c.h2ConnsMax)
+		c.heldMax, c.poolSeen, c.h2Samples, c.h2ConnsMax, c.rqMaxNs/1000, c.rqMaxInq, c.inqMax, c.outqMax)
 }
