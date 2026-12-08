@@ -22,12 +22,11 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 	"github.com/goceleris/celeris/internal/tcpack"
-
-	"golang.org/x/sys/unix"
 )
 
-// errHandOff is why a listener from InheritListener is not kept (celeris#1654):
-// it is closed, and its address checked after the close (celeris#1589).
+// errHandOff is why a listener from InheritListener is not taken over
+// (celeris#1654): it is closed, and its address checked after the close
+// (celeris#1589).
 var errHandOff = errors.New("a listener from InheritListener is closed and its address checked after the close")
 
 // Engine implements the epoll-based I/O engine.
@@ -149,36 +148,43 @@ func NewWithLimiter(cfg resource.Config, handler stream.Handler, lim *limit.Limi
 
 // Listen starts the epoll engine and blocks until context is canceled.
 func (e *Engine) Listen(ctx context.Context) error {
-	// A listener provided by StartWithListener (celeris#1654): its socket is
-	// kept as loop 0's listen socket (portcheck.Keep), so the port has a
-	// listener at every moment of the hand-over and nothing queued on it is
-	// lost. A listener from InheritListener (ListenerHandOff), or one Keep
-	// refuses, is closed instead and the loops bind their own SO_REUSEPORT
-	// sockets, as before. Log the ownership transfer so users see it.
+	// A listener provided by StartWithListener (celeris#1654) is taken over
+	// without leaving its port free (portcheck.TakeOver): a listening socket of
+	// this engine binds beside it first and goes to loop 0, the connections
+	// queued on it are drained and served as accepted ones, and only then is it
+	// closed and checked for a copy open elsewhere (celeris#1589). A listener
+	// from InheritListener (ListenerHandOff), or one TakeOver leaves, is closed
+	// first and the loops bind their own sockets, as before. Log the ownership
+	// transfer so users see it.
 	var handedInode uint64
-	kept := -1
+	var handed *portcheck.Handed
 	defer func() {
-		// Until loop 0 is running, the kept socket is Listen's to close.
-		if kept >= 0 {
-			_ = unix.Close(kept)
-		}
+		// What the loops have not taken is Listen's to close: the socket until
+		// loop 0 holds it, the drained connections until they are handed on.
+		handed.Close()
 	}()
 	if e.cfg.Listener != nil {
-		// celeris#1589: the socket's inode, to tell after a close below
-		// whether the same socket still listens (its descriptor open in
-		// another process).
+		// celeris#1589: the socket's inode, to tell after its close whether
+		// the same socket still listens (its descriptor open in another
+		// process).
 		handedInode = portcheck.ListenerInode(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		why := errHandOff
 		if !e.cfg.ListenerHandOff {
-			kept, why = portcheck.Keep(e.cfg.Listener, e.cfg.Addr, parseAddr)
+			handed, why = portcheck.TakeOver(e.cfg.Listener, e.cfg.Addr, parseAddr, handedInode)
 		}
-		if kept >= 0 {
+		var inUse *portcheck.InUseError
+		switch {
+		case handed != nil:
 			if e.cfg.Logger != nil {
-				e.cfg.Logger.Info("epoll: keeping supplied listener as the first loop's listen socket",
-					"addr", e.cfg.Addr)
+				e.cfg.Logger.Info("epoll: took over supplied listener without leaving its port free",
+					"addr", e.cfg.Addr, "queued_conns", len(handed.Conns))
 			}
-		} else {
+		case errors.As(why, &inUse):
+			// The copy check refused it: the listener is closed, and so are
+			// the engine's socket and the drained connections.
+			return fmt.Errorf("epoll: %w", why)
+		default:
 			if e.cfg.Logger != nil {
 				e.cfg.Logger.Info("epoll: closing supplied listener to rebind via SO_REUSEPORT",
 					"addr", e.cfg.Addr, "reason", why.Error())
@@ -211,11 +217,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// this engine's other loops, which are listening.
 	releaseCheck := func() {}
 	switch {
-	case kept >= 0:
-		// celeris#1654: the kept socket holds the address. Its own bind
-		// proved that nothing else listened there, nothing could bind beside
-		// it while it had no SO_REUSEPORT, and a socket without the option
-		// cannot share the port with it now: there is nothing to check.
+	case handed != nil:
+		// celeris#1654: the engine's own socket holds the address, and the
+		// copy check ran in TakeOver. The handed listener's bind proved that
+		// nothing else listened there, nothing could bind beside it while it
+		// had no SO_REUSEPORT, and from then the port always had a listener
+		// (TakeOver refuses a listener for which this does not hold).
 	case !e.cfg.ReusePort && hold == nil:
 		// hold != nil: the address had port 0, and the engine holds the port
 		// the kernel just gave it, which nothing else listens on; the probe
@@ -287,10 +294,11 @@ func (e *Engine) Listen(ctx context.Context) error {
 		l.pause = &e.pause
 		l.drainBudget = &e.drainBudget
 		l.shutdownBegun = &e.shutdownBegun
-		if i == 0 && kept >= 0 {
-			// celeris#1654: loop 0 takes the kept socket as its listen
-			// socket and owns it from here.
-			l.adoptFD, kept = kept+1, -1
+		if i == 0 && handed != nil && handed.Listener >= 0 {
+			// celeris#1654: loop 0 takes the engine's socket TakeOver made
+			// as its listen socket and owns it from here.
+			l.adoptFD = handed.Listener + 1
+			handed.Listener = -1
 		}
 		e.loops[i] = l
 	}
@@ -321,6 +329,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// Every loop listens: a second engine of this process may probe now,
 	// and is refused.
 	releaseCheck()
+	// celeris#1654: the connections drained from a handed listener are
+	// served as accepted ones.
+	if handed != nil {
+		e.serveHanded(handed.Conns)
+		handed.Conns = nil
+	}
 	// Every loop has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "epoll", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(loops))
 

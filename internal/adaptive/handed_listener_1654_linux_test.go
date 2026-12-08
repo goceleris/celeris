@@ -14,16 +14,17 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 )
 
-// TestKeptListenerAcrossSwitches1654: a listener handed to the adaptive
-// engine is kept by its start sub-engine as its first loop's listen socket
-// (celeris#1654). A switch resumes the incoming sub-engine, whose sockets join
-// the port's group, before it pauses the outgoing one, which drains and closes
-// the kept socket as it does all of its own. Under new connections the engine
-// serves across a switch to io_uring and back. Connections refused or reset
-// across the switches are counted and reported, as the pause of a switch has
-// always made them possible; what is judged is that the engine answers, and
-// answers after the switches.
-func TestKeptListenerAcrossSwitches1654(t *testing.T) {
+// TestHandedListenerAcrossSwitches1654: a listener handed to the adaptive
+// engine is taken over by its start sub-engine without leaving its port free
+// (celeris#1654): a socket of its own, its first loop's, listens beside it
+// before it is closed. A switch resumes the incoming sub-engine, whose sockets
+// join the port's group, before it pauses the outgoing one, which drains and
+// closes its sockets. Under new connections the engine serves across a switch
+// to io_uring and back. Connections refused or reset across the switches are
+// counted and reported, as the pause of a switch has always made them
+// possible; what is judged is that the engine answers, and answers after the
+// switches.
+func TestHandedListenerAcrossSwitches1654(t *testing.T) {
 	t.Setenv("CELERIS_ADAPTIVE_START", "epoll")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -74,7 +75,7 @@ func TestKeptListenerAcrossSwitches1654(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	close(done)
 	wg.Wait()
-	t.Logf("celeris1654 adaptive switches with a kept listener: ok=%d refused=%d lost=%d switches=%d",
+	t.Logf("celeris1654 adaptive switches with a handed listener: ok=%d refused=%d lost=%d switches=%d",
 		ok.Load(), refused.Load(), lost.Load(), e.Metrics().AdaptiveSwitches)
 	if ok.Load() == 0 {
 		t.Error("no connection was answered across the switches")

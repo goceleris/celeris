@@ -147,6 +147,10 @@ type driverAction struct {
 	// adopt-only (#383): the real fd to adopt + its carried-over state.
 	adoptFD    int
 	adoptCarry engine.Carryover
+	// adoptHanded marks a connection drained from a listener handed to
+	// StartWithListener (celeris#1654), not a transplant: it is served as one
+	// this worker accepted (admitHanded).
+	adoptHanded bool
 	// closed-only (celeris#735): the error onClose is fired with.
 	closeErr error
 }
@@ -374,6 +378,10 @@ func (w *Worker) drainDriverActions() {
 		case driverActionWrite:
 			w.flushDriverSend(a.dc)
 		case driverActionAdopt:
+			if a.adoptHanded {
+				w.admitHanded(a.adoptFD)
+				continue
+			}
 			w.attachAdoptedFD(a.adoptFD, a.adoptCarry)
 		case driverActionClosed:
 			a.dc.fireOnClose(a.closeErr)

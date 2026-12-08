@@ -14,6 +14,7 @@ import (
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/mono"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/sockopts"
 )
 
@@ -86,8 +87,63 @@ func (w *Worker) closeAdoptQueue() {
 	}
 	w.driverActionMu.Unlock()
 	for _, a := range adopts {
+		if a.adoptHanded {
+			// Never admitted: no hook fired, no slot taken.
+			closeFD(a.adoptFD)
+			continue
+		}
 		w.refuseAdopt(a.adoptFD, a.adoptCarry)
 	}
+}
+
+// serveHanded gives the connections portcheck.TakeOver drained from a listener
+// handed to StartWithListener (celeris#1654) to the workers, round robin, to be
+// served as connections they accepted. Listen calls it once every worker
+// listens. A connection no worker can take (it has shut down) is closed.
+func serveHanded(workers []*Worker, conns []portcheck.Accepted) {
+	for i, c := range conns {
+		if len(workers) == 0 || workers[i%len(workers)].queueHanded(c.FD) != nil {
+			closeFD(c.FD)
+		}
+	}
+}
+
+// queueHanded queues a drained connection for this worker (serveHanded) on the
+// adopt queue, and wakes it as AdoptConn does. It refuses once the worker has
+// shut down.
+func (w *Worker) queueHanded(fd int) error {
+	w.driverActionMu.Lock()
+	if w.adoptClosed {
+		w.driverActionMu.Unlock()
+		return fmt.Errorf("celeris/iouring: worker %d has shut down, cannot serve fd %d", w.id, fd)
+	}
+	w.driverActionQueue = append(w.driverActionQueue,
+		driverAction{kind: driverActionAdopt, adoptFD: fd, adoptHanded: true})
+	w.driverActionPending.Store(1)
+	w.wakeFD.Signal()
+	w.driverActionMu.Unlock()
+	w.wakeIfSuspended()
+	return nil
+}
+
+// admitHanded serves a connection drained from a handed listener
+// (celeris#1654) as one this worker accepted: it takes the connection's slot
+// of Config.MaxConns, and admits it through onAcceptedFD (the hooks, counters,
+// protocol and first recv of an accept), as a regular descriptor. With no slot
+// free it is closed: an accept at the limit would have left it queued on the
+// handed listener, which is gone. TryAcquire, not reserveConn: a refusal here
+// must not gate this worker's own accepts.
+func (w *Worker) admitHanded(fd int) {
+	if w.limiter != nil && !w.limiter.TryAcquire() {
+		closeFD(fd)
+		w.errs.AcceptOther.Add(1)
+		return
+	}
+	ctx := w.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.onAcceptedFD(ctx, fd, mono.Now(), false)
 }
 
 // TransplantCount returns the cumulative number of connections this engine has

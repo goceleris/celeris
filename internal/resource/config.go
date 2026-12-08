@@ -182,7 +182,9 @@ type Config struct {
 	// The adaptive engine checks the address itself and sets ReusePort on the
 	// configs of its sub-engines, whose listeners share the port with each
 	// other's at a switch; with a pre-bound Listener its start sub-engine
-	// keeps the caller's value and checks after it has closed that listener.
+	// keeps the caller's value, and takes the listener over without leaving
+	// its port free (portcheck.TakeOver, celeris#1654) or closes it first and
+	// checks after the close, as a standalone engine does.
 	//
 	// Appended at the end of the struct (the layout rule of the hot fields
 	// above).
@@ -190,12 +192,12 @@ type Config struct {
 
 	// ListenerHandOff marks a Listener that came from celeris.InheritListener
 	// (celeris#1589): a hand-off from a process that may still listen on it.
-	// The epoll and io_uring engines then close Listener and bind their own
-	// sockets, checking the address after the close, as before celeris#1654;
-	// any other Listener they keep as the first loop's listen socket
-	// (portcheck.Keep). Appended after ReusePort, in the struct's trailing
-	// padding: the size of Config and the offset of every field before it
-	// are unchanged.
+	// The epoll and io_uring engines then close Listener first and bind their
+	// own sockets, checking the address after the close, as before
+	// celeris#1654; any other Listener they take over without leaving its
+	// port free (portcheck.TakeOver). Appended after ReusePort, in the
+	// struct's trailing padding: the size of Config and the offset of every
+	// field before it are unchanged.
 	ListenerHandOff bool
 }
 

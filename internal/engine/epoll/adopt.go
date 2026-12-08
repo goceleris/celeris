@@ -12,6 +12,7 @@ import (
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/sockopts"
 )
 
@@ -22,6 +23,11 @@ import (
 type adoptItem struct {
 	fd    int
 	carry engine.Carryover
+	// handed marks a connection drained from a listener handed to
+	// StartWithListener (celeris#1654), not a transplant: it is served as one
+	// this loop accepted (admitHanded), with peer its address.
+	handed bool
+	peer   unix.Sockaddr
 }
 
 // AdoptConn implements [engine.TransplantTarget] for the epoll engine (#383
@@ -94,6 +100,11 @@ func (l *Loop) closeAdoptQueue() {
 	l.adoptQPending.Store(0)
 	l.adoptQMu.Unlock()
 	for _, it := range queued {
+		if it.handed {
+			// Never admitted: no hook fired, no slot taken.
+			_ = unix.Close(it.fd)
+			continue
+		}
 		l.refuseAdopt(it.fd, it.carry)
 	}
 }
@@ -109,6 +120,10 @@ func (l *Loop) drainAdoptQueue(ctx context.Context, now int64) {
 	l.adoptQPending.Store(0)
 	l.adoptQMu.Unlock()
 	for _, it := range l.adoptQSpare {
+		if it.handed {
+			l.admitHanded(ctx, it.fd, it.peer, now)
+			continue
+		}
 		l.attachAdoptedFD(ctx, it.fd, it.carry, now)
 	}
 	// Same guard as the detach queue: adoptItem carries a Carryover with
@@ -384,4 +399,49 @@ func (l *Loop) endCarriedReplay(cs *connState, fd int, perr error) {
 // Loop thread, on a conn fresh from attachAdoptedFD.
 func (l *Loop) flushCarriedReplay(cs *connState, fd int) {
 	l.flushInline(cs, fd)
+}
+
+// serveHanded gives the connections portcheck.TakeOver drained from a listener
+// handed to StartWithListener (celeris#1654) to the loops, round robin, to be
+// served as connections they accepted. Listen calls it once every loop
+// listens. A connection no loop can take (it has shut down) is closed.
+func (e *Engine) serveHanded(conns []portcheck.Accepted) {
+	loops := e.loopSnapshot()
+	for i, c := range conns {
+		if len(loops) == 0 || !loops[i%len(loops)].queueHanded(c.FD, c.Peer) {
+			_ = unix.Close(c.FD)
+		}
+	}
+}
+
+// queueHanded queues a drained connection for this loop (serveHanded), and
+// wakes it as AdoptConn does. It reports false once the loop has shut down.
+func (l *Loop) queueHanded(fd int, peer unix.Sockaddr) bool {
+	l.adoptQMu.Lock()
+	if l.adoptQClosed {
+		l.adoptQMu.Unlock()
+		return false
+	}
+	l.adoptQueue = append(l.adoptQueue, adoptItem{fd: fd, handed: true, peer: peer})
+	l.adoptQPending.Store(1)
+	l.wakeFD.Signal()
+	l.adoptQMu.Unlock()
+	l.wakeIfSuspended()
+	return true
+}
+
+// admitHanded serves a connection drained from a handed listener
+// (celeris#1654) as one this loop accepted: it takes the connection's slot of
+// Config.MaxConns as acceptAll does before its accept, and admits it
+// (admitAccepted: the hooks, counters and protocol of an accept). With no slot
+// free it is closed: an accept at the limit would have left it queued on the
+// handed listener, which is gone. TryAcquire, not reserveConn: a refusal here
+// must not gate this loop's own accepts.
+func (l *Loop) admitHanded(ctx context.Context, fd int, peer unix.Sockaddr, now int64) {
+	if l.limiter != nil && !l.limiter.TryAcquire() {
+		_ = unix.Close(fd)
+		l.errs.AcceptOther.Add(1)
+		return
+	}
+	l.admitAccepted(ctx, fd, peer, now)
 }

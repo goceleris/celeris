@@ -406,10 +406,11 @@ type Loop struct {
 	limWaiter   *limit.Waiter
 	acceptGated bool
 
-	// adoptFD is the listener handed to StartWithListener that Listen kept
-	// (celeris#1654), plus one, for loop 0 to take as its first listen socket
-	// instead of binding one; 0 (the zero value, so a Loop built as a literal
-	// adopts nothing) on every other loop and once taken. Set before the loop
+	// adoptFD is the listening socket Listen made beside a listener handed to
+	// StartWithListener (portcheck.TakeOver, celeris#1654), plus one, for
+	// loop 0 to take as its first listen socket instead of binding one; 0
+	// (the zero value, so a Loop built as a literal adopts
+	// nothing) on every other loop and once taken. Set before the loop
 	// runs; loop thread only after. Appended at the end of the struct: no
 	// field before it moves.
 	adoptFD int
@@ -1406,121 +1407,133 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 			}
 		}
 
-		// Hard-cap check: reject FDs at or above the table's MAX size. An fd
-		// >= connTableSize can never be indexed into l.conns, so it would be
-		// silently dropped (ErrorConnTableCap++) and stay invisible. Latch
-		// a one-shot Warn so a worker that has saturated its 64 K conn
-		// table is diagnosable rather than just "connections vanishing".
-		if newFD < 0 || newFD >= connTableSize {
-			_ = unix.Close(newFD)
-			if l.limiter != nil {
-				l.releaseConn()
-			}
-			l.errs.ConnTableCap.Add(1)
-			l.fdCapDrops++
-			if !l.fdCapWarned && l.logger != nil {
-				l.fdCapWarned = true
-				l.logger.Warn("accepted fd exceeds conn table cap; dropping",
-					"loop", l.id, "fd", newFD, "cap", connTableSize,
-					"hint", "worker is at its per-worker connection limit (connTableSize)")
-			}
-			continue
-		}
-
-		// Grow-on-demand: the table starts at connTableInitSize and grows
-		// toward the connTableSize hard cap as higher fds arrive, so a worker
-		// that only ever sees a few conns never pays the full 512 KiB. Rare
-		// (only on a new high-water fd) and off the steady hot path.
-		if newFD >= len(l.conns) {
-			l.growConns(newFD)
-		}
-
-		sockopts.ApplyAccepted(newFD, l.sockOpts, l.logger)
-
-		// EPOLLRDHUP: report peer half-close (FIN) as a distinct condition. The
-		// short-read fast path in drainRead returns without a trailing EAGAIN
-		// read, so a FIN piggybacked in the SAME readable edge as the request
-		// (a client that writes a request then immediately closes) would
-		// otherwise leave the EOF unread — and with EPOLLET no new edge fires
-		// for a still-readable-at-EOF socket, stranding the conn until an idle
-		// timeout (which may be unset). EPOLLRDHUP rides the same event, so the
-		// run loop can close the conn after flushing its response.
-		//
-		// The registration's generation is drawn before the ADD and rides on
-		// every event of the conn (celeris#885 item 18); the connState below
-		// keeps it.
-		gen := l.nextHTTPGen()
-		ev := httpEpollEvent(newFD, gen, unix.EPOLLIN|unix.EPOLLET|unix.EPOLLRDHUP)
-		if err := unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, newFD, &ev); err != nil {
-			_ = unix.Close(newFD)
-			if l.limiter != nil {
-				l.releaseConn()
-			}
-			l.errs.ConnRegister.Add(1)
-			continue
-		}
-
-		// Tag the per-conn context with this worker's numeric ID so handlers
-		// can call celeris.Context.WorkerID() and forward it to driver
-		// pools (postgres.WithWorker / redis.WithWorker / memcached.WithWorker)
-		// for per-CPU affinity between the HTTP request and any DB/cache
-		// calls it makes.
-		connCtx := ctxkit.WithWorkerID(ctx, l.id)
-		cs := acquireConnState(connCtx, newFD, l.resolved.BufferSize, l.async)
-		cs.gen = gen
-		cs.remoteAddr = sockaddrString(newFD, sa)
-		// Install under driverMu. An async Hijack clears its slot from the
-		// dispatch goroutine under this lock and then closes the
-		// descriptor, and the kernel's lowest-free-fd rule can hand the
-		// number straight back to this accept: the install must be ordered
-		// after that write (celeris#668). One uncontended lock per accept,
-		// next to accept4, setsockopt and epoll_ctl.
-		l.driverMu.Lock()
-		l.conns[newFD] = cs
-		l.driverMu.Unlock()
-		l.addLiveConn(cs)
-		l.connCount++
-		if newFD > l.maxFD {
-			l.maxFD = newFD
-		}
-		cs.writeFn = l.makeWriteFn(cs)
-		l.activeConns.Add(1)
-		l.acceptCount.Add(1)
-
-		if l.cfg.OnConnect != nil {
-			l.cfg.OnConnect(cs.remoteAddr)
-		}
-
-		cs.lastActivity = now
-
-		// H2C + EnableH2Upgrade: defer protocol commit to detectProtocol
-		// on first recv. Locking cs.protocol = H2C on accept routed
-		// HTTP/1.1 upgrade requests into ProcessH2 instead of the H1
-		// parser, so the server emitted its SETTINGS frame without the
-		// mandatory 101 Switching Protocols response first. Mirrors the
-		// iouring engine fix.
-		if l.cfg.Protocol != engine.Auto &&
-			(l.cfg.Protocol != engine.H2C || !l.cfg.EnableH2Upgrade) {
-			cs.protocol = l.cfg.Protocol
-			cs.detected = true
-			l.initProtocol(cs)
-		} else if l.cfg.ReadHeaderTimeout > 0 {
-			// The protocol is decided by the first bytes, so there is no H1
-			// state and no header deadline yet (initProtocol arms it at
-			// detection). The conn gets the same absolute budget from accept:
-			// a client that stays silent, sends "GE" and stalls, or dribbles
-			// the HTTP/2 preface is reaped by checkTimeouts instead of living
-			// on the activity stamp each of its bytes refreshes, until
-			// ReadTimeout or IdleTimeout. io_uring does the same
-			// (celeris#974).
-			cs.detectDeadline = now + int64(l.cfg.ReadHeaderTimeout)
-		}
+		l.admitAccepted(ctx, newFD, sa, now)
 	}
 	// Cap hit without reaching EAGAIN: more SYNs may be queued. With ET we
 	// won't get a fresh readiness edge for them, so re-arm to drain the
 	// remainder on the next loop iteration (epoll_wait(0) via listenHot).
 	l.listenHot = true
 	return acceptCapped
+}
+
+// admitAccepted sets up newFD, a connection this loop's listener accepted, as
+// one of its connections: the table checks, the socket options, the epoll
+// registration, the connState, the hooks and counters of an accept, and the
+// protocol. acceptAll calls it for every accept; a connection the engine took
+// from a handed listener before its loops ran (celeris#1654) comes through
+// it too, so that it is served exactly as an accepted one. The connection's
+// slot of Config.MaxConns, when there is a limit, is the caller's to take
+// first. A connection it cannot take is closed and counted.
+func (l *Loop) admitAccepted(ctx context.Context, newFD int, sa unix.Sockaddr, now int64) {
+	// Hard-cap check: reject FDs at or above the table's MAX size. An fd
+	// >= connTableSize can never be indexed into l.conns, so it would be
+	// silently dropped (ErrorConnTableCap++) and stay invisible. Latch
+	// a one-shot Warn so a worker that has saturated its 64 K conn
+	// table is diagnosable rather than just "connections vanishing".
+	if newFD < 0 || newFD >= connTableSize {
+		_ = unix.Close(newFD)
+		if l.limiter != nil {
+			l.releaseConn()
+		}
+		l.errs.ConnTableCap.Add(1)
+		l.fdCapDrops++
+		if !l.fdCapWarned && l.logger != nil {
+			l.fdCapWarned = true
+			l.logger.Warn("accepted fd exceeds conn table cap; dropping",
+				"loop", l.id, "fd", newFD, "cap", connTableSize,
+				"hint", "worker is at its per-worker connection limit (connTableSize)")
+		}
+		return
+	}
+
+	// Grow-on-demand: the table starts at connTableInitSize and grows
+	// toward the connTableSize hard cap as higher fds arrive, so a worker
+	// that only ever sees a few conns never pays the full 512 KiB. Rare
+	// (only on a new high-water fd) and off the steady hot path.
+	if newFD >= len(l.conns) {
+		l.growConns(newFD)
+	}
+
+	sockopts.ApplyAccepted(newFD, l.sockOpts, l.logger)
+
+	// EPOLLRDHUP: report peer half-close (FIN) as a distinct condition. The
+	// short-read fast path in drainRead returns without a trailing EAGAIN
+	// read, so a FIN piggybacked in the SAME readable edge as the request
+	// (a client that writes a request then immediately closes) would
+	// otherwise leave the EOF unread — and with EPOLLET no new edge fires
+	// for a still-readable-at-EOF socket, stranding the conn until an idle
+	// timeout (which may be unset). EPOLLRDHUP rides the same event, so the
+	// run loop can close the conn after flushing its response.
+	//
+	// The registration's generation is drawn before the ADD and rides on
+	// every event of the conn (celeris#885 item 18); the connState below
+	// keeps it.
+	gen := l.nextHTTPGen()
+	ev := httpEpollEvent(newFD, gen, unix.EPOLLIN|unix.EPOLLET|unix.EPOLLRDHUP)
+	if err := unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, newFD, &ev); err != nil {
+		_ = unix.Close(newFD)
+		if l.limiter != nil {
+			l.releaseConn()
+		}
+		l.errs.ConnRegister.Add(1)
+		return
+	}
+
+	// Tag the per-conn context with this worker's numeric ID so handlers
+	// can call celeris.Context.WorkerID() and forward it to driver
+	// pools (postgres.WithWorker / redis.WithWorker / memcached.WithWorker)
+	// for per-CPU affinity between the HTTP request and any DB/cache
+	// calls it makes.
+	connCtx := ctxkit.WithWorkerID(ctx, l.id)
+	cs := acquireConnState(connCtx, newFD, l.resolved.BufferSize, l.async)
+	cs.gen = gen
+	cs.remoteAddr = sockaddrString(newFD, sa)
+	// Install under driverMu. An async Hijack clears its slot from the
+	// dispatch goroutine under this lock and then closes the
+	// descriptor, and the kernel's lowest-free-fd rule can hand the
+	// number straight back to this accept: the install must be ordered
+	// after that write (celeris#668). One uncontended lock per accept,
+	// next to accept4, setsockopt and epoll_ctl.
+	l.driverMu.Lock()
+	l.conns[newFD] = cs
+	l.driverMu.Unlock()
+	l.addLiveConn(cs)
+	l.connCount++
+	if newFD > l.maxFD {
+		l.maxFD = newFD
+	}
+	cs.writeFn = l.makeWriteFn(cs)
+	l.activeConns.Add(1)
+	l.acceptCount.Add(1)
+
+	if l.cfg.OnConnect != nil {
+		l.cfg.OnConnect(cs.remoteAddr)
+	}
+
+	cs.lastActivity = now
+
+	// H2C + EnableH2Upgrade: defer protocol commit to detectProtocol
+	// on first recv. Locking cs.protocol = H2C on accept routed
+	// HTTP/1.1 upgrade requests into ProcessH2 instead of the H1
+	// parser, so the server emitted its SETTINGS frame without the
+	// mandatory 101 Switching Protocols response first. Mirrors the
+	// iouring engine fix.
+	if l.cfg.Protocol != engine.Auto &&
+		(l.cfg.Protocol != engine.H2C || !l.cfg.EnableH2Upgrade) {
+		cs.protocol = l.cfg.Protocol
+		cs.detected = true
+		l.initProtocol(cs)
+	} else if l.cfg.ReadHeaderTimeout > 0 {
+		// The protocol is decided by the first bytes, so there is no H1
+		// state and no header deadline yet (initProtocol arms it at
+		// detection). The conn gets the same absolute budget from accept:
+		// a client that stays silent, sends "GE" and stalls, or dribbles
+		// the HTTP/2 preface is reaped by checkTimeouts instead of living
+		// on the activity stamp each of its bytes refreshes, until
+		// ReadTimeout or IdleTimeout. io_uring does the same
+		// (celeris#974).
+		cs.detectDeadline = now + int64(l.cfg.ReadHeaderTimeout)
+	}
 }
 
 // pauseAcceptRounds bounds acceptQueuedOnPause at connTableSize accepts, the
@@ -6282,9 +6295,10 @@ func (l *Loop) sendDrainWait(start time.Time) (time.Duration, bool) {
 	return min(left, shutdownSendDrainPoll), true
 }
 
-// firstListenSocket is the loop's first listen socket: the kept handed
-// listener on loop 0 when Listen kept one (celeris#1654), else a socket of its
-// own bound to the address. A re-create after a pause always binds its own.
+// firstListenSocket is the loop's first listen socket: on loop 0, the
+// socket Listen made beside a handed listener (celeris#1654) when it took one
+// over, else a socket of its own bound to the address. A re-create after a
+// pause always binds its own.
 func (l *Loop) firstListenSocket() (int, error) {
 	if fd := l.adoptFD - 1; fd >= 0 {
 		l.adoptFD = 0
@@ -6293,8 +6307,8 @@ func (l *Loop) firstListenSocket() (int, error) {
 	return createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
 }
 
-// closeAdopted closes a kept listener the loop did not get to take, on a
-// start that fails first.
+// closeAdopted closes the socket Listen made for loop 0 (adoptFD) when the
+// loop did not get to take it, on a start that fails first.
 func (l *Loop) closeAdopted() {
 	if fd := l.adoptFD - 1; fd >= 0 {
 		l.adoptFD = 0
@@ -6302,11 +6316,12 @@ func (l *Loop) closeAdopted() {
 	}
 }
 
-// adoptListenSocket readies a kept handed listener (celeris#1654), already
-// bound, listening and with SO_REUSEPORT (portcheck.Keep), as a listen socket
-// of this engine: the options createListenSocket sets on a socket it makes,
-// and its backlog (a listen on a listening socket only changes the backlog).
-// It closes fd when it fails.
+// adoptListenSocket readies the listening socket Listen made beside a handed
+// listener (portcheck.TakeOver, celeris#1654), already bound, listening and
+// with SO_REUSEADDR and SO_REUSEPORT, as a listen socket of this engine: the
+// other options createListenSocket sets on a socket it makes, and its backlog
+// (a listen on a listening socket only changes the backlog). It closes fd
+// when it fails.
 func adoptListenSocket(fd int, deferAccept bool) (int, error) {
 	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
 	if deferAccept {

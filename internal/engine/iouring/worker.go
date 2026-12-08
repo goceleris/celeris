@@ -1033,12 +1033,13 @@ type Worker struct {
 	acceptPoll        bool
 	acceptLimitCancel bool
 
-	// adoptFD is the listener handed to StartWithListener that Listen kept
-	// (celeris#1654), plus one, for worker 0 to take as its first listen
-	// socket instead of binding one; 0 (the zero value, so a Worker built as
-	// a literal adopts nothing) on every other worker and once taken. Set
-	// before the worker runs; worker thread only after. Appended at the end
-	// of the struct: no field before it moves.
+	// adoptFD is the listening socket Listen made beside a listener handed to
+	// StartWithListener (portcheck.TakeOver, celeris#1654), plus one, for
+	// worker 0 to take as its first listen socket instead of binding one; 0
+	// (the zero value, so a Worker built as a literal adopts
+	// nothing) on every other worker and once taken. Set before the worker
+	// runs; worker thread only after. Appended at the end of the struct: no
+	// field before it moves.
 	adoptFD int
 }
 
@@ -9099,9 +9100,10 @@ func (w *Worker) releaseFailedInit() {
 	}
 }
 
-// firstListenSocket is the worker's first listen socket: the kept handed
-// listener on worker 0 when Listen kept one (celeris#1654), else a socket of
-// its own bound to the address. A re-create after a pause always binds its own.
+// firstListenSocket is the worker's first listen socket: on worker 0, the
+// socket Listen made beside a handed listener (celeris#1654) when it took one
+// over, else a socket of its own bound to the address. A re-create after a
+// pause always binds its own.
 func (w *Worker) firstListenSocket() (int, error) {
 	if fd := w.adoptFD - 1; fd >= 0 {
 		w.adoptFD = 0
@@ -9110,11 +9112,12 @@ func (w *Worker) firstListenSocket() (int, error) {
 	return createListenSocket(w.cfg.Addr, !w.cfg.DisableDeferAccept)
 }
 
-// adoptListenSocket readies a kept handed listener (celeris#1654), already
-// bound, listening and with SO_REUSEPORT (portcheck.Keep), as a listen socket
-// of this engine: the options createListenSocket sets on a socket it makes,
-// and its backlog (a listen on a listening socket only changes the backlog).
-// It closes fd when it fails.
+// adoptListenSocket readies the listening socket Listen made beside a handed
+// listener (portcheck.TakeOver, celeris#1654), already bound, listening and
+// with SO_REUSEADDR and SO_REUSEPORT, as a listen socket of this engine: the
+// other options createListenSocket sets on a socket it makes, and its backlog
+// (a listen on a listening socket only changes the backlog). It closes fd
+// when it fails.
 func adoptListenSocket(fd int, deferAccept bool) (int, error) {
 	if deferAccept {
 		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_DEFER_ACCEPT, 1)

@@ -1150,9 +1150,9 @@ func (s *Server) prepareWithListener(ln net.Listener) (engine.Engine, error) {
 		// celeris#1589: a listener InheritListener returned, still listening on
 		// its own address, is a hand-off from a process that still listens
 		// there: its address is shared on purpose for this start.
-		// celeris#1654: the epoll and io_uring engines keep any other
-		// listener as the first loop's listen socket; this one they close
-		// and check after the close, as before (ListenerHandOff).
+		// celeris#1654: the epoll and io_uring engines take any other
+		// listener over without leaving its port free; this one they close
+		// first and check after the close, as before (ListenerHandOff).
 		if sharedByHandOff(ln) {
 			cfg.ReusePort = true
 			cfg.ListenerHandOff = true
@@ -1321,15 +1321,21 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // the listener FD to a child process via environment variable).
 //
 // Listener ownership: on the std engine, the supplied listener is used
-// directly. On the native engines (epoll, io_uring, adaptive) the listener's
-// socket becomes the first loop's listen socket (celeris#1654): the engine
-// sets SO_REUSEPORT on it, takes a duplicate of its descriptor and closes ln,
-// and its other loops bind their own SO_REUSEPORT sockets beside it. The
-// socket itself is never closed by the hand-over, so its port has a listener
-// at every moment and a connection queued on ln before the start is served.
-// A listener from [InheritListener], one that already has SO_REUSEPORT, and
-// one the kernel does not let a socket bind beside are closed instead, and
-// the loops bind their own sockets, as before v1.6.0.
+// directly. On the native engines (epoll, io_uring, adaptive) the engine takes
+// the listener over without leaving its port free (celeris#1654): it sets
+// SO_REUSEPORT on the listener's socket, binds a listening socket of its own
+// beside it (its first loop's), clears the option again, accepts every
+// connection queued on the listener and serves them as its own, then closes
+// the listener; its other loops bind their own SO_REUSEPORT sockets. The port
+// has a listener at every moment of the hand-over. The kernel keeps routing
+// new connections to the listener until it is closed (clearing the option
+// does not take it out of the port's SO_REUSEPORT group), so a connection
+// that arrives between the last accept and the close is reset: the one
+// connection the hand-over can lose. A listener from [InheritListener], one
+// that already has SO_REUSEPORT, an IPv6 one whose IPV6_V6ONLY differs from
+// the host's default or one bound to a device, and one the kernel does not let
+// a socket bind beside are closed first instead, and the loops bind their own
+// sockets, as before v1.6.0.
 // In both cases, the caller must not Accept on or close the supplied
 // listener after calling this function. If the server fails to start before
 // its engine runs (a configuration error or an engine that cannot be
@@ -1343,26 +1349,20 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // serving on ln's port across the switch. [Config.Addr] is ignored in favour
 // of ln's address.
 //
-// On the native engines a socket other than ln on the address is refused, as
-// for [Server.Start]: a listener the engine keeps proved by its own bind that
-// nothing else listened there, and from then on every listener of the port
-// has SO_REUSEPORT, which a socket without it cannot share; [Config.ReusePort]
-// keeps its meaning for the servers that start after. A listener the engine
-// closes is checked after the close: when another socket still listens on its
-// address, the start fails with [ErrAddrInUse] unless [Config.ReusePort] is
-// set. A listener from [InheritListener] is the exception: it is a hand-off,
-// and its address is shared on purpose for the first start on it, while it is
-// a listening socket on that address.
-//
-// A copy of ln's socket held by another process (a socket-activation manager
-// such as systemd, or the process that passed the descriptor) is the same
-// socket, not another listener: the native engines serve a listener they keep
-// whatever holds a copy of it. A copy that accepts on it takes the connections
-// it accepts, as on any server handed a listener: that is a hand-over in
-// progress, and it ends when the copy is closed. A listener from
-// [InheritListener] whose socket is still open in the process that handed it
-// over is refused with [ErrAddrInUse] on the native engines, as before; its
-// descriptor hand-off works on the std engine.
+// On the native engines the address is checked as for [Server.Start]: when
+// another socket listens on it, the start fails with [ErrAddrInUse] unless
+// [Config.ReusePort] is set. A listener the engine takes over proved by its
+// own bind that nothing else listened there, and nothing without
+// SO_REUSEPORT can bind beside it or the engine's socket; a listener the
+// engine closes first is checked after the close. A listener from
+// [InheritListener] is the exception: it is a hand-off, and its address is
+// shared on purpose for the first start on it, while it is a listening socket
+// on that address. Any other listener does not share the address by itself.
+// A listener whose socket is still open elsewhere (a copy the handing process
+// kept, or one [net.TCPListener.File] made) cannot be served by the native
+// engines: the start fails with [ErrAddrInUse] and an error that says so, and
+// the connections the engine had drained from it are closed; the descriptor
+// hand-off of [InheritListener] works on the std engine only.
 //
 // As with [Server.Start], when [Server.Shutdown] stops it, StartWithListener
 // returns only after that Shutdown call has returned, hooks included.
@@ -1466,15 +1466,17 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 // Used for zero-downtime restart patterns.
 //
 // The descriptor hand-off works on the std engine, which serves the inherited
-// socket itself. The epoll, io_uring and adaptive engines close the listener
-// they are given and bind sockets of their own, which cannot share a port with
-// a socket that stays open in the process that handed it over; on them
-// [Server.StartWithListener] refuses such a listener with an error that says
-// so, and a restart starts the new process with [Config.ReusePort] while the
-// old one serves, then stops the old one. A server started on the returned
-// listener through [Server.StartWithListener] treats its address as shared on
-// purpose for that one start, without [Config.ReusePort], while the
-// descriptor is a listening socket on exactly that address.
+// socket itself. The epoll, io_uring and adaptive engines close a listener
+// from InheritListener and bind sockets of their own (they do not take it over
+// as they take over other listeners, celeris#1654), and their sockets cannot
+// share a port with a socket that stays open in the process that handed it
+// over; on them [Server.StartWithListener] refuses such a listener with an
+// error that says so, and a restart starts the new process with
+// [Config.ReusePort] while the old one serves, then stops the old one. A
+// server started on the returned listener through [Server.StartWithListener]
+// treats its address as shared on purpose for that one start, without
+// [Config.ReusePort], while the descriptor is a listening socket on exactly
+// that address.
 func InheritListener(envVar string) (net.Listener, error) {
 	fdStr := os.Getenv(envVar)
 	if fdStr == "" {
