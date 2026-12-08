@@ -5289,13 +5289,6 @@ func (l *Loop) checkTimeouts() {
 			due = min(due, last+idle+1)
 		}
 	}
-	// The walk's own answer replaces nextDue, so a lowerNextDue made DURING the
-	// walk would be lost (celeris#1630). None is made for a conn this walk can
-	// skip: the HTTP/1 hooks (armEpollOut, handleWritable, markClosing) are not
-	// reached from the walk, and the one path in it that writes responses,
-	// sweepH2Deadlines, runs only on a loop that holds an HTTP/2 conn, which
-	// sweepDue walks at every tick whatever nextDue says. A hook added inside the
-	// walk must keep that true, or fold its time in here.
 	l.nextDue = due
 }
 
