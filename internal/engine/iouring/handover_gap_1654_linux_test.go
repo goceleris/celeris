@@ -19,15 +19,18 @@ import (
 )
 
 func handedConfig1654(ln net.Listener) resource.Config {
-	return resource.Config{Listener: ln, Protocol: engine.HTTP1, Resources: resource.Resources{Workers: 1}}
+	// Two workers: a Workers value that is set must be at least 2 (Config
+	// validation), and two is what the package's other starts use.
+	return resource.Config{Listener: ln, Protocol: engine.HTTP1, Resources: resource.Resources{Workers: 2}}
 }
 
 // TestHandOverGapMeasured1654 is the io_uring arm of the epoll test of the same
 // name: the moment between the close of a handed listener and the first
 // worker socket's listen, in this change's order and in main's (a
-// /proc/net/tcp read first), run alternately; median and p99 logged. One
-// worker, and fewer rounds than epoll, so that the rings fit the runner's
-// RLIMIT_MEMLOCK as the rest of the package's starts do (retryRingENOMEM).
+// /proc/net/tcp read first), run alternately; median and p99 logged. Fewer
+// rounds than epoll, and a start that meets the runner's RLIMIT_MEMLOCK is
+// retried as the rest of the package's starts are (retryRingENOMEM). The
+// hand-over does not depend on the tier: it runs at every tier.
 func TestHandOverGapMeasured1654(t *testing.T) {
 	const perArm = 60
 	defer handOverClosedHook.Store(nil)
