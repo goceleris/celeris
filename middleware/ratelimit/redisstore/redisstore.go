@@ -94,9 +94,9 @@ type Store struct {
 	burst  int
 	ttlSec int64
 
-	// clock returns the caller's time; nil means the system clock. Tests
-	// inject skewed clocks through it.
-	clock func() time.Time
+	// clock is the caller's time source; nil means the system clock. Tests
+	// inject skewed clocks through it. A pointer keeps Store comparable.
+	clock *clockSource
 
 	// Pre-boxed static EVALSHA args — RPS/Burst/TTL are immutable after
 	// construction, so their string + interface boxing happens once here
@@ -170,10 +170,15 @@ func (s *Store) Allow(key string) (bool, int, time.Time, error) {
 	return s.allow(ctx, key)
 }
 
+// clockSource is a test hook for the caller's clock.
+type clockSource struct {
+	now func() time.Time
+}
+
 // nowNano is the caller's clock in unix nanoseconds.
 func (s *Store) nowNano() int64 {
 	if s.clock != nil {
-		return s.clock().UnixNano()
+		return s.clock.now().UnixNano()
 	}
 	return time.Now().UnixNano()
 }

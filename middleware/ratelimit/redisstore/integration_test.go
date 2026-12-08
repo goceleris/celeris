@@ -220,7 +220,7 @@ func TestRatelimitRedisLive_SkewThreeClients(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		s.clock = func() time.Time { return time.Now().Add(offset) }
+		s.clock = &clockSource{now: func() time.Time { return time.Now().Add(offset) }}
 		return s
 	}
 	stores := []*Store{newStore(-skew), newStore(+skew), newStore(0)}
