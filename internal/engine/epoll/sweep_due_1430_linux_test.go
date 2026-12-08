@@ -36,6 +36,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/mono"
@@ -54,6 +56,27 @@ type probe1430 struct {
 	met      map[string]int   // walks that found the connection, by its remote address
 	detached chan *conn.H1State
 	sawDet   map[*conn.H1State]bool
+	// The write rows' trace (celeris#1630), kept only while traceOn: every
+	// walk of a loop that holds a connection, and per connection what the
+	// walk read of its write clocks and of the socket. Printed for a row that
+	// closes outside its window.
+	traceOn bool
+	walkAt  map[*Loop][]int64
+	trace   map[string][]walk1630
+}
+
+// walk1630 is one walk's look at one connection (celeris#1630): mono time, the
+// loop, the write clock, the drain clock and the write-rate baseline, the bytes
+// queued in userspace, and the server socket's tcp_info.
+type walk1630 struct {
+	at, ws, cls     int64
+	loop            int
+	known           bool
+	closeAcked      uint64
+	pending         int
+	acked           uint64
+	sndWnd, notsent uint32
+	probes, backoff uint8
 }
 
 func newProbe1430(t *testing.T) *probe1430 {
@@ -69,8 +92,23 @@ func newProbe1430(t *testing.T) *probe1430 {
 			return
 		}
 		p.live[l]++
+		var now int64
+		if p.traceOn {
+			now = mono.Now()
+			p.walkAt[l] = append(p.walkAt[l], now)
+		}
 		for _, cs := range l.liveConns {
 			p.met[cs.remoteAddr]++
+			if p.traceOn {
+				w := walk1630{at: now, loop: l.id, ws: cs.writeSince, cls: cs.closeSince, known: cs.closeAckedKnown, closeAcked: cs.closeAcked}
+				if cs.detachMu == nil {
+					w.pending = csPendingBytes(cs)
+				}
+				if ti, err := unix.GetsockoptTCPInfo(cs.fd, unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+					w.acked, w.sndWnd, w.notsent, w.probes, w.backoff = ti.Bytes_acked, ti.Snd_wnd, ti.Notsent_bytes, ti.Probes, ti.Backoff
+				}
+				p.trace[cs.remoteAddr] = append(p.trace[cs.remoteAddr], w)
+			}
 			if h1 := cs.h1State; h1 != nil && h1.Detached.Load() && !p.sawDet[h1] {
 				p.sawDet[h1] = true
 				select {
@@ -114,10 +152,15 @@ func (p *probe1430) metBy(a string) int {
 }
 
 // closeLog1430 records when the engine closed each connection, by remote address
-// (OnDisconnect runs in closeConn).
-type closeLog1430 struct{ at sync.Map }
+// (OnDisconnect runs in closeConn, on the loop thread): the wall time the rows
+// measure, and the mono time the write rows' trace (celeris#1630) sets beside
+// the walks.
+type closeLog1430 struct{ at, mono sync.Map }
 
-func (c *closeLog1430) record(addr string) { c.at.Store(addr, time.Now()) }
+func (c *closeLog1430) record(addr string) {
+	c.mono.Store(addr, mono.Now())
+	c.at.Store(addr, time.Now())
+}
 
 // wait returns the time the engine closed the connection with remote address a.
 func (c *closeLog1430) wait(t *testing.T, a string, within time.Duration) time.Time {
@@ -248,6 +291,57 @@ type row1430 struct {
 	drive    func(t *testing.T, addr string) (c net.Conn, t0 time.Time)
 	earliest time.Duration
 	latest   time.Duration
+	trace    bool // print the per-walk trace when the close is outside the window (celeris#1630)
+}
+
+// logTrace1430 prints the write rows' trace for connection a (celeris#1630).
+// Three clocks: the client's (t0, the request sent; the time the test saw the
+// close), the server's close itself (OnDisconnect in closeConn, wall and mono),
+// and the walks (mono). A close MADE late has its server time late; one only
+// DETECTED late has the server time in the window and the test's own
+// time late. Each walk of the loop that held the connection is listed with
+// what it read of the connection.
+func (p *probe1430) logTrace1430(t *testing.T, log *closeLog1430, a string, t0, serverAt, seen time.Time) {
+	t.Helper()
+	m0 := mono.FromTime(t0)
+	var serverMono int64
+	if v, ok := log.mono.Load(a); ok {
+		serverMono = v.(int64)
+	}
+	p.mu.Lock()
+	ws := append([]walk1630(nil), p.trace[a]...)
+	var loopWalks []int64
+	if len(ws) > 0 {
+		for l, at := range p.walkAt {
+			if l.id == ws[0].loop {
+				loopWalks = append(loopWalks, at...)
+			}
+		}
+	}
+	p.mu.Unlock()
+	ms := func(m int64) string {
+		if m == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%.1f", float64(m-m0)/1e6)
+	}
+	t.Logf("celeris1630 TRACE %s: client sent at 0; server closed at %v (wall), %s ms (mono, OnDisconnect); the test saw it at %v; %d walks met it",
+		a, serverAt.Sub(t0).Round(time.Millisecond), ms(serverMono), seen.Sub(t0).Round(time.Millisecond), len(ws))
+	var gap, prev int64 = 0, m0
+	n := 0
+	for _, at := range loopWalks {
+		if at < m0 {
+			continue
+		}
+		n++
+		gap = max(gap, at-prev)
+		prev = at
+	}
+	t.Logf("celeris1630 TRACE %s: the holding loop's walks after the request: %d, longest gap %.1f ms", a, n, float64(gap)/1e6)
+	for _, w := range ws {
+		t.Logf("celeris1630 TRACE %s walk t=%s ms loop=%d writeSince=%s closeSince=%s baseline=%v closeAcked=%d pending=%d acked=%d snd_wnd=%d notsent=%d probes=%d backoff=%d",
+			a, ms(w.at), w.loop, ms(w.ws), ms(w.cls), w.known, w.closeAcked, w.pending, w.acked, w.sndWnd, w.notsent, w.probes, w.backoff)
+	}
 }
 
 // TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430: each row has one connection in
@@ -342,7 +436,7 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 				}
 				return c, t0
 			},
-			earliest: time.Second, latest: 2*time.Second + 100*time.Millisecond,
+			earliest: time.Second, latest: 2*time.Second + 100*time.Millisecond, trace: true,
 		},
 		{
 			name: "closing drain, peer takes nothing (WriteTimeout 1 s)", h: h,
@@ -359,7 +453,7 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 				}
 				return c, t0
 			},
-			earliest: 500 * time.Millisecond, latest: 2 * time.Second,
+			earliest: 500 * time.Millisecond, latest: 2 * time.Second, trace: true,
 		},
 	}
 	for _, r := range rows {
@@ -382,9 +476,15 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 					t.Fatalf("PREMISE: the loops did not reach %d empty rounds at a walk in 30 s", idleEmpties1381)
 				}
 			}
+			if r.trace {
+				p.mu.Lock()
+				p.traceOn, p.walkAt, p.trace = true, map[*Loop][]int64{}, map[string][]walk1630{}
+				p.mu.Unlock()
+			}
 			c, t0 := r.drive(t, addr)
 			a := c.LocalAddr().String()
 			at := log.wait(t, a, r.latest+15*time.Second)
+			seen := time.Now()
 			got := at.Sub(t0)
 			t.Logf("celeris1430 %s: closed after %v (window %v to %v)", r.name, got.Round(time.Millisecond), r.earliest, r.latest)
 			if got < r.earliest-slack1194 {
@@ -392,6 +492,9 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 			}
 			if got > r.latest+lateness1194 {
 				t.Errorf("closed after %v, want within %v of %v: a deadline the loop did not walk for in time", got.Round(time.Millisecond), lateness1194, r.latest)
+			}
+			if r.trace && (got < r.earliest-slack1194 || got > r.latest+lateness1194) {
+				p.logTrace1430(t, log, a, t0, at, seen)
 			}
 			if n := p.metBy(a); n == 0 {
 				t.Errorf("no walk found the connection in liveConns: it was closed by something that is not the sweep, or is not in the set the sweep walks")
