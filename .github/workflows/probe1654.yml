@@ -39,3 +39,11 @@ jobs:
           go test -v -count=3 -timeout=120s -run '^TestKernelHandover1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654.log
           echo "---- PROBE1654 lines ----"
           grep 'PROBE1654 ' /tmp/probe1654.log
+      - name: TestCopyElsewhere1654 (three runs; #1654 (iii), a child process holds a copy of the handed socket)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -v -count=3 -timeout=120s -run '^TestCopyElsewhere1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-copy.log
+          echo "---- PROBE1654 COPY lines ----"
+          grep 'PROBE1654 COPY ' /tmp/probe1654-copy.log
