@@ -225,6 +225,15 @@ type DetachNotifier interface {
 	StreamDetached()
 }
 
+// DetachOnNotifier is DetachNotifier for a ResponseWriter that needs the
+// stream it was detached from, passed rather than kept in a field:
+// celeris.ToHandler's writer, which stays the size it was before it could
+// stream (celeris#1615). Context.Detach calls it as it calls StreamDetached, and
+// only when the writer does not implement DetachNotifier.
+type DetachOnNotifier interface {
+	StreamDetachedOn(s *Stream)
+}
+
 // TakeNotifier is implemented by a ResponseWriter that has work to do when a
 // handler takes its StreamWriter (Context.StreamWriter): the std engine wraps
 // its net/http writer in a guard that refuses a call made after the handler

@@ -121,7 +121,7 @@ func ToHandler(h HandlerFunc) http.Handler {
 		s.EndStream = true
 		s.SetState(stream.StateHalfClosedRemote)
 
-		rw := &toStdlibResponseWriter{w: w, s: s}
+		rw := &toStdlibResponseWriter{w: w}
 		s.ResponseWriter = rw
 
 		c := acquireContext(s)
@@ -131,9 +131,11 @@ func ToHandler(h HandlerFunc) http.Handler {
 				// A detached Context's response is its goroutine's.
 				if !c.detached {
 					// The handler is over: a writer it left to a goroutine
-					// is refused before the 500 is written (rw.end).
-					rw.end(true)
-					if !rw.started() {
+					// is refused before the 500 is written (toStdlibGuarded.end).
+					if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
+						g.end(true)
+					}
+					if !rw.flushed {
 						c.statusCode = 500
 						w.WriteHeader(500)
 						_, _ = w.Write([]byte("Internal Server Error"))
@@ -151,9 +153,11 @@ func ToHandler(h HandlerFunc) http.Handler {
 				<-c.detachDone
 			}
 			// Before ServeHTTP returns, every later StreamWriter call is
-			// refused, and one in progress is cut (rw.end): net/http's
+			// refused, and one in progress is cut (toStdlibGuarded.end): net/http's
 			// writer must not be used once ServeHTTP has returned.
-			rw.end(true)
+			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
+				g.end(true)
+			}
 			releaseContext(c)
 		}()
 
@@ -163,12 +167,14 @@ func ToHandler(h HandlerFunc) http.Handler {
 			// As on the std engine: once the handler has returned, a
 			// StreamWriter it left to a goroutine (no Detach) is refused,
 			// before the error answer below is written.
-			rw.end(true)
+			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
+				g.end(true)
+			}
 		}
 		if err != nil {
 			// A detached Context's response is its goroutine's: it may be
 			// writing it now.
-			if !c.detached && !rw.started() {
+			if !c.detached && !rw.flushed {
 				// ToHandler has no Server, so no custom error handler: the
 				// error is answered as the default error handling answers it,
 				// headers set before the error included.
@@ -179,56 +185,43 @@ func ToHandler(h HandlerFunc) http.Handler {
 }
 
 // toStdlibResponseWriter adapts http.ResponseWriter to stream.ResponseWriter
-// for use in ToHandler. It is 32 bytes, and a plain request (one that never
-// takes a StreamWriter and never detaches) touches no atomic and no lock in it:
-// g is nil, or toStdlibStarted once the response is written, set with plain
-// stores on ServeHTTP's own goroutine.
+// for use in ToHandler. It is 24 bytes, as it was before it could stream, and a
+// plain request (one that never takes a StreamWriter and never detaches) runs
+// its WriteResponse with plain stores, no lock, no defer and no atomic, and its
+// end of request is one inlined type test.
 type toStdlibResponseWriter struct {
-	w http.ResponseWriter
-	s *stream.Stream // for StreamDetached
-	// g is set where the writer can first escape the handler: when the
-	// handler takes a StreamWriter (StreamTaken) or detaches
-	// (StreamDetached), both on the handler's goroutine, which is ServeHTTP's.
-	// Only then can a call come from another goroutine, so only then is there
-	// something for the end of the request to refuse (celeris#1615).
-	g *toStdlibGuard
+	// w is net/http's writer, or, once the writer can escape the handler,
+	// that writer wrapped in its guard (escape).
+	w       http.ResponseWriter
+	flushed bool // the response has begun; under the guard once there is one
 }
 
-// toStdlibGuard orders the StreamWriter calls of a ToHandler request with each
+// toStdlibGuarded is the writer of a ToHandler request whose StreamWriter can
+// be held by another goroutine. It orders the calls into net/http with each
 // other and with the end of the request, as the std engine's guarded writer
-// does (internal/engine/std detachedWriter, celeris#1571). net/http's
+// does (internal/engine/std detachedWriter, celeris#1571): net/http's
 // ResponseWriter allows neither two calls at once nor any call once ServeHTTP
-// has returned: a StreamWriter that a goroutine kept without Detach, or a call
-// after done, would otherwise write into a response net/http has finished.
-// mu is held across each call into net/http; over refuses every later call
-// with stream.ErrStreamEnded; started (under mu) is whether the response has
-// begun.
-type toStdlibGuard struct {
-	mu      sync.Mutex
-	over    bool
-	started bool
+// has returned. mu is held across each call; over refuses every later
+// StreamWriter call with stream.ErrStreamEnded (celeris#1615).
+type toStdlibGuarded struct {
+	http.ResponseWriter
+	mu   sync.Mutex
+	over bool
 }
 
-// toStdlibStarted is g for a request that wrote its response and has no
-// guard: a shared sentinel, never locked, never changed.
-var toStdlibStarted = &toStdlibGuard{started: true}
+// Unwrap lets http.NewResponseController reach net/http's writer.
+func (g *toStdlibGuarded) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
-// pastWriteDeadline cuts a write a goroutine is parked in (rw.end).
+// pastWriteDeadline cuts a write a goroutine is parked in (toStdlibGuarded.end).
 var pastWriteDeadline = time.Unix(1, 0)
 
-// guarded returns the request's guard, or nil when the writer never escaped.
-func (rw *toStdlibResponseWriter) guarded() *toStdlibGuard {
-	if g := rw.g; g != nil && g != toStdlibStarted {
-		return g
-	}
-	return nil
-}
-
-// escape gives the writer its guard, at the point where it can first be
-// handed to another goroutine (StreamTaken, StreamDetached). Idempotent.
+// escape wraps the writer in its guard where it can first be handed to another
+// goroutine: when the handler takes its StreamWriter (StreamTaken) or detaches
+// (StreamDetachedOn), both on the handler's goroutine, which is ServeHTTP's.
+// Idempotent.
 func (rw *toStdlibResponseWriter) escape() {
-	if rw.guarded() == nil {
-		rw.g = &toStdlibGuard{started: rw.g == toStdlibStarted}
+	if _, ok := rw.w.(*toStdlibGuarded); !ok {
+		rw.w = &toStdlibGuarded{ResponseWriter: rw.w}
 	}
 }
 
@@ -237,39 +230,23 @@ func (rw *toStdlibResponseWriter) escape() {
 // writer, so it is guarded.
 func (rw *toStdlibResponseWriter) StreamTaken() { rw.escape() }
 
-// started reports whether the response has begun. Called on ServeHTTP's
-// goroutine; for a guarded writer, after end, so the goroutine's calls are
-// ordered before it by the guard's mutex.
-func (rw *toStdlibResponseWriter) started() bool {
-	g := rw.g
-	if g == nil {
-		return false
-	}
-	if g == toStdlibStarted {
-		return true
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.started
-}
-
-// end refuses every later StreamWriter call. It runs when the handler has
-// returned without Detach (as the std engine's handlerReturned), or when a
-// detached handler's done has been called, and again before ServeHTTP
-// returns. A writer that never escaped has nothing to refuse, and end returns
-// at once. A call in progress then holds mu: with cut it is cut at once, as on
-// std, by a write deadline in the past (a call inside net/http at that moment
-// is misuse by definition, and ServeHTTP must not wait for a client that reads
-// nothing); end then waits for that call to come out of net/http and refuses
-// what follows. A writer that cannot take a deadline (http.ErrNotSupported) is
-// waited for.
-func (rw *toStdlibResponseWriter) end(cut bool) {
-	g := rw.guarded()
-	if g == nil {
-		return
-	}
+// toStdlibGuarded.end refuses every later StreamWriter call. ToHandler calls
+// it when the handler has returned without Detach (as the std engine's
+// handlerReturned), or when a detached handler's done has been called, and
+// again before ServeHTTP returns, each time behind a type test of rw.w written
+// in ToHandler itself: a writer that never escaped has nothing to refuse, so a
+// plain request pays that test and makes no call. rw.flushed is read there
+// after the call, which orders a guarded writer's calls before the read.
+//
+// end sets over. A call in progress then holds mu: with cut it is cut at once,
+// as on std, by a write deadline in the past (a call inside net/http at that
+// moment is misuse by definition, and ServeHTTP must not wait for a client that
+// reads nothing); end then waits for that call to come out of net/http and
+// refuses what follows. A writer that cannot take a deadline
+// (http.ErrNotSupported) is waited for.
+func (g *toStdlibGuarded) end(cut bool) {
 	if cut && !g.mu.TryLock() {
-		_ = http.NewResponseController(rw.w).SetWriteDeadline(pastWriteDeadline)
+		_ = http.NewResponseController(g.ResponseWriter).SetWriteDeadline(pastWriteDeadline)
 		g.mu.Lock()
 	} else if !cut {
 		g.mu.Lock()
@@ -278,29 +255,25 @@ func (rw *toStdlibResponseWriter) end(cut bool) {
 	g.mu.Unlock()
 }
 
-// StreamDetached (stream.DetachNotifier) runs when the handler detaches. As on
-// the std engine, a function given to [Context.SetWSDetachClose] from then on
-// runs when the request's context ends (the client went away), so a detached
-// goroutine that watches for it can stop and call done (celeris#1615). The
-// stream's context is bound to the request's and ends with it; ServeHTTP's
-// release ends it too, after done. Set here, not for every request: the hook
-// is a closure, an allocation only a detached request pays.
-func (rw *toStdlibResponseWriter) StreamDetached() {
+// StreamDetachedOn (stream.DetachOnNotifier) runs when the handler detaches.
+// The writer is guarded, and, as on the std engine, a function given to
+// [Context.SetWSDetachClose] from then on runs when the request's context ends
+// (the client went away), so a detached goroutine that watches for it can stop
+// and call done (celeris#1615). The stream's context is bound to the request's
+// and ends with it; ServeHTTP's release ends it too, after done. Set here, not
+// for every request: the hook is a closure, an allocation only a detached
+// request pays.
+func (rw *toStdlibResponseWriter) StreamDetachedOn(s *stream.Stream) {
 	rw.escape()
-	ctx := rw.s.Context()
-	rw.s.OnWSDetachClose = func(fn func()) { context.AfterFunc(ctx, fn) }
+	ctx := s.Context()
+	s.OnWSDetachClose = func(fn func()) { context.AfterFunc(ctx, fn) }
 }
 
 func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, headers [][2]string, body []byte) error {
-	// Ordered with the streaming calls of the request, if its writer escaped.
-	// A plain request (the usual one) takes no lock and marks the response
-	// started with a plain store.
-	if g := rw.guarded(); g != nil {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		g.started = true
-	} else {
-		rw.g = toStdlibStarted
+	if g, ok := rw.w.(*toStdlibGuarded); ok {
+		// Ordered with the streaming calls of the request (not refused by
+		// over: this is the handler's answer, or ToHandler's own).
+		return rw.writeResponseGuarded(g, status, headers, body)
 	}
 	h := rw.w.Header()
 	for _, hdr := range headers {
@@ -310,10 +283,33 @@ func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, he
 		h.Set("Content-Length", strconv.Itoa(len(body)))
 	}
 	rw.w.WriteHeader(status)
+	rw.flushed = true
 	if len(body) > 0 {
 		_, _ = rw.w.Write(body)
 	}
 	if f, ok := rw.w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
+}
+
+func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, status int, headers [][2]string, body []byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w := g.ResponseWriter
+	h := w.Header()
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
+	if len(body) > 0 && h.Get("Content-Length") == "" {
+		h.Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	w.WriteHeader(status)
+	rw.flushed = true
+	if len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
 	return nil
@@ -324,68 +320,67 @@ func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, he
 // included (celeris#1615). Each holds the guard across its call into net/http
 // and returns stream.ErrStreamEnded once the request is over (see end): a
 // StreamWriter kept past the handler without Detach, or used after done,
-// behaves as on the std engine. Close flushes; net/http ends the response when
-// ServeHTTP returns.
+// behaves as on the std engine. Context.StreamWriter guards every writer it
+// hands out first (StreamTaken, or StreamDetachedOn for a detached Context),
+// so a call on an unguarded writer is refused. Close flushes; net/http ends
+// the response when ServeHTTP returns.
 func (rw *toStdlibResponseWriter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
-	g := rw.streamGuard()
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.over {
 		return stream.ErrStreamEnded
 	}
-	h := rw.w.Header()
+	h := g.Header()
 	for _, hdr := range headers {
 		h.Add(hdr[0], hdr[1])
 	}
-	rw.w.WriteHeader(status)
-	g.started = true
+	g.WriteHeader(status)
+	rw.flushed = true
 	return nil
 }
 
 func (rw *toStdlibResponseWriter) Write(_ *stream.Stream, data []byte) error {
-	g := rw.streamGuard()
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.over {
 		return stream.ErrStreamEnded
 	}
 	// A body written without WriteHeader has started the response (200).
-	g.started = true
-	_, err := rw.w.Write(data)
+	rw.flushed = true
+	_, err := g.Write(data)
 	return err
 }
 
 func (rw *toStdlibResponseWriter) Flush(_ *stream.Stream) error {
-	g := rw.streamGuard()
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.over {
 		return stream.ErrStreamEnded
 	}
-	if f, ok := rw.w.(http.Flusher); ok {
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 		return nil
 	}
 	// A wrapping writer that offers only Unwrap.
-	_ = http.NewResponseController(rw.w).Flush()
+	_ = http.NewResponseController(g.ResponseWriter).Flush()
 	return nil
 }
 
 func (rw *toStdlibResponseWriter) Close(s *stream.Stream) error { return rw.Flush(s) }
 
-// toStdlibUnguarded refuses the streaming calls of a writer that never went
-// through StreamTaken or StreamDetached (a Context that is not this request's
-// any more): shared, never changed.
-var toStdlibUnguarded = &toStdlibGuard{over: true}
-
-// streamGuard is the guard a streaming call takes. Context.StreamWriter gives
-// every writer it hands out its guard first (StreamTaken, or StreamDetached
-// for a detached Context), so a call without one is refused.
-func (rw *toStdlibResponseWriter) streamGuard() *toStdlibGuard {
-	if g := rw.guarded(); g != nil {
-		return g
-	}
-	return toStdlibUnguarded
-}
-
-var _ stream.TakeNotifier = (*toStdlibResponseWriter)(nil)
+var (
+	_ stream.TakeNotifier     = (*toStdlibResponseWriter)(nil)
+	_ stream.DetachOnNotifier = (*toStdlibResponseWriter)(nil)
+)
