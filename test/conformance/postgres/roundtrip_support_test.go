@@ -103,12 +103,12 @@ var rtReturns = map[string]string{
 	"bytea": "[]byte", "json": "[]byte", "uuid": "string",
 	"date": "time.Time", "date (BC, a year before 1)": "time.Time", "timestamp": "time.Time", "timestamptz": "time.Time",
 	"enum (a type you create)": "[]byte",
-	// A binary-to-text decoder: the server's text as a string on a query with
-	// arguments, and the text as []byte on a query without (oid: an int64, then
-	// the text as []byte).
-	"time": "string (the text as []byte on a query without arguments)", "timetz": "string (the text as []byte on a query without arguments)", "interval": "string (the text as []byte on a query without arguments)",
-	"inet": "string (the text as []byte on a query without arguments)", "cidr": "string (the text as []byte on a query without arguments)", "macaddr": "string (the text as []byte on a query without arguments)", "macaddr8": "string (the text as []byte on a query without arguments)",
-	"oid": "int64 (the text as []byte on a query without arguments)",
+	// A binary-to-text decoder with a text decoder of the same Go type: the
+	// server's text as a string on every path, with arguments or without (oid:
+	// an int64).
+	"time": "string", "timetz": "string", "interval": "string",
+	"inet": "string", "cidr": "string", "macaddr": "string", "macaddr8": "string",
+	"oid": "int64",
 	// No codec: the PostgreSQL text form as []byte.
 	"numeric[]": "[]byte (text form)", "date[]": "[]byte (text form)", "timestamptz[]": "[]byte (text form)", "enum[]": "[]byte (text form)",
 	// Arrays with a codec: a Go slice on binary results, the literal on text results.
