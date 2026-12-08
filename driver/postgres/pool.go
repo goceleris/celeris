@@ -23,8 +23,12 @@ import (
 
 // PoolConfig controls the worker-affinity pool returned by Open.
 type PoolConfig struct {
-	DSN                string
-	MaxOpen            int
+	DSN     string
+	MaxOpen int
+	// MaxIdlePerWorker bounds each worker's idle list (WithMaxIdlePerWorker).
+	// A negative value sets no per-worker cap: every open connection may stay
+	// idle, on any one worker's list, and the pool still never holds more
+	// than MaxOpen connections in all.
 	MaxIdlePerWorker   int
 	MaxLifetime        time.Duration
 	MaxIdleTime        time.Duration
@@ -114,7 +118,11 @@ func WithEngine(sp ServerProvider) Option {
 // the server's connection limit also keeps it from asking for more.
 func WithMaxOpen(n int) Option { return func(o *options) { o.cfg.MaxOpen = n } }
 
-// WithMaxIdlePerWorker bounds each worker's idle list. Default: 2.
+// WithMaxIdlePerWorker bounds each worker's idle list. Default (0): the larger
+// of ceil(MaxOpen, or its default, / the number of workers) and 2.
+// A negative n sets no per-worker cap: every open connection may stay idle,
+// on any one worker's list, and the pool still never holds more than MaxOpen
+// connections in all.
 func WithMaxIdlePerWorker(n int) Option { return func(o *options) { o.cfg.MaxIdlePerWorker = n } }
 
 // WithMaxLifetime sets the max age of a pooled conn. Default: 30m.

@@ -65,8 +65,10 @@ func (e *Engine) runWatched(ctx context.Context, l *Loop) {
 // group. It runs on that goroutine, which owns liveConns, so the count needs
 // no synchronization.
 //
-// The listener is closed first (stopAccepting: the epoll registration, then the
-// descriptor, which epoll releases at once), then the flags PauseAccept reads
+// The listener is closed first (closeListenerNow: the epoll registration, then
+// the descriptor, which epoll releases at once; never the shutdown's drain of
+// the accept queue, celeris#1589, which would accept connections this loop
+// will not serve), then the flags PauseAccept reads
 // are set and the wait is notified, then the log is written: a Logger that
 // blocks must not hold up a PauseAccept. The loop's epoll descriptor and its
 // connections stay open, as they did; only shutdown closes those and it never
@@ -74,7 +76,7 @@ func (e *Engine) runWatched(ctx context.Context, l *Loop) {
 // listener, finds listenFD already -1.
 func (e *Engine) reportLoopExit(l *Loop) {
 	e.abnormalLoopExits.Add(1)
-	l.stopAccepting()
+	l.closeListenerNow()
 	l.listenFDClosed.Store(true)
 	l.exited.Store(true)
 	l.pause.Notify()

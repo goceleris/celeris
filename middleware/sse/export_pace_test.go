@@ -21,3 +21,21 @@ func SetPace(t *testing.T, high, low int) {
 	paceLow.Store(int64(low))
 	t.Cleanup(func() { paceHigh.Store(h); paceLow.Store(l) })
 }
+
+// SetPaceEvery sets how many bytes a Broker subscriber's drain writes between
+// two looks at its client's backlog, for the rest of t.
+func SetPaceEvery(t *testing.T, n int) {
+	t.Helper()
+	e := paceEvery.Load()
+	paceEvery.Store(int64(n))
+	t.Cleanup(func() { paceEvery.Store(e) })
+}
+
+// PaceDefaultPolicy is whether a Broker with no OnSlowSubscriber paces its
+// drains (the full form of the change); the tests of the default policy run
+// only when it is true.
+const PaceDefaultPolicy = paceDefaultPolicy
+
+// PaceEvery is how many bytes a Broker subscriber's drain writes between two
+// looks at its client's backlog.
+func PaceEvery() int { return int(paceEvery.Load()) }
