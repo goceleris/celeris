@@ -994,6 +994,16 @@ func (r *Rows) Scan(dest ...any) error {
 			if sr.codecs[i] != nil && isTimeOID(sr.codecs[i].OID) && rawCellGuard(dest[i], sr.current[i], sr.codecs[i], binaryFmt) {
 				continue
 			}
+			// A *[]byte holds the raw cell of the types that have a binary-to-text
+			// decoder, as on the buffered path (scanRaw): the wire bytes in binary
+			// format, the server's text in text format. r.current holds the decoded
+			// value here (a string, an int64 for oid), in either format. Only these
+			// eight types: any other coded type keeps what this path has always
+			// given it.
+			if d, ok := dest[i].(*[]byte); ok && sr.codecs[i] != nil && isBinaryTextOID(sr.codecs[i].OID) {
+				*d = append((*d)[:0:0], sr.current[i]...)
+				continue
+			}
 		}
 		if err := scanValue(dest[i], v); err != nil {
 			return fmt.Errorf("celeris-postgres: column %d: %w", i, err)
@@ -1251,7 +1261,7 @@ func decodeTextInto(dest any, raw []byte, codec *protocol.TypeCodec) (bool, erro
 	case *int:
 		n, err := protocol.ParseIntTextASCII(raw)
 		if err != nil {
-			return true, err
+			return textFormErr(codec, err)
 		}
 		v, err := int64ToInt(n)
 		if err != nil {
@@ -1262,16 +1272,29 @@ func decodeTextInto(dest any, raw []byte, codec *protocol.TypeCodec) (bool, erro
 	case *int64:
 		n, err := protocol.ParseIntTextASCII(raw)
 		if err != nil {
-			return true, err
+			return textFormErr(codec, err)
 		}
 		*d = n
 		return true, nil
 	case *int32:
 		n, err := protocol.ParseIntTextASCII(raw)
 		if err != nil {
-			return true, err
+			return textFormErr(codec, err)
 		}
 		v, err := int64ToInt32(n)
+		if err != nil {
+			return true, err
+		}
+		*d = v
+		return true, nil
+	case *uint32:
+		// As on the binary path: an oid (or any integer column) in text format
+		// into a *uint32, with the same range check.
+		n, err := protocol.ParseIntTextASCII(raw)
+		if err != nil {
+			return textFormErr(codec, err)
+		}
+		v, err := int64ToUint32(n)
 		if err != nil {
 			return true, err
 		}
@@ -1293,6 +1316,21 @@ func decodeTextInto(dest any, raw []byte, codec *protocol.TypeCodec) (bool, erro
 		return true, nil
 	}
 	return false, nil
+}
+
+// textFormErr is the error of a failed integer parse of a text-format cell. For
+// the types whose binary form decodes to its text (time, timetz, interval,
+// inet, cidr, macaddr, macaddr8) the text is not a number and never was one: the
+// cell falls back to the generic conversion of the decoded value (the text as a
+// string, from the type's text decoder), whose error says the string is not a
+// number, as on a query with arguments. Only the failure path asks, so the
+// integer hot path is unchanged.
+func textFormErr(codec *protocol.TypeCodec, err error) (bool, error) {
+	switch codec.OID {
+	case protocol.OIDTime, protocol.OIDTimetz, protocol.OIDInterval, protocol.OIDInet, protocol.OIDCidr, protocol.OIDMacaddr, protocol.OIDMacaddr8:
+		return false, nil
+	}
+	return true, err
 }
 
 // assignNil stores a NULL cell into dest. It never leaves dest as it was:
