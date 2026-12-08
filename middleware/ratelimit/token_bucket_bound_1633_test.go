@@ -17,7 +17,7 @@ func TestTokenBucketBurstOneSpacing(t *testing.T) {
 	count := 0
 	minGap := int64(1 << 62)
 	for now := start; now < start+int64(2*time.Second); now += int64(10 * time.Microsecond) {
-		if ok, _, _ := lim.allow("spacing", now); ok {
+		if ok, _, _, _ := lim.allow("spacing", now); ok {
 			if prev >= 0 && now-prev < minGap {
 				minGap = now - prev
 			}
@@ -44,7 +44,7 @@ func TestTokenBucketIntervalBound(t *testing.T) {
 	start := int64(1_700_000_000_000_000_000)
 	var adm []int64
 	for now := start; now < start+int64(2*time.Second); now += int64(10 * time.Microsecond) {
-		if ok, _, _ := lim.allow("interval", now); ok {
+		if ok, _, _, _ := lim.allow("interval", now); ok {
 			adm = append(adm, now)
 		}
 	}
