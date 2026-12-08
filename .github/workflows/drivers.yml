@@ -9,6 +9,11 @@
 #   - pull_request: only when driver code / driver tests change OR when
 #     the `run-full-driver-ci` label is attached.
 #   - workflow_dispatch: manual run from the Actions tab.
+#
+# Every `go test` step runs with -v into a log, and the step after it,
+# "<name>: no SKIP line", fails on any `--- SKIP` line of that log
+# (.github/scripts/skip-count.sh): a test that skipped is not coverage. It
+# carries the same `if:` as its test step.
 
 name: Drivers
 
@@ -101,29 +106,62 @@ jobs:
         with:
           go-version: "1.27.4"
       - name: Conformance
-        run: >-
-          go test -tags postgres -race -count=1 -timeout=300s
-          ./test/conformance/postgres/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags postgres -race -count=1 -timeout=300s -v ./test/conformance/postgres/... 2>&1 | tee skipcheck-postgres-matrix-1.log
+      - name: "Conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-matrix-1.log)
+          echo "Conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-matrix-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # Rows streamed on the real event loop (64 rows or more): infinity and a real 9999-12-31 23:59:59 into a string;
       # the eight binary-to-text decoders (time, timetz, interval, inet, cidr, macaddr, macaddr8, oid) against the
       # server's own text, and a native *[]byte of them holding the wire bytes streamed as buffered. Each must RUN
       # and PASS by name (a wrong tag or a missing DSN makes a test skip, and a skip is not coverage).
       - name: Streamed rows (event loop)
+        shell: bash
         run: |
           set -o pipefail
           go test -tags postgres -race -count=1 -timeout=300s -v \
             -run 'TestStreamedInfinityAgainstServer|TestStreamedDecodedTypesAgainstServer|TestStreamedNativeBytesAreWireBytesOfTheEight' \
-            ./driver/postgres/ 2>&1 | tee streamed.log
+            ./driver/postgres/ 2>&1 | tee skipcheck-postgres-matrix-2.log
           for t in TestStreamedInfinityAgainstServer TestStreamedDecodedTypesAgainstServer TestStreamedNativeBytesAreWireBytesOfTheEight; do
-            grep -q -- "^--- PASS: $t " streamed.log || { echo "::error::$t did not run and pass"; exit 1; }
+            grep -q -- "^--- PASS: $t " skipcheck-postgres-matrix-2.log || { echo "::error::$t did not run and pass"; exit 1; }
           done
-          if grep -qE '^[[:space:]]*--- SKIP' streamed.log; then echo "::error::a streamed-rows test skipped"; exit 1; fi
+          if grep -qE '^[[:space:]]*--- SKIP' skipcheck-postgres-matrix-2.log; then echo "::error::a streamed-rows test skipped"; exit 1; fi
+      - name: "Streamed rows (event loop): no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-matrix-2.log)
+          echo "Streamed rows (event loop): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-matrix-2.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # A database/sql Connector WithEngine on a started epoll, io_uring or adaptive server, called from inline and
       # async handlers (the server used to stop answering): every cell of the table completes its requests.
       - name: Connector on a started server
-        run: >-
-          go test -tags postgres -race -count=1 -timeout=300s
-          -run 'TestConnectorStartedEngine|TestConnectorDialledBeforeStart|TestConnectorResultCapPerMode|TestConnectorStartedServerKeepsTheCapThroughTheChain' ./driver/postgres/
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags postgres -race -count=1 -timeout=300s -v -run 'TestConnectorStartedEngine|TestConnectorDialledBeforeStart|TestConnectorResultCapPerMode|TestConnectorStartedServerKeepsTheCapThroughTheChain' ./driver/postgres/ 2>&1 | tee skipcheck-postgres-matrix-3.log
+      - name: "Connector on a started server: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-matrix-3.log)
+          echo "Connector on a started server: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-matrix-3.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The same suite with the drivers opened WithEngine on a celeris.Server whose Config.Engine is UNSET (the
       # default engine on Linux) and an .Async() route; the server is not started when the drivers open (default)
       # or has answered a request first (default-ready). Latest server version only.
@@ -131,25 +169,61 @@ jobs:
         if: matrix.pg == '18.3'
         env:
           CELERIS_CONFORMANCE_ENGINE: default
-        run: >-
-          go test -tags postgres -race -count=1 -timeout=300s
-          ./test/conformance/postgres/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags postgres -race -count=1 -timeout=300s -v ./test/conformance/postgres/... 2>&1 | tee skipcheck-postgres-matrix-4.log
+      - name: "Conformance (default engine, server not started): no SKIP line"
+        if: matrix.pg == '18.3'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-matrix-4.log)
+          echo "Conformance (default engine, server not started): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-matrix-4.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: Conformance (default engine, server started and serving)
         if: matrix.pg == '18.3'
         env:
           CELERIS_CONFORMANCE_ENGINE: default-ready
-        run: >-
-          go test -tags postgres -race -count=1 -timeout=300s
-          ./test/conformance/postgres/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags postgres -race -count=1 -timeout=300s -v ./test/conformance/postgres/... 2>&1 | tee skipcheck-postgres-matrix-5.log
+      - name: "Conformance (default engine, server started and serving): no SKIP line"
+        if: matrix.pg == '18.3'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-matrix-5.log)
+          echo "Conformance (default engine, server started and serving): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-matrix-5.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The drivers open as soon as the engine is visible after Start, before the first request (the
       # provider used to be visible before the loops were ready; a registration then panicked or raced).
       - name: Conformance (default engine, drivers opened right after Start)
         if: matrix.pg == '18.3'
         env:
           CELERIS_CONFORMANCE_ENGINE: default-started
-        run: >-
-          go test -tags postgres -race -count=1 -timeout=300s
-          ./test/conformance/postgres/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags postgres -race -count=1 -timeout=300s -v ./test/conformance/postgres/... 2>&1 | tee skipcheck-postgres-matrix-6.log
+      - name: "Conformance (default engine, drivers opened right after Start): no SKIP line"
+        if: matrix.pg == '18.3'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-matrix-6.log)
+          echo "Conformance (default engine, drivers opened right after Start): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-matrix-6.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The Pool at the server's connection limit (celeris#1585): a second
       # server of this version with max_connections=20 on port 5433.
       - name: Pool at the server's connection limit (max_connections=20)
@@ -164,6 +238,16 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' pgspec.log || { echo "::error::pgspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: "pgspec: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh pgspec.log)
+          echo "pgspec: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' pgspec.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
 
   # ------------------------------------------------------------------
   # PostgreSQL through PgBouncer (pool modes session and transaction)
@@ -225,9 +309,22 @@ jobs:
           docker logs pgbouncer
           exit 1
       - name: PgBouncer conformance
-        run: >-
-          go test -tags 'postgres pgbouncer' -race -count=1 -timeout=300s
-          -v -run TestPgBouncer ./test/conformance/postgres/
+        shell: bash
+        run: |
+          set -o pipefail
+          # The NoPrep tests run in their own step below, against the server without prepared-statement
+          # support; here they would only skip (their DSN is not set), so they are left out by name.
+          go test -tags 'postgres pgbouncer' -race -count=1 -timeout=300s -v -run TestPgBouncer -skip 'TestPgBouncerNoPrep' ./test/conformance/postgres/ 2>&1 | tee skipcheck-postgres-pgbouncer-1.log
+      - name: "PgBouncer conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-pgbouncer-1.log)
+          echo "PgBouncer conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-pgbouncer-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # PgBouncer without prepared-statement support (max_prepared_statements=0,
       # transaction mode, pool_size=2, port 6433; pgbouncer-noprep/pgbouncer.ini).
       # It shares two server connections between every client and does not track
@@ -270,9 +367,22 @@ jobs:
       - name: PgBouncer without prepared-statement support
         env:
           CELERIS_PGBOUNCER_NOPREP_DSN: postgres://celeris:celeris@127.0.0.1:6433/celeris_txn?sslmode=disable
-        run: >-
-          go test -tags 'postgres pgbouncer' -race -count=1 -timeout=300s
-          -v -run 'TestPgBouncerNoPrep' ./test/conformance/postgres/
+        shell: bash
+        run: |
+          set -o pipefail
+          # TestPgBouncerNoPrepChild is the entry point of the child processes TestPgBouncerNoPrep
+          # starts (with its own -test.run); run directly it only skips, so it is left out by name.
+          go test -tags 'postgres pgbouncer' -race -count=1 -timeout=300s -v -run 'TestPgBouncerNoPrep' -skip '^TestPgBouncerNoPrepChild$' ./test/conformance/postgres/ 2>&1 | tee skipcheck-postgres-pgbouncer-2.log
+      - name: "PgBouncer without prepared-statement support: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-postgres-pgbouncer-2.log)
+          echo "PgBouncer without prepared-statement support: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-postgres-pgbouncer-2.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: Dump PgBouncer log on failure
         if: failure()
         run: |
@@ -314,9 +424,20 @@ jobs:
         with:
           go-version: "1.27.4"
       - name: Conformance
-        run: >-
-          go test -tags redis -race -count=1 -timeout=300s
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-redis-matrix-1.log
+      - name: "Conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-redis-matrix-1.log)
+          echo "Conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-redis-matrix-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The same suite with the drivers opened WithEngine on a celeris.Server whose Config.Engine is UNSET (the
       # default engine on Linux) and an .Async() route; the server is not started when the drivers open (default)
       # or has answered a request first (default-ready). Latest server version only.
@@ -324,25 +445,61 @@ jobs:
         if: matrix.redis == '8.6.2'
         env:
           CELERIS_CONFORMANCE_ENGINE: default
-        run: >-
-          go test -tags redis -race -count=1 -timeout=300s
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-redis-matrix-2.log
+      - name: "Conformance (default engine, server not started): no SKIP line"
+        if: matrix.redis == '8.6.2'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-redis-matrix-2.log)
+          echo "Conformance (default engine, server not started): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-redis-matrix-2.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: Conformance (default engine, server started and serving)
         if: matrix.redis == '8.6.2'
         env:
           CELERIS_CONFORMANCE_ENGINE: default-ready
-        run: >-
-          go test -tags redis -race -count=1 -timeout=300s
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-redis-matrix-3.log
+      - name: "Conformance (default engine, server started and serving): no SKIP line"
+        if: matrix.redis == '8.6.2'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-redis-matrix-3.log)
+          echo "Conformance (default engine, server started and serving): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-redis-matrix-3.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The drivers open as soon as the engine is visible after Start, before the first request (the
       # provider used to be visible before the loops were ready; a registration then panicked or raced).
       - name: Conformance (default engine, drivers opened right after Start)
         if: matrix.redis == '8.6.2'
         env:
           CELERIS_CONFORMANCE_ENGINE: default-started
-        run: >-
-          go test -tags redis -race -count=1 -timeout=300s
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-redis-matrix-4.log
+      - name: "Conformance (default engine, drivers opened right after Start): no SKIP line"
+        if: matrix.redis == '8.6.2'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-redis-matrix-4.log)
+          echo "Conformance (default engine, drivers opened right after Start): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-redis-matrix-4.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: redisspec
         run: |
           set -o pipefail
@@ -350,6 +507,16 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' redisspec.log || { echo "::error::redisspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: "redisspec: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh redisspec.log)
+          echo "redisspec: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' redisspec.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
 
   # ------------------------------------------------------------------
   # Valkey matrix — open-source Redis-compatible continuation.
@@ -389,9 +556,20 @@ jobs:
       # so the known-bug cells are report-only here, and the summary line of the
       # run (known-bug summary: ... REPORT-ONLY ...) is printed only with -v.
       - name: Conformance (Redis driver against Valkey)
-        run: >-
-          go test -tags redis -race -count=1 -timeout=300s -v
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-valkey-matrix-1.log
+      - name: "Conformance (Redis driver against Valkey): no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-valkey-matrix-1.log)
+          echo "Conformance (Redis driver against Valkey): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-valkey-matrix-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: redisspec
         run: |
           set -o pipefail
@@ -399,6 +577,16 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' redisspec.log || { echo "::error::redisspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: "redisspec: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh redisspec.log)
+          echo "redisspec: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' redisspec.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
 
   # ------------------------------------------------------------------
   # Memcached matrix (#238) — LTS + latest 1.6.x.
@@ -431,9 +619,20 @@ jobs:
         with:
           go-version: "1.27.4"
       - name: Conformance
-        run: >-
-          go test -tags memcached -race -count=1 -timeout=300s
-          ./test/conformance/memcached/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags memcached -race -count=1 -timeout=300s -v ./test/conformance/memcached/... 2>&1 | tee skipcheck-memcached-matrix-1.log
+      - name: "Conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-memcached-matrix-1.log)
+          echo "Conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-memcached-matrix-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The same suite with the drivers opened WithEngine on a celeris.Server whose Config.Engine is UNSET (the
       # default engine on Linux) and an .Async() route; the server is not started when the drivers open (default)
       # or has answered a request first (default-ready). Latest server version only.
@@ -441,25 +640,61 @@ jobs:
         if: matrix.memcached == '1.6.41'
         env:
           CELERIS_CONFORMANCE_ENGINE: default
-        run: >-
-          go test -tags memcached -race -count=1 -timeout=300s
-          ./test/conformance/memcached/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags memcached -race -count=1 -timeout=300s -v ./test/conformance/memcached/... 2>&1 | tee skipcheck-memcached-matrix-2.log
+      - name: "Conformance (default engine, server not started): no SKIP line"
+        if: matrix.memcached == '1.6.41'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-memcached-matrix-2.log)
+          echo "Conformance (default engine, server not started): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-memcached-matrix-2.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: Conformance (default engine, server started and serving)
         if: matrix.memcached == '1.6.41'
         env:
           CELERIS_CONFORMANCE_ENGINE: default-ready
-        run: >-
-          go test -tags memcached -race -count=1 -timeout=300s
-          ./test/conformance/memcached/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags memcached -race -count=1 -timeout=300s -v ./test/conformance/memcached/... 2>&1 | tee skipcheck-memcached-matrix-3.log
+      - name: "Conformance (default engine, server started and serving): no SKIP line"
+        if: matrix.memcached == '1.6.41'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-memcached-matrix-3.log)
+          echo "Conformance (default engine, server started and serving): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-memcached-matrix-3.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       # The drivers open as soon as the engine is visible after Start, before the first request (the
       # provider used to be visible before the loops were ready; a registration then panicked or raced).
       - name: Conformance (default engine, drivers opened right after Start)
         if: matrix.memcached == '1.6.41'
         env:
           CELERIS_CONFORMANCE_ENGINE: default-started
-        run: >-
-          go test -tags memcached -race -count=1 -timeout=300s
-          ./test/conformance/memcached/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags memcached -race -count=1 -timeout=300s -v ./test/conformance/memcached/... 2>&1 | tee skipcheck-memcached-matrix-4.log
+      - name: "Conformance (default engine, drivers opened right after Start): no SKIP line"
+        if: matrix.memcached == '1.6.41'
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-memcached-matrix-4.log)
+          echo "Conformance (default engine, drivers opened right after Start): SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-memcached-matrix-4.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: mcspec
         run: |
           set -o pipefail
@@ -467,6 +702,16 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' mcspec.log || { echo "::error::mcspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: "mcspec: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh mcspec.log)
+          echo "mcspec: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' mcspec.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
 
   # ------------------------------------------------------------------
   # Memcached Cluster — 3-node ketama ring per memcached version.
@@ -519,9 +764,20 @@ jobs:
         with:
           go-version: "1.27.4"
       - name: Cluster conformance
-        run: >-
-          go test -tags memcached_cluster -race -count=1 -timeout=300s
-          ./test/conformance/memcached/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags memcached_cluster -race -count=1 -timeout=300s -v ./test/conformance/memcached/... 2>&1 | tee skipcheck-memcached-cluster-1.log
+      - name: "Cluster conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-memcached-cluster-1.log)
+          echo "Cluster conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-memcached-cluster-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
 
   # NOTE: memcached-cluster-failover, redis-cluster-failover, and
   # redis-sentinel-failover were removed 2026-04-28. All three drilled
@@ -600,9 +856,20 @@ jobs:
           done
           exit 1
       - name: Cluster conformance
-        run: >-
-          go test -tags redis_cluster -race -count=1 -timeout=300s
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis_cluster -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-redis-cluster-1.log
+      - name: "Cluster conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-redis-cluster-1.log)
+          echo "Cluster conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-redis-cluster-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: Dump cluster state on failure
         if: failure()
         run: |
@@ -653,9 +920,20 @@ jobs:
             sleep 2
           done
       - name: Sentinel conformance
-        run: >-
-          go test -tags redis_sentinel -race -count=1 -timeout=300s
-          ./test/conformance/redis/...
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -tags redis_sentinel -race -count=1 -timeout=300s -v ./test/conformance/redis/... 2>&1 | tee skipcheck-redis-sentinel-1.log
+      - name: "Sentinel conformance: no SKIP line"
+        shell: bash
+        run: |
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh skipcheck-redis-sentinel-1.log)
+          echo "Sentinel conformance: SKIP lines $skipped (want 0)"
+          if [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' skipcheck-redis-sentinel-1.log || true
+            echo "expected no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
       - name: Dump sentinel state on failure
         if: failure()
         run: |

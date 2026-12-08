@@ -3130,6 +3130,143 @@ jobs:
             exit 1
           fi
 
+  # The live-backend tests no other job ran: the 13 store tests of
+  # middleware/{ratelimit,csrf,session,jwt} behind -tags integration (each skips
+  # when its server variable is unset) and the three shared-loop tests of
+  # test/integration (no tag; they skip without their variable or a server that
+  # answers). Here Postgres, Redis and Memcached all run, every test must run and
+  # PASS by name, and a SKIP line fails the step.
+  #
+  # The shared-loop tests run twice, with the server on epoll and on io_uring
+  # (CELERIS_SHARED_LOOP_ENGINE; unset they use the std engine, which is not the
+  # event-loop path they are for). The io_uring engine has no fallback: a server
+  # that cannot create it does not start, and the three tests FAIL ("create
+  # engine: io_uring not available on this system"). A PASS there means the
+  # io_uring engine ran.
+  #
+  # A job of its own, not steps of Driver Conformance: that check is required
+  # already, and this one is added to the required list after three green runs
+  # on main. Not in the Drivers workflow either: its path filter leaves out
+  # middleware/, where the stores are.
+  live-backends:
+    name: Live backend stores and shared loop (Postgres + Redis + Memcached)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: celeris
+          POSTGRES_USER: celeris
+          POSTGRES_DB: celeristest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U celeris -d celeristest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      memcached:
+        image: memcached:1.6-alpine
+        ports:
+          - 11211:11211
+        options: >-
+          --health-cmd "echo version | nc -w 1 localhost 11211 || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CELERIS_PG_DSN: postgres://celeris:celeris@127.0.0.1:5432/celeristest?sslmode=disable
+      CELERIS_REDIS_ADDR: 127.0.0.1:6379
+      CELERIS_MEMCACHED_ADDR: 127.0.0.1:11211
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      # -p 1: the packages share one Redis and one Memcached, so they run one
+      # after another.
+      - name: Store tests against live servers (13 by name, -tags integration, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          names=(
+            TestRatelimitMemcachedLive_TokenBucket TestRatelimitMemcachedLive_ConcurrentRespectsBurst
+            TestRatelimitRedisLive_TokenBucket TestRatelimitRedisLive_Undo
+            TestCSRFMemcachedLive_GetAndDelete TestCSRFMemcachedLive_CASProtectsSingleUse
+            TestCSRFRedisLive_GetDelAtomic TestCSRFRedisLive_OldRedisCompatFallback
+            TestSessionMemcachedLive_RoundTrip TestSessionMemcachedLive_TTLExpiry TestSessionMemcachedLive_TypedGettersRoundTrip
+            TestJWTCacheLive_RoundTrip
+            TestJWTMCCacheLive_RoundTrip
+          )
+          failed=0
+          go test -tags integration -race -count=1 -p 1 -timeout=300s -v \
+            ./middleware/ratelimit/memcachedstore/ ./middleware/ratelimit/redisstore/ \
+            ./middleware/csrf/memcachedstore/ ./middleware/csrf/redisstore/ \
+            ./middleware/session/memcachedstore/ \
+            ./middleware/jwt/jwtcache/ ./middleware/jwt/jwtmccache/ 2>&1 | tee /tmp/live-stores.log || failed=1
+          bad=0
+          .github/scripts/named-tally.sh 'live store tests' /tmp/live-stores.log "${names[@]}" || bad=1
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/live-stores.log)
+          echo "go test failed $failed (want 0), tally failed $bad (want 0), SKIP lines $skipped (want 0)"
+          if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- (FAIL|SKIP): ' /tmp/live-stores.log || true
+            echo "expected all ${#names[@]} live store tests to run and PASS, and no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
+      - name: Shared-loop tests, server on epoll (3 by name, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_SHARED_LOOP_ENGINE: epoll
+        run: |
+          set -o pipefail
+          names=(TestSharedLoopPostgres TestSharedLoopRedis TestSharedLoopMemcached)
+          failed=0
+          go test -race -count=1 -timeout=300s -v -run '^(TestSharedLoopPostgres|TestSharedLoopRedis|TestSharedLoopMemcached)$' ./test/integration/ 2>&1 | tee /tmp/live-sharedloop-epoll.log || failed=1
+          bad=0
+          .github/scripts/named-tally.sh 'shared loop, epoll' /tmp/live-sharedloop-epoll.log "${names[@]}" || bad=1
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/live-sharedloop-epoll.log)
+          echo "go test failed $failed (want 0), tally failed $bad (want 0), SKIP lines $skipped (want 0)"
+          if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- (FAIL|SKIP): ' /tmp/live-sharedloop-epoll.log || true
+            echo "expected the three shared-loop tests to run and PASS on epoll, and no SKIP line"
+            exit 1
+          fi
+      - name: Shared-loop tests, server on io_uring (3 by name, memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_SHARED_LOOP_ENGINE: io_uring
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)  kernel: $(uname -r)"
+          names=(TestSharedLoopPostgres TestSharedLoopRedis TestSharedLoopMemcached)
+          failed=0
+          go test -race -count=1 -timeout=300s -v -run '^(TestSharedLoopPostgres|TestSharedLoopRedis|TestSharedLoopMemcached)$' ./test/integration/ 2>&1 | tee /tmp/live-sharedloop-iouring.log || failed=1
+          bad=0
+          .github/scripts/named-tally.sh 'shared loop, io_uring' /tmp/live-sharedloop-iouring.log "${names[@]}" || bad=1
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/live-sharedloop-iouring.log)
+          echo "go test failed $failed (want 0), tally failed $bad (want 0), SKIP lines $skipped (want 0)"
+          if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- (FAIL|SKIP): |create engine' /tmp/live-sharedloop-iouring.log || true
+            echo "expected the three shared-loop tests to run and PASS on io_uring, and no SKIP line"
+            echo "(a server that cannot create the io_uring engine does not start: that is a FAIL, not a skip)"
+            exit 1
+          fi
+
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -3222,6 +3359,20 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.4"
+      # The Windows runner's CPU model, printed before the tests so a run that
+      # dies with a runtime fatal still records the machine it ran on
+      # (celeris#1620). A diagnostic only: it never fails the job.
+      - name: Runner CPU model
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          try {
+            $cpu = Get-CimInstance -ClassName Win32_Processor
+            foreach ($p in $cpu) { Write-Output "CPU model: $($p.Name) ($($p.NumberOfCores) cores, $($p.NumberOfLogicalProcessors) logical)" }
+          } catch {
+            Write-Output "CPU model: not read ($($_.Exception.Message))"
+          }
       - name: Fallback and driver tests
         shell: bash
         run: |
