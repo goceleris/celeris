@@ -237,6 +237,50 @@ func (s *SentinelClient) getClient() (*Client, error) {
 	return c, nil
 }
 
+// reroute decides what a delegated command does after the master Client c it
+// ran on returned err. A failover installs the new master's Client and then
+// closes c (handleSwitchMaster), so a command that took c just before finds
+// c's pool closed (acquireRefused). Nothing was sent, so the command is retried
+// once on the master the SentinelClient has now. reroute returns that Client,
+// or nil and the error to return:
+//   - err itself when it is not such a refusal;
+//   - ErrClosed when the SentinelClient was closed meanwhile;
+//   - ErrSentinelUnhealthy when the failover found no master to dial;
+//   - the inner pool's own error (refusedCause) when c is still the master,
+//     which an open SentinelClient does not reach (Close sets closed before it
+//     closes c).
+//
+// So an open SentinelClient does not return ErrClosed for a Client it closed
+// itself. It is out of line and called only on the error branch.
+//
+//go:noinline
+func (s *SentinelClient) reroute(c *Client, err error) (*Client, error) {
+	if !acquireRefused(err) {
+		return nil, err
+	}
+	next, gerr := s.getClient()
+	if gerr != nil {
+		return nil, gerr
+	}
+	if next == c {
+		return nil, refusedCause(err)
+	}
+	return next, nil
+}
+
+// settle is the error of a command retried after reroute. If another failover
+// closed that master too, it is the inner pool's own error (refusedCause), not
+// ErrClosed, while the SentinelClient is open. It is out of line and called
+// only on the retry.
+//
+//go:noinline
+func (s *SentinelClient) settle(err error) error {
+	if err != nil && !s.closed.Load() && acquireRefused(err) {
+		return refusedCause(err)
+	}
+	return err
+}
+
 // discoverMaster queries sentinels for the master address.
 func (s *SentinelClient) discoverMaster() (string, error) {
 	var errs []error
@@ -695,7 +739,13 @@ func (s *SentinelClient) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return c.Ping(ctx)
+	err = c.Ping(ctx)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			err = s.settle(c.Ping(ctx))
+		}
+	}
+	return err
 }
 
 func (s *SentinelClient) Get(ctx context.Context, key string) (string, error) {
@@ -703,7 +753,14 @@ func (s *SentinelClient) Get(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return c.Get(ctx, key)
+	v, err := c.Get(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Get(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) GetBytes(ctx context.Context, key string) ([]byte, error) {
@@ -711,7 +768,14 @@ func (s *SentinelClient) GetBytes(ctx context.Context, key string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	return c.GetBytes(ctx, key)
+	v, err := c.GetBytes(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.GetBytes(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Set(ctx context.Context, key string, value any, expiration time.Duration) error {
@@ -719,7 +783,13 @@ func (s *SentinelClient) Set(ctx context.Context, key string, value any, expirat
 	if err != nil {
 		return err
 	}
-	return c.Set(ctx, key, value, expiration)
+	err = c.Set(ctx, key, value, expiration)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			err = s.settle(c.Set(ctx, key, value, expiration))
+		}
+	}
+	return err
 }
 
 func (s *SentinelClient) SetNX(ctx context.Context, key string, value any, expiration time.Duration) (bool, error) {
@@ -727,7 +797,14 @@ func (s *SentinelClient) SetNX(ctx context.Context, key string, value any, expir
 	if err != nil {
 		return false, err
 	}
-	return c.SetNX(ctx, key, value, expiration)
+	v, err := c.SetNX(ctx, key, value, expiration)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.SetNX(ctx, key, value, expiration)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Del(ctx context.Context, keys ...string) (int64, error) {
@@ -735,7 +812,14 @@ func (s *SentinelClient) Del(ctx context.Context, keys ...string) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	return c.Del(ctx, keys...)
+	v, err := c.Del(ctx, keys...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Del(ctx, keys...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Exists(ctx context.Context, keys ...string) (int64, error) {
@@ -743,7 +827,14 @@ func (s *SentinelClient) Exists(ctx context.Context, keys ...string) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	return c.Exists(ctx, keys...)
+	v, err := c.Exists(ctx, keys...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Exists(ctx, keys...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Incr(ctx context.Context, key string) (int64, error) {
@@ -751,7 +842,14 @@ func (s *SentinelClient) Incr(ctx context.Context, key string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.Incr(ctx, key)
+	v, err := c.Incr(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Incr(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Decr(ctx context.Context, key string) (int64, error) {
@@ -759,7 +857,14 @@ func (s *SentinelClient) Decr(ctx context.Context, key string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.Decr(ctx, key)
+	v, err := c.Decr(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Decr(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Expire(ctx context.Context, key string, expiration time.Duration) (bool, error) {
@@ -767,7 +872,14 @@ func (s *SentinelClient) Expire(ctx context.Context, key string, expiration time
 	if err != nil {
 		return false, err
 	}
-	return c.Expire(ctx, key, expiration)
+	v, err := c.Expire(ctx, key, expiration)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Expire(ctx, key, expiration)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) TTL(ctx context.Context, key string) (time.Duration, error) {
@@ -775,7 +887,14 @@ func (s *SentinelClient) TTL(ctx context.Context, key string) (time.Duration, er
 	if err != nil {
 		return 0, err
 	}
-	return c.TTL(ctx, key)
+	v, err := c.TTL(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.TTL(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) MGet(ctx context.Context, keys ...string) ([]string, error) {
@@ -783,7 +902,14 @@ func (s *SentinelClient) MGet(ctx context.Context, keys ...string) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	return c.MGet(ctx, keys...)
+	v, err := c.MGet(ctx, keys...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.MGet(ctx, keys...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) MSet(ctx context.Context, pairs ...any) error {
@@ -791,7 +917,13 @@ func (s *SentinelClient) MSet(ctx context.Context, pairs ...any) error {
 	if err != nil {
 		return err
 	}
-	return c.MSet(ctx, pairs...)
+	err = c.MSet(ctx, pairs...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			err = s.settle(c.MSet(ctx, pairs...))
+		}
+	}
+	return err
 }
 
 func (s *SentinelClient) HGet(ctx context.Context, key, field string) (string, error) {
@@ -799,7 +931,14 @@ func (s *SentinelClient) HGet(ctx context.Context, key, field string) (string, e
 	if err != nil {
 		return "", err
 	}
-	return c.HGet(ctx, key, field)
+	v, err := c.HGet(ctx, key, field)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.HGet(ctx, key, field)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) HSet(ctx context.Context, key string, values ...any) (int64, error) {
@@ -807,7 +946,14 @@ func (s *SentinelClient) HSet(ctx context.Context, key string, values ...any) (i
 	if err != nil {
 		return 0, err
 	}
-	return c.HSet(ctx, key, values...)
+	v, err := c.HSet(ctx, key, values...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.HSet(ctx, key, values...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) HDel(ctx context.Context, key string, fields ...string) (int64, error) {
@@ -815,7 +961,14 @@ func (s *SentinelClient) HDel(ctx context.Context, key string, fields ...string)
 	if err != nil {
 		return 0, err
 	}
-	return c.HDel(ctx, key, fields...)
+	v, err := c.HDel(ctx, key, fields...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.HDel(ctx, key, fields...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) HGetAll(ctx context.Context, key string) (map[string]string, error) {
@@ -823,7 +976,14 @@ func (s *SentinelClient) HGetAll(ctx context.Context, key string) (map[string]st
 	if err != nil {
 		return nil, err
 	}
-	return c.HGetAll(ctx, key)
+	v, err := c.HGetAll(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.HGetAll(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) LPush(ctx context.Context, key string, values ...any) (int64, error) {
@@ -831,7 +991,14 @@ func (s *SentinelClient) LPush(ctx context.Context, key string, values ...any) (
 	if err != nil {
 		return 0, err
 	}
-	return c.LPush(ctx, key, values...)
+	v, err := c.LPush(ctx, key, values...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.LPush(ctx, key, values...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) RPush(ctx context.Context, key string, values ...any) (int64, error) {
@@ -839,7 +1006,14 @@ func (s *SentinelClient) RPush(ctx context.Context, key string, values ...any) (
 	if err != nil {
 		return 0, err
 	}
-	return c.RPush(ctx, key, values...)
+	v, err := c.RPush(ctx, key, values...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.RPush(ctx, key, values...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) LPop(ctx context.Context, key string) (string, error) {
@@ -847,7 +1021,14 @@ func (s *SentinelClient) LPop(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return c.LPop(ctx, key)
+	v, err := c.LPop(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.LPop(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) RPop(ctx context.Context, key string) (string, error) {
@@ -855,7 +1036,14 @@ func (s *SentinelClient) RPop(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return c.RPop(ctx, key)
+	v, err := c.RPop(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.RPop(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) LRange(ctx context.Context, key string, start, stop int64) ([]string, error) {
@@ -863,7 +1051,14 @@ func (s *SentinelClient) LRange(ctx context.Context, key string, start, stop int
 	if err != nil {
 		return nil, err
 	}
-	return c.LRange(ctx, key, start, stop)
+	v, err := c.LRange(ctx, key, start, stop)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.LRange(ctx, key, start, stop)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) SAdd(ctx context.Context, key string, members ...any) (int64, error) {
@@ -871,7 +1066,14 @@ func (s *SentinelClient) SAdd(ctx context.Context, key string, members ...any) (
 	if err != nil {
 		return 0, err
 	}
-	return c.SAdd(ctx, key, members...)
+	v, err := c.SAdd(ctx, key, members...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.SAdd(ctx, key, members...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) SMembers(ctx context.Context, key string) ([]string, error) {
@@ -879,7 +1081,14 @@ func (s *SentinelClient) SMembers(ctx context.Context, key string) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	return c.SMembers(ctx, key)
+	v, err := c.SMembers(ctx, key)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.SMembers(ctx, key)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) ZAdd(ctx context.Context, key string, members ...Z) (int64, error) {
@@ -887,7 +1096,14 @@ func (s *SentinelClient) ZAdd(ctx context.Context, key string, members ...Z) (in
 	if err != nil {
 		return 0, err
 	}
-	return c.ZAdd(ctx, key, members...)
+	v, err := c.ZAdd(ctx, key, members...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.ZAdd(ctx, key, members...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) ZRange(ctx context.Context, key string, start, stop int64) ([]string, error) {
@@ -895,7 +1111,14 @@ func (s *SentinelClient) ZRange(ctx context.Context, key string, start, stop int
 	if err != nil {
 		return nil, err
 	}
-	return c.ZRange(ctx, key, start, stop)
+	v, err := c.ZRange(ctx, key, start, stop)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.ZRange(ctx, key, start, stop)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Publish(ctx context.Context, channel, message string) (int64, error) {
@@ -903,7 +1126,14 @@ func (s *SentinelClient) Publish(ctx context.Context, channel, message string) (
 	if err != nil {
 		return 0, err
 	}
-	return c.Publish(ctx, channel, message)
+	v, err := c.Publish(ctx, channel, message)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Publish(ctx, channel, message)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 // Subscribe is [Client.Subscribe] on the current master: it returns the
@@ -923,7 +1153,12 @@ func (s *SentinelClient) Subscribe(ctx context.Context, channels ...string) (*Pu
 	}
 	ps, err := c.newPubSubRouted(ctx, sentinelPubSubRoute{s})
 	if err != nil {
-		return nil, err
+		if c, err = s.reroute(c, err); c == nil {
+			return nil, err
+		}
+		if ps, err = c.newPubSubRouted(ctx, sentinelPubSubRoute{s}); err != nil {
+			return nil, s.settle(err)
+		}
 	}
 	if len(channels) == 0 {
 		return ps, nil
@@ -936,7 +1171,14 @@ func (s *SentinelClient) Do(ctx context.Context, args ...any) (*Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.Do(ctx, args...)
+	v, err := c.Do(ctx, args...)
+	if err != nil {
+		if c, err = s.reroute(c, err); c != nil {
+			v, err = c.Do(ctx, args...)
+			err = s.settle(err)
+		}
+	}
+	return v, err
 }
 
 func (s *SentinelClient) Pipeline() *Pipeline {
