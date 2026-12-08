@@ -145,6 +145,20 @@ type Engine struct {
 	// Config.MaxConns (EngineMetrics.ConnLimitRejected). Kept outside metrics,
 	// last in the struct, so that no older field of Engine moves.
 	connLimitRejected atomic.Uint64
+
+	// portHold is the port 0 hold Listen took (bindiag.ResolvePort0,
+	// celeris#895), nil for an address with a port. Listen closes it as it
+	// returns, and Abandon at the shutdown deadline, when Listen may not
+	// return until a handler does; releasePortHold's Swap hands it to one of
+	// them. Declared last, cold, so that no other field moves.
+	portHold atomic.Pointer[os.File]
+}
+
+// releasePortHold closes the port 0 hold, once, from any goroutine.
+func (e *Engine) releasePortHold() {
+	if f := e.portHold.Swap(nil); f != nil {
+		_ = f.Close()
+	}
 }
 
 // New creates a new io_uring engine.
@@ -429,12 +443,14 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// port of its own. The hold keeps the chosen port until Listen returns,
 	// not only until every worker is listening: a pause closes every listen
 	// socket and the resume binds the port again, which nothing else may have
-	// taken in between. It never listens, so it takes no connection.
+	// taken in between. It never listens, so it takes no connection. An
+	// abandon closes it earlier (Abandon): no resume follows one.
 	concrete, hold, err := bindiag.ResolvePort0(e.cfg.Addr, parseAddr)
 	if err != nil {
 		return fmt.Errorf("io_uring: %w", err)
 	}
-	defer func() { _ = hold.Close() }()
+	e.portHold.Store(hold)
+	defer e.releasePortHold()
 	e.cfg.Addr = concrete
 	if portHoldHook != nil {
 		portHoldHook(concrete)
@@ -695,8 +711,11 @@ func fallbackTier(current TierStrategy) TierStrategy {
 // discarded or refused and cannot reach a socket that was given the same number.
 // The listener is found by its inode (Worker.listenIno), the connections
 // through the conn table under connsMu. Driver connections are not touched.
+// A port 0 hold is closed first, so the port is free to any bind, not only to
+// one with SO_REUSEPORT.
 // Idempotent; never waits for a worker or a handler.
 func (e *Engine) Abandon() {
+	e.releasePortHold()
 	var port int
 	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
 		port = tcp.Port

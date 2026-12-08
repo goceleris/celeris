@@ -110,6 +110,20 @@ type Engine struct {
 	// nil when the user set none. It is held here and handed to every loop,
 	// and it is not part of cfg: see resource.Config.ConnLimit.
 	limiter *limit.Limiter
+
+	// portHold is the port 0 hold Listen took (bindiag.ResolvePort0,
+	// celeris#895), nil for an address with a port. Listen closes it as it
+	// returns, and Abandon at the shutdown deadline, when Listen may not
+	// return until a handler does; releasePortHold's Swap hands it to one of
+	// them. Declared last, cold, so that no other field moves.
+	portHold atomic.Pointer[os.File]
+}
+
+// releasePortHold closes the port 0 hold, once, from any goroutine.
+func (e *Engine) releasePortHold() {
+	if f := e.portHold.Swap(nil); f != nil {
+		_ = f.Close()
+	}
 }
 
 // portHoldHook is called by Listen with the address a port 0 was resolved
@@ -169,12 +183,14 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// own. The hold keeps the chosen port until Listen returns, not only
 	// until every loop is listening: a pause closes every listen socket and
 	// the resume binds the port again, which nothing else may have taken in
-	// between. It never listens, so it takes no connection.
+	// between. It never listens, so it takes no connection. An abandon closes
+	// it earlier (Abandon): no resume follows one.
 	concrete, hold, err := bindiag.ResolvePort0(e.cfg.Addr, parseAddr)
 	if err != nil {
 		return fmt.Errorf("epoll: %w", err)
 	}
-	defer func() { _ = hold.Close() }()
+	e.portHold.Store(hold)
+	defer e.releasePortHold()
 	e.cfg.Addr = concrete
 	if portHoldHook != nil {
 		portHoldHook(concrete)
@@ -361,8 +377,11 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // The epoll descriptor is duplicated under ctlMu, which the loop takes to close
 // it, and the duplicate is read after the lock is let go.
 // Driver connections registered in the same set are not touched (they are not
-// bound to the server's port). Idempotent; never waits for a loop or a handler.
+// bound to the server's port). A port 0 hold is closed first, so the port is
+// free to any bind, not only to one with SO_REUSEPORT.
+// Idempotent; never waits for a loop or a handler.
 func (e *Engine) Abandon() {
+	e.releasePortHold()
 	var port int
 	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
 		port = tcp.Port
