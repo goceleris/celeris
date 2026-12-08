@@ -479,7 +479,9 @@ func (w *Worker) sendDrainDone(now int64) (done, held bool) {
 		// and takes the snapshot again (inside the floor) or leaves them to
 		// the gate's first pass (past it, in the same iteration), instead of
 		// the shutdown's close dropping them. Once: the listener is closed
-		// after it.
+		// after it. A budget already spent on this pass (drainEnd) ends the
+		// drain at once and the shutdown closes the just-drained connections
+		// unread; main reset those same clients at the listener's close.
 		if w.leaveOwedAtDone() {
 			return false, true
 		}

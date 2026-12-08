@@ -33,10 +33,12 @@ func (w *Worker) gracefulShutdown() bool {
 // The caller has cancelled the multishot accept (cancelAccept, which also
 // handles the accept completions already posted) and cleared w.listenFD. Each
 // connection is accepted with accept4 and goes to onAcceptedFD, as the
-// pause's drain does (acceptQueuedOnPause): it is counted, and its first recv
-// is armed. Its response says Connection: close (shutdownBegun), and the
-// normal graceful path closes it. With TCP_DEFER_ACCEPT on (the default)
-// every queued connection has its first bytes in the kernel.
+// pause's drain does (acceptQueuedOnPause): it takes a Config.MaxConns slot
+// first, it is counted, and its first recv is armed; its response says
+// Connection: close (shutdownBegun), and the normal graceful path closes it.
+// At MaxConns the drain stops, and what is still queued is reset by the
+// close. With TCP_DEFER_ACCEPT on (the default) every queued connection has
+// its first bytes in the kernel.
 //
 // The drain does not wait for arrivals to stop. Its cap is one pass of the
 // queue as it is when the drain begins: the queue's length is read once
@@ -58,8 +60,18 @@ func (w *Worker) drainQueueAtShutdown(ctx context.Context, lfd int) (queued, acc
 	// One accept4 per queued connection: a retried one (ECONNABORTED, a
 	// connection reset in the queue, or EINTR) uses its turn too.
 	for i := 0; i < queued && accepted < len(w.conns); i++ {
+		// At Config.MaxConns nothing more is taken: what is still queued is
+		// reset by the close, as MaxConns refuses it, and as the pause's drain
+		// does (acceptQueuedOnPause). Every connection taken here gives its
+		// slot back at its close (releaseConn), so each one takes a slot first.
+		if w.limiter != nil && !w.limiter.TryAcquire() {
+			break
+		}
 		newFD, _, err := unix.Accept4(lfd, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
 		if err != nil {
+			if w.limiter != nil {
+				w.releaseConn()
+			}
 			if err == unix.EAGAIN {
 				break
 			}

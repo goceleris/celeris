@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/probe"
@@ -157,8 +159,51 @@ func TestAdaptivePreBoundListenerChecksAfterTheClose1589(t *testing.T) {
 	}
 }
 
-// TestAdaptiveSharedHoldGapIsClosed1589: on a port that still has the
-// TIME_WAIT ends of a listener without SO_REUSEPORT, New can take only the
+// heldReuseAddr1589 makes, on a free port, the state the TIME_WAIT ends of a
+// listener without SO_REUSEPORT leave for the bind rules, without their
+// timing: a dual-stack socket bound to [::]:port with SO_REUSEADDR and no
+// SO_REUSEPORT, never listening, kept until the test ends. The exclusive hold
+// (SO_REUSEPORT, no SO_REUSEADDR) cannot bind beside it, which is asserted as
+// leaveTimeWait asserts it; the shared hold, the probe and the sub-engines'
+// listeners bind beside it. (leaveTimeWait's TIME_WAIT end failed to appear
+// within its 3 s in 2 of about 12 runs of this test in a container; the
+// pinned celeris#616 tests keep using it.) It returns the port.
+func heldReuseAddr1589(t *testing.T) int {
+	t.Helper()
+	requireDualStack616(t, false)
+	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 0)
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		t.Fatalf("SO_REUSEADDR: %v", err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrInet6{}); err != nil {
+		t.Fatalf("bind [::]:0: %v", err)
+	}
+	sa, err := unix.Getsockname(fd)
+	if err != nil {
+		t.Fatalf("getsockname: %v", err)
+	}
+	port := sa.(*unix.SockaddrInet6).Port
+	ex, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	defer func() { _ = unix.Close(ex) }()
+	_ = unix.SetsockoptInt(ex, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 0)
+	_ = unix.SetsockoptInt(ex, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+	if err := unix.Bind(ex, &unix.SockaddrInet6{Port: port}); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("fixture: an SO_REUSEPORT-only socket bound beside the SO_REUSEADDR socket on port %d (err %v): the state under test was not made", port, err)
+	}
+	return port
+}
+
+// TestAdaptiveSharedHoldGapIsClosed1589: on a port where the exclusive hold
+// cannot be bound (the state the TIME_WAIT ends of a listener without
+// SO_REUSEPORT leave; heldReuseAddr1589 makes it), New can take only the
 // shared hold, which does not refuse another server's probe, so two engines
 // both pass New. The start engine checks again in Listen: of the two, exactly
 // one starts, and the other is refused with ErrAddrInUse.
@@ -169,7 +214,7 @@ func TestAdaptiveSharedHoldGapIsClosed1589(t *testing.T) {
 				skipOrFailUpswitch662(t, "io_uring unavailable here: cannot start adaptive on it")
 			}
 			t.Setenv("CELERIS_ADAPTIVE_START", se.env)
-			port := leaveTimeWait(t)
+			port := heldReuseAddr1589(t)
 			in := ":" + strconv.Itoa(port)
 			a, err := New(cfg1589(in, false), respHandler{}, nil)
 			if err != nil {

@@ -586,7 +586,9 @@ func (s *Server) cancelListen() {
 // queued on it are accepted and served (their responses say Connection:
 // close) instead of being reset by the close. The drain does not wait for
 // arrivals to stop: it takes at most as many connections as the queue held
-// when it began, then the listener closes at once and leaves the port's
+// when it began, and none past [Config.MaxConns] (what is still queued at the
+// limit is reset by the close, as the limit refuses it), then the listener
+// closes at once and leaves the port's
 // SO_REUSEPORT group, so from then on a new connection goes to another server
 // that shares the address ([Config.ReusePort]) or, with none, is refused. So
 // when a new process shares the address, new connections are not refused
