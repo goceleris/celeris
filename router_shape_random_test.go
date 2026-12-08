@@ -11,12 +11,17 @@ import (
 // first bytes ("s", "se", "search", "settings", "a", "ab", "abc" ...), with
 // parameters, parameters inside a segment, catch-alls, trailing slashes, the
 // root routes, patterns the router refuses, async routes and a custom method,
-// registered in random order. Every tree it builds must have the shape search
-// relies on (checkTreeShape), and every answer must be consistent with the
-// routes: a pattern registered for that method, the parameter keys of that
-// pattern in order, a non-empty parameter value, and a catch-all value that
-// starts with "/". The router differentials compare the answers themselves
-// with a reference.
+// registered in random order. What it pins is the tree invariants: every tree
+// it builds must have the shape search relies on (checkTreeShape).
+//
+// Its answer check is a sanity check only, and it does not replace the router
+// differentials, which compare the answers with a reference. It requires an
+// answer to be a pattern registered for that method, with that pattern's
+// parameter keys in order, non-empty parameter values and a catch-all value
+// that starts with "/". It does not catch a lookup that wrongly finds no route
+// (no fall-back after a failed static descent), a wrong parameter or catch-all
+// value (one byte short passes), or the wrong one of several matching routes
+// (an exact static route losing to a parameter sibling).
 func TestRouterShapeRandom(t *testing.T) {
 	n := 30000
 	if testing.Short() {
