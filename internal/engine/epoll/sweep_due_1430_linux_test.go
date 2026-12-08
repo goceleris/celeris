@@ -31,6 +31,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -305,6 +309,90 @@ type row1430 struct {
 	trace    bool // print the per-walk trace when the close is outside the window (celeris#1630)
 }
 
+// rowMeter1630 measures the process and the machine over a write row
+// (celeris#1630), so that a late close can be told apart: a 10 ms ticker
+// goroutine's largest gap between two ticks (a gap of seconds is the process
+// not running at all), the process's CPU time (getrusage), and the machine's
+// total, idle and steal time from /proc/stat. A row with a ticker that kept
+// time while the loop that held the connection did not walk is the engine's; a
+// ticker gap of seconds, or a row with almost no CPU, is the runner's.
+type rowMeter1630 struct {
+	start              time.Time
+	ru0                unix.Rusage
+	cpu0               [8]uint64 // user nice system idle iowait irq softirq steal, in ticks
+	stopc              chan struct{}
+	done               chan struct{}
+	maxGap             time.Duration
+	maxGapAt, maxGapTo time.Time
+}
+
+func readCPU1630() (v [8]uint64) {
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return v
+	}
+	line := strings.SplitN(string(b), "\n", 2)[0]
+	f := strings.Fields(line)
+	for i := 0; i < 8 && i+1 < len(f); i++ {
+		v[i], _ = strconv.ParseUint(f[i+1], 10, 64)
+	}
+	return v
+}
+
+func startRowMeter1630() *rowMeter1630 {
+	m := &rowMeter1630{start: time.Now(), stopc: make(chan struct{}), done: make(chan struct{})}
+	_ = unix.Getrusage(unix.RUSAGE_SELF, &m.ru0)
+	m.cpu0 = readCPU1630()
+	go func() {
+		defer close(m.done)
+		tk := time.NewTicker(10 * time.Millisecond)
+		defer tk.Stop()
+		prev := time.Now()
+		for {
+			select {
+			case <-m.stopc:
+				return
+			case now := <-tk.C:
+				if g := now.Sub(prev); g > m.maxGap {
+					m.maxGap, m.maxGapAt, m.maxGapTo = g, prev, now
+				}
+				prev = now
+			}
+		}
+	}()
+	return m
+}
+
+// stop ends the meter and says what it saw, times relative to t0 (the row's
+// request).
+func (m *rowMeter1630) stop(t0 time.Time) string {
+	close(m.stopc)
+	<-m.done
+	wall := time.Since(m.start)
+	var ru unix.Rusage
+	_ = unix.Getrusage(unix.RUSAGE_SELF, &ru)
+	tv := func(r unix.Rusage) time.Duration {
+		return time.Duration(r.Utime.Nano() + r.Stime.Nano())
+	}
+	proc := tv(ru) - tv(m.ru0)
+	cpu1 := readCPU1630()
+	var total uint64
+	for i := range cpu1 {
+		total += cpu1[i] - m.cpu0[i]
+	}
+	idle := cpu1[3] + cpu1[4] - m.cpu0[3] - m.cpu0[4]
+	steal := cpu1[7] - m.cpu0[7]
+	pct := func(x uint64) float64 {
+		if total == 0 {
+			return 0
+		}
+		return 100 * float64(x) / float64(total)
+	}
+	return fmt.Sprintf("over %v: ticker (10 ms) largest gap %v, from %v to %v after the request; process CPU %v (%.0f %% of one CPU); machine (%d CPUs) busy %.1f %%, idle %.1f %%, steal %.1f %% (%d of %d ticks)",
+		wall.Round(time.Millisecond), m.maxGap.Round(time.Millisecond), m.maxGapAt.Sub(t0).Round(time.Millisecond), m.maxGapTo.Sub(t0).Round(time.Millisecond),
+		proc.Round(time.Millisecond), 100*float64(proc)/float64(wall), runtime.NumCPU(), pct(total-idle-steal), pct(idle), pct(steal), steal, total)
+}
+
 // logTrace1430 prints the write rows' trace for connection a (celeris#1630).
 // Three clocks: the client's (t0, the request sent; the time the test saw the
 // close), the server's close itself (OnDisconnect in closeConn, wall and mono),
@@ -500,12 +588,19 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 				p.traceOn, p.walkAt, p.trace = true, map[*Loop][]int64{}, map[string][]walk1630{}
 				p.mu.Unlock()
 			}
+			var rm *rowMeter1630
+			if r.trace {
+				rm = startRowMeter1630()
+			}
 			c, t0 := r.drive(t, addr)
 			a := c.LocalAddr().String()
 			at := log.wait(t, a, r.latest+15*time.Second)
 			seen := time.Now()
 			got := at.Sub(t0)
 			t.Logf("celeris1430 %s: closed after %v (window %v to %v)", r.name, got.Round(time.Millisecond), r.earliest, r.latest)
+			if rm != nil {
+				t.Logf("celeris1630 ROW %s: %s", r.name, rm.stop(t0))
+			}
 			if got < r.earliest-slack1194 {
 				t.Errorf("closed after %v, want no sooner than %v: a timeout that fired early", got.Round(time.Millisecond), r.earliest-slack1194)
 			}
