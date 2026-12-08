@@ -312,21 +312,38 @@ func openFDs(t *testing.T) int {
 	return len(ents)
 }
 
-// directWaitSpinCPU and directWaitSpinShare bound the waiting thread's CPU
-// time for one failed Exec: at most directWaitSpinCPU plus 1/directWaitSpinShare
-// of the wall time. A wait that is not a spin makes a few syscalls per chunk
-// of reply (awaitDirectReplies), so its own CPU does not grow with the wall
-// time: building ten GETs, one write, parsing about 6 KB and the error path
-// take 1.3 ms at p99 under -race -cover (2.7 ms beside six CPU hogs). The
-// bound is wide because a virtual machine charges the time its vCPU was taken
-// away to the guest thread that was running: on a loaded host a wait that
-// polled twice was charged 22 ms in 42 ms of wall time. A spin runs until the
-// poll budget (20 ms) or the deadline ends it and burns CPU at the rate of the
-// wall time, so it fails once it lasts more than about 20 ms.
+// The waiting thread's CPU time for one failed Exec is bounded against its wall
+// time el: at most directWaitSpinFactor * directWaitSpinWorst * (10 ms + el/2),
+// which is 0.871 * (10 ms + el/2) = 8.71 ms + 0.4355 * el.
+//
+// The measured worst case, directWaitSpinWorst = 0.1742: this test alone,
+// -race -cover -count=200, on GitHub-hosted ubuntu-latest (Intel Xeon 6975P-C)
+// and ubuntu-24.04-arm (Neoverse-N2), 1,000 rows each, all passing (run
+// 48113272951, 8 Dec 2026). The highest thread CPU was 2.148 ms in 4.667 ms of
+// wall time (arm64, fin-mid), 0.1742 of 10 ms + el/2; on x86-64 it was 0.431 ms
+// (0.0347). The p99 thread CPU was 0.313 ms (x86-64) and 0.428 ms (arm64).
+// The factor, directWaitSpinFactor = 5.
+//
+// A wait that is not a spin makes a few syscalls per chunk of reply
+// (awaitDirectReplies), so its own CPU does not grow with the wall time. The
+// bound still grows with the wall time because a virtual machine charges the
+// time its vCPU was taken away to the guest thread that was running: in a
+// loaded container a wait that polled twice was charged 22.2 ms in 42.4 ms
+// (0.82 of this bound). A flat bound of 5 * 2.148 ms would fail that row.
+//
+// A spin burns CPU at the rate of the wall time (thread CPU = el), so it
+// fails once it lasts more than about 15.4 ms. A spin through the 20 ms poll
+// budget reads 1.15 of the bound; one to the 4 s deadline reads 2.28, and it
+// also fails the 1 s time bound.
 const (
-	directWaitSpinCPU   = 10 * time.Millisecond
-	directWaitSpinShare = 2
+	directWaitSpinWorst  = 0.1742
+	directWaitSpinFactor = 5
 )
+
+// directWaitSpinLimit is the waiting thread's CPU bound for a wait of el.
+func directWaitSpinLimit(el time.Duration) time.Duration {
+	return time.Duration(directWaitSpinFactor * directWaitSpinWorst * float64(10*time.Millisecond+el/2))
+}
 
 // TestDirectWaitFINAndRSTMidReply854: a server that closes with a FIN or an
 // RST before or in the middle of a reply fails the Exec with that error
@@ -388,7 +405,7 @@ func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 			if el > time.Second {
 				t.Errorf("took %v to fail", el)
 			}
-			if limit := directWaitSpinCPU + el/directWaitSpinShare; tcpu > limit {
+			if limit := directWaitSpinLimit(el); tcpu > limit {
 				t.Errorf("spin: the waiting thread used %v of CPU in %v (limit %v)", tcpu, el, limit)
 			}
 			f.fault.Store(int32(waitFaultNone))
