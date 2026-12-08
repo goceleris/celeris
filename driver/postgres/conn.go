@@ -1567,10 +1567,12 @@ func (c *pgConn) doStartup(ctx context.Context) error {
 	for k, v := range st.ServerParams {
 		if _, ok := c.serverParams[k]; !ok {
 			c.serverParams[k] = v
+			if k == "server_version" {
+				c.noteServerVersion(v)
+			}
 		}
 	}
 	c.serverParamsMu.Unlock()
-	c.noteServerVersion(st.ServerParams["server_version"])
 	return nil
 }
 
