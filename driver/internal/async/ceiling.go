@@ -2,6 +2,7 @@ package async
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -203,6 +204,14 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 		}
 		if !c.refused(err) {
 			c.failed(p, true, retried)
+			if p.closed.Load() {
+				// The pool closed while this dial was in flight: the
+				// closed error, as every waiter gets, with the dial's own.
+				if errors.Is(err, ErrPoolClosed) || errors.Is(err, c.closedErr) {
+					return zero, c.closedErr
+				}
+				return zero, fmt.Errorf("%w (the dial in flight at the close failed: %w)", c.closedErr, err)
+			}
 			return zero, err
 		}
 		wakeAll, open, again, ok := c.hold(p, retried)
@@ -407,6 +416,18 @@ func (c *ceiling[C]) failed(p *Pool[C], dialled, retried bool) {
 	}
 	if retried {
 		c.retrying = false
+		if c.waiting == 0 {
+			// Nobody waits on this dial again any more (their contexts
+			// ended): the race is over, and the next one gets its three.
+			c.retries = 0
+		}
+	}
+	// A failure on a closed pool is the close, as hold treats it: the waiters
+	// get closedErr (closeLocked), not the server's refusal (nothingOpen).
+	// Without a health check nothing else marks the ceiling closed before
+	// the next probe, and with one, its goroutine may not have run yet.
+	if p.closed.Load() {
+		c.closeLocked()
 	}
 	if !c.closed && !c.retrying && c.waiting > 0 && inflight <= 0 && atomic.LoadInt64(&p.openCount) <= 0 {
 		c.nothingOpen(p)

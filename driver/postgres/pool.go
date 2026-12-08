@@ -230,15 +230,17 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // refused connection. With no connection open or being
 // opened, the server's error is returned to the call at once, as before, with
 // one exception: PostgreSQL counts a connection that is still starting against
-// the limit, so calls made at the same moment on an empty pool can all be
-// refused although the server has room for one. Then one of the refused calls
-// asks again alone, after 25 ms (up to three times, 25, 50 and 100 ms), and the
-// others wait on it: they run one after the other on the connection it gets.
-// If the server still refuses, every one of them returns its error, about a
-// quarter of a second later than a single refused call does.
-// MaxOpen does not change. When the Pool is closed, a call waiting at the
-// ceiling returns at once while the health check runs (the default); with the
-// health check turned off by a negative [WithHealthCheck], within 2 s.
+// the limit, so calls refused at the same moment can all be refused although
+// the server has room for one (two first calls on an empty pool, for
+// example). When a refusal finds no connection open or being opened while
+// another refused call waits on it, that call asks again alone, after 25 ms
+// (up to three times, 25, 50 and 100 ms), and the others wait on it: they run
+// one after the other on the connection it gets. If the server still refuses,
+// every one of them returns its error, about a quarter of a second later than
+// a single refused call does. MaxOpen does not change. When the Pool is
+// closed, a call waiting at the ceiling returns [ErrPoolClosed], at once while
+// the health check runs (the default); with the health check turned off by a
+// negative [WithHealthCheck], within 2 s.
 //
 // PgBouncer refuses a client over its max_client_conn (and over
 // max_db_client_connections and max_user_client_connections) with FATAL
