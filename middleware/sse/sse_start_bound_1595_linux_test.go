@@ -420,11 +420,19 @@ func TestStartUnboundedWritesCut1595(t *testing.T) {
 func TestStartWaitingPolicyNoDeadlock1595(t *testing.T) {
 	for _, row := range startRows() {
 		t.Run(row.name, func(t *testing.T) {
-			cbErr := make(chan error, 4)
+			cbErr := make(chan error, 1)
+			var calls atomic.Int32
 			b := sse.NewBroker(sse.BrokerConfig{
 				SubscriberBuffer: 1,
 				OnSlowSubscriber: func(c *sse.Client, _ *sse.PreparedEvent) sse.BrokerPolicy {
-					cbErr <- c.Send(sse.Event{Data: "from-callback"})
+					// Only the first callback Sends: OnConnect waits for it, so it
+					// runs before the start. A second one (the drain may not have
+					// taken p1 yet) can run, on a loop's settle goroutine, after the
+					// stream has ended, and a Send then is the misuse Send's
+					// documentation forbids (the race detector reports it).
+					if calls.Add(1) == 1 {
+						cbErr <- c.Send(sse.Event{Data: "from-callback"})
+					}
 					return sse.BrokerPolicyDrop
 				},
 			})
