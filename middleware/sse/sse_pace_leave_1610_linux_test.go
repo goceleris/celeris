@@ -41,7 +41,8 @@ import (
 // wait for room and write again. Only the worker decides when its completions
 // run, so the window is hit by chance across the streams, not every run;
 // internal/engine/iouring's TestUnsentOrderedWithTheCloseFlush1610 builds the
-// state itself and fails every run without the fix. epoll's close flushes
+// state itself and fails without the fix in nearly every run (41 of 42
+// processes under -race, Docker linux/arm64). epoll's close flushes
 // nothing after it releases detachMu, so its rows are the control: green
 // before the fix and after.
 func TestPacedStreamPeerLeaves1610(t *testing.T) {
