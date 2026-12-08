@@ -6149,10 +6149,32 @@ func (l *Loop) h2PoolSettled() bool {
 // the loop's context is cancelled (celeris#759). The loop may go on turning
 // after that, for as long as its HTTP/2 conns keep it (h2PoolSettled), and it
 // used to accept and serve new connections meanwhile, which were then cut at
-// the budget; net/http's Shutdown closes its listeners first. What is still
-// in the kernel's accept queue is reset, as the close in shutdown did.
-// Idempotent. Loop thread.
+// the budget; net/http's Shutdown closes its listeners first.
+//
+// After an Engine.Shutdown (a Server.Shutdown, or a cancel of
+// StartWithContext's context, which goes through it) the listener first
+// empties its accept queue once (drainQueueAtShutdown, celeris#1589): those
+// connections are accepted, their requests read and answered, instead of
+// being reset by the close. A cancel of Listen's context with no Shutdown
+// closes at once, and what is still in the kernel's accept queue is reset, as
+// the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
+	if l.listenFD < 0 {
+		return
+	}
+	if l.drainBudget != nil && l.drainBudget.Load() != nil {
+		l.drainQueueAtShutdown() // closes the listener after its accept pass
+		return
+	}
+	l.closeListenerNow()
+}
+
+// closeListenerNow takes the listener out of the epoll set and closes it, with
+// no drain: what is in its accept queue is reset. stopAccepting's close, and
+// the one of a loop whose goroutine ended without returning (reportLoopExit),
+// which must not accept on a loop that will not serve. Idempotent. Loop
+// thread.
+func (l *Loop) closeListenerNow() {
 	if l.listenFD < 0 {
 		return
 	}

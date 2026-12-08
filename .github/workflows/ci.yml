@@ -327,6 +327,11 @@ jobs:
           # of its timeout) and without -race, with the clock skewed by +1 h, in the canary
           # step of the unit job.
           skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
+          # celeris#1589: the address-check tests (root package and
+          # internal/portcheck) run two io_uring servers at once, which the
+          # runner's 8 MiB memlock may not fund; they run in the step
+          # "celeris#1589 address check" below, memlock raised, skipping forbidden.
+          skip="$skip|1589$"
           # -timeout=600s: the tests that stay here took 179.5 s on the runner with the
           # other packages running beside them (run 38348908017; 596.4 s for the whole
           # package before the shards, run 38344043158). The longest binary of this step
@@ -650,6 +655,45 @@ jobs:
             echo "expected $top to run once and PASS, all six arms (iouring and epoll: settled, negctrl_async,"
             echo "negctrl_learning) to PASS, and no SKIP line -- was the rig renamed or removed, did an arm skip"
             echo "(a skip is not coverage), or did this runner fund fewer than two io_uring workers?"
+            exit 1
+          fi
+      # celeris#1589: a native server refuses an address another socket listens
+      # on, Config.ReusePort shares it on purpose, and the native restart is a
+      # new process started with ReusePort while the old one serves. Every test
+      # whose name ends in 1589 in the root package and internal/portcheck runs
+      # here (the root step skips them), memlock raised so that two io_uring
+      # servers can run at once, with CELERIS_REQUIRE_IOURING_WORKERS=1: no
+      # SKIP line of any kind, every top-level test PASS. The kernel tests of
+      # internal/portcheck log the runner's kernel (uname -r) with each rule
+      # they assert.
+      - name: celeris#1589 address check, every engine (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          # Strict here: the connections queued before a shutdown are every one
+          # answered (TestShutdownServesTheQueuedConnections1589), and the facts of the
+          # restart (TestNativeRestartWithReusePort1589, 5 rounds per cell: the new
+          # process serves, nothing is refused, the old one drains and exits, nothing it
+          # accepted goes unanswered). Reported only, never asserted: what the kernel
+          # decides at a listener's close (handshakes in flight, connections still queued)
+          # and the keep-alive race (celeris#1591), beside std's. Counts at 20 rounds per
+          # cell are in the pull request.
+          CELERIS_1589_RESTART_ROUNDS=5 go test -race -count=1 -timeout=900s -v -run '1589$' . ./internal/portcheck/ 2>&1 | tee /tmp/c1589.log
+          want=$(go test -list '1589$' . ./internal/portcheck/ | grep -cE '^Test')
+          passed=$(grep -cE '^--- PASS: Test[A-Za-z0-9_]*1589 \(' /tmp/c1589.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1589.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1589.log)
+          grep -E 'kernel [^ ]+ [^ ]+: ' /tmp/c1589.log | head -3 || true
+          grep -E 'celeris1589 (restart TOTAL|restart beside std|shutdown|queued before shutdown):' /tmp/c1589.log | cut -c1-400 || true
+          echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
             exit 1
           fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be
