@@ -5504,8 +5504,26 @@ func (w *Worker) closeConn(fd int) {
 		bound := w.closingDrainBound()
 		w.dueAt(cs.lastActivity+bound+1, w.cachedNow)
 		w.dueAt(w.cachedNow+bound/4, w.cachedNow)
+		// The flush swaps writeBuf into sendBuf, so for a conn with a
+		// detachMu it runs under that lock, as every other flush site does
+		// (see completeSend): a detached stream's goroutine reads both slices
+		// under it (StreamWriter.Unsent, detachedStreamErr.Unsent), and it may
+		// still ask after detachClosed, which ends its writes but not its
+		// questions. Unlocked here, the swap raced that read when the peer
+		// left while a paced stream had bytes queued and no SEND in flight
+		// (celeris#1610). The wait is bounded as the CloseH1 one above is:
+		// asyncClosed is set, and a close that met a running handler returned
+		// at the top. Gated on detached, not trulyDetached: a conn that
+		// detached while the CloseH1 lock was awaited has a stream's reader
+		// as well. flushSend itself is unchanged.
+		if detached {
+			cs.detachMu.Lock()
+		}
 		if w.flushSend(cs) {
 			w.markDirty(cs)
+		}
+		if detached {
+			cs.detachMu.Unlock()
 		}
 		return
 	}
