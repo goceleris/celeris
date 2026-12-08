@@ -123,8 +123,17 @@ func boundedSet(ctx context.Context, kv store.KV, key string, enc []byte, ttl, b
 			if state.CompareAndSwap(setWaiting, setDelivered) {
 				done <- res
 			} else if res.panicked {
+				// An error reads as its Error method says, anything else as
+				// fmt prints it; a value that cannot be printed gets its type
+				// (celeris#1651).
+				var text string
+				if err, ok := res.value.(error); ok {
+					text = safefmt.Error(err)
+				} else {
+					text = safefmt.Sprint(res.value)
+				}
 				slog.Error("cache: Store.Set panicked after Config.SetTimeout; the request had been answered without it",
-					"store", fmt.Sprintf("%T", kv), "panic", safefmt.Sprint(res.value), "stack", string(stack))
+					"store", fmt.Sprintf("%T", kv), "panic", text, "stack", string(stack))
 			}
 			cancel()
 		}()
