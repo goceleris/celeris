@@ -299,6 +299,21 @@ func acquireContext(s *stream.Stream) *Context {
 	c.stream = s
 	c.index = -1
 	c.statusCode = 200
+	// Every field a response method can write, cleared here and not only at
+	// the release: a goroutine that kept the Context past its handler can call
+	// one in the gap between the release and this request (celeris#1598). The
+	// release leaves written set (see releaseContext); a late SetHeader,
+	// Redirect or Abort leaves its header or its abort; a late BufferResponse,
+	// CaptureResponse or OnRelease leaves extended state, which resetExtended
+	// clears. Without this the request inherited them: its own response was
+	// refused as already written, and it was never answered.
+	c.written = false
+	c.aborted = false
+	c.bytesWritten = 0
+	c.respHeaders = c.respHeaders[:0]
+	if c.extended {
+		c.resetExtended()
+	}
 	c.maxFormSize = DefaultMaxFormSize
 	if s.IsH1() {
 		// context.Background(), set here as before: a detached HTTP/1
@@ -339,6 +354,15 @@ func releaseContext(c *Context) {
 	// mode the race detector pinned.
 	cached := !c.detached && c.stream != nil && c.stream.CachedCtx == c
 	c.reset()
+	// Released, the Context reads as written until acquireContext hands it
+	// to the next request: a goroutine that kept it past its handler (without
+	// Detach) and calls Blob, NoContent, Redirect, FlushResponse or Hijack
+	// now gets ErrResponseWritten from the test each of them makes first,
+	// before it can touch the stream reset has cleared (celeris#1598). Nothing
+	// reads written between here and acquireContext: the collector has read
+	// the status before the release, and the onRelease hooks ran in reset.
+	// Before the Put: the next Get must find the store done.
+	c.written = true
 	if !cached {
 		c.pooled = true
 		contextPool.Put(c)
@@ -732,54 +756,65 @@ func (c *Context) reset() {
 	c.startTimeNs = 0
 	c.startTime = time.Time{}
 	if c.extended {
-		clear(c.keys)
-		if c.stringKeys != nil {
-			clear(c.stringKeys)
-		}
-		c.queryCache = nil
-		c.queryCached = false
-		c.queryErr = nil
-		c.cookieCache = c.cookieCache[:0]
-		c.cookieCached = false
-		if c.multipartForm != nil {
-			_ = c.multipartForm.RemoveAll()
-			c.multipartForm = nil
-		}
-		c.formParsed = false
-		c.formErr = nil
-		c.formValues = nil
-		c.captureBody = false
-		// Retain the capturedBody backing array across pool cycles so the
-		// next Buffer/Capture request's append doesn't start from nil.
-		// Cap retention at 64 KiB so an outlier response doesn't bloat
-		// every pooled Context forever.
-		if cap(c.capturedBody) > capturedBodyMaxRetained {
-			c.capturedBody = nil
-		} else {
-			c.capturedBody = c.capturedBody[:0]
-		}
-		c.capturedStatus = 0
-		c.capturedType = ""
-		c.bufferDepth = 0
-		c.buffered = false
-		c.streamWriter = nil
-		c.streamTakenOnly = false
-		c.streamUsed.Store(false)
-		c.detached = false
-		c.detachGen = 0
-		c.detachDone = nil
-		c.detachSnap = nil
-		c.clientIPOverride = ""
-		c.schemeOverride = ""
-		c.hostOverride = ""
-		for i := range c.onRelease {
-			c.onRelease[i] = nil
-		}
-		c.onRelease = c.onReleaseBuf[:0]
-		c.beforeSend.Store(nil)
-		c.beforeSendChain = nil
-		c.extended = false
+		c.resetExtended()
 	}
+}
+
+// resetExtended clears the state that only an extended request sets (see
+// Context.extended). reset calls it at the end of every extended request, and
+// acquireContext when a call on the Context in the gap after its release (a
+// goroutine that kept it) set extended state again (celeris#1598).
+func (c *Context) resetExtended() {
+	clear(c.keys)
+	if c.stringKeys != nil {
+		clear(c.stringKeys)
+	}
+	c.queryCache = nil
+	c.queryCached = false
+	c.queryErr = nil
+	c.cookieCache = c.cookieCache[:0]
+	c.cookieCached = false
+	if c.multipartForm != nil {
+		_ = c.multipartForm.RemoveAll()
+		c.multipartForm = nil
+	}
+	c.formParsed = false
+	c.formErr = nil
+	c.formValues = nil
+	c.captureBody = false
+	// Retain the capturedBody backing array across pool cycles so the
+	// next Buffer/Capture request's append doesn't start from nil.
+	// Cap retention at 64 KiB so an outlier response doesn't bloat
+	// every pooled Context forever.
+	if cap(c.capturedBody) > capturedBodyMaxRetained {
+		c.capturedBody = nil
+	} else {
+		c.capturedBody = c.capturedBody[:0]
+	}
+	c.capturedStatus = 0
+	c.capturedType = ""
+	c.bufferDepth = 0
+	c.buffered = false
+	// After the onRelease hooks (they run first, in reset), which may
+	// still end a stream through its writer.
+	c.endStreamWriters()
+	c.streamWriter = nil
+	c.streamTakenOnly = false
+	c.streamUsed.Store(false)
+	c.detached = false
+	c.detachGen = 0
+	c.detachDone = nil
+	c.detachSnap = nil
+	c.clientIPOverride = ""
+	c.schemeOverride = ""
+	c.hostOverride = ""
+	for i := range c.onRelease {
+		c.onRelease[i] = nil
+	}
+	c.onRelease = c.onReleaseBuf[:0]
+	c.beforeSend.Store(nil)
+	c.beforeSendChain = nil
+	c.extended = false
 }
 
 // beforeSendChain runs the functions registered on a Context in registration
