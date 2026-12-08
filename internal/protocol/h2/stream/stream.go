@@ -493,6 +493,26 @@ func (s *Stream) HasDoneCh() bool {
 	return c != nil && c.done.Load() != nil
 }
 
+// released is the one stream every released celeris Context points at until
+// it is handed to its next request (celeris#1598): a goroutine that kept the
+// Context past its handler reads its request values from it, through the same
+// instructions as a live request's, and finds them empty, instead of
+// dereferencing a nil stream. It is READ-ONLY: nothing may store into it.
+//   - h1Mode: Context returns the background context and GetData and
+//     GetHeaders take no lock;
+//   - lazyHeadersBuilt: MaterializeHeaders returns at once and builds nothing.
+//
+// Every method that stores into a stream (the response writers, Detach's
+// MarkDetached and copies, Hijack, the WebSocket hooks) is refused on a
+// released Context before it reaches the stream; the root package's
+// context_gap_1598_test.go calls each of them in the gap and checks that this
+// stream is unchanged. Static data: no init code.
+var released = Stream{h1Mode: true, lazyHeadersBuilt: true}
+
+// Released returns the read-only stand-in of a released Context (see
+// released). Its address is a link-time constant.
+func Released() *Stream { return &released }
+
 // ErrStreamEnded is what a StreamWriter call returns when the stream's use is
 // over: its handler returned (on HTTP/2 the stream ends then, detached or not;
 // see Context.Detach) or the stream was released (celeris#904).
