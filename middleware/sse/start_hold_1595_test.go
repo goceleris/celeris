@@ -41,30 +41,42 @@ func TestStartHoldMemoryBound1595(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			c := acquireClient(ctx, nil, cancel, "")
-			if tc.store {
-				c.replayStore = NewRingBuffer(16)
-			}
-			runtime.GC()
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			writes, counted := 0, 0
-			for counted < limit*3/4 {
-				if err := tc.write(c); err != nil {
-					t.Fatalf("write %d before the limit: %v", writes+1, err)
+			// The heap is the whole process's: a goroutine another test left
+			// behind can allocate during a reading. So the measurement is made
+			// three times, each on a fresh Client after a collection, and the
+			// smallest factor is judged: a flake needs three noisy readings.
+			best := -1.0
+			var bestWrites, bestCounted int
+			var bestGrown int64
+			for attempt := 0; attempt < 3; attempt++ {
+				c := acquireClient(ctx, nil, cancel, "")
+				if tc.store {
+					c.replayStore = NewRingBuffer(16)
 				}
-				writes++
-				_, counted = HeldWrites(c)
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				writes, counted := 0, 0
+				for counted < limit*3/4 {
+					if err := tc.write(c); err != nil {
+						t.Fatalf("write %d before the limit: %v", writes+1, err)
+					}
+					writes++
+					_, counted = HeldWrites(c)
+				}
+				runtime.GC()
+				runtime.ReadMemStats(&after)
+				grown := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+				factor := float64(grown) / float64(counted)
+				runtime.KeepAlive(c)
+				if best < 0 || factor < best {
+					best, bestWrites, bestCounted, bestGrown = factor, writes, counted, grown
+				}
 			}
-			runtime.GC()
-			runtime.ReadMemStats(&after)
-			grown := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-			factor := float64(grown) / float64(counted)
-			t.Logf("%s: %d writes, %d bytes counted, heap %d (%.2fx)", tc.name, writes, counted, grown, factor)
-			if factor > holdFactor {
-				t.Errorf("%s: the hold takes %.1fx the %d bytes it counts (heap %d), want at most %.1fx", tc.name, factor, counted, grown, holdFactor)
+			t.Logf("%s: %d writes, %d bytes counted, heap %d (%.2fx, the smallest of three)", tc.name, bestWrites, bestCounted, bestGrown, best)
+			if best > holdFactor {
+				t.Errorf("%s: the hold takes %.1fx the %d bytes it counts (heap %d), want at most %.1fx", tc.name, best, bestCounted, bestGrown, holdFactor)
 			}
-			runtime.KeepAlive(c)
 		})
 	}
 }

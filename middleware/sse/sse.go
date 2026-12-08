@@ -173,6 +173,9 @@ type heldEvent struct {
 //   - nil error in queued mode (MaxQueueDepth > 0): the event was enqueued
 //     OR dropped silently per the [Config.OnSlowClient] policy; check
 //     [Client.DroppedEvents] to detect drops.
+//   - In every mode, nil means the event was taken, not that the client
+//     received it: a stream that ends after Send returned (the client left, or
+//     a replay store's read failed at the start) can end before it is written.
 //
 // When [Config.MaxQueueDepth] is zero (default), Send writes directly to the
 // wire, with the historical blocking semantics. On std that write blocks until the
