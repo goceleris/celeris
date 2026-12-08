@@ -321,6 +321,15 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
           use_oidc: true
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # celeris#890: the root package's slowest tests (.github/root-test-shards.txt),
   # one shard per runner, as ci.yml's `unit-root-shard` runs them (own runner,
@@ -383,3 +392,12 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
           use_oidc: true
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
