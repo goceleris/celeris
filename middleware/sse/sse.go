@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/internal/conn"
@@ -94,11 +95,21 @@ type Client struct {
 
 // preStart is what a Client keeps until its stream has started.
 type preStart struct {
-	// held is what direct writes (a blocking Send, SendComment,
-	// WritePreparedEvent) gave the Client, in the order given, and bytes is
-	// their size: written right after the stream's headers (Client.open).
-	held  []heldWrite
-	bytes int
+	// buf is what direct writes (a blocking Send, SendComment,
+	// WritePreparedEvent) gave the Client, formatted, one after the other in
+	// the order given: one buffer, so that what the hold keeps in memory is
+	// what it counts (celeris#1595). events are the blocking Sends bound for
+	// the ReplayStore, formatted only once the store has numbered them at the
+	// start; each falls at its offset in buf. All are written right after the
+	// stream's headers (Client.open).
+	buf    []byte
+	events []heldEvent
+	// bytes is what the hold counts against its bounds: the length of buf
+	// and, for each of events, its entry and the strings it keeps. What the
+	// hold takes in memory is at most about twice that (the growth of buf and
+	// of events). writes counts the writes held.
+	bytes  int
+	writes int
 	// started is closed when the Client leaves clientStarting (leaveStart): a
 	// Broker drain waits on it (awaitStart). Made by the first drain that
 	// waits.
@@ -108,7 +119,9 @@ type preStart struct {
 // holdLimit is the most a Client holds before its stream has started for the
 // writes that have no bound of their own (SendComment, WritePreparedEvent): the
 // 64 MiB at which the epoll and io_uring engines cut a response whose unsent
-// bytes would pass it (celeris.ErrStreamRefused). A variable only so that a
+// bytes would pass it (celeris.ErrStreamRefused). It counts what the hold keeps
+// (preStart.bytes): the held bytes in one buffer, so the memory is the count
+// and the buffer's growth, at most about twice it. A variable only so that a
 // test can reach it without holding 64 MiB.
 var holdLimit atomic.Int64
 
@@ -133,11 +146,12 @@ const (
 	clientStarting
 )
 
-// heldWrite is one write a Client held while it was clientStarting.
-type heldWrite struct {
-	// b is the write's bytes, formatted, or nil for e.
-	b []byte
-	// e is an event to append to the ReplayStore when the stream starts, so
+// heldEvent is a blocking Send's event held for the ReplayStore while the
+// Client was clientStarting.
+type heldEvent struct {
+	// at is the offset in preStart.buf where the event falls.
+	at int
+	// e is the event, appended to the ReplayStore when the stream starts, so
 	// that its ID follows those of the events replayed for Last-Event-ID; its
 	// strings are the Client's own copy (ownEvent).
 	e Event
@@ -561,7 +575,9 @@ func (c *Client) awaitStart() error {
 // celeris.ErrWaitBeforeDetach and the event is not taken, which is what an error
 // from a blocking Send says. With a ReplayStore the event is appended to it at
 // the start, not now, so that its ID follows those of the events replayed for
-// Last-Event-ID and a replay never sends it twice.
+// Last-Event-ID and a replay never sends it twice; until then the hold keeps
+// the event itself, and counts its entry and its strings as well as its bytes
+// on the wire.
 func (c *Client) holdEvent(e Event) error {
 	if c.state == clientClosed {
 		return ErrClientClosed
@@ -574,14 +590,23 @@ func (c *Client) holdEvent(e Event) error {
 	}
 	c.buf = formatEvent(c.buf, &e)
 	if c.replayStore != nil {
-		return c.hold(heldWrite{e: ownEvent(e)}, len(c.buf))
+		kept := int(unsafe.Sizeof(heldEvent{})) + len(e.ID) + len(e.Event) + len(e.Data)
+		if err := c.reserve(max(kept, len(c.buf))); err != nil {
+			return err
+		}
+		c.pre.events = append(c.pre.events, heldEvent{at: len(c.pre.buf), e: ownEvent(e)})
+		return nil
 	}
-	return c.hold(heldWrite{b: append([]byte(nil), c.buf...)}, len(c.buf))
+	if err := c.reserve(len(c.buf)); err != nil {
+		return err
+	}
+	c.pre.buf = append(c.pre.buf, c.buf...)
+	return nil
 }
 
 // holdComment is SendComment's line for a Client that is not open. A comment
 // never waits for the client, so it has no bound of its own: it is held up to
-// holdLimit (see hold).
+// holdLimit (see reserve).
 func (c *Client) holdComment(text string) error {
 	if c.state == clientClosed {
 		return ErrClientClosed
@@ -589,13 +614,18 @@ func (c *Client) holdComment(text string) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
-	b := formatComment(nil, text)
-	return c.hold(heldWrite{b: b}, len(b))
+	c.buf = formatComment(c.buf, text)
+	if err := c.reserve(len(c.buf)); err != nil {
+		return err
+	}
+	c.pre.buf = append(c.pre.buf, c.buf...)
+	return nil
 }
 
 // holdPrepared is WritePreparedEvent's event for a Client that is not open: as
 // holdComment (WritePreparedEvent never waits for the client either). Its bytes
-// are immutable, so they are held as they are.
+// are copied into the hold, so a caller that reuses a buffer behind a
+// PreparedEvent cannot change what was held.
 func (c *Client) holdPrepared(pe *PreparedEvent) error {
 	if c.state == clientClosed {
 		return ErrClientClosed
@@ -603,16 +633,20 @@ func (c *Client) holdPrepared(pe *PreparedEvent) error {
 	if err := c.ctx.Err(); err != nil {
 		return err
 	}
-	return c.hold(heldWrite{b: pe.bytes}, len(pe.bytes))
+	if err := c.reserve(len(pe.bytes)); err != nil {
+		return err
+	}
+	c.pre.buf = append(c.pre.buf, pe.bytes...)
+	return nil
 }
 
-// hold keeps w, of n bytes, for the start. A write that would take what the
-// Client holds past holdLimit is refused as the engines refuse a write past
-// their 64 MiB of unsent bytes: it returns celeris.ErrStreamRefused, and the
-// stream is ended, which here means the Client is closed (what it held is
-// dropped, its context cancelled, and the start writes the headers and the end
-// of the response).
-func (c *Client) hold(w heldWrite, n int) error {
+// reserve counts n more bytes held for the start, with c.mu held. A write that
+// would take what the Client holds past holdLimit is refused as the engines
+// refuse a write past their 64 MiB of unsent bytes: it returns
+// celeris.ErrStreamRefused, and the stream is ended, which here means the Client
+// is closed (what it held is dropped, its context cancelled, and the start
+// writes the headers and the end of the response).
+func (c *Client) reserve(n int) error {
 	if c.pre == nil {
 		c.pre = &preStart{}
 	}
@@ -621,8 +655,8 @@ func (c *Client) hold(w heldWrite, n int) error {
 		c.cancel()
 		return celeris.ErrStreamRefused
 	}
-	c.pre.held = append(c.pre.held, w)
 	c.pre.bytes += n
+	c.pre.writes++
 	return nil
 }
 
@@ -641,10 +675,7 @@ func (c *Client) open(missed []Event) error {
 	if c.state == clientClosed {
 		return sw.Close()
 	}
-	var held []heldWrite
-	if c.pre != nil {
-		held = c.pre.held
-	}
+	p := c.pre
 	c.leaveStart(clientOpen)
 	for i := range missed {
 		c.buf = formatEvent(c.buf, &missed[i])
@@ -652,21 +683,64 @@ func (c *Client) open(missed []Event) error {
 			return err
 		}
 	}
-	for _, w := range held {
-		b := w.b
-		if b == nil {
-			e := w.e
+	if p != nil {
+		at := 0
+		for _, h := range p.events {
+			if h.at > at {
+				if _, err := sw.Write(p.buf[at:h.at]); err != nil {
+					return err
+				}
+				at = h.at
+			}
+			e := h.e
 			if id, err := appendQueued(c.ctx, c.replayStore, e); err == nil {
 				e.ID = id
 			}
 			c.buf = formatEvent(c.buf, &e)
-			b = c.buf
+			if _, err := sw.Write(c.buf); err != nil {
+				return err
+			}
 		}
-		if _, err := sw.Write(b); err != nil {
-			return err
+		if at < len(p.buf) {
+			if _, err := sw.Write(p.buf[at:]); err != nil {
+				return err
+			}
 		}
 	}
 	return sw.Flush()
+}
+
+// abandonStart ends the stream at its start, with c.mu held and after the
+// headers and the retry line, when the ReplayStore could not say what the
+// client missed (Since failed with an error other than ErrLastIDUnknown).
+// Nothing more is written: an event written now would carry an ID past the
+// range the client missed, and its reconnect, from the ID it last saw, would
+// skip that range for good. So the Sends the Client holds for the store, and
+// those in its queue, are appended to the store (the reconnect, from the same
+// Last-Event-ID, replays them after the missed events), the rest of the hold
+// is dropped, and the Client is closed before it was ever open, so the Broker
+// drains write nothing. The response is ended, as before the hold existed.
+func (c *Client) abandonStart() error {
+	if c.state == clientStarting {
+		ctx := context.WithoutCancel(c.ctx)
+		c.cancel()
+		if p := c.pre; p != nil {
+			for _, h := range p.events {
+				_, _ = appendQueued(ctx, c.replayStore, h.e)
+			}
+		}
+	drained:
+		for c.queue != nil && c.replayStore != nil {
+			select {
+			case e := <-c.queue:
+				_, _ = appendQueued(ctx, c.replayStore, e)
+			default:
+				break drained
+			}
+		}
+		c.leaveStart(clientClosed)
+	}
+	return c.sw.Close()
 }
 
 // Context returns a context.Context that is cancelled when the client
@@ -1066,8 +1140,10 @@ func New(config ...Config) celeris.HandlerFunc {
 			// ErrLastIDUnknown is the documented "fresh start" signal:
 			// silently fall through and let Handler decide; the user's
 			// Handler can still consult client.LastEventID() to react to
-			// the unknown cursor itself. Another error ends the stream once
-			// what the Client held is written.
+			// the unknown cursor itself. Another error ends the stream after
+			// the headers and the retry line, with nothing more written
+			// (abandonStart): the client reconnects from the same
+			// Last-Event-ID, and what the Client held for the store is in it.
 			//
 			// The Client is still starting while the store is asked, and
 			// open writes the replay under the lock it holds through the
@@ -1091,10 +1167,15 @@ func New(config ...Config) celeris.HandlerFunc {
 				}
 			}
 			client.mu.Lock()
+			if replayErr != nil {
+				_ = client.abandonStart()
+				client.mu.Unlock()
+				return
+			}
 			wasClosed := client.state == clientClosed
 			err = client.open(missed)
 			client.mu.Unlock()
-			if err != nil || replayErr != nil || wasClosed {
+			if err != nil || wasClosed {
 				return
 			}
 

@@ -89,7 +89,9 @@ func TestStartHoldsWritesBeforeHeaders1595(t *testing.T) {
 
 	t.Run("GET", func(t *testing.T) {
 		got := run(t, "GET", early, func(c *Client) { _ = c.Send(Event{Data: "d"}) })
-		if want := "header|data: a|: b|data: c|data: d|close"; got != want {
+		// What was held goes out in one write, in the order given (the hold is
+		// one buffer); the Handler's Send is its own.
+		if want := "header|data: a\n\n: b\n\ndata: c|data: d|close"; got != want {
 			t.Fatalf("calls %q, want %q", got, want)
 		}
 	})

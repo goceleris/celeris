@@ -19,7 +19,7 @@ func HeldWrites(c *Client) (n, bytes int) {
 	if c.pre == nil {
 		return 0, 0
 	}
-	return len(c.pre.held), c.pre.bytes
+	return c.pre.writes, c.pre.bytes
 }
 
 // SetHoldLimit sets, for the rest of t, how much a Client holds before its

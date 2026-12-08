@@ -48,8 +48,9 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // held by a Send, or the queued drain, that waits, as [Client.Send] does. Call
 // it from a goroutine to fan an event out to Clients that can wait.
 //
-// Before the stream has written its headers it is held, up to 64 MiB, and
-// written right after them; the write that would pass that returns
+// Before the stream has written its headers its bytes are copied into the
+// Client's hold, up to 64 MiB of held bytes, and written right after them; the
+// write that would pass that returns
 // [celeris.ErrStreamRefused] and ends the stream (see [Config.OnConnect]).
 //
 // Always synchronous (writes to the wire under the lock) — bypasses

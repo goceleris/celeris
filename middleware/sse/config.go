@@ -173,8 +173,9 @@ type Config struct {
 	//     runs as for a client that reads nothing (by default Drop, counted in
 	//     [Client.DroppedEvents]); [ClientPolicyBlock] fails as said above.
 	//   - [Client.Send] in blocking mode: the event is held, and Send returns
-	//     nil, until more than 4 MiB are held, the mark at which a blocking Send
-	//     waits for its client; then Send fails as said above.
+	//     nil, until more than 4 MiB are held (the mark at which a blocking Send
+	//     waits for its client on epoll, io_uring and adaptive, applied here on
+	//     every engine); then Send fails as said above.
 	//   - [Client.SendComment] and [Client.WritePreparedEvent], which never wait
 	//     for the client: they have no bound of their own, so they are held up
 	//     to the 64 MiB at which the epoll and io_uring engines cut a response.
@@ -189,6 +190,15 @@ type Config struct {
 	// (OnConnect rejects the request, or the Client is closed first; a Client
 	// closed in OnConnect gets the headers and the end of the response, and
 	// Handler does not run). A HEAD response has no body: what was held is
+	// dropped. What is held is kept as the bytes to send, in one buffer, and
+	// counted as such (a Send held for the ReplayStore also counts the event it
+	// keeps): the memory it takes is at most about twice what is counted, so a
+	// Client holds at most about 128 MiB at the 64 MiB bound and 8 MiB at the
+	// 4 MiB one. When [Config.ReplayStore] cannot say what the client missed
+	// (Since fails with an error other than [ErrLastIDUnknown]), the stream ends
+	// after the headers and the retry line, with nothing more written: what was
+	// held or queued for the store is appended to it, so the reconnect, from the
+	// same Last-Event-ID, gets it after the events it missed, and the rest is
 	// dropped. Before v1.6.0 such a write reached the connection ahead of the
 	// headers: on epoll, io_uring and adaptive as a body chunk before the
 	// status line, on std after net/http's own status line with content-type
