@@ -1,0 +1,34 @@
+# Hosted router sweep since v1.5.11 (amd64 and arm64). Runs only on a push to its own throwaway branch; never on main, never on a pull request.
+name: Router sweep since v1.5.11 (hosted)
+
+on:
+  push:
+    branches: [ab/bench-router-sweep-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: router sweep ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Build thirteen arms and run interleaved rounds
+        shell: bash
+        run: bash .github/benchsweep/run.sh
