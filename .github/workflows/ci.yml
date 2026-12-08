@@ -511,7 +511,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
           CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
-          allowed='TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
+          # The two TestCapWeightIOUring tests need one worker per CPU and skip when the
+          # runner's memlock does not fund them; the step "capacity weighting, every
+          # engine" runs them with memlock raised and forbids the skip.
+          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
           # other step enforces them (they are not in the nine above):
@@ -691,6 +694,39 @@ jobs:
           echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
           if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
             echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
+            exit 1
+          fi
+      # The capacity weighting (internal/capweight, Config.DisableCapacityWeighting):
+      # every TestCapWeight test of internal/capweight and of the three engines runs
+      # here, memlock raised so that one io_uring worker per CPU starts, with
+      # CELERIS_REQUIRE_IOURING_WORKERS=1 and CELERIS_REQUIRE_UPSWITCH=1: no SKIP line
+      # of any kind, every top-level test PASS. After every change of the SO_REUSEPORT
+      # group (start, pause, resume, a pause withdrawn half way, a loop's exit, an
+      # adaptive switch both ways) the tests check that the model's index i is the
+      # listener the kernel picks (the mapping test) and that connections are shared
+      # by weight. The io_uring tests skip in the package step above at the runner's
+      # memlock (its allow-list names them).
+      - name: capacity weighting, every engine (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_UPSWITCH: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          pkgs="./internal/capweight/ ./internal/engine/epoll/ ./internal/engine/iouring/ ./internal/adaptive/"
+          # shellcheck disable=SC2086  # word-splitting is intentional: one package per arg
+          go test -race -count=1 -timeout=600s -v -run '^TestCapWeight' $pkgs 2>&1 | tee /tmp/capweight.log
+          # shellcheck disable=SC2086
+          want=$(go test -list '^TestCapWeight' $pkgs | grep -cE '^Test')
+          passed=$(grep -cE '^--- PASS: TestCapWeight[A-Za-z0-9_]* \(' /tmp/capweight.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/capweight.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/capweight.log)
+          echo "capacity weighting tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected every TestCapWeight test to PASS with no SKIP line"
             exit 1
           fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be
