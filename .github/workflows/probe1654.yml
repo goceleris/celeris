@@ -57,3 +57,11 @@ jobs:
           go test -v -count=3 -timeout=180s -run '^TestKeepForm1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-keep.log
           echo "---- PROBE1654 K lines ----"
           grep -E 'PROBE1654 K[123] |--- (PASS|FAIL|SKIP)' /tmp/probe1654-keep.log
+      - name: TestClearOption1654 (five runs; #1654 form C, does clearing SO_REUSEPORT on the handed socket stop the routing to it)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -v -count=5 -timeout=120s -run '^TestClearOption1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-clear.log
+          echo "---- PROBE1654 C2 lines ----"
+          grep -E 'PROBE1654 C2 |PROBE1654 kernel|--- (PASS|FAIL|SKIP)' /tmp/probe1654-clear.log
