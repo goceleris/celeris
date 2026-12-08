@@ -1,0 +1,41 @@
+# THROWAWAY (celeris#1654 kernel probe): never merged. It runs only on a push to
+# its own branch, probe/1654-kernel; every other workflow of this repository
+# triggers on main or on pull requests only, so that push starts nothing else.
+# It runs test/probe1654 (stdlib only, no celeris code) on both hosted runner
+# images and prints the kernel. Read the "PROBE1654 " lines of each job.
+name: probe1654
+
+on:
+  push:
+    branches: [probe/1654-kernel]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: host
+        shell: bash
+        run: |
+          uname -a
+          cat /etc/os-release | head -3
+          echo "image: ${ImageOS:-?} ${ImageVersion:-?}"
+          sysctl net.ipv4.tcp_migrate_req net.core.somaxconn || true
+      - name: TestKernelHandover1654 (three runs)
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -v -count=3 -timeout=120s -run '^TestKernelHandover1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654.log
+          echo "---- PROBE1654 lines ----"
+          grep 'PROBE1654 ' /tmp/probe1654.log
