@@ -1,6 +1,9 @@
 package celeris
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 // walkNodes calls f for every node under n.
 func walkNodes(n *node, f func(*node)) {
@@ -64,38 +67,67 @@ func TestStaticNodePathsAreNeverEmpty(t *testing.T) {
 	}
 }
 
+// checkTreeShape fails t when a tree of r breaks what search relies on: in
+// every node the static children come first, then the parameters, then the
+// catch-all; no static child has an empty path; no two static children start
+// with the same byte; and a node has at most one catch-all, as its last child.
+// It walks every tree: the standard methods' and the custom methods'. Test
+// files only: search pays nothing for it.
+func checkTreeShape(t testing.TB, label string, r *router) {
+	t.Helper()
+	for i, root := range r.trees {
+		if root != nil {
+			checkNodeShape(t, fmt.Sprintf("%s: tree %d", label, i), root)
+		}
+	}
+	for method, root := range r.customTrees {
+		checkNodeShape(t, label+": tree "+method, root)
+	}
+}
+
+func checkNodeShape(t testing.TB, label string, root *node) {
+	t.Helper()
+	walkNodes(root, func(n *node) {
+		seen := map[byte]bool{}
+		catchAlls := 0
+		for i, ch := range n.children {
+			if i > 0 && ch.nType < n.children[i-1].nType {
+				t.Errorf("%s: children of %q out of order: %d after %d", label, n.path, ch.nType, n.children[i-1].nType)
+			}
+			if ch.nType == catchAll {
+				catchAlls++
+				if i != len(n.children)-1 {
+					t.Errorf("%s: a catch-all under %q is not the last child", label, n.path)
+				}
+			}
+			if ch.nType != static {
+				continue
+			}
+			if ch.path == "" {
+				t.Errorf("%s: a static child of %q has an empty path", label, n.path)
+				continue
+			}
+			if seen[ch.path[0]] {
+				t.Errorf("%s: two static children of %q start with %q", label, n.path, ch.path[0])
+			}
+			seen[ch.path[0]] = true
+		}
+		if catchAlls > 1 {
+			t.Errorf("%s: %d catch-alls under %q", label, catchAlls, n.path)
+		}
+	})
+}
+
 // search stops at the first static child whose first byte is the path's, and
-// looks for a catch-all only in the last child. That is right only if the
-// static children of a node come first and start with distinct bytes, and a
-// node has at most one catch-all child, after every other child. This test
-// holds all three in every registration order of a set of routes that share
-// prefixes and split each other's nodes, and in the 200-route tree.
+// looks for a catch-all only in the last child. That is right only if every
+// tree has the shape checkTreeShape checks. This test checks it in every
+// registration order of a set of routes that share prefixes and split each
+// other's nodes, and in the 200-route tree; the router differentials check it
+// on every tree they build.
 func TestStaticSiblingsStartWithDistinctBytes(t *testing.T) {
 	check := func(name string, r *router) {
 		t.Helper()
-		for _, root := range r.trees {
-			if root == nil {
-				continue
-			}
-			walkNodes(root, func(n *node) {
-				seen := map[byte]bool{}
-				for i, ch := range n.children {
-					if i > 0 && ch.nType < n.children[i-1].nType {
-						t.Errorf("%s: children of %q out of order: %d after %d", name, n.path, ch.nType, n.children[i-1].nType)
-					}
-					if ch.nType == catchAll && i != len(n.children)-1 {
-						t.Errorf("%s: a catch-all under %q is not the last child", name, n.path)
-					}
-					if ch.nType != static || ch.path == "" {
-						continue
-					}
-					if seen[ch.path[0]] {
-						t.Errorf("%s: two static children of %q start with %q", name, n.path, ch.path[0])
-					}
-					seen[ch.path[0]] = true
-				}
-			})
-		}
+		checkTreeShape(t, name, r)
 	}
 	check("200-route tree", bench200Router(t))
 

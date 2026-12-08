@@ -426,6 +426,8 @@ func diffRegister(t *testing.T, label string, order []diffRoute) (*router, []dif
 			taken = append(taken, rt)
 		}
 	}
+	// Every tree the differentials build has the shape search relies on.
+	checkTreeShape(t, label, r)
 	return r, taken
 }
 
