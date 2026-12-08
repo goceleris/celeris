@@ -21,7 +21,10 @@ import (
 // released connection from the idle lists.
 //
 // Accounting (every change under ceiling.mu):
-//   - len(p.sem) == acquirers holding a slot + held.
+//   - len(p.sem) == acquirers holding a slot + held + the connections the
+//     health check holds off its lists (one slot each, healthSweep). Each
+//     party releases only the slots it took, so the ceiling's own count of
+//     held tokens stays exact.
 //   - held >= waiting: each acquirer waiting at the ceiling owns one held
 //     token, which on a time-out, a close or a probe wake-up becomes the slot
 //     that Acquire releases or the acquirer dials with again. Probes, the
@@ -147,6 +150,14 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 	for {
 		conn, err := c.dial(ctx, workerID)
 		if err == nil {
+			// conn is a new connection, or, when the pool is at MaxOpen, an
+			// idle one that capDialer took instead of dialling. dialed
+			// treats both as room: at MaxOpen the pool already has MaxOpen
+			// connections open or being dialled, so there is nothing below
+			// MaxOpen left to probe for, and a held token would only keep an
+			// open connection from being used. Releasing held tokens sooner
+			// cannot take the pool over MaxOpen (capDialer counts every dial
+			// against it).
 			c.dialed(p)
 			return conn, nil
 		}

@@ -54,7 +54,7 @@ type Config struct {
 	// NumWorkers * 4.
 	MaxOpen int
 	// MaxIdlePerWorker bounds each worker's idle list. Default (0): the
-	// larger of ceil(MaxOpen / the number of workers) and 2.
+	// larger of ceil(MaxOpen, or its default, / the number of workers) and 2.
 	// A negative value sets no per-worker cap: every open connection may stay
 	// idle, on any one worker's list, and the pool still never holds more
 	// than MaxOpen connections in all.

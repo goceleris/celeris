@@ -562,3 +562,309 @@ func TestPoolNegativeMaxIdlePerWorker1601(t *testing.T) {
 		t.Errorf("dials=%d, want %d: with no idle cap nothing is closed, so nothing is dialled again", d, maxOpen)
 	}
 }
+
+// slowServer stands in for a slow server: while slow is set, a Ping answers
+// after answer, or fails when its context (the health check's ping time-out)
+// ends first. pinging is closed at the first such Ping.
+type slowServer struct {
+	slow     atomic.Bool
+	answer   time.Duration
+	once     sync.Once
+	pinging  chan struct{}
+	dials    atomic.Int64
+	answered atomic.Int64
+	timedOut atomic.Int64
+}
+
+type slowConn struct {
+	*fakeConn
+	srv *slowServer
+}
+
+func (c *slowConn) Ping(ctx context.Context) error {
+	if !c.srv.slow.Load() {
+		return nil
+	}
+	c.srv.once.Do(func() { close(c.srv.pinging) })
+	select {
+	case <-time.After(c.srv.answer):
+		c.srv.answered.Add(1)
+		return nil
+	case <-ctx.Done():
+		c.srv.timedOut.Add(1)
+		return ctx.Err()
+	}
+}
+
+func newSlowPool(t *testing.T, cfg PoolConfig, answer time.Duration) (*Pool[*slowConn], *slowServer) {
+	t.Helper()
+	srv := &slowServer{pinging: make(chan struct{}), answer: answer}
+	p := NewPool(cfg, func(ctx context.Context, w int) (*slowConn, error) {
+		srv.dials.Add(1)
+		return &slowConn{fakeConn: newFake(w), srv: srv}, nil
+	})
+	t.Cleanup(func() {
+		srv.slow.Store(false)
+		_ = p.Close()
+	})
+	return p, srv
+}
+
+// fillIdle opens n connections, perWorker on each worker from 0 in turn,
+// and releases them all, so that each list holds perWorker idle.
+func fillIdle(t *testing.T, p *Pool[*slowConn], n, perWorker int) {
+	t.Helper()
+	var held []*slowConn
+	for i := 0; i < n; i++ {
+		c, err := p.Acquire(context.Background(), i/perWorker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	for _, c := range held {
+		p.Release(c)
+	}
+}
+
+// sweepPing is the health check's interval in the slow-server tests, and so
+// its ping time-out (pingTimeout): the longest one Ping can take.
+const sweepPing = 400 * time.Millisecond
+
+// sweepSlack is what the tests allow on top of one ping time-out for the
+// scheduler (and -race).
+const sweepSlack = 250 * time.Millisecond
+
+// slowAnswer is how long the slow server takes to answer a Ping: inside the
+// ping time-out, so the connection survives and goes back on its list.
+const slowAnswer = sweepPing * 3 / 4
+
+// TestPoolSweepAgainstASlowServer1601: the health check frees each
+// connection's slot as soon as that connection is done, so a caller at
+// MaxOpen waits at most one ping time-out, never one per connection of the
+// list being swept. Before, a connection whose slow Ping succeeded held its
+// slot until the last Ping of its list.
+func TestPoolSweepAgainstASlowServer1601(t *testing.T) {
+	t.Run("idle connections beside the pinged one are taken at once", func(t *testing.T) {
+		const maxOpen = 4
+		p, srv := newSlowPool(t, PoolConfig{NumWorkers: 1, MaxOpen: maxOpen, MaxIdlePerWorker: maxOpen, HealthCheck: sweepPing}, slowAnswer)
+		fillIdle(t, p, maxOpen, maxOpen)
+		srv.slow.Store(true)
+		<-srv.pinging // the sweep holds a connection in a Ping that will time out
+		start := time.Now()
+		c, err := p.Acquire(context.Background(), 0)
+		waited := time.Since(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.slow.Store(false)
+		t.Logf("waited %v with %d idle and one in a slow Ping (ping time-out %v); open %d", waited, maxOpen-1, sweepPing, atomic.LoadInt64(&p.openCount))
+		if waited > sweepPing+sweepSlack {
+			t.Errorf("waited %v, more than one ping time-out (%v) and slack", waited, sweepPing)
+		}
+		if o := atomic.LoadInt64(&p.openCount); o > maxOpen {
+			t.Errorf("open %d, MaxOpen %d", o, maxOpen)
+		}
+		p.Release(c)
+	})
+
+	t.Run("every free connection is in a slow Ping that succeeds", func(t *testing.T) {
+		// One connection in use, three idle, MaxOpen 4: the sweep takes the
+		// three, one after the other, and each Ping answers after
+		// slowAnswer. A caller with the last slot finds nothing idle.
+		const maxOpen = 4
+		p, srv := newSlowPool(t, PoolConfig{NumWorkers: 1, MaxOpen: maxOpen, MaxIdlePerWorker: maxOpen, HealthCheck: sweepPing}, slowAnswer)
+		fillIdle(t, p, maxOpen, maxOpen)
+		var held []*slowConn
+		for i := 0; i < maxOpen-3; i++ {
+			c, err := p.Acquire(context.Background(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, c)
+		}
+		srv.slow.Store(true)
+		<-srv.pinging
+		var wg sync.WaitGroup
+		waits := make([]time.Duration, 3)
+		got := make([]*slowConn, 3)
+		for i := range waits {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				start := time.Now()
+				c, err := p.Acquire(context.Background(), 0)
+				waits[i] = time.Since(start)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				got[i] = c
+			}(i)
+		}
+		wg.Wait()
+		srv.slow.Store(false)
+		longest := max(waits[0], waits[1], waits[2])
+		t.Logf("3 callers, each connection in turn in a %v Ping (ping time-out %v): waits %v, longest %v; dials %d", slowAnswer, sweepPing, waits, longest, srv.dials.Load())
+		if longest > sweepPing+sweepSlack {
+			t.Errorf("a caller waited %v, more than one ping time-out (%v) and slack", longest, sweepPing)
+		}
+		if o := atomic.LoadInt64(&p.openCount); o > maxOpen {
+			t.Errorf("open %d, MaxOpen %d", o, maxOpen)
+		}
+		for _, c := range append(got, held...) {
+			if c != nil {
+				p.Release(c)
+			}
+		}
+	})
+
+	t.Run("the only free connection is in the Ping: wait for its time-out", func(t *testing.T) {
+		const maxOpen = 2
+		p, srv := newSlowPool(t, PoolConfig{NumWorkers: 1, MaxOpen: maxOpen, MaxIdlePerWorker: maxOpen, HealthCheck: sweepPing}, time.Hour)
+		held, err := p.Acquire(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle, err := p.Acquire(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Release(idle)
+		srv.slow.Store(true)
+		<-srv.pinging
+		start := time.Now()
+		c, err := p.Acquire(context.Background(), 0)
+		waited := time.Since(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.slow.Store(false)
+		t.Logf("waited %v for the pinged connection (ping time-out %v); dials %d, open %d", waited, sweepPing, srv.dials.Load(), atomic.LoadInt64(&p.openCount))
+		if waited > sweepPing+sweepSlack {
+			t.Errorf("waited %v, more than one ping time-out (%v) and slack", waited, sweepPing)
+		}
+		if waited < sweepPing/4 {
+			t.Errorf("waited %v: did not wait for the connection in the Ping", waited)
+		}
+		if o := atomic.LoadInt64(&p.openCount); o > maxOpen {
+			t.Errorf("open %d, MaxOpen %d", o, maxOpen)
+		}
+		p.Release(c)
+		p.Release(held)
+	})
+}
+
+// TestPoolSweepAcrossSeveralWorkers1601: idle connections on every worker's
+// list, the health check sweeping them against a slow server, and MaxOpen
+// callers at once. Every caller is served within one ping time-out: the
+// connection in the Ping holds one slot, the others are taken from the lists.
+func TestPoolSweepAcrossSeveralWorkers1601(t *testing.T) {
+	const nw, perWorker = 4, 3
+	const maxOpen = nw * perWorker
+	p, srv := newSlowPool(t, PoolConfig{NumWorkers: nw, MaxOpen: maxOpen, MaxIdlePerWorker: perWorker, HealthCheck: sweepPing}, slowAnswer)
+	fillIdle(t, p, maxOpen, perWorker)
+	if st := p.Stats(); st.Idle != maxOpen {
+		t.Fatalf("idle %d (%v), want %d", st.Idle, st.PerWorker, maxOpen)
+	}
+	s := startOpenSampler(maxOpen)
+	s.watch(&p.openCount)
+	srv.slow.Store(true)
+	<-srv.pinging
+	var wg sync.WaitGroup
+	waits := make([]time.Duration, maxOpen)
+	conns := make([]*slowConn, maxOpen)
+	for i := 0; i < maxOpen; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := time.Now()
+			c, err := p.Acquire(context.Background(), i%nw)
+			waits[i] = time.Since(start)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conns[i] = c
+		}(i)
+	}
+	wg.Wait()
+	srv.slow.Store(false)
+	s.end(t)
+	var longest time.Duration
+	for _, w := range waits {
+		longest = max(longest, w)
+	}
+	t.Logf("%d callers on %d workers during a slow sweep (%v Pings, ping time-out %v): longest wait %v; dials %d, pings answered %d, timed out %d", maxOpen, nw, slowAnswer, sweepPing, longest, srv.dials.Load(), srv.answered.Load(), srv.timedOut.Load())
+	if longest > sweepPing+sweepSlack {
+		t.Errorf("a caller waited %v, more than one ping time-out (%v) and slack", longest, sweepPing)
+	}
+	for _, c := range conns {
+		if c != nil {
+			p.Release(c)
+		}
+	}
+}
+
+// gatedServer holds every dial until release is closed.
+type gatedServer struct {
+	parked  atomic.Int64
+	release chan struct{}
+}
+
+func (g *gatedServer) dial(ctx context.Context, w int) (*fakeConn, error) {
+	g.parked.Add(1)
+	<-g.release
+	return newFake(w), nil
+}
+
+// TestPoolCountsADialBeforeItIsMade1601: a dial is counted in the open count
+// from before it is made, against MaxOpen, with a fixed outcome: n dials
+// held in flight count n, the callers beyond MaxOpen do not dial, and the
+// count is MaxOpen once they finish. A pool that counted after the dial
+// would show 0 here, whatever the scheduling.
+func TestPoolCountsADialBeforeItIsMade1601(t *testing.T) {
+	const maxOpen, callers = 3, 5
+	g := &gatedServer{release: make(chan struct{})}
+	p := NewPool(PoolConfig{NumWorkers: 2, MaxOpen: maxOpen, MaxIdlePerWorker: maxOpen}, g.dial)
+	defer func() { _ = p.Close() }()
+	got := make(chan *fakeConn, callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			c, err := p.Acquire(context.Background(), -1)
+			if err != nil {
+				t.Error(err)
+				got <- nil
+				return
+			}
+			got <- c
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for g.parked.Load() < maxOpen && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	time.Sleep(20 * time.Millisecond) // a caller beyond MaxOpen would have dialled by now
+	if n := g.parked.Load(); n != maxOpen {
+		t.Fatalf("%d dials in flight, want %d", n, maxOpen)
+	}
+	if o := atomic.LoadInt64(&p.openCount); o != maxOpen {
+		t.Fatalf("open count %d with %d dials in flight, want %d: a dial is counted before it is made", o, maxOpen, maxOpen)
+	}
+	close(g.release)
+	var cs []*fakeConn
+	for i := 0; i < maxOpen; i++ {
+		cs = append(cs, <-got)
+	}
+	for _, c := range cs {
+		p.Release(c)
+	}
+	for i := maxOpen; i < callers; i++ {
+		if c := <-got; c != nil {
+			p.Release(c)
+		}
+	}
+	if n, o := g.parked.Load(), atomic.LoadInt64(&p.openCount); n != maxOpen || o != maxOpen {
+		t.Fatalf("after all callers: dials %d, open %d, want %d and %d", n, o, maxOpen, maxOpen)
+	}
+}
