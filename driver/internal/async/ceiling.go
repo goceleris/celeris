@@ -50,6 +50,32 @@ const (
 	ceilingProbeMax   = 2 * time.Second
 )
 
+// Two first logins refused together (#1637). PostgreSQL counts a backend
+// that is still starting against a connection limit, so two dials made at the
+// same moment can both be refused although the server has room for one: the
+// first refusal waits for the other dial (being opened counts as open), and
+// the second then finds nothing open. That second refused caller does not
+// give up while another refused caller waits on it: it dials again, alone,
+// after ceilingRetryFirst, and the others keep waiting (a dial again in
+// progress counts as one being opened). A refusal of that dial again finds
+// nothing open the same way and dials again after twice the wait, at most
+// ceilingRetryMax times in all, 25, 50 and 100 ms: then the server's error
+// goes to every caller, as with nothing open from the start.
+//
+// Why three. A refused backend exits at once, and the server stops counting
+// it as its process ends: a few milliseconds on a local server, so the first
+// dial again finds the room the race used (a third refused login of the same
+// race needs a second). The other two cover a server slow to reap them (a
+// loaded host, a container). After 175 ms of waits and three refusals, what
+// holds the limit is a session that stays: the caller gets the server's error
+// then, about a quarter of a second later than before, instead of waiting for
+// its context. A refusal with no other refused caller waiting (a single call,
+// or the waits above used) is returned at once, as before.
+const (
+	ceilingRetryFirst = 25 * time.Millisecond
+	ceilingRetryMax   = 3
+)
+
 // Pool[C] has no field and no method for the ceiling: its state lives in the
 // dial closure (and in the probe timer's), so Pool's layout, its methods and
 // their instructions are those of a pool without it. The methods of a generic
@@ -84,9 +110,21 @@ type ceiling[C Conn] struct {
 
 	// closedErr is what a dial returns once the pool is closed: the driver's
 	// own sentinel, so that its callers can match it with errors.Is. It is
-	// set once, before the pool is used (the last field, so that the others
-	// keep their offsets).
+	// set once, before the pool is used.
 	closedErr error
+
+	// retrying: a refused caller that found nothing open while another
+	// refused caller waited is dialling again alone (#1637); it counts as a
+	// connection being opened. retries counts its dials again since a dial
+	// last succeeded or the error last went to the callers.
+	retrying bool
+	retries  int
+	// inflight counts the dials made here whose outcome has not been
+	// recorded yet (dialed, failed or hold): a refused dial stays counted
+	// until its hold, although capDialer has taken it out of openCount
+	// already, so that a refusal that races another one sees the other as
+	// still being opened.
+	inflight atomic.Int64
 }
 
 // WaitAtRefusal makes the pool wait at the server's connection limit: a dial
@@ -147,7 +185,9 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 	if p.closed.Load() {
 		return zero, c.closedErr
 	}
+	retried := false // the dial below is a dial again (#1637)
 	for {
+		c.inflight.Add(1)
 		conn, err := c.dial(ctx, workerID)
 		if err == nil {
 			// conn is a new connection, or, when the pool is at MaxOpen, an
@@ -158,14 +198,37 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 			// open connection from being used. Releasing held tokens sooner
 			// cannot take the pool over MaxOpen (capDialer counts every dial
 			// against it).
-			c.dialed(p)
+			c.dialed(p, retried)
 			return conn, nil
 		}
 		if !c.refused(err) {
-			c.failed(p)
+			c.failed(p, true, retried)
 			return zero, err
 		}
-		wakeAll, open, ok := c.hold(p)
+		wakeAll, open, again, ok := c.hold(p, retried)
+		retried = false
+		if again > 0 {
+			// Nothing open, and another refused caller waits on this one:
+			// dial again alone after again (#1637).
+			t := time.NewTimer(again)
+			select {
+			case <-t.C:
+			case <-c.done:
+				t.Stop()
+				c.failed(p, false, true)
+				return zero, c.closedErr
+			case <-ctx.Done():
+				t.Stop()
+				c.failed(p, false, true)
+				return zero, fmt.Errorf("celeris/pool: acquire blocked and timed out (MaxOpen=%d, held at 0 open by the server's connection limit): %w (the server refused a new connection: %w)", p.cfg.MaxOpen, ctx.Err(), err)
+			}
+			if p.closed.Load() {
+				c.failed(p, false, true)
+				return zero, c.closedErr
+			}
+			retried = true
+			continue
+		}
 		if !ok {
 			// Nothing open: the server's error, as before.
 			return zero, err
@@ -249,25 +312,52 @@ func (c *ceiling[C]) popAnyIdle(workerID int) (C, bool) {
 // hold records a refusal. The caller is not counted in openCount (capDialer
 // took the count of its refused dial back) and it holds one slot. With at
 // least one connection open (established, or a dial in flight whose outcome
-// is not known yet: at a cold start every
-// connection the server counts may still be in its startup) the slot becomes
-// a held token the caller owns, the held tokens are set to MaxOpen minus the
-// connections open now (as far as free room and unowned tokens allow), and it
-// returns the channel that says "nothing open after all" and the open count.
-// With none it gives up: see nothingOpen.
-func (c *ceiling[C]) hold(p *Pool[C]) (chan struct{}, int, bool) {
+// is not recorded yet, inflight: at a cold start every connection the server
+// counts may still be in its startup, and a refused one stays "being opened"
+// until its own hold) the slot becomes a held token the caller owns, the held
+// tokens are set to MaxOpen minus the connections open now (as far as free
+// room and unowned tokens allow), and it returns the channel that says
+// "nothing open after all" and the open count. A refused caller dialling
+// again (retrying) counts as one being opened. With none: when another refused
+// caller waits on this one and dials again are left, it returns the wait
+// before this caller dials again alone (#1637, see ceilingRetryMax); otherwise
+// it gives up: see nothingOpen.
+func (c *ceiling[C]) hold(p *Pool[C], retried bool) (chan struct{}, int, time.Duration, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	others := c.inflight.Add(-1)
+	if retried {
+		c.retrying = false
+	}
 	if p.closed.Load() {
 		c.closeLocked()
 	}
 	if c.closed {
-		return nil, 0, false
+		return nil, 0, 0, false
 	}
 	open := atomic.LoadInt64(&p.openCount)
+	if open <= 0 && others > 0 {
+		// Another dial's outcome is not recorded yet: a refusal capDialer
+		// has taken out of openCount already, or a dial about to be
+		// counted. It is a connection being opened.
+		open = others
+	}
 	if open <= 0 {
-		c.nothingOpen(p)
-		return nil, 0, false
+		if !c.retrying {
+			if c.waiting > 0 && c.retries < ceilingRetryMax {
+				// Nothing open, and another refused caller waits:
+				// this one dials again alone (#1637).
+				wait := ceilingRetryFirst << c.retries
+				c.retries++
+				c.retrying = true
+				return nil, 0, wait, false
+			}
+			c.nothingOpen(p)
+			return nil, 0, 0, false
+		}
+		// Another refused caller is dialling again: that dial is a
+		// connection being opened.
+		open = 1
 	}
 	c.held++
 	c.waiting++
@@ -289,13 +379,14 @@ func (c *ceiling[C]) hold(p *Pool[C]) (chan struct{}, int, bool) {
 		c.interval = min(2*c.interval, ceilingProbeMax)
 	}
 	c.arm(p)
-	return c.wakeAll, int(open), true
+	return c.wakeAll, int(open), 0, true
 }
 
 // nothingOpen: the pool has no connection and no dial in flight, so the
 // server's refusal is the answer. It releases every unowned held token and
 // wakes every waiter, each of which returns its own refusal.
 func (c *ceiling[C]) nothingOpen(p *Pool[C]) {
+	c.retries = 0
 	c.releaseFree(p, c.held)
 	if c.waiting > 0 {
 		close(c.wakeAll)
@@ -303,13 +394,21 @@ func (c *ceiling[C]) nothingOpen(p *Pool[C]) {
 	}
 }
 
-// failed records a dial that failed with an error that is not a refusal; the
-// caller is no longer counted in openCount (capDialer took it back). If it
-// was the last dial in flight and nothing is established, the waiters get
-// their refusals (nothingOpen).
-func (c *ceiling[C]) failed(p *Pool[C]) {
+// failed records a dial that failed with an error that is not a refusal, or a
+// dial again that will not be made (retried: its wait ended with the context
+// or the pool); the caller is no longer counted in openCount (capDialer took it
+// back). If it was the last dial in flight and nothing is established, the
+// waiters get their refusals (nothingOpen).
+func (c *ceiling[C]) failed(p *Pool[C], dialled, retried bool) {
 	c.mu.Lock()
-	if !c.closed && c.waiting > 0 && atomic.LoadInt64(&p.openCount) <= 0 {
+	inflight := c.inflight.Load()
+	if dialled {
+		inflight = c.inflight.Add(-1)
+	}
+	if retried {
+		c.retrying = false
+	}
+	if !c.closed && !c.retrying && c.waiting > 0 && inflight <= 0 && atomic.LoadInt64(&p.openCount) <= 0 {
 		c.nothingOpen(p)
 	}
 	c.mu.Unlock()
@@ -337,9 +436,14 @@ func (c *ceiling[C]) leave(p *Pool[C], own bool) {
 }
 
 // dialed records a dial that succeeded: after a probe, the server had room,
-// so the next probe runs now.
-func (c *ceiling[C]) dialed(p *Pool[C]) {
+// so the next probe runs now. A dial again that succeeded ends its retries.
+func (c *ceiling[C]) dialed(p *Pool[C], retried bool) {
 	c.mu.Lock()
+	c.inflight.Add(-1)
+	if retried {
+		c.retrying = false
+	}
+	c.retries = 0
 	if c.probed {
 		c.probed = false
 		c.interval = ceilingProbeFirst
@@ -368,7 +472,9 @@ func (c *ceiling[C]) releaseFree(p *Pool[C], n int) {
 // blocked acquirer, or the next one, gets the slot and dials when no
 // connection is idle), or wakes one waiter when every held token is owned.
 func (c *ceiling[C]) probeLocked(p *Pool[C]) {
-	if c.closed || c.held == 0 {
+	if c.closed || c.held == 0 || c.retrying {
+		// While a refused caller dials again alone (#1637), a probe would
+		// start a second dial that races it; the next probe runs after it.
 		return
 	}
 	if c.held > c.waiting {
