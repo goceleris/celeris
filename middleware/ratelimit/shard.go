@@ -113,7 +113,11 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64) {
 	weight := float64(w.prevCount)*(1-fraction) + float64(w.currCount)
 	remaining := l.limit - int(math.Floor(weight)) - 1
 
-	if weight+1 > float64(l.limit) {
+	// Admit while the weighted count is below the limit. The request counts
+	// inside the limit: after it, the count is below limit+1, so its floor
+	// (what the window reports) is at most limit. Refusing at weight+1 > limit
+	// instead lost the fractional stretch below limit under steady demand.
+	if weight >= float64(l.limit) {
 		resetNano := w.windowStart + l.windowNano
 		if remaining < 0 {
 			remaining = 0
