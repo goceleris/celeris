@@ -1279,6 +1279,19 @@ func decodeTextInto(dest any, raw []byte, codec *protocol.TypeCodec) (bool, erro
 		}
 		*d = v
 		return true, nil
+	case *uint32:
+		// As on the binary path: an oid (or any integer column) in text format
+		// into a *uint32, with the same range check.
+		n, err := protocol.ParseIntTextASCII(raw)
+		if err != nil {
+			return textFormErr(codec, err)
+		}
+		v, err := int64ToUint32(n)
+		if err != nil {
+			return true, err
+		}
+		*d = v
+		return true, nil
 	case *string:
 		if codec.OID == protocol.OIDBytea {
 			return false, nil // text form is the hex escape, not the value

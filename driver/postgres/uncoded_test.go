@@ -432,7 +432,7 @@ func TestStreamedTextRowBytesOfTheEightAreTheText(t *testing.T) {
 // An oid on the text path (simple protocol) into the numeric destinations, as
 // measured: *int64, *float64 and *bool take the number (the text decoder gives
 // an int64), *int32 takes it up to 2^31-1 and is a range error above, and
-// *uint32 stays an error on this path (unsupported scan dest type).
+// *uint32 takes it over the full unsigned range, as it does with arguments.
 func TestOidTextIntoNumericDestinations(t *testing.T) {
 	codec := protocol.LookupOID(protocol.OIDOid)
 	col := protocol.ColumnDesc{TypeOID: protocol.OIDOid, FormatCode: protocol.FormatText}
@@ -454,8 +454,8 @@ func TestOidTextIntoNumericDestinations(t *testing.T) {
 			t.Errorf("%s into *bool: %v err %v", c.txt, b, err)
 		}
 		var u uint32
-		if err := scan(&u, c.txt); err == nil {
-			t.Errorf("%s into *uint32: %d, want the unsupported-destination error", c.txt, u)
+		if err := scan(&u, c.txt); err != nil || int64(u) != c.n {
+			t.Errorf("%s into *uint32: %d err %v, want %d (as with arguments)", c.txt, u, err, c.n)
 		}
 	}
 	var i32 int32

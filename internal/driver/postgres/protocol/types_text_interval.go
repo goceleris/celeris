@@ -61,7 +61,11 @@ func decodeIntervalBinaryPre17(src []byte) (driver.Value, error) { return decode
 // (a pooler's own string) does not change the reading: the previous one stays,
 // and a connection that never had a parsable report reads as PostgreSQL 17
 // (infinity). Only the all-maximum and the all-minimum pattern depend on it.
-var IntervalPre17Codec = &TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinaryPre17, ScanType: reflect.TypeOf("")}
+//
+// Its text decoder is the registered interval codec's: a result read in text
+// format (a query without arguments) gives the server's text as a string, as a
+// connection to a newer server does.
+var IntervalPre17Codec = &TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinaryPre17, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")}
 
 func decodeInterval(src []byte, infinity bool) (driver.Value, error) {
 	if len(src) != 16 {
