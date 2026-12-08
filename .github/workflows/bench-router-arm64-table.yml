@@ -1,0 +1,26 @@
+# Hosted arm64 router table for the owner (v1.5.11, its control, main now, candidates E and F). Runs only on a push to its own throwaway branch; never on main, never on a pull request.
+name: Router arm64 table (hosted)
+
+on:
+  push:
+    branches: [ab/bench-router-arm64-table-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  table:
+    name: router table arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Build five arms and run interleaved rounds
+        shell: bash
+        run: bash .github/bencharm/run.sh
