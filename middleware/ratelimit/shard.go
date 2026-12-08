@@ -32,11 +32,6 @@ type bucket struct {
 // slidingWindowLimiter uses a sliding window counter algorithm.
 // It tracks the previous window count + current window count, weighted
 // by elapsed fraction of the current window.
-//
-// Caveat: undo under concurrent load near a window boundary may restore
-// a count into a window that has already advanced, slightly skewing the
-// weighted estimate. This is inherent to the sliding-window-counter
-// algorithm and is acceptable for rate limiting purposes.
 type slidingWindowLimiter struct {
 	shards     []swShard
 	mask       uint64
@@ -80,7 +75,7 @@ func newSlidingWindowLimiter(ctx context.Context, shardCount int, rps float64, l
 }
 
 // allow checks if a request for the given key is allowed under the sliding window.
-func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64) {
+func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64, int64) {
 	idx := fnv1a.Hash(key) & l.mask
 	s := &l.shards[idx]
 	s.mu.Lock()
@@ -98,6 +93,9 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64) {
 	}
 
 	l.advanceWindow(w, now)
+	// Read under the shard lock: after Unlock another request may advance
+	// the bucket, and this request's token must name the window it counted in.
+	ws := w.windowStart
 
 	elapsed := now - w.windowStart
 	if elapsed < 0 {
@@ -124,7 +122,7 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64) {
 		}
 		s.mu.Unlock()
 		// Return remaining clamped to 0, not remaining+1 (issue #4).
-		return false, remaining, resetNano
+		return false, remaining, resetNano, ws
 	}
 
 	w.currCount++
@@ -133,16 +131,28 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64) {
 	}
 	resetNano := w.windowStart + l.windowNano
 	s.mu.Unlock()
-	return true, remaining, resetNano
+	return true, remaining, resetNano, ws
 }
 
-// undo removes one count from the current window, clamped at zero.
-func (l *slidingWindowLimiter) undo(key string) {
+// undo gives back the request counted in the window that starts at token (the
+// value allow returned). The refund goes to that window's count while it is
+// the current window, or the previous one; a window older than that has
+// already left the sliding window, so the refund is dropped.
+func (l *slidingWindowLimiter) undo(key string, token int64) {
 	idx := fnv1a.Hash(key) & l.mask
 	s := &l.shards[idx]
 	s.mu.Lock()
-	if w, ok := s.windows[key]; ok && w.currCount > 0 {
-		w.currCount--
+	if w, ok := s.windows[key]; ok {
+		switch token {
+		case w.windowStart:
+			if w.currCount > 0 {
+				w.currCount--
+			}
+		case w.windowStart - l.windowNano:
+			if w.prevCount > 0 {
+				w.prevCount--
+			}
+		}
 	}
 	s.mu.Unlock()
 }
@@ -242,8 +252,9 @@ func newShardedLimiter(ctx context.Context, shardCount int, rps float64, burst i
 }
 
 // allow checks if a request for the given key is allowed.
-// Returns (allowed bool, remaining int, resetUnixNano int64).
-func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64) {
+// Returns (allowed bool, remaining int, resetUnixNano int64, window int64); the
+// token bucket has no window and returns 0 for window.
+func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64, int64) {
 	idx := fnv1a.Hash(key) & l.mask
 	s := &l.shards[idx]
 	s.mu.Lock()
@@ -258,7 +269,7 @@ func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64) {
 		s.buckets[strings.Clone(key)] = b
 		s.mu.Unlock()
 		reset := now + int64(float64(time.Second)/l.rps)
-		return true, l.burst - 1, reset
+		return true, l.burst - 1, reset, 0
 	}
 
 	// Refill tokens. Clamp elapsed to zero to handle clock step-backs (NTP).
@@ -277,7 +288,7 @@ func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64) {
 		wait := (1 - b.tokens) / l.rps
 		reset := now + int64(wait*float64(time.Second))
 		s.mu.Unlock()
-		return false, remaining, reset
+		return false, remaining, reset, 0
 	}
 
 	b.tokens--
@@ -288,11 +299,11 @@ func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64) {
 	// validation.RatelimitTokenViolations on violation.
 	validateBucket(b.tokens, l.burst)
 	s.mu.Unlock()
-	return true, remaining, reset
+	return true, remaining, reset, 0
 }
 
 // undo adds a token back to the bucket for the given key, capped at burst.
-func (l *shardedLimiter) undo(key string) {
+func (l *shardedLimiter) undo(key string, _ int64) {
 	idx := fnv1a.Hash(key) & l.mask
 	s := &l.shards[idx]
 	s.mu.Lock()

@@ -19,27 +19,27 @@ func TestRetainedKeyIsNotAliasedToCallerBuffer(t *testing.T) {
 	defer cancel()
 	now := time.Now().UnixNano()
 
-	run := func(t *testing.T, allow func(key string, now int64) (bool, int, int64)) {
+	run := func(t *testing.T, allow func(key string, now int64) (bool, int, int64, int64)) {
 		buf := []byte("10.0.0.1")
 		aliased := unsafe.String(&buf[0], len(buf)) // what the engine hands a middleware
 		for i := 0; i < 3; i++ {
-			if ok, _, _ := allow(aliased, now); !ok {
+			if ok, _, _, _ := allow(aliased, now); !ok {
 				t.Fatalf("request %d unexpectedly denied while filling the bucket", i)
 			}
 		}
-		if ok, _, _ := allow(aliased, now); ok {
+		if ok, _, _, _ := allow(aliased, now); ok {
 			t.Fatal("4th request must be denied (burst exhausted)")
 		}
 		// The connection buffer is reused: same bytes, different client.
 		copy(buf, "10.9.9.9")
 		// The ORIGINAL client, presented as an owned string, must still be
 		// limited by its exhausted bucket.
-		if ok, _, _ := allow("10.0.0.1", now); ok {
+		if ok, _, _, _ := allow("10.0.0.1", now); ok {
 			t.Fatal("original key lost its bucket: the limiter retained an alias of the caller's buffer")
 		}
 		// And the bytes now in the buffer must NOT have inherited that
 		// bucket (a phantom entry keyed by mutated memory).
-		if ok, _, _ := allow("10.9.9.9", now); !ok {
+		if ok, _, _, _ := allow("10.9.9.9", now); !ok {
 			t.Fatal("a never-seen key was denied: a phantom bucket exists under the mutated bytes")
 		}
 	}

@@ -25,7 +25,7 @@ func TestSlidingWindowSteadyDemandModel(t *testing.T) {
 		var admitted []int64
 		end := start + int64(d)
 		for now := start; now < end; now += step {
-			if ok, _, _ := l.allow("steady", now); ok {
+			if ok, _, _, _ := l.allow("steady", now); ok {
 				admitted = append(admitted, now)
 			}
 		}
