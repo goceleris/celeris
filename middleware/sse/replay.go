@@ -11,6 +11,11 @@ import (
 // "fresh start": the subscriber gets live events only and nothing is
 // replayed. It is not counted by [Broker.ReplayErrors]. The original
 // Last-Event-ID header value remains observable via [Client.LastEventID].
+//
+// Any other error from Since ends the stream after the headers and the retry
+// line, with nothing more written, and the client reconnects from the same
+// Last-Event-ID. A store that prefers a fresh start to that when it fails
+// returns ErrLastIDUnknown (or an error that wraps it) for its own failures.
 var ErrLastIDUnknown = errors.New("sse: last-event-id unknown to replay store")
 
 // ReplayStore persists the events a [Broker] publishes and serves them back

@@ -142,15 +142,18 @@ type BrokerConfig struct {
 	//     [Broker]), and a Client subscribed before its stream has written its
 	//     headers (from [Config.OnConnect]) is caught up after them, never
 	//     before.
-	//   - A Since that fails after the first read of a catch-up (a store that
-	//     errors, or returns an event with no id) ends the stream: the client's
-	//     context is cancelled and the stream closed, so that the client
-	//     reconnects from the last id it received and is caught up without a hole;
-	//     it is counted in [Broker.ReplayErrors]. Going live instead would leave a
-	//     hole that neither side can see. An id the store does not know (aged out,
-	//     never recorded, not a number) is a fresh start: live events only, and so
-	//     is a first read that fails (the subscriber is registered at once, with no
-	//     replay, and the failure is counted). A cursor that ages out of the store
+	//   - A Since that fails with any error but [ErrLastIDUnknown] (a store that
+	//     errors, or returns an event with no id), on the first read or a later
+	//     one, ends the stream after the headers and the retry line, with nothing
+	//     more written: the client's context is cancelled and the stream closed,
+	//     so that the client reconnects from the last id it received and is
+	//     caught up without a hole; it is counted in [Broker.ReplayErrors]. Going
+	//     live instead would send events past the range the client missed, and
+	//     its reconnect would skip that range for good. An id the store does not
+	//     know ([ErrLastIDUnknown]: aged out, never recorded, not a number) is a
+	//     fresh start: live events only. A store that prefers a fresh start to an
+	//     ended stream when it fails returns ErrLastIDUnknown for its own failures
+	//     (wrapped, errors.Is finds it). A cursor that ages out of the store
 	//     during the catch-up (a ring that wrapped over it) makes the subscriber
 	//     live from where it is: what the store no longer has is lost to it, and
 	//     only a larger store prevents that. [Broker.Subscribe] has no error to
@@ -525,7 +528,9 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // store, which the catch-up reads), so the slow-subscriber policy does not
 // apply to the catch-up. What holds after c is live is the policy as for any
 // subscriber: Drop after the client is live stays lossy by contract. An id the
-// store does not know is a fresh start: live events only. Without a store the
+// store does not know ([ErrLastIDUnknown]) is a fresh start: live events only;
+// a store read that fails otherwise ends the stream (see
+// [BrokerConfig.ReplayStore]), and nothing is subscribed. Without a store the
 // Last-Event-ID is ignored. Subscribe a stream once per connection, and to at
 // most one Broker with a store: with two, or after an unsubscribe, the
 // Last-Event-ID of the request is read again (see [BrokerConfig.ReplayStore]).
@@ -589,9 +594,11 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 // A client with a Last-Event-ID gets one read of the store here, outside every
 // lock; the drain writes it and then keeps reading until it has caught up
 // (catchUp), and the subscriber is registered as catching up: the publishers skip
-// it until then. An id the store does not know, or a store that fails, is a fresh
-// start: the subscriber is registered live at once, with no replay. It reports
-// false when the Broker is closed or c is already subscribed (no read is made).
+// it until then. An id the store does not know (ErrLastIDUnknown) is a fresh
+// start: the subscriber is registered live at once, with no replay. Any other
+// failure of that read ends the stream (counted in ReplayErrors) and registers
+// nothing. It reports false then, and when the Broker is closed or c is already
+// subscribed (no read is made), or the client is gone.
 func (b *Broker) replayStart(c *Client) (*replayState, bool) {
 	if c.lastEventID == "" {
 		return &replayState{}, true
@@ -608,10 +615,23 @@ func (b *Broker) replayStart(c *Client) (*replayState, bool) {
 	seen := b.recorded.Load()
 	pg, err := b.readStore(c.Context(), c.lastEventID)
 	if err != nil {
-		if !errors.Is(err, ErrLastIDUnknown) && c.Context().Err() == nil {
-			b.replayErrors.Add(1)
+		if errors.Is(err, ErrLastIDUnknown) {
+			return &replayState{}, true // an id the store does not know: a fresh start
 		}
-		return &replayState{}, true
+		if c.Context().Err() != nil {
+			return nil, false // the client is gone: no subscriber, nothing counted
+		}
+		// The store cannot say what the client missed. Going live would send
+		// it events past that range, and its reconnect, from the last of them,
+		// would skip the range for good. The stream ends instead, as a failed
+		// read later in the catch-up ends it (catchUpFailed): the client
+		// reconnects from the same Last-Event-ID. Before the stream has
+		// started, Close leaves the response to the start, which writes the
+		// headers, the retry line and its end, nothing more.
+		b.replayErrors.Add(1)
+		c.cancel()
+		_ = c.Close()
+		return nil, false
 	}
 	rs := &replayState{replay: true, first: pg, seen: seen, stopCh: make(chan struct{})}
 	rs.catchingUp.Store(true)
@@ -1040,9 +1060,10 @@ func (b *Broker) recordAndFanOut(e Event) (*PreparedEvent, []*Client, []*brokerS
 // ReplayErrors returns the cumulative number of times the
 // [BrokerConfig.ReplayStore] failed: an Append that returned an error (the
 // event was delivered live, unrecorded and without an id) and a Since that
-// returned an error other than [ErrLastIDUnknown] (the subscriber got a fresh
-// start). A subscriber whose client had gone away before its Since returned is
-// not counted. Always zero without a store.
+// returned an error other than [ErrLastIDUnknown] (the stream was ended, so that
+// the client reconnects from the last id it received). A subscriber whose client
+// had gone away before its Since returned is not counted. Always zero without a
+// store.
 func (b *Broker) ReplayErrors() uint64 { return b.replayErrors.Load() }
 
 // PublishPrepared dispatches an already-prepared event to every current

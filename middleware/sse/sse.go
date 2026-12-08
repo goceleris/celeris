@@ -959,9 +959,17 @@ func New(config ...Config) celeris.HandlerFunc {
 			// Client.open writes what the Client held, in order, and opens it.
 			client.mu.Lock()
 			if client.state == clientClosed {
-				// Closed before its start (Close in OnConnect, or a Broker's
-				// Close policy): the response is the headers and its end.
+				// Closed before its start (Close in OnConnect, a Broker's Close
+				// policy, or a Broker's replay store that could not say what the
+				// client missed): the response is the headers, the retry line
+				// and its end, so the client reconnects at the pace it was given.
 				err := sw.WriteHeader(200, sseHeaders)
+				if err == nil && len(retryLine) > 0 {
+					_, err = sw.Write(retryLine)
+				}
+				if err == nil {
+					err = sw.Flush()
+				}
 				if err == nil {
 					err = sw.Close()
 				}

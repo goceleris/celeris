@@ -246,8 +246,8 @@ func (s *scriptStore) Since(ctx context.Context, id string) ([]Event, error) {
 // from the last id it received and is caught up without a hole): the failure is
 // counted, a partial result that came with the error is not delivered, and the
 // events recorded while the catch-up was reading are not lost: the reconnect
-// gets them from the store. A failed first read is a fresh start instead (see
-// TestBrokerReplaySinceErrorIsAFreshStart).
+// gets them from the store. A failed first read ends the stream too (see
+// TestBrokerReplaySinceErrorEndsTheStream).
 func TestBrokerReplayCatchUpStoreErrorEndsTheStream(t *testing.T) {
 	var b *Broker
 	st := &scriptStore{ReplayStore: NewRingBuffer(1000)}

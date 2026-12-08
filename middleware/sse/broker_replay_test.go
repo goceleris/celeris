@@ -510,11 +510,13 @@ func TestBrokerReplayAppendErrorDeliversLiveUnrecorded(t *testing.T) {
 	j.finish()
 }
 
-// A Since that fails (other than ErrLastIDUnknown) is a fresh start: the
-// subscriber gets live events only, a partial result that came with the error is
-// discarded, and the failure is counted. ErrLastIDUnknown from a custom store
-// is not counted.
-func TestBrokerReplaySinceErrorIsAFreshStart(t *testing.T) {
+// A Since that fails with an error other than ErrLastIDUnknown ends the stream
+// (celeris#1595's rule for a store that cannot say what the client missed): the
+// client's context ends, nothing is subscribed, a partial result that came with
+// the error is not written, a live event published after it does not reach the
+// client, and the failure is counted. ErrLastIDUnknown from a custom store, plain
+// or wrapped, is a fresh start (live events only) and is not counted.
+func TestBrokerReplaySinceErrorEndsTheStream(t *testing.T) {
 	boom := errors.New("store down")
 	st := &spyStore{ReplayStore: NewRingBuffer(10)}
 	st.sinceHook = func(id string) ([]Event, error, bool) {
@@ -531,7 +533,22 @@ func TestBrokerReplaySinceErrorIsAFreshStart(t *testing.T) {
 	b := NewBroker(BrokerConfig{ReplayStore: st})
 	defer b.Close()
 	b.Publish(Event{Data: "old"})
-	for _, id := range []string{"partial", "unknown", "wrapped"} {
+
+	j := join(t, b, "partial")
+	select {
+	case <-j.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("partial: the stream did not end after the store failed")
+	}
+	if n := b.SubscriberCount(); n != 0 {
+		t.Fatalf("partial: %d subscribers after a failed read, want 0", n)
+	}
+	b.Publish(Event{Data: "live-partial"})
+	if all := wireEvents(j.finish()); len(all) != 0 {
+		t.Fatalf("partial: got %+v, want nothing after the failed read", all)
+	}
+
+	for _, id := range []string{"unknown", "wrapped"} {
 		j := join(t, b, id)
 		b.Publish(Event{Data: "live-" + id})
 		j.waitData(t, 1)
