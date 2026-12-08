@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,10 +22,17 @@ import (
 // Before the failover a owns slots 0 to 8191 and b the rest. After it, every
 // node's CLUSTER SLOTS names b as the owner of every slot, and b serves every
 // key (it never answers -MOVED).
+//
+// a, b and aAddr are written after the fake servers start serving, and the
+// handlers run on the servers' goroutines. A TCP connection gives the race
+// detector no order between the two (CI's -race job on Linux reported the
+// reads racing the writes), so every handler first waits on ready, which is
+// closed once the three are written and before the client dials.
 type lostPrimaryRig struct {
-	mem *memStore
-	a   *fakeRedis // nil when a's address is a closed port
-	b   *fakeRedis
+	mem   *memStore
+	ready chan struct{}
+	a     *fakeRedis // nil when a's address refuses every dial
+	b     *fakeRedis
 	// aAddr is a's address in the topology.
 	aAddr string
 	// dropOn is the command that a applies and then answers by closing every
@@ -78,6 +84,7 @@ func (r *lostPrimaryRig) writeSlots(w *bufio.Writer) {
 
 func (r *lostPrimaryRig) handler(node string) func(cmd []string, w *bufio.Writer) {
 	return func(cmd []string, w *bufio.Writer) {
+		<-r.ready
 		if len(cmd) == 0 {
 			return
 		}
@@ -118,26 +125,22 @@ func (r *lostPrimaryRig) handler(node string) func(cmd []string, w *bufio.Writer
 	}
 }
 
-// newLostPrimaryRig starts the rig. With aDead, a's address is a port that
-// was listened on and closed, so every dial to it is refused, and only b is a
-// seed: the client never holds a connection to a.
+// newLostPrimaryRig starts the rig. With aDead, a's address is one that refuses
+// every dial (refusedAddr1619), and only b is a seed: the client never holds a
+// connection to a.
 func newLostPrimaryRig(t *testing.T, dropOn string, aDead bool) (*lostPrimaryRig, *ClusterClient) {
 	t.Helper()
-	r := &lostPrimaryRig{mem: newMem(), dropOn: dropOn, cmds: map[string]int{}}
+	r := &lostPrimaryRig{mem: newMem(), ready: make(chan struct{}), dropOn: dropOn, cmds: map[string]int{}}
 	r.b = startFakeRedis(t, r.handler("b"))
 	seeds := []string{r.b.Addr()}
 	if aDead {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.aAddr = ln.Addr().String()
-		_ = ln.Close()
+		r.aAddr = refusedAddr1619(t)
 	} else {
 		r.a = startFakeRedis(t, r.handler("a"))
 		r.aAddr = r.a.Addr()
 		seeds = append(seeds, r.aAddr)
 	}
+	close(r.ready) // a, b and aAddr are written; the handlers may read them
 	cc, err := NewClusterClient(ClusterConfig{Addrs: seeds, DialTimeout: 2 * time.Second})
 	if err != nil {
 		t.Fatalf("NewClusterClient: %v", err)
@@ -303,11 +306,14 @@ func TestClusterCommandOnPrimaryListedAsReplicaMeanwhile1619(t *testing.T) {
 		{"ReadOnly/GET", "GET", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &lostPrimaryRig{mem: newMem(), dropOn: tc.cmd, cmds: map[string]int{}}
-			var cc *ClusterClient
+			r := &lostPrimaryRig{mem: newMem(), ready: make(chan struct{}), dropOn: tc.cmd, cmds: map[string]int{}}
+			// The client is created after the servers answer its first
+			// topology read, so a's handler reads it through an atomic.
+			var ccp atomic.Pointer[ClusterClient]
 			demoted := func(node string) func(cmd []string, w *bufio.Writer) {
 				inner := r.handler(node)
 				return func(cmd []string, w *bufio.Writer) {
+					<-r.ready
 					if len(cmd) > 0 && strings.EqualFold(cmd[0], "CLUSTER") && r.failedOver.Load() {
 						// b owns every slot, and a is b's replica.
 						bh, bp, _ := splitHostPort(r.b.Addr())
@@ -328,11 +334,15 @@ func TestClusterCommandOnPrimaryListedAsReplicaMeanwhile1619(t *testing.T) {
 					}
 					if node == "a" && len(cmd) > 0 && strings.EqualFold(cmd[0], tc.cmd) {
 						r.failedOver.Store(true)
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						if err := cc.refreshTopology(ctx); err != nil {
-							t.Errorf("the concurrent topology read: %v", err)
+						if cc := ccp.Load(); cc == nil {
+							t.Errorf("a got %s before the client was created", tc.cmd)
+						} else {
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							if err := cc.refreshTopology(ctx); err != nil {
+								t.Errorf("the concurrent topology read: %v", err)
+							}
+							cancel()
 						}
-						cancel()
 					}
 					inner(cmd, w)
 				}
@@ -340,8 +350,8 @@ func TestClusterCommandOnPrimaryListedAsReplicaMeanwhile1619(t *testing.T) {
 			r.b = startFakeRedis(t, demoted("b"))
 			r.a = startFakeRedis(t, demoted("a"))
 			r.aAddr = r.a.Addr()
-			var err error
-			cc, err = NewClusterClient(ClusterConfig{
+			close(r.ready) // a, b and aAddr are written; the handlers may read them
+			cc, err := NewClusterClient(ClusterConfig{
 				Addrs:          []string{r.b.Addr(), r.aAddr},
 				DialTimeout:    2 * time.Second,
 				ReadOnly:       !tc.latency,
@@ -351,6 +361,7 @@ func TestClusterCommandOnPrimaryListedAsReplicaMeanwhile1619(t *testing.T) {
 				t.Fatalf("NewClusterClient: %v", err)
 			}
 			t.Cleanup(func() { _ = cc.Close() })
+			ccp.Store(cc)
 			key := lostPrimaryKey(t)
 			if n := cc.route(Slot(key)); n == nil || n.addr != r.aAddr {
 				t.Fatalf("the slot of %s is routed to %v, want a (%s)", key, n, r.aAddr)
