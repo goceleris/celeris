@@ -13,6 +13,7 @@ import (
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/internal/ctxkit"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/validation"
 )
 
@@ -81,7 +82,7 @@ func New(config ...Config) celeris.HandlerFunc {
 			if e, ok := r.(error); ok {
 				return typedFn(c, e)
 			}
-			return typedFn(c, fmt.Errorf("%w: %v", ErrPanic, r))
+			return typedFn(c, fmt.Errorf("%w: %s", ErrPanic, safefmt.Sprint(r)))
 		}
 	}
 	brokenPipeHandler := cfg.BrokenPipeHandler
@@ -128,7 +129,7 @@ func New(config ...Config) celeris.HandlerFunc {
 						slog.String("path", ls.path),
 						slog.String("error", ls.panicVal),
 					)
-					retErr = fmt.Errorf("%w: %v", ErrPanicContextCancelled, r)
+					retErr = fmt.Errorf("%w: %s", ErrPanicContextCancelled, pl.panicVal)
 					return
 				}
 
@@ -143,7 +144,7 @@ func New(config ...Config) celeris.HandlerFunc {
 						slog.String("path", ls.path),
 						slog.String("error", ls.panicVal),
 					)
-					retErr = fmt.Errorf("%w: %v", ErrPanicResponseCommitted, r)
+					retErr = fmt.Errorf("%w: %s", ErrPanicResponseCommitted, pl.panicVal)
 					return
 				}
 
@@ -155,16 +156,15 @@ func New(config ...Config) celeris.HandlerFunc {
 	}
 }
 
-// formatPanic converts a recovered panic value to a string.
+// formatPanic converts a recovered panic value to a string. A value whose
+// Error, String or Format method panics, even while its own panic is being
+// printed, gets a text with its type instead (celeris#1651): the middleware
+// must answer the request, not panic again from its deferred recover.
 func formatPanic(r any) string {
-	switch v := r.(type) {
-	case string:
+	if v, ok := r.(string); ok {
 		return v
-	case error:
-		return v.Error()
-	default:
-		return fmt.Sprint(r)
 	}
+	return safefmt.Sprint(r)
 }
 
 // panicLog holds what the middleware logs for one panic: the method, the
@@ -225,7 +225,7 @@ func handleBrokenPipe(c *celeris.Context, r any, pl *panicLog, log *slog.Logger,
 	if brokenPipeHandler != nil {
 		return brokenPipeHandler(c, r)
 	}
-	return fmt.Errorf("%w: %v", ErrBrokenPipe, r)
+	return fmt.Errorf("%w: %s", ErrBrokenPipe, pl.panicVal)
 }
 
 // logPanic logs the panic with a stack trace of up to stackSize bytes
@@ -264,7 +264,7 @@ func safeCallHandler(c *celeris.Context, handler func(*celeris.Context, any) err
 				slog.String("request_id", ls.requestID),
 				slog.String("method", ls.method),
 				slog.String("path", ls.path),
-				slog.String("error", fmt.Sprint(r2)),
+				slog.String("error", safefmt.Sprint(r2)),
 			)
 			retErr = defaultErrorHandler(c, r2)
 		}

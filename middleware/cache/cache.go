@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/middleware/internal/sf"
 	"github.com/goceleris/celeris/middleware/store"
 )
@@ -123,7 +124,7 @@ func boundedSet(ctx context.Context, kv store.KV, key string, enc []byte, ttl, b
 				done <- res
 			} else if res.panicked {
 				slog.Error("cache: Store.Set panicked after Config.SetTimeout; the request had been answered without it",
-					"store", fmt.Sprintf("%T", kv), "panic", res.value, "stack", string(stack))
+					"store", fmt.Sprintf("%T", kv), "panic", safefmt.Sprint(res.value), "stack", string(stack))
 			}
 			cancel()
 		}()
