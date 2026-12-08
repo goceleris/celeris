@@ -100,12 +100,15 @@ var ErrClusterMaxRedirects = errors.New("celeris-redis: cluster max redirects ex
 //     non-idempotent command again could apply it twice. The node is marked
 //     failing and the slot map is read again before the error is returned, so
 //     the next command goes to the primary that now owns the slot. Reads are
-//     handled by the same rule.
+//     handled by the same rule, except as below.
 //
-// The one exception is a read routed to a replica ([ClusterConfig].ReadOnly,
-// [ClusterConfig].RouteByLatency): when the replica fails with an error that is
-// not a server reply, the read is run once on the slot's primary. Only
-// read-only commands are routed to replicas.
+// The one exception is for reads, with [ClusterConfig].ReadOnly or
+// [ClusterConfig].RouteByLatency set: a read-only command that fails with an
+// error that is not a server reply, on a node that is not a primary when the
+// error comes back, is run once more on the slot's primary. That node is a
+// replica the read was routed to, or a lost primary that a topology read
+// meanwhile listed as a replica. A write is never run again after such an
+// error: it is returned.
 type ClusterClient struct {
 	cfg ClusterConfig
 
@@ -839,8 +842,10 @@ func (c *ClusterClient) doWithRetry(ctx context.Context, key string, fn func(con
 
 // doWithRetryCmd is like doWithRetry but accepts the command name so it can
 // route read-only commands to replicas when ReadOnly or RouteByLatency is set.
-// When a replica fails with a non-redirect error, the command is retried on the
-// slot's primary (fallback).
+// When a read-only command fails with a non-redirect error on a node that is not
+// a primary when the error comes back, it is run once on the slot's primary
+// (fallback). A write is never run there again: see "Errors from a lost primary"
+// on [ClusterClient].
 func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn func(context.Context, *Client) error) error {
 	slot := Slot(key)
 	useReplica := cmd != "" && (c.cfg.ReadOnly || c.cfg.RouteByLatency)
@@ -878,9 +883,15 @@ func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn 
 		}
 		var rerr *RedisError
 		if !errors.As(err, &rerr) {
-			// Non-Redis error (network, etc.) on a replica: fall back to
-			// the primary once before giving up.
-			if !c.isPrimary(node) && !triedReplicaFallback {
+			// Non-Redis error (network, etc.) on a node that is not a
+			// primary now: a read falls back to the slot's primary once
+			// before giving up. The role is read when the error comes back,
+			// not where the command was routed: a lost primary that a
+			// topology read meanwhile lists as a replica (it rejoined as its
+			// successor's replica) is not a primary here, and a write sent
+			// to it may have been applied. Only a read-only command is run
+			// again (celeris#1619).
+			if !c.isPrimary(node) && !triedReplicaFallback && isReadOnlyCommand(cmd) {
 				node.failing.Store(true)
 				triedReplicaFallback = true
 				if primary := c.route(slot); primary != nil {

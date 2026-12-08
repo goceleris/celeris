@@ -3,6 +3,7 @@ package redis
 import (
 	"errors"
 	"fmt"
+	"net"
 
 	"github.com/goceleris/celeris/driver/internal/async"
 	"github.com/goceleris/celeris/driver/internal/eventloop"
@@ -97,12 +98,29 @@ func acquireRefused(err error) bool {
 // connection the pool has handed out. A ClusterClient retries a command on the
 // slot's new primary only after an error that proves this (sentNothing).
 // Error and Unwrap are those of the dial's own error, so errors.Is and
-// errors.As see the cause as before.
+// errors.As see the cause as before. It is a net.Error whose Timeout and
+// Temporary are the cause's (false when the cause has none), so a caller's
+// err.(net.Error) still matches a failed dial; a direct assertion to the
+// cause's own type (err.(*net.OpError)) does not: use errors.As.
 type dialError struct{ err error }
 
 func (e *dialError) Error() string { return e.err.Error() }
 
 func (e *dialError) Unwrap() error { return e.err }
+
+// Timeout reports the cause's Timeout, as net.Error.
+func (e *dialError) Timeout() bool {
+	t, ok := e.err.(interface{ Timeout() bool })
+	return ok && t.Timeout()
+}
+
+// Temporary reports the cause's Temporary, as net.Error.
+func (e *dialError) Temporary() bool {
+	t, ok := e.err.(interface{ Temporary() bool })
+	return ok && t.Temporary()
+}
+
+var _ net.Error = (*dialError)(nil)
 
 // dialFailed marks err as the error of a dial (dialError). It is out of line
 // and called only on the error branch of a pool's dial.

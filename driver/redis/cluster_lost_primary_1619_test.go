@@ -283,3 +283,104 @@ func TestClusterDialToLostPrimaryFailsAndCommandRunsOnNewPrimary1619(t *testing.
 		}
 	})
 }
+
+// With ReadOnly or RouteByLatency, a lost primary can be listed as a replica
+// (it rejoined as its successor's replica) by a topology read that lands while
+// a command sent to it is in flight. When that command's connection error comes
+// back, the node is no longer a primary. A write must not be run again on the
+// new primary: the lost primary applied it. A read may be, once, on the slot's
+// primary (the fallback for reads). The topology read is the one another
+// command would run: a's handler runs it before it applies the command and
+// drops the connection.
+func TestClusterCommandOnPrimaryListedAsReplicaMeanwhile1619(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cmd     string
+		latency bool
+	}{
+		{"ReadOnly/INCR", "INCR", false},
+		{"RouteByLatency/INCR", "INCR", true},
+		{"ReadOnly/GET", "GET", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &lostPrimaryRig{mem: newMem(), dropOn: tc.cmd, cmds: map[string]int{}}
+			var cc *ClusterClient
+			demoted := func(node string) func(cmd []string, w *bufio.Writer) {
+				inner := r.handler(node)
+				return func(cmd []string, w *bufio.Writer) {
+					if len(cmd) > 0 && strings.EqualFold(cmd[0], "CLUSTER") && r.failedOver.Load() {
+						// b owns every slot, and a is b's replica.
+						bh, bp, _ := splitHostPort(r.b.Addr())
+						ah, ap, _ := splitHostPort(r.aAddr)
+						writeArrayHeader(w, 1)
+						writeArrayHeader(w, 4)
+						writeInt(w, 0)
+						writeInt(w, 16383)
+						writeArrayHeader(w, 3)
+						writeBulk(w, bh)
+						writeInt(w, parseInt(bp))
+						writeBulk(w, "node-b")
+						writeArrayHeader(w, 3)
+						writeBulk(w, ah)
+						writeInt(w, parseInt(ap))
+						writeBulk(w, "node-a")
+						return
+					}
+					if node == "a" && len(cmd) > 0 && strings.EqualFold(cmd[0], tc.cmd) {
+						r.failedOver.Store(true)
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						if err := cc.refreshTopology(ctx); err != nil {
+							t.Errorf("the concurrent topology read: %v", err)
+						}
+						cancel()
+					}
+					inner(cmd, w)
+				}
+			}
+			r.b = startFakeRedis(t, demoted("b"))
+			r.a = startFakeRedis(t, demoted("a"))
+			r.aAddr = r.a.Addr()
+			var err error
+			cc, err = NewClusterClient(ClusterConfig{
+				Addrs:          []string{r.b.Addr(), r.aAddr},
+				DialTimeout:    2 * time.Second,
+				ReadOnly:       !tc.latency,
+				RouteByLatency: tc.latency,
+			})
+			if err != nil {
+				t.Fatalf("NewClusterClient: %v", err)
+			}
+			t.Cleanup(func() { _ = cc.Close() })
+			key := lostPrimaryKey(t)
+			if n := cc.route(Slot(key)); n == nil || n.addr != r.aAddr {
+				t.Fatalf("the slot of %s is routed to %v, want a (%s)", key, n, r.aAddr)
+			}
+			ctx := lostPrimaryCtx(t)
+
+			if tc.cmd == "INCR" {
+				v, err := cc.Incr(ctx, key)
+				stored, _ := r.stored(key)
+				if err == nil {
+					t.Errorf("INCR whose reply was lost after a applied it = %d, nil error: it was run again (counter %q)", v, stored)
+				}
+				if stored != "1" {
+					t.Errorf("counter after one INCR = %q, want \"1\": the write was applied more than once", stored)
+				}
+				if got := r.count("b", "INCR"); got != 0 {
+					t.Errorf("the new primary got %d INCRs, want 0", got)
+				}
+				return
+			}
+			r.mem.mu.Lock()
+			r.mem.kv[key] = "v"
+			r.mem.mu.Unlock()
+			v, err := cc.Get(ctx, key)
+			if err != nil || v != "v" {
+				t.Errorf("GET on a lost primary listed as a replica = %q, %v, want \"v\" from the slot's primary (the fallback for reads)", v, err)
+			}
+			if got := r.count("b", "GET"); got != 1 {
+				t.Errorf("the slot's primary got %d GETs, want 1", got)
+			}
+		})
+	}
+}
