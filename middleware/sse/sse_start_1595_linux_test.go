@@ -4,7 +4,6 @@ package sse_test
 
 import (
 	"bufio"
-	"context"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -340,35 +339,33 @@ func TestStartSendFromOnConnect1595(t *testing.T) {
 	}
 }
 
-// TestStartReplayOrder1595: with a ReplayStore and a Last-Event-ID, what a
-// Client is given before its start comes after the replayed events. The store
-// holds events 1 to 3 and the client last saw 1: the wire has 2 and 3 (the
-// replay), then the event sent from OnConnect, which the store numbers 4 when
-// the stream starts (after Since, so the replay does not include it and it is
-// sent once), then the Handler's, numbered 5. A Broker event published from
-// OnConnect, which the Client's store does not number, also comes after the
-// replay.
+// TestStartReplayOrder1595: a Client subscribed from OnConnect to a Broker with
+// a ReplayStore, with a Last-Event-ID, is caught up after the stream's headers,
+// never before (celeris#1595; the replay is the Broker's since Config.ReplayStore
+// left the API). The store holds events 1 to 3 and the client last saw 1: the
+// subscriber's drain waits for the start, so the wire has the status line and
+// the headers first, then the Send made from OnConnect (held, written right
+// after the headers), then the replay, 2 and 3, and the event published from
+// OnConnect while the subscriber was catching up, which the store numbered 4:
+// each once and in order. The Handler's Send, which carries no id, comes after
+// the held one.
 func TestStartReplayOrder1595(t *testing.T) {
 	for _, row := range startRows() {
 		t.Run(row.name, func(t *testing.T) {
-			store := sse.NewRingBuffer(64)
-			for i := 1; i <= 3; i++ {
-				if _, err := store.Append(context.Background(), sse.Event{Data: "old" + string(rune('0'+i))}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			b := sse.NewBroker(sse.BrokerConfig{SubscriberBuffer: 256})
+			b := sse.NewBroker(sse.BrokerConfig{SubscriberBuffer: 256, ReplayStore: sse.NewRingBuffer(64)})
 			t.Cleanup(b.Close)
+			startPublish(b, "old", 3) // ids 1 to 3, before anyone is subscribed
 			addr, _, _ := paceServer(t, celeris.Config{Engine: row.eng, AsyncHandlers: row.async}, func(s *celeris.Server) {
 				s.GET("/events", sse.New(sse.Config{
 					HeartbeatInterval: -1,
-					ReplayStore:       store,
 					OnConnect: func(_ *celeris.Context, c *sse.Client) error {
 						if err := c.Send(sse.Event{Data: "early"}); err != nil {
 							t.Errorf("Send from OnConnect: %v", err)
 						}
-						b.Subscribe(c)
+						b.Subscribe(c) // ends with the stream (the drain's AfterFunc)
 						b.Publish(sse.Event{Data: "broker"})
+						// Give the drain time to write the replay before the
+						// headers, which it must not do.
 						time.Sleep(20 * time.Millisecond)
 						return nil
 					},
@@ -381,7 +378,7 @@ func TestStartReplayOrder1595(t *testing.T) {
 				}))
 			})
 			conn, br := startDial(t, addr, "GET", "1")
-			r := startReadUntil(t, conn, br, "late", "broker")
+			r := startReadUntil(t, conn, br, "late", "broker", "old3")
 			r.check(t)
 			var ids []string
 			for _, l := range r.body {
@@ -389,9 +386,10 @@ func TestStartReplayOrder1595(t *testing.T) {
 					ids = append(ids, v)
 				}
 			}
-			startWant(t, "ids", ids, "2", "3", "4", "5")
-			startWant(t, "store events", r.data("old"), "old2", "old3")
+			startWant(t, "ids", ids, "2", "3", "4")
+			startWant(t, "replayed events", r.data("old"), "old2", "old3")
 			startWant(t, "sent events", append(r.data("early"), r.data("late")...), "early", "late")
+			startWant(t, "broker event", r.data("broker"), "broker")
 			idx := func(v string) int {
 				for i, l := range r.body {
 					if l == "data: "+v {
@@ -400,11 +398,8 @@ func TestStartReplayOrder1595(t *testing.T) {
 				}
 				return -1
 			}
-			if idx("early") < idx("old3") || idx("broker") < idx("old3") || idx("late") < idx("early") {
-				t.Errorf("order: %q; want the replay (old2, old3) first, then early and broker, then late", r.body)
-			}
-			if b := r.data("broker"); len(b) != 1 {
-				t.Errorf("broker event seen %d times, want once: %q", len(b), r.body)
+			if idx("early") > idx("old2") || idx("old3") > idx("broker") {
+				t.Errorf("order: %q; want early (held) first, then the replay (old2, old3), then broker", r.body)
 			}
 		})
 	}
@@ -412,9 +407,8 @@ func TestStartReplayOrder1595(t *testing.T) {
 
 // TestStartOnSlowSubscriberSend1595: an OnSlowSubscriber callback that Sends to
 // a Client subscribed in OnConnect, before the stream has started. Its Send
-// reads the Client's queue and replay store, which the stream set up after
-// OnConnect before the fix (a race the detector reports); they are now set
-// before OnConnect. OnConnect holds the Client's lock for a moment
+// reads the Client's queue, which the stream set up after OnConnect before the
+// fix (a race the detector reports); it is now set before OnConnect. OnConnect holds the Client's lock for a moment
 // (HoldClientLock), so the subscriber's drain stops at its first event and the
 // third Publish finds the queue of one full: the callback runs.
 func TestStartOnSlowSubscriberSend1595(t *testing.T) {
@@ -438,7 +432,6 @@ func TestStartOnSlowSubscriberSend1595(t *testing.T) {
 				s.GET("/events", sse.New(sse.Config{
 					HeartbeatInterval: -1,
 					MaxQueueDepth:     8,
-					ReplayStore:       sse.NewRingBuffer(64),
 					OnConnect: func(_ *celeris.Context, c *sse.Client) error {
 						b.Subscribe(c)
 						release := sse.HoldClientLock(c)

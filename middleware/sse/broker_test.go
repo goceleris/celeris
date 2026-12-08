@@ -469,7 +469,7 @@ func TestBrokerSlowSubscriberRemovePolicy(t *testing.T) {
 // regression we fixed in S1: Broker.Close iterates states and closes
 // each queue while a detached PublishPrepared goroutine running
 // removeSubscriber → closeQueue races on the same state. With the
-// closeOnce guard both paths are safe; without it this panicked.
+// closing guard both paths are safe; without it this panicked.
 func TestBrokerCloseRacingSlowSubscriberClose(t *testing.T) {
 	for range 50 {
 		b := NewBroker(BrokerConfig{
