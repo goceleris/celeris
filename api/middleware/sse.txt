@@ -21,8 +21,11 @@ func NewPreparedEvent(Event) *PreparedEvent
 func NewRingBuffer(int) ReplayStore
 method (*Broker) CallbackPanics() uint64
 method (*Broker) Close()
+method (*Broker) ClosedSubscribers() uint64
+method (*Broker) DroppedEvents() uint64
 method (*Broker) Publish(Event) *PreparedEvent
 method (*Broker) PublishPrepared(*PreparedEvent)
+method (*Broker) RemovedSubscribers() uint64
 method (*Broker) Subscribe(*Client) func()
 method (*Broker) SubscriberCount() int
 method (*Client) Close() error

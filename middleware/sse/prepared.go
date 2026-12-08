@@ -37,12 +37,15 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // wrapping net.ErrClosed. Unlike [Client.Send] it does not wait for a slow
 // client on those engines: the bytes are queued for the connection whatever is
 // already unsent, up to the 64 MiB at which the engine cuts the response
-// (celeris.ErrStreamRefused). It takes the Client's lock as every write does, so
-// while a Send of the same Client waits for the client (blocking mode, or
-// [Config.OnSlowClient] set) it waits for that Send. On an event loop thread (a
-// handler the engine runs inline) it does not: it returns celeris.ErrWaitOnLoop
-// at once when the lock is held by a Send, or the queued drain, that waits, as
-// [Client.Send] does. Call
+// (celeris.ErrStreamRefused). A [Broker]'s drain, which writes each event the
+// way this method does, waits for the client itself on those engines (see
+// [Broker]); a caller of its own that must not be cut uses [Client.Send]. It
+// takes the Client's lock as every write does, so while a Send of the same
+// Client waits for the client (blocking mode, or [Config.OnSlowClient] set), or
+// while a [Broker] drain of the Client waits for it, it waits for that Send or
+// drain. On an event loop thread (a handler the engine runs
+// inline) it does not: it returns celeris.ErrWaitOnLoop at once when the lock is
+// held by a Send, or the queued drain, that waits, as [Client.Send] does. Call
 // it from a goroutine to fan an event out to Clients that can wait.
 //
 // Always synchronous (writes to the wire under the lock) — bypasses
