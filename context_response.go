@@ -62,27 +62,46 @@ var jsonEncPool = sync.Pool{New: func() any {
 // Note: response methods (JSON, Blob, etc.) take their own status code
 // parameter and do not read the value set by Status.
 func (c *Context) Status(code int) *Context {
+	if keptContextCheck {
+		c.panicIfKept("Status")
+	}
 	c.statusCode = code
 	return c
 }
 
 // StatusJSON serializes v as JSON using the status code set by [Status].
 // Equivalent to c.JSON(c.statusCode, v).
-func (c *Context) StatusJSON(v any) error { return c.JSON(c.statusCode, v) }
+func (c *Context) StatusJSON(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("StatusJSON")
+	}
+	return c.JSON(c.statusCode, v)
+}
 
 // StatusXML serializes v as XML using the status code set by [Status].
 // Equivalent to c.XML(c.statusCode, v).
-func (c *Context) StatusXML(v any) error { return c.XML(c.statusCode, v) }
+func (c *Context) StatusXML(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("StatusXML")
+	}
+	return c.XML(c.statusCode, v)
+}
 
 // StatusString writes a plain-text response using the status code set by [Status].
 // Equivalent to c.Blob(c.statusCode, "text/plain", []byte(s)).
 func (c *Context) StatusString(s string) error {
+	if keptContextCheck {
+		c.panicIfKept("StatusString")
+	}
 	return c.Blob(c.statusCode, "text/plain", unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
 // StatusBlob writes a response using the status code set by [Status].
 // Equivalent to c.Blob(c.statusCode, contentType, data).
 func (c *Context) StatusBlob(contentType string, data []byte) error {
+	if keptContextCheck {
+		c.panicIfKept("StatusBlob")
+	}
 	return c.Blob(c.statusCode, contentType, data)
 }
 
@@ -96,6 +115,9 @@ var jsonFastBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 256); ret
 // JSON serializes v as JSON and writes it with the given status code.
 // Returns ErrResponseWritten if a response has already been sent.
 func (c *Context) JSON(code int, v any) error {
+	if keptContextCheck {
+		c.panicIfKept("JSON")
+	}
 	// Fast path: primitive/map/slice shapes the reflection-free
 	// encoder can emit byte-identically to stdlib encoding/json.
 	// Nested maps and slices are supported recursively — covers the
@@ -515,6 +537,9 @@ func jsonIsSafeASCII(s string) bool {
 // XML serializes v as XML and writes it with the given status code.
 // Returns ErrResponseWritten if a response has already been sent.
 func (c *Context) XML(code int, v any) error {
+	if keptContextCheck {
+		c.panicIfKept("XML")
+	}
 	data, err := xml.Marshal(v)
 	if err != nil {
 		return err
@@ -525,12 +550,18 @@ func (c *Context) XML(code int, v any) error {
 // HTML writes an HTML response with the given status code.
 // Returns ErrResponseWritten if a response has already been sent.
 func (c *Context) HTML(code int, html string) error {
+	if keptContextCheck {
+		c.panicIfKept("HTML")
+	}
 	return c.Blob(code, "text/html; charset=utf-8", unsafe.Slice(unsafe.StringData(html), len(html)))
 }
 
 // String writes a formatted string response.
 // Returns ErrResponseWritten if a response has already been sent.
 func (c *Context) String(code int, format string, args ...any) error {
+	if keptContextCheck {
+		c.panicIfKept("String")
+	}
 	var body string
 	if len(args) > 0 {
 		body = fmt.Sprintf(format, args...)
@@ -545,6 +576,9 @@ func (c *Context) String(code int, format string, args ...any) error {
 // Returns ErrDetached if the Context has been detached (e.g. by a
 // WebSocket or SSE middleware) — use the middleware's own write API.
 func (c *Context) Blob(code int, contentType string, data []byte) error {
+	if keptContextCheck {
+		c.panicIfKept("Blob")
+	}
 	if c.written {
 		return ErrResponseWritten
 	}
@@ -626,6 +660,9 @@ func (c *Context) Blob(code int, contentType string, data []byte) error {
 // HTTP/2 the stream a late call would write to may by then be another
 // request's.
 func (c *Context) NoContent(code int) error {
+	if keptContextCheck {
+		c.panicIfKept("NoContent")
+	}
 	if c.written {
 		return ErrResponseWritten
 	}
@@ -658,6 +695,9 @@ func (c *Context) NoContent(code int) error {
 // Keys are lowercased for HTTP/2 compliance (RFC 7540 §8.1.2).
 // CRLF characters are stripped to prevent header injection.
 func (c *Context) SetHeader(key, value string) {
+	if keptContextCheck {
+		c.panicIfKept("SetHeader")
+	}
 	// Inline fast path: most programmatic header keys are already lowercase
 	// and clean. Scan for uppercase/CRLF and skip function call if clean (P8).
 	k := key
@@ -703,6 +743,9 @@ func (c *Context) SetHeader(key, value string) {
 // validated input (e.g. request-id middleware writing a generated UUID
 // under a config-validated header name).
 func (c *Context) SetHeaderTrust(key, value string) {
+	if keptContextCheck {
+		c.panicIfKept("SetHeaderTrust")
+	}
 	for i, h := range c.respHeaders {
 		if h[0] == key {
 			c.respHeaders[i][1] = value
@@ -729,6 +772,9 @@ func (c *Context) SetHeaderTrust(key, value string) {
 // Use [Context.SetHeader] when any of these invariants might not hold
 // — it is the safe default.
 func (c *Context) AppendRespHeader(key, value string) {
+	if keptContextCheck {
+		c.panicIfKept("AppendRespHeader")
+	}
 	c.respHeaders = append(c.respHeaders, [2]string{key, value})
 }
 
@@ -736,6 +782,9 @@ func (c *Context) AppendRespHeader(key, value string) {
 // replace existing values — use this for headers that allow multiple values
 // (e.g. set-cookie).
 func (c *Context) AddHeader(key, value string) {
+	if keptContextCheck {
+		c.panicIfKept("AddHeader")
+	}
 	k := key
 	for i := range len(key) {
 		b := key[i]
@@ -811,6 +860,9 @@ func stripCRLF(s string) string {
 // The returned slice must not be modified. Use SetHeader or AddHeader to
 // change response headers.
 func (c *Context) ResponseHeaders() [][2]string {
+	if keptContextCheck {
+		c.panicIfKept("ResponseHeaders")
+	}
 	return c.respHeaders
 }
 
@@ -818,6 +870,9 @@ func (c *Context) ResponseHeaders() [][2]string {
 // to replay stored responses. The provided headers are copied; the caller
 // retains ownership of the slice.
 func (c *Context) SetResponseHeaders(headers [][2]string) {
+	if keptContextCheck {
+		c.panicIfKept("SetResponseHeaders")
+	}
 	if len(headers) <= len(c.respHdrBuf) {
 		copy(c.respHdrBuf[:len(headers)], headers)
 		c.respHeaders = c.respHdrBuf[:len(headers)]
@@ -833,12 +888,18 @@ func (c *Context) SetResponseHeaders(headers [][2]string) {
 
 // StatusCode returns the response status code set by the handler.
 func (c *Context) StatusCode() int {
+	if keptContextCheck {
+		c.panicIfKept("StatusCode")
+	}
 	return c.statusCode
 }
 
 // DeleteCookie appends a Set-Cookie header that instructs the client to delete
 // the named cookie. The path must match the original cookie's path.
 func (c *Context) DeleteCookie(name, path string) {
+	if keptContextCheck {
+		c.panicIfKept("DeleteCookie")
+	}
 	c.SetCookie(&Cookie{Name: name, Path: path, MaxAge: -1})
 }
 
@@ -846,6 +907,9 @@ func (c *Context) DeleteCookie(name, path string) {
 // Returns [ErrInvalidRedirectCode] if code is not in the range 300–308.
 // Returns [ErrResponseWritten] if a response has already been sent.
 func (c *Context) Redirect(code int, url string) error {
+	if keptContextCheck {
+		c.panicIfKept("Redirect")
+	}
 	if code < 300 || code > 308 {
 		return fmt.Errorf("%w: %d", ErrInvalidRedirectCode, code)
 	}
@@ -877,6 +941,9 @@ func stripCookieUnsafe(s string) string {
 // Semicolons in Name, Value, Path, and Domain are stripped to prevent
 // cookie attribute injection.
 func (c *Context) SetCookie(cookie *Cookie) {
+	if keptContextCheck {
+		c.panicIfKept("SetCookie")
+	}
 	// Typical Set-Cookie values are <200B (session/csrf tokens with path,
 	// max-age, flags). The 256-byte stack buffer holds the common case
 	// without heap; oversize cookies grow via append into heap.
@@ -951,6 +1018,9 @@ func (c *Context) SetCookie(cookie *Cookie) {
 // Security: filePath is opened directly — callers MUST sanitize user-supplied
 // paths (e.g. filepath.Clean + prefix check) to prevent directory traversal.
 func (c *Context) File(filePath string) error {
+	if keptContextCheck {
+		c.panicIfKept("File")
+	}
 	return c.serveFile(filePath, "", nil)
 }
 
@@ -1171,6 +1241,9 @@ func (c *Context) trySendFile(f *os.File, status int, contentType string, offset
 // a FIFO or a socket is not served: it is an HTTPError 404 "not a regular
 // file".
 func (c *Context) FileFromDir(baseDir, userPath string) error {
+	if keptContextCheck {
+		c.panicIfKept("FileFromDir")
+	}
 	return c.fileFromDir(baseDir, userPath, "", nil, nil)
 }
 
@@ -1253,6 +1326,9 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 // user-supplied paths to prevent directory traversal. For untrusted input,
 // use [Context.FileFromDir] instead.
 func (c *Context) FileFromFS(name string, fsys fs.FS) error {
+	if keptContextCheck {
+		c.panicIfKept("FileFromFS")
+	}
 	// Before the open: for an os.DirFS, open(2) of a FIFO waits for a writer.
 	if bad, _ := ctxkit.NotRegularFS(fsys, name); bad {
 		return errNotRegular()
@@ -1333,6 +1409,9 @@ func (c *Context) respHeader(key string) string {
 // Despite the name, StreamReader BUFFERS the entire reader before writing: it
 // is not incremental. Use [Context.StreamWriter] for true streaming responses.
 func (c *Context) StreamReader(code int, contentType string, r io.Reader) error {
+	if keptContextCheck {
+		c.panicIfKept("StreamReader")
+	}
 	data, err := io.ReadAll(io.LimitReader(r, int64(maxStreamBodySize)+1))
 	if err != nil {
 		return err
@@ -1360,6 +1439,9 @@ func (c *Context) StreamReader(code int, contentType string, r io.Reader) error 
 // must not hand this response to a request that asked for another type
 // (celeris#912).
 func (c *Context) Negotiate(offers ...string) string {
+	if keptContextCheck {
+		c.panicIfKept("Negotiate")
+	}
 	c.varyOn("Accept")
 	accept := c.Header("accept")
 	if accept == "" {
@@ -1376,6 +1458,9 @@ func (c *Context) Negotiate(offers ...string) string {
 // Falls back to JSON if no match. Like [Context.Negotiate], it names Accept
 // in the response's Vary header.
 func (c *Context) Respond(code int, v any) error {
+	if keptContextCheck {
+		c.panicIfKept("Respond")
+	}
 	// The answer the response method below would give, given before Negotiate
 	// reads the request's Accept: a Context released while a goroutine kept it
 	// no longer has the request (celeris#1598).
@@ -1398,6 +1483,9 @@ func (c *Context) Respond(code int, v any) error {
 // The response is written to the wire AND a copy is captured for inspection
 // (ideal for loggers). Use BufferResponse to defer the wire write entirely.
 func (c *Context) CaptureResponse() {
+	if keptContextCheck {
+		c.panicIfKept("CaptureResponse")
+	}
 	c.extended = true
 	c.captureBody = true
 }
@@ -1406,6 +1494,9 @@ func (c *Context) CaptureResponse() {
 // enabled. Available after [Context.CaptureResponse] + c.Next(), or after
 // [Context.BufferResponse] + a response method (JSON, Blob, etc.).
 func (c *Context) ResponseBody() []byte {
+	if keptContextCheck {
+		c.panicIfKept("ResponseBody")
+	}
 	// The backing array of capturedBody persists across pool cycles for
 	// allocation reuse (see [Context.reset] — the slice header is reset
 	// to len=0 instead of nil when the cap fits the retention policy).
@@ -1421,13 +1512,21 @@ func (c *Context) ResponseBody() []byte {
 // captured: nothing was buffered or captured, the response is a NoContent, or
 // it was written with an empty content type (c.Blob(code, "", data)). An empty
 // result does not mean the response has no body: check [Context.ResponseBody].
-func (c *Context) ResponseContentType() string { return c.capturedType }
+func (c *Context) ResponseContentType() string {
+	if keptContextCheck {
+		c.panicIfKept("ResponseContentType")
+	}
+	return c.capturedType
+}
 
 // BufferResponse instructs response methods (JSON, XML, Blob, NoContent, etc.)
 // to capture the response instead of writing to the wire. Multiple middleware
 // layers can call BufferResponse — responses are depth-tracked and only sent
 // when the outermost layer calls FlushResponse.
 func (c *Context) BufferResponse() {
+	if keptContextCheck {
+		c.panicIfKept("BufferResponse")
+	}
 	c.extended = true
 	c.bufferDepth++
 }
@@ -1437,6 +1536,9 @@ func (c *Context) BufferResponse() {
 // Returns nil if nothing was buffered. Returns ErrResponseWritten if already sent.
 // Calling FlushResponse without a prior BufferResponse is a safe no-op.
 func (c *Context) FlushResponse() error {
+	if keptContextCheck {
+		c.panicIfKept("FlushResponse")
+	}
 	if c.written {
 		return ErrResponseWritten
 	}
@@ -1466,6 +1568,9 @@ func (c *Context) FlushResponse() error {
 // response data without writing to the wire. Used by timeout middleware to
 // discard a stale buffered response before writing an error response.
 func (c *Context) DiscardBufferedResponse() {
+	if keptContextCheck {
+		c.panicIfKept("DiscardBufferedResponse")
+	}
 	if c.bufferDepth > 0 {
 		c.bufferDepth--
 	}
@@ -1483,12 +1588,20 @@ func (c *Context) DiscardBufferedResponse() {
 // next request's captured body (a CaptureResponse answered by NoContent read
 // it; celeris#1598).
 func (c *Context) SetResponseBody(body []byte) {
+	if keptContextCheck {
+		c.panicIfKept("SetResponseBody")
+	}
 	c.extended = true
 	c.capturedBody = append(c.capturedBody[:0], body...)
 }
 
 // ResponseStatus returns the captured response status code.
-func (c *Context) ResponseStatus() int { return c.capturedStatus }
+func (c *Context) ResponseStatus() int {
+	if keptContextCheck {
+		c.panicIfKept("ResponseStatus")
+	}
+	return c.capturedStatus
+}
 
 // IsWritten returns true if a response has been written to the wire.
 //
@@ -1497,13 +1610,21 @@ func (c *Context) ResponseStatus() int { return c.capturedStatus }
 // recovery and timeout middleware give such an unused response back once the
 // handler has returned or panicked (celeris#835); a middleware of your own
 // that must answer in that case cannot tell it apart from a committed one.
-func (c *Context) IsWritten() bool { return c.written }
+func (c *Context) IsWritten() bool {
+	if keptContextCheck {
+		c.panicIfKept("IsWritten")
+	}
+	return c.written
+}
 
 // BytesWritten returns the response body size in bytes, or 0 if no response
 // was written. For NoContent responses, returns 0. For streamed responses
 // (via [StreamWriter]), returns the total bytes written so far (may increase
 // while streaming is in progress).
 func (c *Context) BytesWritten() int {
+	if keptContextCheck {
+		c.panicIfKept("BytesWritten")
+	}
 	if c.streamWriter != nil {
 		return int(c.streamWriter.bytesWritten.Load())
 	}
@@ -1556,6 +1677,9 @@ func (c *Context) BytesWritten() int {
 // Hijack first, then Detach, is allowed. The other errors are not exported:
 // treat any Hijack error as "answer the request".
 func (c *Context) Hijack() (net.Conn, error) {
+	if keptContextCheck {
+		c.panicIfKept("Hijack")
+	}
 	if c.detached {
 		return nil, ErrHijackAfterDetach
 	}
@@ -1602,6 +1726,9 @@ func (c *Context) Hijack() (net.Conn, error) {
 //  4. WSRawWriteFn() — returns the raw write fn (Hijack-like; nil before Detach)
 //  5. WSReadPauser() — returns engine pause/resume callbacks (after Detach)
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
+	if keptContextCheck {
+		c.panicIfKept("UpgradeWebSocket")
+	}
 	if c.released() {
 		return false // not supported: the request is over (celeris#1598)
 	}
@@ -1642,6 +1769,9 @@ func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 // (also for an h2c stream there). No-op on HTTP/2 streams on the native
 // engines.
 func (c *Context) SetWSDetachClose(fn func()) {
+	if keptContextCheck {
+		c.panicIfKept("SetWSDetachClose")
+	}
 	if c.released() {
 		return
 	}
@@ -1654,6 +1784,9 @@ func (c *Context) SetWSDetachClose(fn func()) {
 // bypassing chunked encoding. Returns nil if not available (e.g., before
 // Detach or on the std engine). Must be called AFTER [Context.Detach].
 func (c *Context) WSRawWriteFn() func([]byte) {
+	if keptContextCheck {
+		c.panicIfKept("WSRawWriteFn")
+	}
 	if c.released() {
 		return nil
 	}
@@ -1677,6 +1810,9 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // Detach race window is not lost. No-op on engines that do not support
 // engine-integrated detached streams (e.g. std, H2).
 func (c *Context) SetWSErrorHandler(fn func(error)) {
+	if keptContextCheck {
+		c.panicIfKept("SetWSErrorHandler")
+	}
 	if c.released() {
 		return
 	}
@@ -1690,6 +1826,9 @@ func (c *Context) SetWSErrorHandler(fn func(error)) {
 // backpressure (e.g. std). Must be called AFTER [Context.Detach]. The
 // returned callbacks are safe to call from any goroutine.
 func (c *Context) WSReadPauser() (pause, resume func()) {
+	if keptContextCheck {
+		c.panicIfKept("WSReadPauser")
+	}
 	if c.released() {
 		return nil, nil
 	}
@@ -1705,6 +1844,9 @@ func (c *Context) WSReadPauser() (pause, resume func()) {
 // May be called repeatedly to extend the deadline. No-op on engines that
 // do not support engine-integrated WebSocket.
 func (c *Context) SetWSIdleDeadline(ns int64) {
+	if keptContextCheck {
+		c.panicIfKept("SetWSIdleDeadline")
+	}
 	if c.released() {
 		return
 	}
@@ -1735,6 +1877,9 @@ func (c *Context) SetWSIdleDeadline(ns int64) {
 // hanging on native engines because the middleware ran the user
 // handler inline and blocked the worker thread.
 func (c *Context) EngineSupportsAsyncDetach() bool {
+	if keptContextCheck {
+		c.panicIfKept("EngineSupportsAsyncDetach")
+	}
 	return c != nil && c.stream != nil && c.stream.OnDetach != nil
 }
 
@@ -1744,6 +1889,16 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // failure to do so permanently leaks the Context from the pool.
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
+//
+// Detach is the way to keep writing the response after the handler returns:
+// a Context is valid until its handler returns, unless it was detached before
+// that, and then until done is called. To keep reading the request only, use
+// [Context.Copy] instead. Any other use of the Context after its handler
+// returned is a mistake: in a race or validation build every method called on
+// it then panics (a detached Context is exempt until done is called and the
+// handler has returned); in other builds the call is not detected and can act
+// on another request.
+//
 // A StreamWriter call made after its request has ended (its handler returned
 // without [Context.Detach]) returns an error and sends nothing, on every engine.
 // A call from another goroutine that races the handler's return is not covered:
@@ -1801,6 +1956,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // [Context.StreamWriter] taken after that returns a writer whose calls all
 // fail.
 func (c *Context) Detach() (done func()) {
+	if keptContextCheck {
+		c.panicIfKept("Detach")
+	}
 	if c.detached {
 		return func() {} // already detached — return no-op done
 	}
@@ -2280,6 +2438,9 @@ func (sw *StreamWriter) Close() error {
 // written. A Context that was detached before the handler returned is the
 // goroutine's to end: nothing is sent at the handler's return.
 func (c *Context) StreamWriter() *StreamWriter {
+	if keptContextCheck {
+		c.panicIfKept("StreamWriter")
+	}
 	// Streaming is fundamentally incompatible with response buffering:
 	// buffered responses are held in memory for possible mutation/discard,
 	// but streamed bytes go directly to the wire and cannot be recalled.
@@ -2392,6 +2553,9 @@ func (c *Context) giveBackStreamWriters() bool {
 // Attachment sets the Content-Disposition header to "attachment" with the
 // given filename, prompting the client to download the response.
 func (c *Context) Attachment(filename string) {
+	if keptContextCheck {
+		c.panicIfKept("Attachment")
+	}
 	if filename != "" {
 		c.SetHeader("content-disposition",
 			fmt.Sprintf(`attachment; filename="%s"`, EscapeQuotedString(filename)))
@@ -2403,6 +2567,9 @@ func (c *Context) Attachment(filename string) {
 // Inline sets the Content-Disposition header to "inline" with the given
 // filename, suggesting the client display the content in-browser.
 func (c *Context) Inline(filename string) {
+	if keptContextCheck {
+		c.panicIfKept("Inline")
+	}
 	if filename != "" {
 		c.SetHeader("content-disposition",
 			fmt.Sprintf(`inline; filename="%s"`, EscapeQuotedString(filename)))
