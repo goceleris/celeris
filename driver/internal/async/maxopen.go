@@ -61,15 +61,15 @@ type capDialer[C Conn] struct {
 }
 
 // reserveOpen counts one more connection in *n if the count stays at most
-// max. A max of zero or less is no cap.
-func reserveOpen(n *int64, max int) bool {
-	if max <= 0 {
+// limit. A limit of zero or less is no cap.
+func reserveOpen(n *int64, limit int) bool {
+	if limit <= 0 {
 		atomic.AddInt64(n, 1)
 		return true
 	}
 	for {
 		cur := atomic.LoadInt64(n)
-		if cur >= int64(max) {
+		if cur >= int64(limit) {
 			return false
 		}
 		if atomic.CompareAndSwapInt64(n, cur, cur+1) {

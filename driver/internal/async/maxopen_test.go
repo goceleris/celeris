@@ -25,8 +25,8 @@ type openSampler struct {
 	done    chan struct{}
 }
 
-func startOpenSampler(cap int) *openSampler {
-	s := &openSampler{cap: int64(cap), stop: make(chan struct{}), done: make(chan struct{})}
+func startOpenSampler(limit int) *openSampler {
+	s := &openSampler{cap: int64(limit), stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(s.done)
 		for {
