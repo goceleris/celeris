@@ -12,9 +12,10 @@ import (
 // when the request ends (returnToPool), and its data map to another pool, so a
 // [celeris.Context.Copy] holds a read-only snapshot of it, taken at the copy:
 // the session's ID and a copy of its data, as [Handler.GetByID] returns one.
-// A change made through the snapshot is not saved (Save and Destroy panic, as
-// on GetByID's); to change the session, do it before the handler returns, or
-// Detach. The values in the data are shared, not cloned (celeris#1575).
+// A change made through the snapshot is not saved (Save, Destroy, Regenerate
+// and Reset panic, as on GetByID's); to change the session, do it before the
+// handler returns, or Detach. The values in the data are shared, not cloned
+// (celeris#1575).
 func init() {
 	ctxkit.RegisterCopySnapshot(reflect.TypeFor[*Session](), func(v any) any {
 		return snapshotSession(v.(*Session))

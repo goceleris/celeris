@@ -625,8 +625,8 @@ func (s *Session) Reset() error {
 // handler, when done is called), so it may not be kept past that. A
 // [celeris.Context.Copy] holds a read-only snapshot of it, taken at the copy:
 // its ID and a copy of its data, read with Get(ContextKey). A change made
-// through the snapshot is not saved (Save and Destroy panic on it); to change
-// the session, do it before the handler returns, or Detach.
+// through the snapshot is not saved (Save, Destroy, Regenerate and Reset panic
+// on it); to change the session, do it before the handler returns, or Detach.
 func FromContext(c *celeris.Context) *Session {
 	v, ok := c.Get(ContextKey)
 	if !ok {
