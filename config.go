@@ -362,12 +362,11 @@ type Config struct {
 	// long after that frame ends the connection with GOAWAY(ENHANCE_YOUR_CALM).
 	ReadHeaderTimeout time.Duration
 	// WriteTimeout is, on the native engines (epoll, io_uring, adaptive), a
-	// progress rule for a queued response, not a limit on the whole response
-	// (on the std engine it is net/http's deadline for writing the whole
-	// response): on io_uring, and for a closing or detached connection on
-	// either engine, how long the client may take none of it; on epoll a parked
-	// response must be acknowledged at 64 KiB per WriteTimeout. What it bounds
-	// differs by engine, as the paragraphs below set out.
+	// bound on how long a queued response may go without progress, not a limit
+	// on the whole response (on the std engine it is net/http's deadline for
+	// writing the whole response); what counts as progress, and the bound a
+	// closing connection gets, differ by engine, as the paragraphs below set
+	// out.
 	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
 	// is refused when the server starts.
 	//
