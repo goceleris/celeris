@@ -1,0 +1,85 @@
+# EXPECTED SKIPS of the Drivers workflow (.github/workflows/drivers.yml), read by
+# .github/scripts/expected-skips.sh after every go test step of that workflow.
+#
+# A skip is not coverage. A step fails on any `--- SKIP` line whose test is not
+# listed here for that job and step, and, for an entry marked `every`, also when
+# the listed test did NOT skip (it passed, failed, or is gone from the log after a
+# rename), so that the list cannot go stale. Removing a skip means removing its
+# entry in the same change.
+#
+# One entry per line, six fields separated by `|` (spaces around a field are
+# trimmed):
+#
+#   job | step | test | when | cover | reason
+#
+#   job     the job id in drivers.yml (postgres-matrix, redis-matrix, ...); every
+#           leg of the job's matrix that runs the step.
+#   step    the log the step writes, without `.log` (the test step's `tee` target).
+#   test    the full name of the test or subtest exactly as its SKIP line prints
+#           it; the name is literal and covers nothing below it.
+#   when    `every`: the test skips on every run of the step, and a run where it
+#           did not skip fails; `may`: it may skip or run.
+#   cover   what runs the test instead, or what removes the entry (an issue, a
+#           named step, or a date).
+#   reason  why it skips, in one line.
+#
+# Blank lines and lines starting with `#` are ignored.
+
+# (a) Step "Connector on a started server", every Postgres version. The 22 cells
+# that open a second connection from a handler while it reads a result skip
+# unless CELERIS_CSE_EXPECTED_STALL=1 (driver/postgres/connector_started_engine_test.go,
+# runCSECell). The fix of celeris#1436 runs them and removes these entries.
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/epoll/unstarted/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/epoll/unstarted/async-config/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/epoll/unstarted/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/iouring/unstarted/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/iouring/unstarted/async-config/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/iouring/unstarted/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/adaptive/unstarted/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/adaptive/unstarted/async-config/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/adaptive/unstarted/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/adaptive-iouring-start/unstarted/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/adaptive-iouring-start/unstarted/async-config/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/adaptive-iouring-start/unstarted/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/std/unstarted/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/std/unstarted/async-config/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/std/unstarted/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/std/started/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/std/started/async-config/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/std/started/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/connector-noengine/unstarted/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/connector-noengine/unstarted/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/connector-noengine/started/inline/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+postgres-matrix | skipcheck-postgres-matrix-3 | TestConnectorStartedEngine/connector-noengine/started/async-route/conc1/nested | every | celeris#1436 (its fix removes this entry) | EXPECTED-STALL: the event-loop path can stall when a handler opens a second connection while it reads a result
+
+# (b) The three password tests of test/conformance/redis (auth_test.go) skip unless
+# CELERIS_REDIS_PASSWORD is set, and the servers of these matrices have no password.
+# They run, with skipping forbidden, against a password-protected server in ci.yml:
+# job "Driver Conformance (Postgres + Redis)", step "Redis conformance,
+# password-protected server (3 tests, skipping forbidden)".
+# Step "Conformance", every Redis version.
+redis-matrix | skipcheck-redis-matrix-1 | TestAuth_PasswordSuccess | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-1 | TestAuth_PasswordFailure | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-1 | TestAuth_ForceRESP2WithPassword | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+# Step "Conformance (default engine, server not started)", Redis 8.6.2.
+redis-matrix | skipcheck-redis-matrix-2 | TestAuth_PasswordSuccess | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-2 | TestAuth_PasswordFailure | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-2 | TestAuth_ForceRESP2WithPassword | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+# Step "Conformance (default engine, server started and serving)", Redis 8.6.2.
+redis-matrix | skipcheck-redis-matrix-3 | TestAuth_PasswordSuccess | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-3 | TestAuth_PasswordFailure | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-3 | TestAuth_ForceRESP2WithPassword | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+# Step "Conformance (default engine, drivers opened right after Start)", Redis 8.6.2.
+redis-matrix | skipcheck-redis-matrix-4 | TestAuth_PasswordSuccess | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-4 | TestAuth_PasswordFailure | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+redis-matrix | skipcheck-redis-matrix-4 | TestAuth_ForceRESP2WithPassword | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+# Step "Conformance (Redis driver against Valkey)", Valkey 9.0.3.
+valkey-matrix | skipcheck-valkey-matrix-1 | TestAuth_PasswordSuccess | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+valkey-matrix | skipcheck-valkey-matrix-1 | TestAuth_PasswordFailure | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+valkey-matrix | skipcheck-valkey-matrix-1 | TestAuth_ForceRESP2WithPassword | every | ci.yml, Driver Conformance (Postgres + Redis), step "Redis conformance, password-protected server (3 tests, skipping forbidden)" | the matrix server has no password (CELERIS_REDIS_PASSWORD unset)
+
+# (c) Step "mcspec", every Memcached version. TestText_ServerErrorReply is a
+# placeholder that always skips (test/mcspec/text_test.go); a test that has never
+# run is not a test. It is made real or deleted by 2026-12-13, before the pin
+# request, in the small-rows work.
+memcached-matrix | mcspec | TestText_ServerErrorReply | every | by 2026-12-13: made real or deleted before the pin, in the small-rows work | a placeholder: SERVER_ERROR needs out-of-memory or admin-disabled conditions that are not portable

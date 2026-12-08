@@ -100,6 +100,13 @@ jobs:
       # counts less.
       - name: skip-count.sh self-test
         run: .github/scripts/skip-count-test.sh
+      # The EXPECTED SKIPS check of the Drivers workflow (expected-skips.sh, the
+      # list .github/expected-skips.txt) on fixture logs: a skip the list does
+      # not name fails, a listed every-run skip that passed, failed or is gone
+      # fails, and a malformed list fails. It also checks that every job and
+      # step the real list names has a step in drivers.yml that reads it.
+      - name: expected-skips.sh self-test
+        run: .github/scripts/expected-skips-test.sh
       # The by-name tally of the step "celeris#890 by-name tally" (named-tally.sh)
       # on a captured log of the tests it counts: complete, with one test renamed,
       # removed, skipped (at the top level and as a subtest), failed or run twice,
