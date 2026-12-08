@@ -9,6 +9,7 @@ package celeris
 // entry of the writer.
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -151,5 +152,25 @@ func TestKeptStreamWriterRefusedOnEveryWriterKind1598(t *testing.T) {
 			}
 		}
 		s.Release()
+	}
+}
+
+// Unsent and WaitDrain (celeris#1542) of a writer kept past the release: no
+// unsent count, and the refusal at once, without waiting on the connection.
+func TestKeptStreamWriterUnsentAndWaitDrain1598(t *testing.T) {
+	rec := &recordingStreamer835{}
+	s := newKeptStream(rec)
+	defer s.Release()
+	c := acquireContext(s)
+	sw := c.StreamWriter()
+	if err := sw.WriteHeader(200, nil); err != nil {
+		t.Fatal(err)
+	}
+	releaseContext(c)
+	if u := sw.Unsent(); u != 0 {
+		t.Errorf("Unsent after the release = %d, want 0", u)
+	}
+	if err := sw.WaitDrain(context.Background(), 0); !errors.Is(err, stream.ErrStreamEnded) {
+		t.Errorf("WaitDrain after the release = %v, want ErrStreamEnded", err)
 	}
 }

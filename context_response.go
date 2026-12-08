@@ -2265,7 +2265,8 @@ func (sw *StreamWriter) BytesWritten() int64 {
 // response still queued from earlier on the same connection, and under
 // io_uring a SEND_ZC's buffer until the kernel has released it.
 func (sw *StreamWriter) Unsent() int {
-	if sw.refused != nil {
+	// One load: the value is only tested, never used again.
+	if sw.refused.Load() != nil {
 		return 0
 	}
 	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
@@ -2358,8 +2359,10 @@ func (sw *StreamWriter) Unsent() int {
 // allocated for it, and no engine path does anything on its account. Calls on
 // one StreamWriter must not be concurrent, as for its other methods.
 func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
-	if sw.refused != nil {
-		return sw.refused
+	// One load, and the error returned is the one that load saw: a second
+	// load could see another refusal stored in between.
+	if r := sw.refused.Load(); r != nil {
+		return *r
 	}
 	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
 		return d.WaitDrainUse(ctx, sw.stream, sw.gen, maxUnsent)
