@@ -173,7 +173,13 @@ func takeOverFD(fd int, sa unix.Sockaddr) (*Handed, error) {
 }
 
 // listenBeside makes the engine's listening socket on sa: SO_REUSEADDR and
-// SO_REUSEPORT, non-blocking and close-on-exec, bound and listening.
+// SO_REUSEPORT, non-blocking and close-on-exec, bound and listening, with the
+// listen options the engines' own sockets set before their listen
+// (TCP_NODELAY, which a connection the kernel creates on it inherits, and
+// TCP_FASTOPEN), so that a connection queued on it before the first loop takes
+// it is set up as on any engine socket. TCP_DEFER_ACCEPT, which
+// Config.DisableDeferAccept turns off, is the loop's to set (it holds back
+// only connections that sent nothing, which the loop then accepts).
 func listenBeside(sa unix.Sockaddr) (int, error) {
 	fd, err := unix.Socket(family(sa), unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -187,6 +193,8 @@ func listenBeside(sa unix.Sockaddr) (int, error) {
 		_ = unix.Close(fd)
 		return -1, err
 	}
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_FASTOPEN, 256)
 	if err := unix.Bind(fd, sa); err != nil {
 		_ = unix.Close(fd)
 		return -1, err

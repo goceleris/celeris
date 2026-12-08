@@ -437,11 +437,17 @@ func (l *Loop) queueHanded(fd int, peer unix.Sockaddr) bool {
 // free it is closed: an accept at the limit would have left it queued on the
 // handed listener, which is gone. TryAcquire, not reserveConn: a refusal here
 // must not gate this loop's own accepts.
+//
+// TCP_NODELAY is set here: the epoll engine's per-accept options leave it out
+// because an accepted socket inherits it from the engine's listen socket, and a
+// connection drained from the handed listener (a net.Listen socket, which has
+// no TCP_NODELAY) inherited nothing.
 func (l *Loop) admitHanded(ctx context.Context, fd int, peer unix.Sockaddr, now int64) {
 	if l.limiter != nil && !l.limiter.TryAcquire() {
 		_ = unix.Close(fd)
 		l.errs.AcceptOther.Add(1)
 		return
 	}
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
 	l.admitAccepted(ctx, fd, peer, now)
 }
