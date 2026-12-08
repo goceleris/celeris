@@ -63,8 +63,9 @@ jobs:
   # PostgreSQL matrix
   #
   # Versions pinned to the latest patch of each supported major line:
-  #   14.22, 15.17, 16.13, 17.9, 18.3.
-  # Older majors are out of upstream support windows; 18.3 is the latest.
+  #   14.22, 15.17, 16.13, 17.9, 18.3, 19.0.
+  # Older majors are out of upstream support windows. 19.0 is the newest
+  # major; the steps that run on one version only stay on 18.3.
   # ------------------------------------------------------------------
   postgres-matrix:
     name: Postgres ${{ matrix.pg }} Conformance
@@ -73,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ["14.22", "15.17", "16.13", "17.9", "18.3"]
+        pg: ["14.22", "15.17", "16.13", "17.9", "18.3", "19.0"]
     services:
       postgres:
         image: postgres:${{ matrix.pg }}
