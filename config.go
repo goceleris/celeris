@@ -154,11 +154,12 @@ type Config struct {
 	// commands, Memcached with no engine) is unchanged.
 	//
 	// On Linux the native engines (epoll, io_uring) pin each loop to one CPU the
-	// process is allowed to use: loop i to the i-th CPU of the thread's
-	// sched_getaffinity mask, taking the NUMA nodes the mask covers in turn. On a
+	// process is allowed to use: loop i to the i-th CPU of an order of the
+	// thread's sched_getaffinity mask. The order is the mask ascending, taking
+	// the NUMA nodes the mask covers in turn; on a host whose CPUs differ in
+	// capacity it is fastest first (capacity descending, then that order). On a
 	// big.LITTLE host (12 CPUs, 4 of them little) the default is 12 loops, one
-	// pinned to each CPU, the little ones included, as in v1.5.11; there the
-	// order is fastest first (capacity descending, then the order above), and
+	// pinned to each CPU, the little ones included, as in v1.5.11, and
 	// new connections are shared among the loops in proportion to the capacity
 	// of each loop's CPU, where the kernel alone would spread them evenly (see
 	// [Config.DisableCapacityWeighting], which turns both off).

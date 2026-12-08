@@ -65,12 +65,18 @@ func Capacities(t *testing.T) []int {
 			caps[c] = Little
 		}
 	}
+	hostCaps = caps
+	t.Cleanup(func() { hostCaps = nil })
 	t.Cleanup(platform.SetCPUCapacityForTest(func(cpu int) (int, bool) {
 		v, ok := caps[cpu]
 		return v, ok
 	}))
 	return allowed
 }
+
+// hostCaps is the capacity Capacities gave each CPU: CheckShares takes its
+// expected weights from here, never from the model under test.
+var hostCaps map[int]int
 
 // AlikeCapacities makes the planner read every CPU as Big until the test
 // ends: a host whose CPUs are alike, whatever the test host exports.
@@ -257,24 +263,40 @@ func CheckMappingHandedOver(t *testing.T, what, key, dial string, handedOver map
 	}
 }
 
-// CheckShares makes n requests, each on a new connection, with the weighted
-// program attached, and checks that each loop's share of them is within 5
-// binomial standard deviations of its weight's share, 5*sqrt(p(1-p)/n). The
-// tests' weights (Big 1024 and Little 279) put a Little loop's share 6 or more
-// deviations away from the even spread at n = 2000 and 4 loops, so the check
-// cannot pass without the program.
+// CheckShares makes n requests, each on a new connection, with the program
+// the ENGINE attached at its last change (it attaches nothing itself: a
+// helper that attached the program it then measures would hide an engine
+// that does not attach again after a leave), and checks that each loop's
+// share is within 5 binomial standard deviations of its weight's share,
+// 5*sqrt(p(1-p)/n). The expected weights come from Capacities' map (a CPU's
+// capacity divided by the loops on it), not from the model, whose weights
+// must equal them. Big 1024 and Little 279 put a Little loop's share 6 or more
+// deviations away from the even spread at n = 1200 and 8 loops, so the check
+// cannot pass without the program. Run it before any probe of the same state:
+// CheckMapping attaches probes and then the model's program itself.
 func CheckShares(t *testing.T, what, key, dial string, n int) {
 	t.Helper()
-	capweight.Restore(key)
 	m, gen, _ := capweight.Snapshot(key)
+	if hostCaps == nil {
+		t.Fatalf("%s: CheckShares needs Capacities", what)
+	}
+	onCPU := map[int]int{}
+	for _, x := range m {
+		onCPU[x.CPU]++
+	}
 	var sum float64
 	want := map[int]float64{}
 	for _, x := range m {
-		if x.Weight == 0 {
-			t.Fatalf("%s: the model is not weighted: %v", what, m)
+		w := float64(hostCaps[x.CPU]) / float64(onCPU[x.CPU])
+		if x.CPU < 0 || hostCaps[x.CPU] == 0 {
+			t.Fatalf("%s: member %+v is on no CPU of the fixture %v", what, x, hostCaps)
 		}
-		sum += x.Weight
-		want[x.TID] += x.Weight
+		if x.Weight != w {
+			t.Errorf("%s: the model weighs the loop on CPU %d %v, want %v (capacity %d over %d loop(s))",
+				what, x.CPU, x.Weight, w, hostCaps[x.CPU], onCPU[x.CPU])
+		}
+		sum += w
+		want[x.TID] += w
 	}
 	got := map[int]int{}
 	for range n {
@@ -304,9 +326,10 @@ func CheckShares(t *testing.T, what, key, dial string, n int) {
 	t.Logf("%s: %d connections over %d loops shared by weight (counts by thread %v)", what, n, len(m), got)
 }
 
-// Check runs CheckMapping and CheckShares after a change.
+// Check runs CheckShares, then CheckMapping, after a change: the shares
+// first, with the program the engine attached, before any probe.
 func Check(t *testing.T, what, key, dial string, n int) {
 	t.Helper()
-	CheckMapping(t, what, key, dial)
 	CheckShares(t, what, key, dial, n)
+	CheckMapping(t, what, key, dial)
 }

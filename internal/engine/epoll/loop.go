@@ -5876,6 +5876,12 @@ func (l *Loop) shutdown() {
 	// loop's own flush is untouched.
 	defer l.flushBatchedCounters()
 
+	// A listener re-created at a resume whose epoll registration failed was
+	// closed in the loop, without a Leave, right before this shutdown: the
+	// group's model drops it now, before the handlers and the send drain
+	// below are waited for (internal/capweight).
+	capweight.Sweep()
+
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet (celeris#658).
@@ -6039,10 +6045,6 @@ func (l *Loop) shutdown() {
 		_ = unix.Close(l.listenFD)
 		l.listenFD = -1 // a Goexit in a later step must not close the number twice (reportLoopExit)
 	}
-	// A listener re-created at a resume whose epoll registration failed was
-	// closed in the loop, without a Leave, right before this shutdown: the
-	// model drops it now (internal/capweight).
-	capweight.Sweep()
 	// The loop has left the SO_REUSEPORT group for good. PauseAccept waits
 	// for this flag, and a loop that exits in the middle of a pause linger
 	// would otherwise leave it false until PauseAccept's own bound ran out

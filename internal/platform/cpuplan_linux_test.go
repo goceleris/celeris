@@ -403,7 +403,7 @@ func msr1Caps() map[int]int {
 }
 
 // On a host whose CPUs differ in capacity a plan asked to place by capacity is
-// fastest first (capacity descending, then CPU number): the default count puts
+// fastest first (capacity descending, then the mask order): the default count puts
 // a loop on every CPU, a lower count (a Workers set lower, a CPU quota) leaves
 // the slowest CPUs without one, and a higher count wraps round-robin in that
 // order, the fastest CPUs taking a second loop first. The plan carries the

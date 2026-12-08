@@ -209,9 +209,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	resolved := e.cfg.Resources.Resolve()
 
 	topo := detectNUMA()
-	// celeris#909: the CPU of loop i is the i-th member of the process's
-	// allowed set (the NUMA nodes in turn), fastest first on a host whose CPUs
-	// differ in capacity (big.LITTLE) unless the weighting is off. The plan
+	// celeris#909: the CPU of loop i is the i-th CPU of an order of the
+	// process's allowed set: ascending, the NUMA nodes in turn, or fastest
+	// first on a host whose CPUs differ in capacity (big.LITTLE) unless the
+	// weighting is off. The plan
 	// holds one loop per worker, GOMAXPROCS by default, on every host, and a
 	// loop is never planned outside the allowed set.
 	weigh := e.cfg.CapacityWeighted()

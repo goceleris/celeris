@@ -120,8 +120,10 @@ func startCapWeight(t *testing.T, cfg resource.Config) (e *Engine, key, dial str
 
 // TestCapWeightIOUringFollowsEveryChange: one worker per allowed CPU, the
 // CPUs alternately Big and Little. The model is checked after the start, a
-// full pause and the resume, three pauses withdrawn half way, a worker's exit
-// and a resume after it.
+// full pause and the resume, three pauses begun and withdrawn at once (a
+// worker may not see such a pause at all: the log says how many changes there
+// were), a worker's exit and a resume after it. After each, the shares are
+// measured with the program the engine attached, then the mapping.
 func TestCapWeightIOUringFollowsEveryChange(t *testing.T) {
 	allowed := capweighttest.Capacities(t)
 	n := len(allowed)
@@ -146,15 +148,19 @@ func TestCapWeightIOUringFollowsEveryChange(t *testing.T) {
 	capweighttest.Check(t, "resume after a full pause", key, dial, capWeightShares)
 
 	for i := range 3 {
+		_, gen0, _ := capweight.Snapshot(key)
 		e.BeginPauseAccept()
 		time.Sleep(time.Duration(10*i) * time.Millisecond)
 		if err := e.ResumeAccept(); err != nil {
 			t.Fatalf("ResumeAccept: %v", err)
 		}
 		capweighttest.WaitMembers(t, key, n)
-		capweighttest.CheckMapping(t, "pause withdrawn half way", key, dial)
+		// Whether a listener closed and joined again before the resume is up
+		// to the loops; the generation says how many changes there were.
+		_, gen1, _ := capweight.Snapshot(key)
+		t.Logf("pause withdrawn after %d ms: %d change(s) of the group", 10*i, gen1-gen0)
+		capweighttest.Check(t, "pause withdrawn half way", key, dial, capWeightShares)
 	}
-	capweighttest.CheckShares(t, "after the withdrawn pauses", key, dial, capWeightShares)
 
 	gone := capweighttest.Exit(t, key, dial, 0)
 	m := capweighttest.WaitMembers(t, key, n-1)

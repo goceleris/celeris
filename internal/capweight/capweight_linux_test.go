@@ -10,10 +10,12 @@ import (
 	"math/rand/v2"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -307,6 +309,45 @@ func checkModel(t *testing.T, what, key string, port int) {
 	Restore(key)
 }
 
+// recordAttaches makes every attach of the package (the engines' and the
+// probes') go through the kernel as before and records the last program, so a
+// test can check that a change attached the program of the members that
+// remain by itself, before any probe or Restore of the test runs.
+func recordAttaches(t *testing.T) *[]unix.SockFilter {
+	t.Helper()
+	last := new([]unix.SockFilter)
+	old := setsockoptFprog
+	setsockoptFprog = func(fd, level, opt int, fp *unix.SockFprog) error {
+		*last = append([]unix.SockFilter(nil), unsafe.Slice(fp.Filter, fp.Len)...)
+		return old(fd, level, opt, fp)
+	}
+	t.Cleanup(func() { setsockoptFprog = old })
+	return last
+}
+
+// expectAttached checks that the last program attached is the one of key's
+// members as they are now, with weights from caps (a CPU's capacity over its
+// members), not from the model.
+func expectAttached(t *testing.T, what, key string, caps map[int]int, last *[]unix.SockFilter) {
+	t.Helper()
+	m, _, _ := Snapshot(key)
+	if len(m) == 0 {
+		return
+	}
+	onCPU := map[int]int{}
+	for _, x := range m {
+		onCPU[x.CPU]++
+	}
+	w := make([]float64, len(m))
+	for i, x := range m {
+		w[i] = float64(caps[x.CPU]) / float64(onCPU[x.CPU])
+	}
+	if want := weightedProgram(w); !slices.Equal(*last, want) {
+		t.Errorf("%s: the program attached after the change is not the one of the %d members left (got %d instructions, want %d)",
+			what, len(m), len(*last), len(want))
+	}
+}
+
 // TestCapWeightModelFollowsTheKernel drives a group through random joins (Listen, on
 // threads pinned to the plan's CPUs) and leaves (Leave, then close), and
 // after every change runs the mapping test: the model's order is the
@@ -314,6 +355,7 @@ func checkModel(t *testing.T, what, key string, port int) {
 // capacity divided by its members.
 func TestCapWeightModelFollowsTheKernel(t *testing.T) {
 	key, port, cpus, caps := testGroup(t)
+	last := recordAttaches(t)
 	rnd := rand.New(rand.NewPCG(1, 2))
 	var open []int
 	t.Cleanup(func() {
@@ -353,6 +395,7 @@ func TestCapWeightModelFollowsTheKernel(t *testing.T) {
 				t.Errorf("step %d: member on CPU %d weighs %v, want %v", step, x.CPU, x.Weight, want)
 			}
 		}
+		expectAttached(t, "step "+strconv.Itoa(step), key, caps, last)
 		checkModel(t, "step "+strconv.Itoa(step), key, port)
 	}
 }
@@ -361,7 +404,8 @@ func TestCapWeightModelFollowsTheKernel(t *testing.T) {
 // such close) is dropped at the next Sweep, Listen or Leave by the kernel's
 // rule, and the model is the kernel's again.
 func TestCapWeightSweepDropsAClosedMember(t *testing.T) {
-	key, port, cpus, _ := testGroup(t)
+	key, port, cpus, caps := testGroup(t)
+	last := recordAttaches(t)
 	var fds []int
 	for i := range 4 {
 		fd, _ := listener(t, port)
@@ -377,6 +421,7 @@ func TestCapWeightSweepDropsAClosedMember(t *testing.T) {
 	if m, _, _ := Snapshot(key); len(m) != 3 {
 		t.Fatalf("model of %d members after the sweep, want 3", len(m))
 	}
+	expectAttached(t, "after the sweep", key, caps, last)
 	checkModel(t, "after the sweep", key, port)
 	// The same through a join: close without Leave, then a socket that reuses
 	// the descriptor number listens.
@@ -390,6 +435,7 @@ func TestCapWeightSweepDropsAClosedMember(t *testing.T) {
 	if m, _, _ := Snapshot(key); len(m) != 3 {
 		t.Fatalf("model of %d members after the join, want 3", len(m))
 	}
+	expectAttached(t, "after a join that swept", key, caps, last)
 	checkModel(t, "after a join that swept", key, port)
 	for _, x := range []int{fds[2], fds[3], fd} {
 		Leave(x)
@@ -401,7 +447,8 @@ func TestCapWeightSweepDropsAClosedMember(t *testing.T) {
 // one CPU cannot be weighted: the group gets the hash program (one Warn), and
 // every listener takes connections. When it leaves, the weighting is back.
 func TestCapWeightUnweighableSetSendsAllToTheHash(t *testing.T) {
-	key, port, cpus, _ := testGroup(t)
+	key, port, cpus, caps := testGroup(t)
+	last := recordAttaches(t)
 	var buf bytes.Buffer
 	state.mu.Lock()
 	state.groups[key].logger = slog.New(slog.NewTextHandler(&buf, nil))
@@ -432,6 +479,9 @@ func TestCapWeightUnweighableSetSendsAllToTheHash(t *testing.T) {
 	}
 	runtime.UnlockOSThread()
 	fds = append(fds, free)
+	if !slices.Equal(*last, hashProgram()) {
+		t.Errorf("the join of an unpinned member attached %d instructions, want the hash program", len(*last))
+	}
 	m, _, _ := Snapshot(key)
 	for _, x := range m {
 		if x.Weight != 0 {
@@ -449,6 +499,7 @@ func TestCapWeightUnweighableSetSendsAllToTheHash(t *testing.T) {
 	}
 	Leave(free)
 	_ = unix.Close(free)
+	expectAttached(t, "after the unpinned member left", key, caps, last)
 	if m, _, _ := Snapshot(key); len(m) != 2 || m[0].Weight == 0 {
 		t.Errorf("after the unpinned member left the model is %v, want 2 weighted members", m)
 	}

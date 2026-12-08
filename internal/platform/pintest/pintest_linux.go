@@ -647,10 +647,15 @@ func MaskWithoutTheLowestCPU(t *testing.T) []int {
 //   - no CPU holds a second loop while another allowed CPU holds none (the
 //     pins are counted per CPU, not as a set), and
 //   - on a host with one NUMA node, the engine's loops took the first CPUs of
-//     the mask, in order, which is "the i-th member of the allowed set"
-//     written out independently of the planner.
+//     the mask's order: the mask ascending, or, where the members' capacities
+//     differ (big.LITTLE), fastest first (capacity descending, then the mask
+//     order), written out independently of the planner (fastestFirst).
 //
-// None of the expected values comes from the planner under test.
+// None of the expected values comes from the planner under test. The
+// capacities are read from /sys/devices/system/cpu/cpuN/cpu_capacity, or, with
+// CELERIS_909_CAPACITIES set (an msr1-like fixture on a host whose CPUs are
+// alike, "cpu:capacity,..."), from that variable, which this process then
+// also stands in for the kernel's files (platform.SetCPUCapacityForTest).
 func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
 	t.Helper()
 	want := os.Getenv(envMask)
@@ -668,6 +673,14 @@ func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
 	if err != nil || len(members) < 2 {
 		t.Fatalf("premise: mask %s has members %v (%v)", base, members, err)
 	}
+	caps, fixture := memberCapacities(t, members)
+	if fixture {
+		t.Cleanup(platform.SetCPUCapacityForTest(func(cpu int) (int, bool) {
+			v, ok := caps[cpu]
+			return v, ok
+		}))
+	}
+	order := fastestFirst(members, caps)
 	loops, stop := start(t)
 	defer stop()
 	running, err := Census()
@@ -724,15 +737,68 @@ func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
 	if exact {
 		exp := map[int]bool{}
 		for i := range loops {
-			exp[members[i%len(members)]] = true
+			exp[order[i%len(order)]] = true
 		}
 		if !reflect.DeepEqual(exp, got) {
-			t.Errorf("celeris#909: the %s engine's %d loop(s) are pinned to CPUs %v, want the first %d member(s) of the mask %s: %v",
-				engine, loops, platform.FormatCPUs(keys(got)), min(loops, len(members)), base, platform.FormatCPUs(keys(exp)))
+			t.Errorf("celeris#909: the %s engine's %d loop(s) are pinned to CPUs %v, want the first %d of the mask %s in the order %v: %v",
+				engine, loops, platform.FormatCPUs(keys(got)), min(loops, len(members)), base, order, platform.FormatCPUs(keys(exp)))
 		}
 	}
-	t.Logf("celeris909 RESULT engine=%s mask=%s loops=%d pinned=%d pinned_cpus=%s exact_order_checked=%v",
-		engine, base, loops, len(pinned), platform.FormatCPUs(keys(got)), exact)
+	t.Logf("celeris909 RESULT engine=%s mask=%s loops=%d pinned=%d pinned_cpus=%s exact_order_checked=%v order=%v capacities=%v fixture=%v",
+		engine, base, loops, len(pinned), platform.FormatCPUs(keys(got)), exact, order, caps, fixture)
+}
+
+// envCapacities is the capacity fixture of LoopsStayInsideTheMask.
+const envCapacities = "CELERIS_909_CAPACITIES"
+
+// memberCapacities returns the capacity of each member that has one: from
+// envCapacities when it is set (fixture true), else from the kernel's
+// cpu_capacity files, read here and not through the planner.
+func memberCapacities(t *testing.T, members []int) (map[int]int, bool) {
+	t.Helper()
+	caps := map[int]int{}
+	if v := os.Getenv(envCapacities); v != "" {
+		for _, kv := range strings.Split(v, ",") {
+			c, cv, ok := strings.Cut(kv, ":")
+			ci, err1 := strconv.Atoi(strings.TrimSpace(c))
+			vi, err2 := strconv.Atoi(strings.TrimSpace(cv))
+			if !ok || err1 != nil || err2 != nil {
+				t.Fatalf("%s=%q: want cpu:capacity,...", envCapacities, v)
+			}
+			caps[ci] = vi
+		}
+		return caps, true
+	}
+	for _, c := range members {
+		b, err := os.ReadFile("/sys/devices/system/cpu/cpu" + strconv.Itoa(c) + "/cpu_capacity")
+		if err != nil {
+			continue
+		}
+		if v, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			caps[c] = v
+		}
+	}
+	return caps, false
+}
+
+// fastestFirst is the mask's order for the loops: members ascending, or, when
+// every member has a positive capacity and they are not all equal, capacity
+// descending with ties in ascending order.
+func fastestFirst(members []int, caps map[int]int) []int {
+	order := append([]int(nil), members...)
+	differ := false
+	for _, c := range members {
+		if caps[c] <= 0 {
+			return order
+		}
+		if caps[c] != caps[members[0]] {
+			differ = true
+		}
+	}
+	if differ {
+		sort.SliceStable(order, func(i, j int) bool { return caps[order[i]] > caps[order[j]] })
+	}
+	return order
 }
 
 func keys(m map[int]bool) []int {
