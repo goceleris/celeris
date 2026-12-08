@@ -126,8 +126,12 @@ func TestLoopsPinInsideTheAllowedSet909(t *testing.T) {
 		pintest.RunInOwnProcessOn(t, 2*time.Minute, pintest.MaskWithoutTheLowestCPU(t))
 		return
 	}
+	// Four loops whatever the mask: in the child, NumCPU is the narrowed mask,
+	// and on a 4-CPU host (mask 1-3) min(NumCPU, 4) loops would put one on
+	// every member, where the order of the CPUs (fastest first under a
+	// capacity fixture) shows in which CPU takes the fourth.
 	pintest.LoopsStayInsideTheMask(t, "epoll", func(t *testing.T) (int, func()) {
-		return startEpoll905(t)
+		return startEpollWorkers905(t, 4)
 	})
 }
 

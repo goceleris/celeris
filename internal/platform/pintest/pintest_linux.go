@@ -735,13 +735,16 @@ func LoopsStayInsideTheMask(t *testing.T, engine string, start StartFunc) {
 	// Exact CPUs: only where there is no NUMA interleave.
 	exact := platform.DetectNUMA().NumNodes <= 1
 	if exact {
-		exp := map[int]bool{}
+		// Loops per CPU, not only the set: with more loops than members (a
+		// 4-CPU host's 3-CPU mask) every member holds one, and the order shows
+		// only in which CPUs take a second.
+		exp := map[int]int{}
 		for i := range loops {
-			exp[order[i%len(order)]] = true
+			exp[order[i%len(order)]]++
 		}
-		if !reflect.DeepEqual(exp, got) {
-			t.Errorf("celeris#909: the %s engine's %d loop(s) are pinned to CPUs %v, want the first %d of the mask %s in the order %v: %v",
-				engine, loops, platform.FormatCPUs(keys(got)), min(loops, len(members)), base, order, platform.FormatCPUs(keys(exp)))
+		if !reflect.DeepEqual(exp, perCPU) {
+			t.Errorf("celeris#909: the %s engine's %d loop(s) are pinned %v (loops per CPU), want %v: loop i on the i-th CPU of the mask %s in the order %v",
+				engine, loops, perCPU, exp, base, order)
 		}
 	}
 	t.Logf("celeris909 RESULT engine=%s mask=%s loops=%d pinned=%d pinned_cpus=%s exact_order_checked=%v order=%v capacities=%v fixture=%v",

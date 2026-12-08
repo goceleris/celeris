@@ -729,6 +729,43 @@ jobs:
             echo "expected every TestCapWeight test to PASS with no SKIP line"
             exit 1
           fi
+      # celeris#909 under fastest-first: the runner's CPUs are alike, so the pin
+      # tests above only ever check the ascending order. Here the two of them run
+      # again with CELERIS_909_CAPACITIES, a capacity fixture that the child
+      # process stands in for the kernel's cpu_capacity files: even CPUs 1024,
+      # odd 279, over every CPU of the runner. The tests narrow the mask to drop
+      # the lowest CPU and check loops per CPU against the fastest-first order
+      # they compute themselves (on a 4-CPU runner, mask 1-3: CPU 2 takes the
+      # second loop, where the ascending order gives it to CPU 1). Memlock raised
+      # so that io_uring starts its four workers; no SKIP line, both PASS, and
+      # both RESULT lines must say fixture=true.
+      - name: celeris#909 pin tests with an unlike-cores capacity fixture (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          caps=""
+          for ((c = 0; c < $(nproc); c++)); do
+            if ((c % 2 == 0)); then v=1024; else v=279; fi
+            caps="${caps:+$caps,}$c:$v"
+          done
+          export CELERIS_909_CAPACITIES="$caps"
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc), CELERIS_909_CAPACITIES=$CELERIS_909_CAPACITIES"
+          go test -race -count=1 -timeout=300s -v -run '^(TestLoopsPinInsideTheAllowedSet909|TestWorkersPinInsideTheAllowedSet909)$' \
+            ./internal/engine/epoll/ ./internal/engine/iouring/ 2>&1 | tee /tmp/pin909-fixture.log
+          passed=$(grep -cE '^--- PASS: (TestLoopsPinInsideTheAllowedSet909|TestWorkersPinInsideTheAllowedSet909) \(' /tmp/pin909-fixture.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/pin909-fixture.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/pin909-fixture.log)
+          fixture=$(grep -cE 'celeris909 RESULT engine=(epoll|io_uring) mask=.* fixture=true' /tmp/pin909-fixture.log || true)
+          grep -E 'celeris909 RESULT engine=(epoll|io_uring) mask=' /tmp/pin909-fixture.log | sed -E 's/.*(celeris909 RESULT)/\1/' || true
+          echo "celeris#909 with the capacity fixture: PASS $passed (want 2), FAIL lines $failed, SKIP lines $skipped (want 0), RESULT lines with fixture=true $fixture (want 2)"
+          if [ "$passed" -ne 2 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$fixture" -ne 2 ]; then
+            echo "expected both celeris#909 pin tests to PASS under the fixture with no SKIP line"
+            exit 1
+          fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be
       # replayed by the adopting engine as if it had read them itself, so under
       # AsyncHandlers an async route's handler runs on the conn's dispatch

@@ -49,6 +49,12 @@ func BenchmarkListenStopCycle905(b *testing.B) {
 
 func startEpoll905(t testing.TB) (int, func()) {
 	t.Helper()
+	return startEpollWorkers905(t, min(runtime.NumCPU(), 4))
+}
+
+// startEpollWorkers905 is startEpoll905 with the worker count given.
+func startEpollWorkers905(t testing.TB, workers int) (int, func()) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("pick port: %v", err)
@@ -58,7 +64,7 @@ func startEpoll905(t testing.TB) (int, func()) {
 	eng, err := New(resource.Config{
 		Addr:      addr,
 		Protocol:  celerisengine.HTTP1,
-		Resources: resource.Resources{Workers: min(runtime.NumCPU(), 4)},
+		Resources: resource.Resources{Workers: workers},
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}, respondingHandler{})
 	if err != nil {

@@ -325,22 +325,51 @@ func recordAttaches(t *testing.T) *[]unix.SockFilter {
 	return last
 }
 
+// listenedOn is the CPU each socket's listen(2) ran on, as the test pinned
+// it, by the socket's inode: what the model's CPUs are checked against.
+var listenedOn = map[uint64]int{}
+
+// listenOn calls Listen for fd on a thread pinned to cpu and records the CPU.
+func listenOn(t *testing.T, cpu, fd int, key string) {
+	t.Helper()
+	pinned(t, cpu, func() {
+		if err := Listen(fd, 4096, key); err != nil {
+			t.Errorf("Listen: %v", err)
+		}
+	})
+	if ino, ok := inodeOf(fd); ok {
+		listenedOn[ino] = cpu
+	}
+}
+
 // expectAttached checks that the last program attached is the one of key's
-// members as they are now, with weights from caps (a CPU's capacity over its
-// members), not from the model.
+// members as they are now, with each member's CPU taken from the thread the
+// test pinned for its listen (listenedOn) and its weight from caps (a CPU's
+// capacity over its members): neither comes from the model, whose CPUs must
+// equal them.
 func expectAttached(t *testing.T, what, key string, caps map[int]int, last *[]unix.SockFilter) {
 	t.Helper()
 	m, _, _ := Snapshot(key)
 	if len(m) == 0 {
 		return
 	}
+	cpu := make([]int, len(m))
 	onCPU := map[int]int{}
-	for _, x := range m {
-		onCPU[x.CPU]++
+	for i, x := range m {
+		ino, _ := inodeOf(x.FD)
+		c, ok := listenedOn[ino]
+		if !ok {
+			t.Fatalf("%s: member fd %d was not listened by listenOn", what, x.FD)
+		}
+		if x.CPU != c {
+			t.Errorf("%s: the model puts member fd %d on CPU %d, its listen ran on a thread pinned to CPU %d", what, x.FD, x.CPU, c)
+		}
+		cpu[i] = c
+		onCPU[c]++
 	}
 	w := make([]float64, len(m))
-	for i, x := range m {
-		w[i] = float64(caps[x.CPU]) / float64(onCPU[x.CPU])
+	for i := range m {
+		w[i] = float64(caps[cpu[i]]) / float64(onCPU[cpu[i]])
 	}
 	if want := weightedProgram(w); !slices.Equal(*last, want) {
 		t.Errorf("%s: the program attached after the change is not the one of the %d members left (got %d instructions, want %d)",
@@ -369,11 +398,7 @@ func TestCapWeightModelFollowsTheKernel(t *testing.T) {
 		if join {
 			cpu := cpus[rnd.IntN(len(cpus))]
 			fd, _ := listener(t, port)
-			pinned(t, cpu, func() {
-				if err := Listen(fd, 4096, key); err != nil {
-					t.Errorf("Listen: %v", err)
-				}
-			})
+			listenOn(t, cpu, fd, key)
 			open = append(open, fd)
 		} else {
 			i := rnd.IntN(len(open))
@@ -409,11 +434,7 @@ func TestCapWeightSweepDropsAClosedMember(t *testing.T) {
 	var fds []int
 	for i := range 4 {
 		fd, _ := listener(t, port)
-		pinned(t, cpus[i%len(cpus)], func() {
-			if err := Listen(fd, 4096, key); err != nil {
-				t.Errorf("Listen: %v", err)
-			}
-		})
+		listenOn(t, cpus[i%len(cpus)], fd, key)
 		fds = append(fds, fd)
 	}
 	_ = unix.Close(fds[1]) // no Leave
@@ -427,11 +448,7 @@ func TestCapWeightSweepDropsAClosedMember(t *testing.T) {
 	// the descriptor number listens.
 	_ = unix.Close(fds[0])
 	fd, _ := listener(t, port)
-	pinned(t, cpus[0], func() {
-		if err := Listen(fd, 4096, key); err != nil {
-			t.Errorf("Listen: %v", err)
-		}
-	})
+	listenOn(t, cpus[0], fd, key)
 	if m, _, _ := Snapshot(key); len(m) != 3 {
 		t.Fatalf("model of %d members after the join, want 3", len(m))
 	}
@@ -456,11 +473,7 @@ func TestCapWeightUnweighableSetSendsAllToTheHash(t *testing.T) {
 	var fds []int
 	for i := range 2 {
 		fd, _ := listener(t, port)
-		pinned(t, cpus[i%len(cpus)], func() {
-			if err := Listen(fd, 4096, key); err != nil {
-				t.Errorf("Listen: %v", err)
-			}
-		})
+		listenOn(t, cpus[i%len(cpus)], fd, key)
 		fds = append(fds, fd)
 	}
 	// The start-up line is written (Report): from here attach writes its own.

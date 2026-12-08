@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -280,20 +281,32 @@ func CheckShares(t *testing.T, what, key, dial string, n int) {
 	if hostCaps == nil {
 		t.Fatalf("%s: CheckShares needs Capacities", what)
 	}
+	// Each loop's CPU is its thread's own pin, read from the kernel, never the
+	// CPU the model recorded, which must equal it.
+	pin := make([]int, len(m))
 	onCPU := map[int]int{}
-	for _, x := range m {
-		onCPU[x.CPU]++
+	for i, x := range m {
+		c, err := ThreadPin(x.TID)
+		if err != nil {
+			t.Fatalf("%s: the pin of loop thread %d: %v", what, x.TID, err)
+		}
+		if c != x.CPU {
+			t.Errorf("%s: the model puts loop thread %d on CPU %d, the thread is pinned to CPU %d", what, x.TID, x.CPU, c)
+		}
+		pin[i] = c
+		onCPU[c]++
 	}
 	var sum float64
 	want := map[int]float64{}
-	for _, x := range m {
-		w := float64(hostCaps[x.CPU]) / float64(onCPU[x.CPU])
-		if x.CPU < 0 || hostCaps[x.CPU] == 0 {
-			t.Fatalf("%s: member %+v is on no CPU of the fixture %v", what, x, hostCaps)
+	for i, x := range m {
+		c := pin[i]
+		if hostCaps[c] == 0 {
+			t.Fatalf("%s: loop thread %d is pinned to CPU %d, which the fixture %v does not list", what, x.TID, c, hostCaps)
 		}
+		w := float64(hostCaps[c]) / float64(onCPU[c])
 		if x.Weight != w {
 			t.Errorf("%s: the model weighs the loop on CPU %d %v, want %v (capacity %d over %d loop(s))",
-				what, x.CPU, x.Weight, w, hostCaps[x.CPU], onCPU[x.CPU])
+				what, c, x.Weight, w, hostCaps[c], onCPU[c])
 		}
 		sum += w
 		want[x.TID] += w
@@ -324,6 +337,27 @@ func CheckShares(t *testing.T, what, key, dial string, n int) {
 		}
 	}
 	t.Logf("%s: %d connections over %d loops shared by weight (counts by thread %v)", what, n, len(m), got)
+}
+
+// ThreadPin is the one CPU thread tid of this process may run on, read from
+// /proc/self/task/<tid>/status (Cpus_allowed_list), as pintest reads it; an
+// error when the thread is not pinned to exactly one CPU.
+func ThreadPin(tid int) (int, error) {
+	b, err := os.ReadFile("/proc/self/task/" + strconv.Itoa(tid) + "/status")
+	if err != nil {
+		return -1, err
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(ln, "Cpus_allowed_list:"); ok {
+			v = strings.TrimSpace(v)
+			c, err := strconv.Atoi(v)
+			if err != nil {
+				return -1, fmt.Errorf("thread %d is allowed CPUs %q, not one", tid, v)
+			}
+			return c, nil
+		}
+	}
+	return -1, fmt.Errorf("no Cpus_allowed_list for thread %d", tid)
 }
 
 // Check runs CheckShares, then CheckMapping, after a change: the shares
