@@ -147,23 +147,39 @@ func TestRatelimitMemcachedLive_ConcurrentNoErrorUnderCAS(t *testing.T) {
 	}
 }
 
-// TestRatelimitMemcachedLive_SustainedRateUpperBound: sustained contention
-// on one key against a real server must not admit more than the rate
-// allows (upper bound only; CAS losses may over-throttle).
-func TestRatelimitMemcachedLive_SustainedRateUpperBound(t *testing.T) {
+// TestRatelimitMemcachedLive_SustainedRateBounds: the sustained load at
+// burst 20 against a real server, inside both bounds.
+func TestRatelimitMemcachedLive_SustainedRateBounds(t *testing.T) {
 	c := newLiveClient(t)
 	prefix := fmt.Sprintf("rl-live-%d:", time.Now().UnixNano())
-	s, err := New(c, Options{KeyPrefix: prefix, RPS: 200, Burst: 1})
+	s, err := New(c, Options{KeyPrefix: prefix, RPS: sustainedRPS, Burst: 20})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	got, errs, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
-	lo, hi := sustainedBounds(1, 200, elapsed)
-	t.Logf("live sustained: admitted %d, errors %d, window [%d, %d], retries=%d", got, errs, lo, hi, s.RetriesTotal())
+	got, errs := runSustained(t, s, "sustained", sustainedCallers, sustainedWindow)
+	lo, hi := sustainedBounds(20, sustainedRPS, sustainedWindow)
+	t.Logf("live sustained burst 20: admitted %d, errors %d, window [%d, %d], retries=%d", got, errs, lo, hi, s.RetriesTotal())
 	if got > hi {
-		t.Fatalf("live sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, hi, s.RetriesTotal())
+		t.Fatalf("live sustained: admitted %d, upper bound %d (retries=%d)", got, hi, s.RetriesTotal())
 	}
 	if got < lo {
-		t.Fatalf("live sustained: admitted %d in %v, floor %d: limiter starved (errors=%d)", got, elapsed, lo, errs)
+		t.Fatalf("live sustained: admitted %d, lower bound %d: refill lost (errors=%d)", got, lo, errs)
+	}
+}
+
+// TestRatelimitMemcachedLive_SustainedBurstOneUpperBound: burst 1 against a
+// real server, upper bound only.
+func TestRatelimitMemcachedLive_SustainedBurstOneUpperBound(t *testing.T) {
+	c := newLiveClient(t)
+	prefix := fmt.Sprintf("rl-live-%d:", time.Now().UnixNano())
+	s, err := New(c, Options{KeyPrefix: prefix, RPS: sustainedRPS, Burst: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, errs := runSustained(t, s, "sustained", sustainedCallers, sustainedWindow)
+	_, hi := sustainedBounds(1, sustainedRPS, sustainedWindow)
+	t.Logf("live sustained burst 1: admitted %d, errors %d, upper bound %d, retries=%d", got, errs, hi, s.RetriesTotal())
+	if got > hi {
+		t.Fatalf("live sustained burst 1: admitted %d, upper bound %d (retries=%d)", got, hi, s.RetriesTotal())
 	}
 }

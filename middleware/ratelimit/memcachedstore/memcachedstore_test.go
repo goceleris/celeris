@@ -225,15 +225,21 @@ func TestConcurrentUndoNoErrorUnderCASContention(t *testing.T) {
 	}
 }
 
+// Sustained-load shape shared by the fake and live tests.
+const (
+	sustainedCallers = 16
+	sustainedRPS     = 200.0
+	sustainedWindow  = 2 * time.Second
+)
+
 // runSustained hammers one key from callers goroutines for d. It returns
-// how many calls were allowed, how many returned an error (retry cap
-// exhausted), and how long the run took.
-func runSustained(t *testing.T, s *Store, key string, callers int, d time.Duration) (int64, int64, time.Duration) {
+// how many calls were allowed and how many returned an error (retry cap
+// exhausted).
+func runSustained(t *testing.T, s *Store, key string, callers int, d time.Duration) (allowed, errs int64) {
 	t.Helper()
-	var allowed, errs atomic.Int64
+	var a, e atomic.Int64
 	var wg sync.WaitGroup
-	start := time.Now()
-	deadline := start.Add(d)
+	deadline := time.Now().Add(d)
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func() {
@@ -242,45 +248,71 @@ func runSustained(t *testing.T, s *Store, key string, callers int, d time.Durati
 				ok, _, _, err := s.Allow(key)
 				switch {
 				case err != nil:
-					errs.Add(1)
+					e.Add(1)
 				case ok:
-					allowed.Add(1)
+					a.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	return allowed.Load(), errs.Load(), time.Since(start)
+	return a.Load(), e.Load()
 }
 
-// sustainedBounds returns the admitted-count window for a sustained run.
-// The upper bound is burst plus refill, plus 2 for integer rounding: a
-// CAS limiter must never admit more than the rate allows. The lower bound
-// is 50 % of that ceiling. It is a starvation guard, not a precision
-// check: calls that exhaust the retry cap are denied, and measured live
-// admission on this branch ranged 0.71x to 0.95x of the ceiling.
-func sustainedBounds(burst int, rps float64, elapsed time.Duration) (lo, hi int64) {
-	ceiling := float64(burst) + elapsed.Seconds()*rps
-	return int64(0.5 * ceiling), int64(ceiling) + 2
+// sustainedBounds returns the admitted-count window for a run of length
+// d. The ceiling is burst plus refill over d, taken from d and not from
+// the elapsed time measured after the callers drain: every committed
+// timestamp is taken before the deadline, and the clamp only raises now to
+// an earlier committed one, so admitted cannot exceed the ceiling.
+//
+// Upper bound: ceiling plus 2, for integer rounding.
+//
+// Lower bound: ceiling - 1 - RPS*0.05 s. The slack is stated here:
+// one token may be left in the bucket at the end (the 1), and the last
+// fresh committed timestamp may trail the window's end by up to 50 ms
+// (the RPS*0.05 term). Refill is cut only at the burst cap, so at Burst
+// 20 the head admits ceiling minus about 2 tokens.
+func sustainedBounds(burst int, rps float64, d time.Duration) (lo, hi int64) {
+	ceiling := float64(burst) + d.Seconds()*rps
+	return int64(ceiling - 1 - rps*0.05), int64(ceiling) + 2
 }
 
-// TestSustainedLoadRespectsRateUpperBound: 16 callers on one key for 2 s
-// at 200 tokens/s with burst 1. Retries must not let the bucket refill
-// more than the configured rate allows.
-func TestSustainedLoadRespectsRateUpperBound(t *testing.T) {
+// TestSustainedLoadRespectsRateBounds: 16 callers on one key for 2 s at
+// 200 tokens/s with burst 20. Admission must sit inside both bounds: the
+// upper bound catches any over-admission, the lower bound catches a
+// frozen or heavily cut refill.
+func TestSustainedLoadRespectsRateBounds(t *testing.T) {
 	c := newTestClient(t)
-	s, err := New(c, Options{RPS: 200, Burst: 1})
+	s, err := New(c, Options{RPS: sustainedRPS, Burst: 20})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	got, errs, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
-	lo, hi := sustainedBounds(1, 200, elapsed)
-	t.Logf("sustained: admitted %d, errors %d, window [%d, %d], retries=%d", got, errs, lo, hi, s.RetriesTotal())
+	got, errs := runSustained(t, s, "sustained", sustainedCallers, sustainedWindow)
+	lo, hi := sustainedBounds(20, sustainedRPS, sustainedWindow)
+	t.Logf("sustained burst 20: admitted %d, errors %d, window [%d, %d], retries=%d", got, errs, lo, hi, s.RetriesTotal())
 	if got > hi {
-		t.Fatalf("sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, hi, s.RetriesTotal())
+		t.Fatalf("sustained: admitted %d, upper bound %d (retries=%d)", got, hi, s.RetriesTotal())
 	}
 	if got < lo {
-		t.Fatalf("sustained: admitted %d in %v, floor %d: limiter starved (errors=%d)", got, elapsed, lo, errs)
+		t.Fatalf("sustained: admitted %d, lower bound %d: refill lost (errors=%d)", got, lo, errs)
+	}
+}
+
+// TestSustainedLoadBurstOneUpperBound: the same load at burst 1. Only the
+// upper bound is asserted. At burst 1 every token crossing is cut at the
+// cap, so the admitted rate depends on the server round trip and the
+// machine's load, and no fixed floor is honest.
+func TestSustainedLoadBurstOneUpperBound(t *testing.T) {
+	c := newTestClient(t)
+	s, err := New(c, Options{RPS: sustainedRPS, Burst: 1})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	got, errs := runSustained(t, s, "sustained", sustainedCallers, sustainedWindow)
+	_, hi := sustainedBounds(1, sustainedRPS, sustainedWindow)
+	t.Logf("sustained burst 1: admitted %d, errors %d, upper bound %d, retries=%d", got, errs, hi, s.RetriesTotal())
+	if got > hi {
+		t.Fatalf("sustained burst 1: admitted %d, upper bound %d (retries=%d)", got, hi, s.RetriesTotal())
 	}
 }
 

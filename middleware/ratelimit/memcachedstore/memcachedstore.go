@@ -12,6 +12,13 @@
 //
 // Atomicity is per-key: each key's bucket is updated atomically via
 // its own CAS loop. Cross-key operations are independent.
+//
+// Under heavy contention on a single key the store admits at most Burst plus
+// RPS times the elapsed time while the key stays cached; with a small Burst it
+// can admit less, because refill that accrues while the bucket is already full
+// is dropped; and a call that exhausts its CAS retries returns an error instead
+// of a decision. A store error, including an exhausted CAS retry, is answered
+// with a 500 and is not a rate-limit decision.
 package memcachedstore
 
 import (
