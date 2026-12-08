@@ -5,6 +5,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -12,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // celeris#854, direct-mode pipeline wait. Each test names the mode it runs
@@ -290,20 +293,62 @@ func TestDirectWaitNoDeadlineStallDoesNotHoldTheThread854(t *testing.T) {
 	}
 }
 
+// threadCPU is the CPU time of the calling OS thread (RUSAGE_THREAD). With the
+// goroutine locked to its thread it is the goroutine's own CPU: the fake
+// server, the GC workers and the race runtime run on other threads.
+func threadCPU() time.Duration {
+	var ru unix.Rusage
+	_ = unix.Getrusage(unix.RUSAGE_THREAD, &ru)
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// openFDs counts this process's open descriptors.
+func openFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ents)
+}
+
+// directWaitSpinCPU and directWaitSpinShare bound the waiting thread's CPU
+// time for one failed Exec: at most directWaitSpinCPU plus 1/directWaitSpinShare
+// of the wall time. A wait that is not a spin makes a few syscalls per chunk
+// of reply (awaitDirectReplies), so its own CPU does not grow with the wall
+// time: building ten GETs, one write, parsing about 6 KB and the error path
+// take 1.3 ms at p99 under -race -cover (2.7 ms beside six CPU hogs). The
+// bound is wide because a virtual machine charges the time its vCPU was taken
+// away to the guest thread that was running: on a loaded host a wait that
+// polled twice was charged 22 ms in 42 ms of wall time. A spin runs until the
+// poll budget (20 ms) or the deadline ends it and burns CPU at the rate of the
+// wall time, so it fails once it lasts more than about 20 ms.
+const (
+	directWaitSpinCPU   = 10 * time.Millisecond
+	directWaitSpinShare = 2
+)
+
 // TestDirectWaitFINAndRSTMidReply854: a server that closes with a FIN or an
-// RST before or in the middle of a reply fails the Exec quickly, without a
-// hang and without a spin: few waits, few slice expiries, little CPU.
+// RST before or in the middle of a reply fails the Exec with that error
+// (io.EOF or ECONNRESET), quickly, without a spin and without leaving a
+// goroutine or a descriptor behind. The test forces no ordering between the
+// close and the client's first peek: a client that is late to its first peek
+// finds the FIN or RST already queued and never waits in poll(2), and a
+// thread scheduled late can use up the poll budget and hand off. Which wait
+// ran is the kernel's timing, so the counters are printed on every row and
+// asserted by the tests that force an ordering, not here.
 func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		fault waitFault
-		gap   time.Duration
+		name    string
+		fault   waitFault
+		gap     time.Duration
+		wantErr error
 	}{
-		{"fin-mid", waitFaultFINMid, 0},
-		{"fin-mid-gap", waitFaultFINMid, 2 * time.Millisecond},
-		{"rst-mid", waitFaultRSTMid, 0},
-		{"rst-mid-gap", waitFaultRSTMid, 2 * time.Millisecond},
-		{"fin-before-reply", waitFaultFINPre, 0},
+		{"fin-mid", waitFaultFINMid, 0, io.EOF},
+		{"fin-mid-gap", waitFaultFINMid, 2 * time.Millisecond, io.EOF},
+		{"rst-mid", waitFaultRSTMid, 0, syscall.ECONNRESET},
+		{"rst-mid-gap", waitFaultRSTMid, 2 * time.Millisecond, syscall.ECONNRESET},
+		{"fin-before-reply", waitFaultFINPre, 0, io.EOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startWaitFake(t)
@@ -311,6 +356,7 @@ func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 			cl := newWaitClient(t, f.addr(), 8)
 			setDirectWaitForTest(t, directWaitBlock)
 			execN(t, cl, 2, 10)
+			fds0, gs0 := openFDs(t), runtime.NumGoroutine()
 			f.fault.Store(int32(tc.fault))
 			if tc.gap > 0 {
 				f.setChunks(tc.gap, 4096)
@@ -318,37 +364,50 @@ func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 			before := directWaitSnapshot()
 			cpu0 := cpuTime()
 			var err error
-			var el time.Duration
+			var el, tcpu time.Duration
 			withWatchdog(t, 5*time.Second, func() {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
 				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 				defer cancel()
+				c0 := threadCPU()
 				t0 := time.Now()
 				err = waitExec(ctx, cl, 10)
 				el = time.Since(t0)
+				tcpu = threadCPU() - c0
 			})
 			cpu := cpuTime() - cpu0
 			d := directWaitSnapshot().since(before)
-			t.Logf("%s: err=%v after %v, cpu %v, %+v", tc.name, err, el, cpu, d)
+			t.Logf("%s: err=%v after %v, thread cpu %v, process cpu %v, %+v", tc.name, err, el, tcpu, cpu, d)
 			if err == nil {
 				t.Fatal("Exec succeeded on a truncated reply")
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("err = %v, want %v", err, tc.wantErr)
 			}
 			if el > time.Second {
 				t.Errorf("took %v to fail", el)
 			}
-			if d.Blocks < 1 {
-				t.Errorf("blocks = %d, want the wait in poll(2)", d.Blocks)
-			}
-			// A slice lasts 1 ms, so a thread that waits expires at most once per
-			// ms of elapsed time; a spin would expire far more often.
-			if d.Blocks > 6 || d.SliceExpiries > uint64(el/time.Millisecond)+4 {
-				t.Errorf("spin: %+v in %v", d, el)
-			}
-			if cpu > 150*time.Millisecond {
-				t.Errorf("cpu = %v for one failed Exec", cpu)
+			if limit := directWaitSpinCPU + el/directWaitSpinShare; tcpu > limit {
+				t.Errorf("spin: the waiting thread used %v of CPU in %v (limit %v)", tcpu, el, limit)
 			}
 			f.fault.Store(int32(waitFaultNone))
 			f.setChunks(0)
-			execN(t, cl, 2, 10)
+			execN(t, cl, 2, 10) // the failed conn is gone; a new one serves
+			// The failed conn and its server side are closed and the new conn
+			// took their place: the same descriptors and goroutines as before.
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				fds, gs := openFDs(t), runtime.NumGoroutine()
+				if fds <= fds0 && gs <= gs0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("left behind: %d descriptors (was %d), %d goroutines (was %d)", fds, fds0, gs, gs0)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 		})
 	}
 }
