@@ -9091,6 +9091,13 @@ func (w *Worker) releaseFailedInit() {
 	}
 }
 
+// listenedHook is called by createListenSocket each time a listen socket of
+// this engine starts listening: a test measures the moment between the close of
+// a listener handed to StartWithListener and the first one (celeris#1654).
+// nil outside tests. Atomic: an engine of an earlier test may still be
+// re-creating a listen socket while a test sets it.
+var listenedHook atomic.Pointer[func()]
+
 // createListenSocket binds and listens on addr. deferAccept asks for
 // TCP_DEFER_ACCEPT (resource.Config.DisableDeferAccept turns it off). A
 // pause clears the option on this socket and lingers before it closes it
@@ -9141,7 +9148,9 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		closeFD(fd)
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
 	}
-
+	if h := listenedHook.Load(); h != nil {
+		(*h)()
+	}
 	return fd, nil
 }
 

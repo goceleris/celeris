@@ -107,3 +107,81 @@ func AcceptQueueLen(fd int) int {
 	}
 	return int(info.Unacked)
 }
+
+// HandedAlone reports whether ln's own bind proved that no other socket
+// listened on an address the engine's sockets will bind: ln is a listening
+// socket bound to the address it reports, without SO_REUSEPORT, bound to no
+// device, and, when it is IPv6, with
+// the IPV6_V6ONLY a new socket of this host gets (which the engines' sockets
+// keep). The epoll and io_uring engines read it before they close a listener
+// handed to StartWithListener (celeris#1654): a refusal after that close by a
+// socket that is not ln's is then one that took the port in the moment it was
+// free (TakenInGap). A listener for which it is false may have had another
+// listener beside it all along, and its refusal keeps the probe's wording.
+func HandedAlone(ln net.Listener) bool {
+	want, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || want == nil {
+		return false
+	}
+	sc, ok := ln.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	alone := false
+	_ = rc.Control(func(fd uintptr) {
+		if v, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_ACCEPTCONN); err != nil || v != 1 {
+			return
+		}
+		if v, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT); err != nil || v != 0 {
+			return
+		}
+		if dev, err := unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE); err == nil && dev != "" {
+			return
+		}
+		sa, err := unix.Getsockname(int(fd))
+		if err != nil {
+			return
+		}
+		// Bound where it says it is: a wrapper whose Addr names another
+		// address proves nothing about that address.
+		switch b := sa.(type) {
+		case *unix.SockaddrInet4:
+			if b.Port != want.Port || !net.IP(b.Addr[:]).Equal(want.IP) {
+				return
+			}
+		case *unix.SockaddrInet6:
+			if b.Port != want.Port || !net.IP(b.Addr[:]).Equal(want.IP) {
+				return
+			}
+		default:
+			return
+		}
+		if _, v6 := sa.(*unix.SockaddrInet6); v6 {
+			v, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY)
+			if err != nil || v != hostV6Only() {
+				return
+			}
+		}
+		alone = true
+	})
+	return alone
+}
+
+// hostV6Only is the IPV6_V6ONLY a new IPv6 socket gets on this host
+// (net.ipv6.bindv6only), or -1 when it cannot be read.
+func hostV6Only() int {
+	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1
+	}
+	defer func() { _ = unix.Close(fd) }()
+	v, err := unix.GetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY)
+	if err != nil {
+		return -1
+	}
+	return v
+}
