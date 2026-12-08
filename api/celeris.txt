@@ -58,6 +58,7 @@ method (*Context) ClientIP() string
 method (*Context) ContentLength() int64
 method (*Context) Context() context.Context
 method (*Context) Cookie(string) (string, error)
+method (*Context) Copy() *RequestCopy
 method (*Context) DeleteCookie(string, string)
 method (*Context) Detach() func()
 method (*Context) DiscardBufferedResponse()
@@ -151,6 +152,24 @@ method (*Context) XML(int, any) error
 method (*HTTPError) Error() string
 method (*HTTPError) Unwrap() error
 method (*HTTPError) WithError(error) *HTTPError
+method (*RequestCopy) ClientIP() string
+method (*RequestCopy) Context() context.Context
+method (*RequestCopy) Cookie(string) (string, error)
+method (*RequestCopy) FullPath() string
+method (*RequestCopy) Get(string) (any, bool)
+method (*RequestCopy) Header(string) string
+method (*RequestCopy) Headers() [][2]string
+method (*RequestCopy) Host() string
+method (*RequestCopy) Keys() map[string]any
+method (*RequestCopy) Method() string
+method (*RequestCopy) Param(string) string
+method (*RequestCopy) Params() Params
+method (*RequestCopy) Path() string
+method (*RequestCopy) Query(string) string
+method (*RequestCopy) QueryValues(string) []string
+method (*RequestCopy) RawQuery() string
+method (*RequestCopy) RequestID() string
+method (*RequestCopy) Scheme() string
 method (*Route) Async() *Route
 method (*Route) Name(string) *Route
 method (*Route) Sync() *Route
@@ -292,6 +311,9 @@ type Param struct, Value string
 type Param struct, field order Key, Value
 type Params []Param
 type Protocol uint8
+type RequestCopy struct
+type RequestCopy struct, not comparable
+type RequestCopy struct, unexported fields
 type Route struct
 type Route struct, unexported fields
 type RouteGroup struct

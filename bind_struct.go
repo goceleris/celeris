@@ -66,6 +66,9 @@ var ErrNoValidator = errors.New("celeris: no Validator installed (see celeris.Se
 // Returns [ErrNoValidator] if none is installed — silently succeeding would
 // let a missing SetValidator call ship as "validation passes".
 func (c *Context) Validate(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("Validate")
+	}
 	h := activeValidator.Load()
 	if h == nil || h.v == nil {
 		return ErrNoValidator
@@ -123,6 +126,9 @@ func (e *unsupportedFieldError) Error() string { return "unsupported field type 
 // single-source binder on the same struct, it would replace the value that
 // binder set: use [Context.BindAll] to combine sources.
 func (c *Context) BindQuery(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindQuery")
+	}
 	rv, err := bindTarget(v, "BindQuery")
 	if err != nil {
 		return err
@@ -155,6 +161,9 @@ func (c *Context) queryError() error {
 // string itself, valid until the handler returns (see the package doc); copy
 // it before anything keeps it.
 func (c *Context) BindParams(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindParams")
+	}
 	rv, err := bindTarget(v, "BindParams")
 	if err != nil {
 		return err
@@ -167,6 +176,9 @@ func (c *Context) BindParams(v any) error {
 // in celeris. A string field is set to the request string itself, valid until
 // the handler returns (see the package doc); copy it before anything keeps it.
 func (c *Context) BindHeader(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindHeader")
+	}
 	rv, err := bindTarget(v, "BindHeader")
 	if err != nil {
 		return err
@@ -188,6 +200,9 @@ func (c *Context) BindHeader(v any) error {
 // valid until the handler returns (see the package doc); copy it before
 // anything keeps it.
 func (c *Context) BindForm(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindForm")
+	}
 	rv, err := bindTarget(v, "BindForm")
 	if err != nil {
 		return err
@@ -220,6 +235,9 @@ func (c *Context) bindForm(rv reflect.Value, mode defaultMode) error {
 // request string itself, valid until the handler returns (see the package
 // doc); copy it before anything keeps it.
 func (c *Context) BindAll(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindAll")
+	}
 	rv, err := bindTarget(v, "BindAll")
 	if err != nil {
 		return err
@@ -276,6 +294,9 @@ func isFormType(mt string) bool {
 // BindAndValidate is the common path: fill v from every source, then run the
 // installed [Validator].
 func (c *Context) BindAndValidate(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindAndValidate")
+	}
 	if err := c.BindAll(v); err != nil {
 		return err
 	}

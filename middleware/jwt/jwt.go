@@ -173,6 +173,12 @@ func New(config ...Config) celeris.HandlerFunc {
 // using the default TokenKey. Returns nil if no token was stored.
 // If the middleware was configured with a custom TokenContextKey,
 // use TokenFromContextWithKey instead.
+//
+// The token and its map claims go back to their pools when the request ends,
+// so neither may be kept past the handler (a detached handler's last until
+// done). A [celeris.Context.Copy] holds clones of both, taken at the copy:
+// read them from the copy with Get(TokenKey) and Get(ClaimsKey) (or the
+// configured keys) for as long as it is kept.
 func TokenFromContext(c *celeris.Context) *jwtparse.Token {
 	return TokenFromContextWithKey(c, TokenKey)
 }

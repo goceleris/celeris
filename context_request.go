@@ -21,18 +21,38 @@ import (
 )
 
 // Method returns the HTTP method.
-func (c *Context) Method() string { return c.method }
+func (c *Context) Method() string {
+	if keptContextCheck {
+		c.panicIfKept("Method")
+	}
+	return c.method
+}
 
 // SetMethod overrides the HTTP method. Used by method-override middleware
 // running in Server.Pre().
-func (c *Context) SetMethod(m string) { c.method = m }
+func (c *Context) SetMethod(m string) {
+	if keptContextCheck {
+		c.panicIfKept("SetMethod")
+	}
+	c.method = m
+}
 
 // Path returns the request path without query string.
-func (c *Context) Path() string { return c.path }
+func (c *Context) Path() string {
+	if keptContextCheck {
+		c.panicIfKept("Path")
+	}
+	return c.path
+}
 
 // SetPath overrides the request path. This is useful in middleware that
 // rewrites URLs (e.g. prefix stripping) before downstream handlers see the path.
-func (c *Context) SetPath(p string) { c.path = p }
+func (c *Context) SetPath(p string) {
+	if keptContextCheck {
+		c.panicIfKept("SetPath")
+	}
+	c.path = p
+}
 
 // FullPath returns the matched route pattern (e.g. "/users/:id"). For a
 // request no route matched, which the global middleware also sees, it is a
@@ -42,11 +62,21 @@ func (c *Context) SetPath(p string) { c.path = p }
 // for a path whose routes take other methods and "<options>" for the
 // automatic OPTIONS answer. It is empty before routing (in [Server.Pre]
 // middleware) and for a Context that did not come through the router.
-func (c *Context) FullPath() string { return c.fullPath }
+func (c *Context) FullPath() string {
+	if keptContextCheck {
+		c.panicIfKept("FullPath")
+	}
+	return c.fullPath
+}
 
 // RawQuery returns the raw query string without the leading '?'.
 // Returns empty string if the URL has no query component.
-func (c *Context) RawQuery() string { return c.rawQuery }
+func (c *Context) RawQuery() string {
+	if keptContextCheck {
+		c.panicIfKept("RawQuery")
+	}
+	return c.rawQuery
+}
 
 // SetRawQuery overrides the raw query string. Any cached query parameters
 // from a previous call to Query/QueryValues/QueryParams are invalidated.
@@ -55,6 +85,9 @@ func (c *Context) RawQuery() string { return c.rawQuery }
 // nothing: the next request's acquire sets the query only when its path has
 // one, so the value would reach that request (celeris#1598).
 func (c *Context) SetRawQuery(q string) {
+	if keptContextCheck {
+		c.panicIfKept("SetRawQuery")
+	}
 	if c.released() {
 		return
 	}
@@ -70,6 +103,9 @@ func (c *Context) SetRawQuery(q string) {
 // ContentLength returns the value of the Content-Length request header
 // parsed as int64. Returns -1 if the header is absent or invalid.
 func (c *Context) ContentLength() int64 {
+	if keptContextCheck {
+		c.panicIfKept("ContentLength")
+	}
 	cl := c.Header("content-length")
 	if cl == "" {
 		return -1
@@ -88,6 +124,9 @@ func (c *Context) ContentLength() int64 {
 // fields are joined into one with "; " before the handler runs, so
 // Header("cookie") returns them all.
 func (c *Context) Header(key string) string {
+	if keptContextCheck {
+		c.panicIfKept("Header")
+	}
 	// Fast path: most programmatic keys are already lowercase.
 	needsLower := false
 	for i := range len(key) {
@@ -110,6 +149,9 @@ func (c *Context) Header(key string) string {
 
 // Param returns the value of a URL parameter by name.
 func (c *Context) Param(key string) string {
+	if keptContextCheck {
+		c.panicIfKept("Param")
+	}
 	v, _ := c.params.Get(key)
 	return v
 }
@@ -117,6 +159,9 @@ func (c *Context) Param(key string) string {
 // ParamInt returns a URL parameter parsed as an int.
 // Returns an error if the parameter is missing or not a valid integer.
 func (c *Context) ParamInt(key string) (int, error) {
+	if keptContextCheck {
+		c.panicIfKept("ParamInt")
+	}
 	v, ok := c.params.Get(key)
 	if !ok {
 		return 0, fmt.Errorf("celeris: param %q not found", key)
@@ -127,6 +172,9 @@ func (c *Context) ParamInt(key string) (int, error) {
 // ParamInt64 returns a URL parameter parsed as an int64.
 // Returns an error if the parameter is missing or not a valid integer.
 func (c *Context) ParamInt64(key string) (int64, error) {
+	if keptContextCheck {
+		c.panicIfKept("ParamInt64")
+	}
 	v, ok := c.params.Get(key)
 	if !ok {
 		return 0, fmt.Errorf("celeris: param %q not found", key)
@@ -136,6 +184,9 @@ func (c *Context) ParamInt64(key string) (int64, error) {
 
 // ParamDefault returns the value of a URL parameter, or the default if absent or empty.
 func (c *Context) ParamDefault(key, defaultValue string) string {
+	if keptContextCheck {
+		c.panicIfKept("ParamDefault")
+	}
 	v := c.Param(key)
 	if v == "" {
 		return defaultValue
@@ -152,6 +203,9 @@ func (c *Context) ParamDefault(key, defaultValue string) string {
 // asks for the full map, after which subsequent Query calls hit the
 // cached values.Get.
 func (c *Context) Query(key string) string {
+	if keptContextCheck {
+		c.panicIfKept("Query")
+	}
 	if c.rawQuery == "" {
 		return ""
 	}
@@ -214,6 +268,9 @@ func queryUnescapeValue(v string) string {
 // QueryDefault returns the value of a query parameter, or the default if absent
 // or empty.
 func (c *Context) QueryDefault(key, defaultValue string) string {
+	if keptContextCheck {
+		c.panicIfKept("QueryDefault")
+	}
 	v := c.Query(key)
 	if v == "" {
 		return defaultValue
@@ -224,6 +281,9 @@ func (c *Context) QueryDefault(key, defaultValue string) string {
 // QueryInt returns a query parameter parsed as an int.
 // Returns the provided default value if the key is absent or not a valid integer.
 func (c *Context) QueryInt(key string, defaultValue int) int {
+	if keptContextCheck {
+		c.panicIfKept("QueryInt")
+	}
 	v := c.Query(key)
 	if v == "" {
 		return defaultValue
@@ -238,6 +298,9 @@ func (c *Context) QueryInt(key string, defaultValue int) int {
 // QueryInt64 returns a query parameter parsed as an int64.
 // Returns the provided default value if the key is absent or not a valid integer.
 func (c *Context) QueryInt64(key string, defaultValue int64) int64 {
+	if keptContextCheck {
+		c.panicIfKept("QueryInt64")
+	}
 	v := c.Query(key)
 	if v == "" {
 		return defaultValue
@@ -253,6 +316,9 @@ func (c *Context) QueryInt64(key string, defaultValue int64) int64 {
 // Returns the provided default value if the key is absent or not a valid bool.
 // Recognizes "true", "1", "yes" as true and "false", "0", "no" as false.
 func (c *Context) QueryBool(key string, defaultValue bool) bool {
+	if keptContextCheck {
+		c.panicIfKept("QueryBool")
+	}
 	v := c.Query(key)
 	if v == "" {
 		return defaultValue
@@ -288,6 +354,9 @@ func (c *Context) parseQuery() {
 // not decode (a bad %-escape, a ';') is read leniently: that pair is dropped
 // and the others are returned. [Context.BindQuery] reports it as an error.
 func (c *Context) QueryValues(key string) []string {
+	if keptContextCheck {
+		c.panicIfKept("QueryValues")
+	}
 	if c.rawQuery == "" {
 		return nil
 	}
@@ -299,6 +368,9 @@ func (c *Context) QueryValues(key string) []string {
 
 // QueryParams returns all query parameters as url.Values.
 func (c *Context) QueryParams() url.Values {
+	if keptContextCheck {
+		c.panicIfKept("QueryParams")
+	}
 	if c.rawQuery == "" {
 		return nil
 	}
@@ -311,6 +383,9 @@ func (c *Context) QueryParams() url.Values {
 // Body returns the raw request body.
 // The returned slice must not be modified or retained after the handler returns.
 func (c *Context) Body() []byte {
+	if keptContextCheck {
+		c.panicIfKept("Body")
+	}
 	return c.stream.GetData()
 }
 
@@ -318,6 +393,9 @@ func (c *Context) Body() []byte {
 // the handler returns. Use this instead of Body() when the body must outlive
 // the request lifecycle (e.g., for async processing or logging).
 func (c *Context) BodyCopy() []byte {
+	if keptContextCheck {
+		c.panicIfKept("BodyCopy")
+	}
 	body := c.Body()
 	if len(body) == 0 {
 		return nil
@@ -330,6 +408,9 @@ func (c *Context) BodyCopy() []byte {
 // BodyReader returns an io.Reader for the request body. This wraps the
 // already-received body bytes.
 func (c *Context) BodyReader() io.Reader {
+	if keptContextCheck {
+		c.panicIfKept("BodyReader")
+	}
 	return bytes.NewReader(c.Body())
 }
 
@@ -474,6 +555,9 @@ func (c *Context) BodyReader() io.Reader {
 // A string field set by a source is the request string itself, valid until
 // the handler returns (see the package doc); copy it before anything keeps it.
 func (c *Context) Bind(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("Bind")
+	}
 	body := c.Body()
 	if len(body) == 0 {
 		return ErrEmptyBody
@@ -491,6 +575,9 @@ func (c *Context) Bind(v any) error {
 // an [HTTPError] with status 400 wrapping the encoding/json error, as for
 // [Context.Bind].
 func (c *Context) BindJSON(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindJSON")
+	}
 	body := c.Body()
 	if len(body) == 0 {
 		return ErrEmptyBody
@@ -503,6 +590,9 @@ func (c *Context) BindJSON(v any) error {
 // an [HTTPError] with status 400 wrapping the encoding/xml error, as for
 // [Context.Bind].
 func (c *Context) BindXML(v any) error {
+	if keptContextCheck {
+		c.panicIfKept("BindXML")
+	}
 	body := c.Body()
 	if len(body) == 0 {
 		return ErrEmptyBody
@@ -548,6 +638,9 @@ func decodeError(v any, format string, err error) error {
 // "; ", as an HTTP/2 request's split cookie fields do, so every cookie is
 // found; the earlier one wins when a name repeats.
 func (c *Context) Cookie(name string) (string, error) {
+	if keptContextCheck {
+		c.panicIfKept("Cookie")
+	}
 	if !c.cookieCached {
 		c.parseCookies()
 	}
@@ -604,6 +697,9 @@ func (c *Context) parseCookies() {
 // which validates the header against trusted proxy networks before calling
 // SetScheme.
 func (c *Context) Scheme() string {
+	if keptContextCheck {
+		c.panicIfKept("Scheme")
+	}
 	if c.schemeOverride != "" {
 		return c.schemeOverride
 	}
@@ -618,6 +714,9 @@ func (c *Context) Scheme() string {
 // (e.g., X-Forwarded-Proto) and wants downstream handlers to see the
 // canonical value without re-parsing headers.
 func (c *Context) SetScheme(scheme string) {
+	if keptContextCheck {
+		c.panicIfKept("SetScheme")
+	}
 	c.extended = true
 	c.schemeOverride = strings.ToLower(strings.TrimSpace(scheme))
 }
@@ -648,6 +747,9 @@ func (c *Context) SetScheme(scheme string) {
 //
 // The result is empty only when the connection has no peer address.
 func (c *Context) ClientIP() string {
+	if keptContextCheck {
+		c.panicIfKept("ClientIP")
+	}
 	if c.clientIPOverride != "" {
 		return c.clientIPOverride
 	}
@@ -768,6 +870,9 @@ func (c *Context) clientIPFromTrustedXFF(xff string) string {
 // middleware that validates and extracts the real client IP from trusted proxy
 // headers, so downstream handlers see the canonical IP.
 func (c *Context) SetClientIP(ip string) {
+	if keptContextCheck {
+		c.panicIfKept("SetClientIP")
+	}
 	c.extended = true
 	c.clientIPOverride = ip
 }
@@ -776,6 +881,9 @@ func (c *Context) SetClientIP(ip string) {
 // Authorization header. Returns the username, password, and true if valid
 // credentials are present; otherwise returns zero values and false.
 func (c *Context) BasicAuth() (username, password string, ok bool) {
+	if keptContextCheck {
+		c.panicIfKept("BasicAuth")
+	}
 	auth := c.Header("authorization")
 	if auth == "" {
 		return
@@ -812,6 +920,9 @@ func (c *Context) BasicAuth() (username, password string, ok bool) {
 // FormValue returns the first value for the named form field.
 // Parses the request body on first call (url-encoded or multipart).
 func (c *Context) FormValue(name string) string {
+	if keptContextCheck {
+		c.panicIfKept("FormValue")
+	}
 	if err := c.parseForm(); err != nil {
 		return ""
 	}
@@ -822,6 +933,9 @@ func (c *Context) FormValue(name string) string {
 // indicating whether the field was present. Unlike FormValue, callers can
 // distinguish a missing field from an empty value.
 func (c *Context) FormValueOK(name string) (string, bool) {
+	if keptContextCheck {
+		c.panicIfKept("FormValueOK")
+	}
 	if err := c.parseForm(); err != nil {
 		return "", false
 	}
@@ -834,6 +948,9 @@ func (c *Context) FormValueOK(name string) (string, bool) {
 
 // FormValues returns all values for the named form field.
 func (c *Context) FormValues(name string) []string {
+	if keptContextCheck {
+		c.panicIfKept("FormValues")
+	}
 	if err := c.parseForm(); err != nil {
 		return nil
 	}
@@ -844,6 +961,9 @@ func (c *Context) FormValues(name string) []string {
 // Returns [HTTPError] with status 400 if the request is not multipart or
 // the field is missing.
 func (c *Context) FormFile(name string) (multipart.File, *multipart.FileHeader, error) {
+	if keptContextCheck {
+		c.panicIfKept("FormFile")
+	}
 	if err := c.parseForm(); err != nil {
 		return nil, nil, err
 	}
@@ -864,6 +984,9 @@ func (c *Context) FormFile(name string) (multipart.File, *multipart.FileHeader, 
 // MultipartForm returns the parsed multipart form, including file uploads.
 // Returns [HTTPError] with status 400 if the request is not multipart.
 func (c *Context) MultipartForm() (*multipart.Form, error) {
+	if keptContextCheck {
+		c.panicIfKept("MultipartForm")
+	}
 	if err := c.parseForm(); err != nil {
 		return nil, err
 	}
@@ -929,17 +1052,28 @@ func (c *Context) parseFormBody() error {
 // io_uring and Adaptive the names and values are views of the connection's
 // receive buffer (see the package documentation). Copy what you keep.
 func (c *Context) RequestHeaders() [][2]string {
+	if keptContextCheck {
+		c.panicIfKept("RequestHeaders")
+	}
 	return c.stream.GetHeaders()
 }
 
 // RemoteAddr returns the TCP peer address (e.g. "192.168.1.1:54321").
 // Returns empty string if unavailable.
-func (c *Context) RemoteAddr() string { return c.stream.RemoteAddr }
+func (c *Context) RemoteAddr() string {
+	if keptContextCheck {
+		c.panicIfKept("RemoteAddr")
+	}
+	return c.stream.RemoteAddr
+}
 
 // Host returns the request host from the :authority pseudo-header (HTTP/2)
 // or the Host header (HTTP/1.1). If SetHost has been called, the override
 // value is returned instead.
 func (c *Context) Host() string {
+	if keptContextCheck {
+		c.panicIfKept("Host")
+	}
 	if c.hostOverride != "" {
 		return c.hostOverride
 	}
@@ -957,23 +1091,35 @@ func (c *Context) Host() string {
 // SetHost overrides the value returned by Host. This is useful in middleware
 // that normalizes the host (e.g., stripping port, applying X-Forwarded-Host).
 func (c *Context) SetHost(host string) {
+	if keptContextCheck {
+		c.panicIfKept("SetHost")
+	}
 	c.extended = true
 	c.hostOverride = host
 }
 
 // IsWebSocket returns true if the request is a WebSocket upgrade.
 func (c *Context) IsWebSocket() bool {
+	if keptContextCheck {
+		c.panicIfKept("IsWebSocket")
+	}
 	return strings.EqualFold(c.Header("upgrade"), "websocket")
 }
 
 // IsTLS returns true if the request was made over TLS.
 func (c *Context) IsTLS() bool {
+	if keptContextCheck {
+		c.panicIfKept("IsTLS")
+	}
 	return c.Scheme() == "https"
 }
 
 // Protocol returns the HTTP protocol version: "1.1" for HTTP/1.1 or "2"
 // for HTTP/2. Values match the OTel network.protocol.version convention.
 func (c *Context) Protocol() string {
+	if keptContextCheck {
+		c.panicIfKept("Protocol")
+	}
 	if c.stream.ProtoMajor() == 1 {
 		return "1.1"
 	}
@@ -998,6 +1144,9 @@ func (c *Context) Protocol() string {
 // name the client used. A parameter other than the weight on an entry
 // ("gzip;foo=1") ranks that entry below the same coding written without one.
 func (c *Context) AcceptsEncodings(offers ...string) string {
+	if keptContextCheck {
+		c.panicIfKept("AcceptsEncodings")
+	}
 	c.varyOn("Accept-Encoding")
 	return negotiate.Accept(c.Header("accept-encoding"), offers)
 }
@@ -1012,6 +1161,9 @@ func (c *Context) AcceptsEncodings(offers ...string) string {
 // nothing else, and "en;q=0, *" accepts everything but en. A weight of q=0
 // refuses; the name of the weight, "q" or "Q", is not case-sensitive.
 func (c *Context) AcceptsLanguages(offers ...string) string {
+	if keptContextCheck {
+		c.panicIfKept("AcceptsLanguages")
+	}
 	c.varyOn("Accept-Language")
 	return negotiate.Accept(c.Header("accept-language"), offers)
 }

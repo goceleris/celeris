@@ -19,10 +19,24 @@ package testhooks
 import (
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
+
+// ReuseContexts keeps celeris's own test suite on the production path of a
+// [github.com/goceleris/celeris.Context] in a race or validation build: the
+// Context is pooled and reused, as in every other build. Its default, false,
+// is what every other program built with -race or -tags validation gets: a
+// Context is never reused, and a method called on it after its handler
+// returned panics (celeris#1575).
+//
+// Only an init function in a _test.go file of this module sets it, before any
+// Context is acquired; it is never changed while requests are served. A
+// program outside this module cannot import the package, and no environment
+// variable or flag reaches it. In a build without either tag nothing reads it.
+var ReuseContexts atomic.Bool
 
 var (
 	// AcquireContext returns a *celeris.Context from the pool, bound to s.
