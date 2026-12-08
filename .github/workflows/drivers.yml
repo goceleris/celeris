@@ -140,6 +140,13 @@ jobs:
         run: >-
           go test -tags postgres -race -count=1 -timeout=300s
           ./test/conformance/postgres/...
+      # The Pool at the server's connection limit (celeris#1585): a second
+      # server of this version with max_connections=20 on port 5433.
+      - name: Pool at the server's connection limit (max_connections=20)
+        if: matrix.pg == '18.3'
+        env:
+          PG_IMAGE: postgres:${{ matrix.pg }}
+        run: bash .github/scripts/pg-ceiling.sh "$PG_IMAGE"
       - name: pgspec
         run: |
           set -o pipefail
@@ -368,9 +375,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.4"
+      # -v: Valkey is not a server the conformance classifications were made on,
+      # so the known-bug cells are report-only here, and the summary line of the
+      # run (known-bug summary: ... REPORT-ONLY ...) is printed only with -v.
       - name: Conformance (Redis driver against Valkey)
         run: >-
-          go test -tags redis -race -count=1 -timeout=300s
+          go test -tags redis -race -count=1 -timeout=300s -v
           ./test/conformance/redis/...
       - name: redisspec
         run: |

@@ -1042,6 +1042,10 @@ func (s *Server) EngineInfo() *EngineInfo {
 // serving, for about 1.5 s, and only then closes it. PauseAccept blocks
 // for that long, and the server keeps admitting new connections meanwhile.
 //
+// At the connection limit ([Config.MaxConns]) the pause cannot take what is
+// waiting in the accept queue, since that would open connections past the
+// limit: those clients are reset when the listen sockets close.
+//
 // What a pause can still reset: a handshake still in flight when a listen
 // socket closes, which is inherent to closing one, and a client whose
 // retransmitted SYN-ACK is lost or goes unanswered on a lossy path. Set
@@ -1141,7 +1145,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 		if configureFn != nil {
 			configureFn(&cfg)
 		}
-		if errs := cfg.Validate(); len(errs) > 0 {
+		errs := append(cfg.Validate(), s.config.validateOwnFields()...)
+		if len(errs) > 0 {
 			s.startErr = fmt.Errorf("config validation: %w", errors.Join(errs...))
 			return
 		}

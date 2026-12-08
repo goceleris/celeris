@@ -15,6 +15,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
+	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 
@@ -95,6 +96,10 @@ type Engine struct {
 		closeCount atomic.Uint64
 	}
 	once sync.Once
+
+	// limiter is the server-wide connection limit (celeris.Config.MaxConns), nil
+	// when the user set none. Listen wraps the listener in a limitListener.
+	limiter *limit.Limiter
 }
 
 // New creates a new StdEngine.
@@ -109,6 +114,9 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		handler: handler,
 		cfg:     cfg,
 		logger:  cfg.Logger,
+		// The adaptive engine never builds a std engine; a standalone one
+		// builds its limiter from the user's MaxConns, nil when there is none.
+		limiter: cfg.ConnLimit(),
 	}
 	e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
 	e.drainCtx, e.drainCancel = context.WithCancelCause(context.Background())
@@ -147,8 +155,25 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 		// still the only type the h2c front end can serve with, so the two
 		// carry the same waiver. Keep the literal on one line so the waiver
 		// covers it.
-		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
-		httpHandler = &h2cHandler{
+		//
+		// MaxReadFrameSize is the SETTINGS_MAX_FRAME_SIZE the server advertises
+		// and MaxUploadBufferPerStream is its SETTINGS_INITIAL_WINDOW_SIZE, so
+		// Config.MaxFrameSize and Config.InitialWindowSize reach the peer as
+		// they do on the native engines. A zero Config resolves both to 1 MiB,
+		// which is also what x/net advertises when they are left unset, so the
+		// default is unchanged. The connection-level window
+		// (MaxUploadBufferPerConnection) has no Config field and stays x/net's
+		// default. InitialWindowSize is at most 2^31-1 (resource.Config.Validate),
+		// so the int32 conversion holds.
+		//
+		// x/net also enforces the window it advertises, from the moment it
+		// sends SETTINGS, while a client sends its first flight assuming the
+		// protocol default before it has read them: a window below it resets
+		// an upload larger than the window with FLOW_CONTROL_ERROR. So the
+		// window is floored at h2MinStreamWindow.
+		h2Window := max(cfg.InitialWindowSize, h2MinStreamWindow)
+		h2s = &http2.Server{MaxConcurrentStreams: cfg.MaxConcurrentStreams, MaxReadFrameSize: cfg.MaxFrameSize, MaxUploadBufferPerStream: int32(h2Window)} //nolint:staticcheck // SA1019: the type h2cHandler serves with; see the import comment.
+		h2c := &h2cHandler{
 			next:           bridge,
 			h2s:            h2s,
 			priorKnowledge: cfg.Protocol != engine.HTTP1,
@@ -160,6 +185,12 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 				e.metrics.errs.RequestBody.Add(1)
 			},
 		}
+		if e.limiter != nil {
+			// Only with a limit is there a slot to carry onto a hijacked
+			// connection; with none the handler never calls a wrapper.
+			h2c.wrapHijack = e.wrapHijacked
+		}
+		httpHandler = h2c
 	}
 
 	e.server = &http.Server{
@@ -193,6 +224,11 @@ func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 
 	return e, nil
 }
+
+// h2MinStreamWindow is the HTTP/2 default initial stream window (RFC 9113
+// section 6.9.2), the lowest window the std engine advertises: a client may
+// send that much before it has read the server's SETTINGS.
+const h2MinStreamWindow uint32 = 65535
 
 // stdTimeout translates celeris's internal "disabled" encoding into the value
 // net/http actually treats as disabled for the field it is assigned to.
@@ -247,6 +283,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// Wrap the listener so a transient Accept error doesn't tear the whole
 	// server down (see resilientListener).
 	ln = &resilientListener{Listener: ln, logger: e.logger}
+	if e.limiter != nil {
+		// Outside the resilient listener, so its retries after a transient
+		// error are one slot's. The connections it hands out give their slot
+		// back when closed, a hijacked one when the user closes it.
+		ln = newLimitListener(ln, e.limiter)
+	}
 	e.listener.Store(&ln)
 	e.logger.Info("std engine listening", "addr", ln.Addr().String())
 
@@ -518,7 +560,24 @@ func (e *Engine) connStateHook(conn net.Conn, state http.ConnState) {
 		if e.cfg.OnDisconnect != nil {
 			e.safeCallback(e.cfg.OnDisconnect, conn.RemoteAddr().String())
 		}
+		// The slot of Config.MaxConns, after the hook: a connection net/http
+		// reports closed is over. A hijacked one is not: its slot stays held
+		// until the user closes the wrapper the hijack site put on it
+		// (wrapHijacked), so it is not released here.
+		if state == http.StateClosed && e.limiter != nil {
+			e.limiter.Release()
+		}
 	}
+}
+
+// wrapHijacked wraps a connection net/http has handed over (Hijack), so that
+// closing it gives its slot of Config.MaxConns back. With no limit it returns
+// conn unchanged. Every Hijack of this package goes through it.
+func (e *Engine) wrapHijacked(conn net.Conn) net.Conn {
+	if e == nil || e.limiter == nil {
+		return conn
+	}
+	return limit.WrapConn(conn, e.limiter)
 }
 
 // connectCallback runs OnConnect on a helper goroutine that the hook waits

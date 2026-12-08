@@ -589,4 +589,16 @@ type EngineMetrics struct {
 	TransplantResidualPinned    uint64
 	TransplantResidualUnstarted uint64
 	TransplantResidualBusy      uint64
+	// ConnLimitRejected is the cumulative number of connections the io_uring
+	// engine accepted and closed again at once because celeris.Config.MaxConns was
+	// reached. It can be non-zero only on io_uring, with a limit set, and only
+	// from its multishot accept, which is used while the limit is more than the
+	// engine's loops times 4096 above the connections open: a burst larger than
+	// that margin can complete accepts before the loop reacts, and a loop that has
+	// had no completion yet (an idle one) does not know that the other loops have
+	// filled the limit, so its next arrivals are accepted and closed until its
+	// first completion tells it. It is 0 on every other engine, on a server with
+	// no limit, and on the path used within that margin, where a slot is taken
+	// before each accept and the connection waits in the kernel's accept queue.
+	ConnLimitRejected uint64
 }

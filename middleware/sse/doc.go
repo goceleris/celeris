@@ -41,10 +41,14 @@
 //     the queue's drain goroutine, is parked in that write, so returning or
 //     [ClientPolicyClose] cannot end the stream sooner. When Shutdown's budget
 //     runs out, the writes of the streams still running fail too.
-//   - epoll, io_uring and adaptive: [Client.Send] does not wait for a client
-//     that reads nothing, so a write error is not what ends the stream of such
-//     a client, and [ClientPolicyClose] ends it only earlier, when the queue
-//     overflows (a drain goroutine that lags behind the producer).
+//   - epoll, io_uring and adaptive: a write queues and returns, so a client
+//     that reads nothing does not make one fail, and a few events never wait
+//     for it: [Client.Send] in blocking mode, and the queue's drain goroutine
+//     when [Config.OnSlowClient] is set, wait for the client only once more
+//     than 4 MiB of the response are unsent (see "Slow clients" below). Until
+//     then a write error is not what ends the stream of such a client, and
+//     [ClientPolicyClose] ends it only earlier, when the queue overflows (a
+//     drain goroutine that lags behind the producer).
 //     WriteTimeout is the bound when it does not, as "no progress for
 //     WriteTimeout": a client that takes none of the bytes the engine has
 //     queued for it for WriteTimeout is disconnected, which cancels
@@ -122,6 +126,80 @@
 // response headers and no body. [Config.OnConnect] runs for it, and a rejection
 // is handled as for GET; when it accepts, [Config.OnDisconnect] runs right
 // after the headers are sent, and [Config.Handler] does not run.
+//
+// # Slow clients
+//
+// What a producer that is faster than its client meets depends on the engine
+// and the protocol.
+//
+//   - std: a write blocks in the kernel until the client has read, so
+//     [Client.Send] in blocking mode waits for the client, and with
+//     [Config.MaxQueueDepth] the drain goroutine waits, the queue fills and
+//     the policy of [Config.OnSlowClient] runs ([ClientPolicyBlock] makes
+//     Send wait for room). Each write is bounded by WriteTimeout. Nothing
+//     here is paced by the middleware.
+//   - epoll, io_uring and adaptive over HTTP/1.1: a write queues and returns,
+//     and the engine cuts a response when 64 MiB of it are unsent
+//     ([celeris.ErrStreamRefused], the stream ends). The middleware paces the
+//     stream against the client in two cases. [Client.Send] in blocking mode
+//     waits, before it takes an event, while more than 4 MiB of the response
+//     are unsent, until the client has read that down to 1 MiB. With
+//     MaxQueueDepth and OnSlowClient set the drain goroutine waits the same
+//     way, so the queue fills when the client is slow and the policy runs:
+//     [ClientPolicyBlock] makes Send wait for room, [ClientPolicyDrop]
+//     discards the event, [ClientPolicyClose] ends the stream. A wait ends
+//     when [Client.Context] is done (the client left, the handler returned,
+//     [Client.Close]), when the connection ends (the peer closed it, the
+//     server is shutting down, or WriteTimeout, 60 s by default, closed a
+//     peer that took nothing for that long) or when the engine cut the
+//     response, and Send then returns that error and the event was not
+//     taken. With WriteTimeout -1 that stall check is off: a client that
+//     stays connected and reads nothing holds a blocked Send until it leaves
+//     or the context ends. Without OnSlowClient the drain does not wait, a
+//     full queue means drop, and a client that reads more slowly than the
+//     producer writes is cut at 64 MiB unsent. A Send made before the stream
+//     is detached (from [Config.OnConnect]) does not wait. On an event loop
+//     thread (a handler the engine runs inline, on another route) nothing
+//     waits either: a Send or SendComment writes as before, and returns
+//     [celeris.ErrWaitOnLoop] at once when another Send of the Client holds the
+//     stream waiting, or, under [ClientPolicyBlock], when the queue is full,
+//     instead of parking the loop. [Client.WritePreparedEvent] does the same as
+//     Send for the lock, the unsubscribe function of [Broker.Subscribe]
+//     does not wait for its drain goroutine on a loop thread, and a
+//     [Broker.Publish] that has a slow subscriber and an OnSlowSubscriber
+//     policy hands the callbacks to a goroutine and returns (a removed or
+//     closed subscriber may be registered for a moment longer; see
+//     [Broker.PublishPrepared]). The stream's own goroutine, which runs
+//     [Config.Handler], is not on a loop thread.
+//   - [Broker] subscribers on epoll, io_uring and adaptive over HTTP/1.1: the
+//     subscriber's own drain goroutine waits for a client that is behind. It
+//     looks at the client's backlog once per megabyte it writes, not per
+//     event, and when more than 4 MiB of the response are unsent it waits
+//     until the client has read that down to 1 MiB. The subscriber's queue
+//     then fills and the [BrokerConfig.OnSlowSubscriber] policy runs
+//     ([BrokerPolicyDrop], which is also the default when no callback is set,
+//     [BrokerPolicyRemove], [BrokerPolicyClose]), so the engine holds a few
+//     MiB for a slow client and not the 64 MiB at which it cuts a stream. With
+//     no callback the default Drop discards the events of such a client, and
+//     [Broker.DroppedEvents] counts them. The wait is in the drain: a [Broker]
+//     has no block policy, and [Broker.Publish] does not wait for a drain or a
+//     client, except that off an event loop thread it waits for the
+//     OnSlowSubscriber callbacks, and a callback that writes to its Client
+//     waits for the drain's wait. The wait ends as the waits of [Client.Send] do
+//     (the context, the connection, the engine's cut), and a subscriber the
+//     policy Remove took out, or a closed [Broker], writes out what is queued at
+//     the client's pace, as on std: the handler's unsubscribe, off a loop
+//     thread, joins that, and can last until the client has read the queue,
+//     until WriteTimeout ends it, or without end with WriteTimeout -1. While the
+//     drain waits it holds the Client's lock: off a loop thread a
+//     [Client.Send], [Client.SendComment], [Client.WritePreparedEvent] or
+//     heartbeat write of that Client queues behind it; on one they return
+//     [celeris.ErrWaitOnLoop]. On std and over HTTP/2 the drain does not add a
+//     wait.
+//   - HTTP/2 (h2c) on epoll, io_uring and adaptive: an event written from the
+//     worker pool, the route marked Async, waits for the peer's flow-control
+//     window in the write itself, bounded by WriteTimeout, and the middleware
+//     adds no wait.
 //
 // # Documentation
 //

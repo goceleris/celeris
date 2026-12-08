@@ -64,6 +64,28 @@ jobs:
         run: go -C .github/tools run ./apidump
       - name: apidump's own tests
         run: go -C .github/tools test -count=1 ./apidump
+      # The packages in api/beta.list are beta (GOVERNANCE.md, Compatibility):
+      # their API may change in a minor release, so a change to them is not
+      # refused. This step lists it, in the log and the job summary, for the
+      # release notes. It reads the committed api/ files, which the step above
+      # has just shown to be current, and never fails the job.
+      - name: Beta API changes, reported and not gated
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          go -C .github/tools run ./apidump -beta-since "$BASE_SHA"
+      # Some request-path functions sit close to the compiler's inlining budget
+      # (SetHeaderTrust is at cost 79 of 80). A change that pushes one over it
+      # turns every caller's inlined copy into a call and no test fails; this
+      # step fails instead. The functions are listed in .github/inline-guard.list
+      # (the reason each one is listed is named there).
+      - name: Inlining guard
+        run: .github/scripts/inline-guard.sh
+      - name: Inlining guard's own test
+        run: .github/scripts/inline-guard-test.sh
       # `mage tools` keeps an h2spec on PATH that says 2.6.0 unless its build
       # info names another version of h2spec's module (celeris#890). No go
       # test reaches magefiles, so this runs the real target on stand-ins.
@@ -343,12 +365,19 @@ jobs:
           #     "celeris#662 tcp_synack_retries=0 guard" sets it and forbids the skip.
           #   * TestProbeNonLinux and TestValidateEngineRequiresLinux: they check
           #     the behaviour on other operating systems, so they skip on Linux.
+          #   * the six native subtests of TestDetachAfterTakingTheWriterWhileAWriteIsParked
+          #     (epoll, iouring, adaptive; WriteTimeout -1ns and 1s): under -race the
+          #     native engines report their own write hook against the goroutine's
+          #     write in that order (celeris#1577), so they skip here; the step
+          #     "celeris#1577 native Detach-after-writer order, without -race" below runs
+          #     them and forbids the skip. Whichever of #1571 and #1583 merges second
+          #     removes this entry (with #1583 the order is safe under -race).
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -1434,12 +1463,17 @@ jobs:
           # exists for). Every such file must belong to an entry. test/server's
           # race761_off_test.go is the one that holds no guard: it only sets a constant
           # (raceOn761 = false) that makes the large-response tests run full size.
+          # The root package's detach_race_off_linux_test.go is the same kind: it only
+          # sets detachRaceOn = false, and the test that reads it
+          # (TestDetachAfterTakingTheWriterWhileAWriteIsParked) runs without -race in the
+          # step "celeris#1577 native Detach-after-writer order" (celeris#1577).
           declare -A listed=()
           for entry in "${entries[@]}"; do listed[${entry%% *}]=${entry#* }; done
           undiscovered=0
           while IFS= read -r f; do
             dir=$(dirname "$f")
             if [ "$dir" = test/server ]; then continue; fi
+            if [ "$f" = detach_race_off_linux_test.go ]; then continue; fi
             if [ -z "${listed[$dir]+set}" ]; then
               echo "$f is a //go:build !race test file of a package that the entries do not list"
               undiscovered=1
@@ -1519,6 +1553,33 @@ jobs:
             echo "expected $top to run once and PASS with its 48 subtests and no FAIL or SKIP line, on io_uring engines of several workers --"
             echo "was the test renamed or removed, did a case skip or fail, did a case change (the count of 48 is in the test's loops),"
             echo "or did the runner fund one worker (memlock not raised, or one CPU)?"
+            exit 1
+          fi
+      # celeris#1577: TestDetachAfterTakingTheWriterWhileAWriteIsParked takes the
+      # StreamWriter, has a goroutine write, then Detaches. Under -race its six native
+      # subtests skip (the race detector reports the engine's own write hook against
+      # the goroutine's write in that order; #1583 makes it safe). This step runs the
+      # test WITHOUT -race, with memlock raised so io_uring starts, and forbids the
+      # skip: the 6 native subtests and the 4 std ones all PASS, no SKIP, no FAIL.
+      - name: celeris#1577 native Detach-after-writer order, without -race (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          top='TestDetachAfterTakingTheWriterWhileAWriteIsParked'
+          go test -count=1 -timeout=300s -v -run "^${top}\$" . 2>&1 | tee /tmp/detach1577.log
+          ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/detach1577.log || true)
+          passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/detach1577.log || true)
+          native=$(grep -cE "^    --- PASS: ${top}/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s) \(" /tmp/detach1577.log || true)
+          subs=$(grep -cE "^    --- PASS: ${top}/" /tmp/detach1577.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL' /tmp/detach1577.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/detach1577.log)
+          echo "celeris#1577 detach-after-writer: RUN $ran PASS $passed (want 1), native subtests PASS $native (want 6), all subtests PASS $subs (want 10), FAIL lines $failed, SKIP lines $skipped"
+          if [ "$ran" -ne 1 ] || [ "$passed" -ne 1 ] || [ "$native" -ne 6 ] || [ "$subs" -ne 10 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $top to run once and PASS with its 6 native and 4 std subtests and no FAIL or SKIP line --"
+            echo "was the test renamed or removed, did a case skip or fail, or did its cases change?"
             exit 1
           fi
       # celeris#890 (celeris#968): -tags http2legacy, x/net's own HTTP/2 server
@@ -2611,7 +2672,7 @@ jobs:
   # AsyncHandlers arm of TestH2CUnmatchedThroughTimeoutSingleflight836
   # (AsyncHandlers: !raceOn761) never ran in CI. This job builds the test binary
   # without -race and without coverage (race761_off_test.go makes raceOn761
-  # false) and runs the eight tests that read lean761(), n836() or raceOn761,
+  # false) and runs the nine tests that read lean761(), n836() or raceOn761,
   # by name, with memlock raised (they start io_uring engines), -v, and a tally
   # by name: each must run once and PASS, with no SKIP line. The script prints
   # the wall time and the peak resident set of the test process, so a log says
@@ -2642,6 +2703,7 @@ jobs:
             TestH2DetachedContextIsItsRequests836
             TestH2InlineCleanupDoesNotReleaseAReusedStream947
             TestH2CUnmatchedThroughTimeoutSingleflight836
+            TestWaitDrainLargeStreams
           )
           regex=$(IFS='|'; echo "${tests[*]}")
           # Discovery: a Test function of ./test/server that reads lean761(), raceOn761, n836() or
@@ -2858,6 +2920,13 @@ jobs:
             echo "expected no SKIP line -- a skip is not coverage"
             exit 1
           fi
+      # The Pool at the server's connection limit (celeris#1585): a second
+      # PostgreSQL 18.3 with max_connections=20 (a service cannot take server
+      # arguments), 40 calls against it, a limit raised while running, and no
+      # connection obtainable. Named tally, no SKIP.
+      - name: Postgres pool at the server's connection limit (max_connections=20)
+        shell: bash
+        run: bash .github/scripts/pg-ceiling.sh postgres:18.3
       # Since v1.6.0 a database/sql Connector dials direct connections unless it
       # has WithStreaming (or streaming=true in the DSN): the event-loop path is
       # an option, and the steps above no longer run it. The fixes made on that
