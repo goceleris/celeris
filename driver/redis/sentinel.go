@@ -30,7 +30,11 @@ type SentinelConfig struct {
 	// DB is the database index applied via SELECT on the master.
 	DB int
 
-	PoolSize         int
+	PoolSize int
+	// MaxIdlePerWorker bounds each worker's idle list on the master's client
+	// ([Config].MaxIdlePerWorker). Zero or a negative value leaves the
+	// default: unlike [WithMaxIdlePerWorker], a negative value here does not
+	// lift the cap.
 	MaxIdlePerWorker int
 	// DialTimeout bounds each new connection's TCP connect and, separately,
 	// its handshake; default 5s. See [Config].DialTimeout. It also bounds the
