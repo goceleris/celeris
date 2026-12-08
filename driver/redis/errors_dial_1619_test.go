@@ -62,30 +62,30 @@ func onlyDialsLeft1619(t *testing.T, cc *ClusterClient, addr string) {
 	var err error
 	for range 1000 {
 		err = n.client.Ping(ctx)
-		var d *dialError
-		if errors.As(err, &d) {
+		if isDialFailure(err) {
 			return
 		}
 	}
 	t.Fatalf("PINGs to the dead node %s never had to dial: last %v", addr, err)
 }
 
-// A failed dial is still a net.Error, as the cause was on main: a caller's
-// err.(net.Error) and its Timeout keep working.
+// A failed dial whose cause is a net.Error is still one, as the cause was on main:
+// a caller's err.(net.Error) and its Timeout keep working.
 func TestDialErrorIsANetError1619(t *testing.T) {
-	timeout := dialFailed(&net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded})
+	cause := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	timeout := dialFailed(cause)
 	ne, ok := timeout.(net.Error)
 	if !ok || !ne.Timeout() {
 		t.Errorf("a dial that timed out: net.Error %v, Timeout %v; want true, true", ok, ok && ne.Timeout())
 	}
-	plain := dialFailed(errors.New("plain"))
-	if ne, ok := plain.(net.Error); !ok || ne.Timeout() {
-		t.Errorf("a dial with a plain cause: net.Error %v, want true with Timeout false", ok)
-	}
 	// Temporary is forwarded too (through its own interface: net.Error.Temporary
 	// is deprecated).
-	if tmp, ok := plain.(interface{ Temporary() bool }); !ok || tmp.Temporary() {
-		t.Errorf("a dial with a plain cause: Temporary method %v, want present and false", ok)
+	tmp, ok := timeout.(interface{ Temporary() bool })
+	if want := error(cause).(interface{ Temporary() bool }).Temporary(); !ok || tmp.Temporary() != want {
+		t.Errorf("a dial that timed out: Temporary method %v, want present and %v (the cause's)", ok, want)
+	}
+	if !isDialFailure(timeout) || !isDialFailure(dialFailed(errors.New("plain"))) {
+		t.Error("a failed dial, net.Error or not, is not recognised as one")
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

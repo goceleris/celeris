@@ -98,36 +98,60 @@ func acquireRefused(err error) bool {
 // connection the pool has handed out. A ClusterClient retries a command on the
 // slot's new primary only after an error that proves this (sentNothing).
 // Error and Unwrap are those of the dial's own error, so errors.Is and
-// errors.As see the cause as before. It is a net.Error whose Timeout and
-// Temporary are the cause's (false when the cause has none), so a caller's
-// err.(net.Error) still matches a failed dial; a direct assertion to the
-// cause's own type (err.(*net.OpError)) does not: use errors.As.
+// errors.As see the cause as before. A dialError is not a net.Error: its cause
+// is not one either (a server reply in the handshake such as -WRONGPASS, or a
+// handshake timeout), and a caller's err.(net.Error) answers as it did for the
+// cause. A cause that is a net.Error is wrapped in netDialError instead.
 type dialError struct{ err error }
 
 func (e *dialError) Error() string { return e.err.Error() }
 
 func (e *dialError) Unwrap() error { return e.err }
 
-// Timeout reports the cause's Timeout, as net.Error.
-func (e *dialError) Timeout() bool {
-	t, ok := e.err.(interface{ Timeout() bool })
-	return ok && t.Timeout()
+// dialFailure marks a failed dial (dialFailureMark).
+func (e *dialError) dialFailure() {}
+
+// netDialError is a dialError whose cause is a net.Error (a failed TCP
+// connect, a dial cut by its context). It is a net.Error with the cause's
+// Timeout and Temporary, so a caller's err.(net.Error) answers as it did for
+// the cause.
+type netDialError struct {
+	dialError
+	ne net.Error
 }
 
-// Temporary reports the cause's Temporary, as net.Error.
-func (e *dialError) Temporary() bool {
-	t, ok := e.err.(interface{ Temporary() bool })
-	return ok && t.Temporary()
+// Timeout reports the cause's Timeout.
+func (e *netDialError) Timeout() bool { return e.ne.Timeout() }
+
+// Temporary reports the cause's Temporary (net.Error.Temporary is deprecated;
+// it is forwarded so that the wrapper answers as the cause did).
+func (e *netDialError) Temporary() bool {
+	return e.ne.(interface{ Temporary() bool }).Temporary()
 }
 
-var _ net.Error = (*dialError)(nil)
+var _ net.Error = (*netDialError)(nil)
 
-// dialFailed marks err as the error of a dial (dialError). It is out of line
-// and called only on the error branch of a pool's dial.
+// dialFailureMark is the method set of both dial error types.
+type dialFailureMark interface{ dialFailure() }
+
+// dialFailed marks err as the error of a dial: a netDialError when err is a
+// net.Error, a dialError otherwise, so that err.(net.Error) answers as it does
+// for err. It is out of line and called only on the error branch of a pool's
+// dial.
 //
 //go:noinline
 func dialFailed(err error) error {
+	if ne, ok := err.(net.Error); ok {
+		return &netDialError{dialError: dialError{err: err}, ne: ne}
+	}
 	return &dialError{err: err}
+}
+
+// isDialFailure reports whether err is, or wraps, the error of a failed dial
+// (dialFailed).
+func isDialFailure(err error) bool {
+	var m dialFailureMark
+	return errors.As(err, &m)
 }
 
 // sentNothing reports whether err proves that the command it ended was never
@@ -143,8 +167,7 @@ func sentNothing(err error) bool {
 	if acquireRefused(err) {
 		return true
 	}
-	var d *dialError
-	return errors.As(err, &d)
+	return isDialFailure(err)
 }
 
 // refusedCause is the error an open ClusterClient or SentinelClient returns for
