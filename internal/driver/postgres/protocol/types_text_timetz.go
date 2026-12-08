@@ -48,5 +48,5 @@ func decodeTimetzBinary(src []byte) (driver.Value, error) {
 }
 
 func init() {
-	RegisterType(&TypeCodec{OID: OIDTimetz, Name: "timetz", DecodeBinary: decodeTimetzBinary, ScanType: reflect.TypeOf("")})
+	RegisterType(&TypeCodec{OID: OIDTimetz, Name: "timetz", DecodeBinary: decodeTimetzBinary, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")})
 }

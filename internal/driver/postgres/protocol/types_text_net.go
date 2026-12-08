@@ -128,6 +128,6 @@ func appendIPv6(dst, a []byte) []byte {
 }
 
 func init() {
-	RegisterType(&TypeCodec{OID: OIDInet, Name: "inet", DecodeBinary: decodeInetBinary, ScanType: reflect.TypeOf("")})
-	RegisterType(&TypeCodec{OID: OIDCidr, Name: "cidr", DecodeBinary: decodeCidrBinary, ScanType: reflect.TypeOf("")})
+	RegisterType(&TypeCodec{OID: OIDInet, Name: "inet", DecodeBinary: decodeInetBinary, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")})
+	RegisterType(&TypeCodec{OID: OIDCidr, Name: "cidr", DecodeBinary: decodeCidrBinary, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")})
 }

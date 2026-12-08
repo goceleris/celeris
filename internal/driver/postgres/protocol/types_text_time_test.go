@@ -35,7 +35,9 @@ func TestDecodeTimeBinary(t *testing.T) {
 			t.Errorf("% x: got %v, want an error", bad, v)
 		}
 	}
-	if LookupOID(OIDTime).DecodeText != nil {
-		t.Error("time has no text decoder: the simple protocol's text is returned as it is")
+	// The text path (simple protocol) is the server's text as a string, the Go
+	// type of the binary decoder.
+	if v, err := LookupOID(OIDTime).DecodeText([]byte("12:34:56.789")); err != nil || v != "12:34:56.789" {
+		t.Errorf("time text: got %#v err %v, want the string", v, err)
 	}
 }

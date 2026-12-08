@@ -306,3 +306,163 @@ func TestStreamedRowBytesOfTheEightAreWireBytes(t *testing.T) {
 		_ = rows.Close()
 	}
 }
+
+// decodedFixtures are the eight decoded types: their wire bytes, the server's
+// text for the same value (the default settings) and the value both decoders
+// give (a string, an int64 for oid).
+var decodedFixtures = []struct {
+	oid  uint32
+	name string
+	wire []byte
+	text string
+	any  any
+}{
+	{protocol.OIDOid, "oid", []byte{0xff, 0xff, 0xff, 0xff}, "4294967295", int64(4294967295)},
+	{protocol.OIDTime, "time", []byte{0, 0, 0, 0x0a, 0x8b, 0xe6, 0x26, 0x08}, "12:34:56.789", "12:34:56.789"},
+	{protocol.OIDInet, "inet", []byte{2, 24, 0, 4, 192, 168, 1, 5}, "192.168.1.5/24", "192.168.1.5/24"},
+	{protocol.OIDInet, "inet /32", []byte{2, 32, 0, 4, 10, 0, 0, 1}, "10.0.0.1", "10.0.0.1"},
+	{protocol.OIDCidr, "cidr", []byte{2, 8, 1, 4, 10, 0, 0, 0}, "10.0.0.0/8", "10.0.0.0/8"},
+	{protocol.OIDMacaddr, "macaddr", []byte{8, 0, 0x2b, 1, 2, 3}, "08:00:2b:01:02:03", "08:00:2b:01:02:03"},
+	{protocol.OIDMacaddr8, "macaddr8", []byte{8, 0, 0x2b, 1, 2, 3, 4, 5}, "08:00:2b:01:02:03:04:05", "08:00:2b:01:02:03:04:05"},
+	// timetz and interval wire forms are 12 and 16 bytes.
+	{protocol.OIDTimetz, "timetz", []byte{0, 0, 0, 0x0a, 0x8b, 0xe6, 0x26, 0x08, 0xff, 0xff, 0xb2, 0xa8}, "12:34:56.789+05:30", "12:34:56.789+05:30"},
+	{protocol.OIDInterval, "interval", []byte{0x00, 0x00, 0x00, 0x01, 0xb8, 0x1e, 0xe6, 0x00, 0, 0, 0, 1, 0, 0, 0, 0}, "1 day 02:03:04", "1 day 02:03:04"},
+}
+
+// The text result format (simple protocol, no arguments) and the binary one (a
+// query with arguments) give the same decoded value, Go type included: an *any,
+// a custom sql.Scanner and database/sql get it on both paths, as for int4. A
+// *[]byte keeps the raw cell: the wire bytes in binary, the text in text.
+func TestDecodedTypesSameValueOnBothPaths(t *testing.T) {
+	for _, c := range decodedFixtures {
+		codec := protocol.LookupOID(c.oid)
+		binCol := protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatBinary}
+		txtCol := protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatText}
+		bv, err := decodeToValue(c.wire, codec, binCol, false)
+		if err != nil {
+			t.Fatalf("%s binary: %v", c.name, err)
+		}
+		tv, err := decodeToValue([]byte(c.text), codec, txtCol, true)
+		if err != nil {
+			t.Fatalf("%s text: %v", c.name, err)
+		}
+		if bv != c.any || tv != c.any {
+			t.Errorf("%s: binary path %#v, text path %#v, want %#v on both", c.name, bv, tv, c.any)
+		}
+		for _, path := range []struct {
+			raw  []byte
+			col  protocol.ColumnDesc
+			text bool
+			name string
+		}{{c.wire, binCol, false, "binary"}, {[]byte(c.text), txtCol, true, "text"}} {
+			var a any
+			if err := scanRaw(&a, path.raw, codec, path.col, path.text); err != nil || a != c.any {
+				t.Errorf("%s %s into *any: %#v err %v, want %#v", c.name, path.name, a, err, c.any)
+			}
+			var sc bytesScanner
+			if err := scanRaw(&sc, path.raw, codec, path.col, path.text); err != nil || sc.got != c.any {
+				t.Errorf("%s %s into a custom Scanner: %#v err %v, want %#v", c.name, path.name, sc.got, err, c.any)
+			}
+			var str string
+			if err := scanRaw(&str, path.raw, codec, path.col, path.text); err != nil || str != c.text {
+				t.Errorf("%s %s into *string: %q err %v, want %q", c.name, path.name, str, err, c.text)
+			}
+			var b []byte
+			if err := scanRaw(&b, path.raw, codec, path.col, path.text); err != nil || !slices.Equal(b, path.raw) {
+				t.Errorf("%s %s into *[]byte: %q err %v, want the raw cell %q", c.name, path.name, b, err, path.raw)
+			}
+		}
+	}
+}
+
+// A streamed row in text format (the simple protocol, 64 rows or more on the
+// event loop): a *[]byte of the eight holds the server's text, as buffered,
+// while a *string, an *any and a custom Scanner get the decoded value. An oid
+// is an int64 on this path, which convertAssign cannot store into a *[]byte, so
+// the raw cell is what the *[]byte must get.
+func TestStreamedTextRowBytesOfTheEightAreTheText(t *testing.T) {
+	for _, c := range []struct {
+		oid  uint32
+		text string
+		any  any
+	}{
+		{protocol.OIDOid, "4294967295", int64(4294967295)},
+		{protocol.OIDTime, "12:34:56.789", "12:34:56.789"},
+		{protocol.OIDInet, "192.168.1.5/24", "192.168.1.5/24"},
+		{protocol.OIDInterval, "1 year 2 mons -3 days +04:05:06.789", "1 year 2 mons -3 days +04:05:06.789"},
+	} {
+		rowCh := make(chan [][]byte, 1)
+		rowCh <- [][]byte{[]byte(c.text)}
+		close(rowCh)
+		doneCh := make(chan struct{})
+		close(doneCh)
+		var errVal atomic.Pointer[error]
+		sr := &streamRows{
+			columns:    []protocol.ColumnDesc{{Name: "v", TypeOID: c.oid, FormatCode: protocol.FormatText}},
+			codecs:     []*protocol.TypeCodec{protocol.LookupOID(c.oid)},
+			rowCh:      rowCh,
+			doneCh:     doneCh,
+			errVal:     &errVal,
+			textFormat: true,
+		}
+		rows := acquireRows(sr, nil, nil)
+		if !rows.Next() {
+			t.Fatalf("oid %d: no row", c.oid)
+		}
+		var b []byte
+		if err := rows.Scan(&b); err != nil || string(b) != c.text {
+			t.Errorf("oid %d streamed text into *[]byte: %q err %v, want the text %q", c.oid, b, err, c.text)
+		}
+		var s string
+		if err := rows.Scan(&s); err != nil || s != c.text {
+			t.Errorf("oid %d streamed text into *string: %q err %v, want %q", c.oid, s, err, c.text)
+		}
+		var a any
+		if err := rows.Scan(&a); err != nil || a != c.any {
+			t.Errorf("oid %d streamed text into *any: %#v err %v, want %#v", c.oid, a, err, c.any)
+		}
+		var sc bytesScanner
+		if err := rows.Scan(&sc); err != nil || sc.got != c.any {
+			t.Errorf("oid %d streamed text into a custom Scanner: %#v err %v, want %#v", c.oid, sc.got, err, c.any)
+		}
+		_ = rows.Close()
+	}
+}
+
+// An oid on the text path (simple protocol) into the numeric destinations, as
+// measured: *int64, *float64 and *bool take the number (the text decoder gives
+// an int64), *int32 takes it up to 2^31-1 and is a range error above, and
+// *uint32 stays an error on this path (unsupported scan dest type).
+func TestOidTextIntoNumericDestinations(t *testing.T) {
+	codec := protocol.LookupOID(protocol.OIDOid)
+	col := protocol.ColumnDesc{TypeOID: protocol.OIDOid, FormatCode: protocol.FormatText}
+	scan := func(dest any, txt string) error { return scanRaw(dest, []byte(txt), codec, col, true) }
+	for _, c := range []struct {
+		txt string
+		n   int64
+	}{{"26", 26}, {"4294967295", 4294967295}} {
+		var i64 int64
+		if err := scan(&i64, c.txt); err != nil || i64 != c.n {
+			t.Errorf("%s into *int64: %d err %v", c.txt, i64, err)
+		}
+		var f float64
+		if err := scan(&f, c.txt); err != nil || f != float64(c.n) {
+			t.Errorf("%s into *float64: %v err %v", c.txt, f, err)
+		}
+		var b bool
+		if err := scan(&b, c.txt); err != nil || !b {
+			t.Errorf("%s into *bool: %v err %v", c.txt, b, err)
+		}
+		var u uint32
+		if err := scan(&u, c.txt); err == nil {
+			t.Errorf("%s into *uint32: %d, want the unsupported-destination error", c.txt, u)
+		}
+	}
+	var i32 int32
+	if err := scan(&i32, "26"); err != nil || i32 != 26 {
+		t.Errorf("26 into *int32: %d err %v", i32, err)
+	}
+	if err := scan(&i32, "4294967295"); err == nil || !strings.Contains(err.Error(), "out of range for int32") {
+		t.Errorf("4294967295 into *int32: %d err %v, want a range error", i32, err)
+	}
+}

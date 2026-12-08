@@ -36,6 +36,6 @@ func decodeMacBinary(name string, src []byte, n int) (driver.Value, error) {
 }
 
 func init() {
-	RegisterType(&TypeCodec{OID: OIDMacaddr, Name: "macaddr", DecodeBinary: decodeMacaddrBinary, ScanType: reflect.TypeOf("")})
-	RegisterType(&TypeCodec{OID: OIDMacaddr8, Name: "macaddr8", DecodeBinary: decodeMacaddr8Binary, ScanType: reflect.TypeOf("")})
+	RegisterType(&TypeCodec{OID: OIDMacaddr, Name: "macaddr", DecodeBinary: decodeMacaddrBinary, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")})
+	RegisterType(&TypeCodec{OID: OIDMacaddr8, Name: "macaddr8", DecodeBinary: decodeMacaddr8Binary, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")})
 }

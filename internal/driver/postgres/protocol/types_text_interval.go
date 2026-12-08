@@ -126,5 +126,5 @@ func decodeInterval(src []byte, infinity bool) (driver.Value, error) {
 }
 
 func init() {
-	RegisterType(&TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinary, ScanType: reflect.TypeOf("")})
+	RegisterType(&TypeCodec{OID: OIDInterval, Name: "interval", DecodeBinary: decodeIntervalBinary, DecodeText: decodeTextAsString, ScanType: reflect.TypeOf("")})
 }

@@ -986,11 +986,13 @@ func (r *Rows) Scan(dest ...any) error {
 			if sr.codecs[i] != nil && isTimeOID(sr.codecs[i].OID) && rawCellGuard(dest[i], sr.current[i], sr.codecs[i], binaryFmt) {
 				continue
 			}
-			// A *[]byte holds the wire bytes of the types that have a binary-to-text
-			// decoder, as on the buffered path (scanRaw): r.current holds the decoded
-			// value here, which is the text. Only these eight types: any other coded
-			// type keeps what this path has always given it.
-			if d, ok := dest[i].(*[]byte); ok && binaryFmt && sr.codecs[i] != nil && isBinaryTextOID(sr.codecs[i].OID) {
+			// A *[]byte holds the raw cell of the types that have a binary-to-text
+			// decoder, as on the buffered path (scanRaw): the wire bytes in binary
+			// format, the server's text in text format. r.current holds the decoded
+			// value here (a string, an int64 for oid), in either format. Only these
+			// eight types: any other coded type keeps what this path has always
+			// given it.
+			if d, ok := dest[i].(*[]byte); ok && sr.codecs[i] != nil && isBinaryTextOID(sr.codecs[i].OID) {
 				*d = append((*d)[:0:0], sr.current[i]...)
 				continue
 			}
@@ -1298,9 +1300,9 @@ func decodeTextInto(dest any, raw []byte, codec *protocol.TypeCodec) (bool, erro
 // textFormErr is the error of a failed integer parse of a text-format cell. For
 // the types whose binary form decodes to its text (time, timetz, interval,
 // inet, cidr, macaddr, macaddr8) the text is not a number and never was one: the
-// cell falls back to the generic conversion, whose error is the one these types
-// gave before they had a codec (the simple protocol's result for them is
-// untouched by the binary-to-text codecs). Only the failure path asks, so the
+// cell falls back to the generic conversion of the decoded value (the text as a
+// string, from the type's text decoder), whose error says the string is not a
+// number, as on a query with arguments. Only the failure path asks, so the
 // integer hot path is unchanged.
 func textFormErr(codec *protocol.TypeCodec, err error) (bool, error) {
 	switch codec.OID {

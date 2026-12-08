@@ -61,9 +61,17 @@
 // with no leading number (a pooler's own string) leaves the reading as it was (a
 // connection that never had a parsable report reads as 17). Only the
 // all-maximum interval depends on it. None of the eight
-// depends on DateStyle or TimeZone. The simple protocol is unchanged: a
-// statement without arguments returns the server's text, and an *any there is
-// that text as a []byte. An interval, time or timetz is not decoded to a Go time
+// depends on DateStyle or TimeZone. A statement without arguments (the simple
+// protocol) returns the server's text, and the driver decodes it to the same Go
+// type as on a query with arguments: an *any, a custom sql.Scanner and a
+// database/sql any get a string (oid: an int64, read over the whole unsigned
+// range; a text that is not an oid is an error) on both paths, as for int4 or
+// numeric. A *string gets the text on both; a *[]byte gets the bytes as the
+// server sent them, the wire bytes with arguments and the text without. Under
+// the default IntervalStyle (postgres) an interval is the same string on both
+// paths; under another IntervalStyle the simple protocol gives the session's
+// form (P1Y2M-3DT4H5M6.789S under iso_8601) and a query with arguments the
+// postgres form. An interval, time or timetz is not decoded to a Go time
 // or duration: scan it into a string, or cast it in the query
 // (EXTRACT(EPOCH FROM ...)). Arrays of these types have no decoder and are
 // read as the types below.
@@ -79,7 +87,9 @@
 // index 0, name "macaddr": unsupported Scan, storing driver.Value type string into
 // type *net.HardwareAddr. It returned the address in v1.5.x, when the driver
 // handed database/sql the binary wire bytes; the driver hands database/sql a
-// string now, which is what makes a *string right. The native Pool has never
+// string now, which is what makes a *string right. A statement without
+// arguments gives the same error now (it stored the text's ASCII bytes, not the
+// address, before). The native Pool has never
 // accepted a *net.HardwareAddr or a *net.IP (unsupported scan dest type), and
 // keeps the wire bytes in a *[]byte.
 //
