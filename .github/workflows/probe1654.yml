@@ -19,7 +19,7 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -71,6 +71,6 @@ jobs:
         run: |
           set -o pipefail
           sysctl net.ipv6.bindv6only || true
-          go test -v -count=3 -timeout=300s -run '^TestD1b1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-d1b.log
+          go test -v -count=3 -timeout=2700s -run '^TestD1b1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-d1b.log
           echo "---- PROBE1654 D1B table ----"
           grep -E 'PROBE1654 D1B |PROBE1654 kernel|--- (PASS|FAIL|SKIP)' /tmp/probe1654-d1b.log

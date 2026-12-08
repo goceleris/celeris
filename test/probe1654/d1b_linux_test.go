@@ -158,6 +158,10 @@ func cSequence(sh d1bShape, h net.Listener, port int) string {
 	drained := 0
 	_ = rc.Control(func(fd uintptr) {
 		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 0)
+		// The holder's copy was passed through os/exec, whose Fd() put the
+		// shared file description into blocking mode: without this the
+		// drain's accept4 blocks on an empty queue (run 48169013783).
+		_ = unix.SetNonblock(int(fd), true)
 		for {
 			nfd, _, err := unix.Accept4(int(fd), unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
 			if err != nil {
@@ -219,7 +223,17 @@ func laterBind(sh d1bShape, port int) string {
 	if err := cmd.Start(); err != nil {
 		return "child:" + err.Error()
 	}
-	defer func() { _ = stdin.Close(); _ = cmd.Wait() }()
+	defer func() {
+		_ = stdin.Close()
+		waited := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(waited) }()
+		select {
+		case <-waited:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-waited
+		}
+	}()
 	verdict := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(stdout)
@@ -280,19 +294,59 @@ func laterBind(sh d1bShape, port int) string {
 	return strings.Join(parts, " ")
 }
 
-func holdCopyD1b(t *testing.T, h net.Listener) func() {
+// holdCopyD1b starts the holder: a process with a copy of h that never
+// accepts. It returns the func that ends it.
+func holdCopyD1b(h net.Listener) (func(), error) {
 	f, err := h.(*net.TCPListener).File()
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	cmd := exec.Command("sleep", "120")
 	cmd.ExtraFiles = []*os.File{f}
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()
-		t.Fatalf("holder: %v", err)
+		return nil, err
 	}
 	_ = f.Close()
-	return func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+	return func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }, nil
+}
+
+// d1bCaseCap bounds one (shape, case) row; a row past it prints TIMEOUT and
+// the test goes on.
+const d1bCaseCap = 45 * time.Second
+
+func runD1bCase(sh d1bShape, cs string, stops chan<- func()) string {
+	h, err := sh.listen()
+	if err != nil {
+		return "cannot-listen:" + err.Error()
+	}
+	port := h.Addr().(*net.TCPAddr).Port
+	v6only := ""
+	if sh.family == 6 {
+		rc, _ := h.(*net.TCPListener).SyscallConn()
+		_ = rc.Control(func(fd uintptr) {
+			v, _ := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY)
+			v6only = fmt.Sprintf(" handed=%v IPV6_V6ONLY=%d", h.Addr(), v)
+		})
+	}
+	stop, err := holdCopyD1b(h)
+	if err != nil {
+		_ = h.Close()
+		return "holder:" + err.Error()
+	}
+	stops <- stop
+	var seq, reset string
+	if cs == "control" {
+		_ = h.Close() // main: the handed listener closed, nothing bound beside it
+		seq = "main-close-only"
+	} else {
+		seq = cSequence(sh, h, port)
+	}
+	if r, ok := strings.CutPrefix(cs, "after-C+reset:"); ok {
+		reset = "reset=" + tryReset(r, sh, port)
+	}
+	res := laterBind(sh, port)
+	return fmt.Sprintf("port=%d%s seq=[%s] %s %s", port, v6only, seq, reset, res)
 }
 
 func TestD1b1654(t *testing.T) {
@@ -300,33 +354,21 @@ func TestD1b1654(t *testing.T) {
 	cases := []string{"control", "after-C", "after-C+reset:other-loopback", "after-C+reset:ipv6-only", "after-C+reset:same-address"}
 	for _, sh := range d1bShapes {
 		for _, cs := range cases {
-			h, err := sh.listen()
-			if err != nil {
-				t.Logf("PROBE1654 D1B shape=%s case=%s cannot listen: %v", sh.name, cs, err)
-				continue
+			stops := make(chan func(), 1)
+			row := make(chan string, 1)
+			go func() { row <- runD1bCase(sh, cs, stops) }()
+			var line string
+			select {
+			case line = <-row:
+			case <-time.After(d1bCaseCap):
+				line = "TIMEOUT after " + d1bCaseCap.String()
 			}
-			port := h.Addr().(*net.TCPAddr).Port
-			if sh.family == 6 {
-				rc, _ := h.(*net.TCPListener).SyscallConn()
-				_ = rc.Control(func(fd uintptr) {
-					v, _ := unix.GetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY)
-					t.Logf("PROBE1654 D1B shape=%s handed=%v IPV6_V6ONLY=%d", sh.name, h.Addr(), v)
-				})
+			select {
+			case stop := <-stops:
+				stop() // the holder goes, whatever the row
+			default:
 			}
-			stop := holdCopyD1b(t, h)
-			var seq, reset string
-			if cs == "control" {
-				_ = h.Close() // main: the handed listener closed, nothing bound beside it
-				seq = "main-close-only"
-			} else {
-				seq = cSequence(sh, h, port)
-			}
-			if r, ok := strings.CutPrefix(cs, "after-C+reset:"); ok {
-				reset = "reset=" + tryReset(r, sh, port)
-			}
-			res := laterBind(sh, port)
-			t.Logf("PROBE1654 D1B shape=%s case=%s seq=[%s] %s %s", sh.name, cs, seq, reset, res)
-			stop()
+			t.Logf("PROBE1654 D1B shape=%s case=%s %s", sh.name, cs, line)
 		}
 	}
 }
