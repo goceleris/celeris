@@ -39,7 +39,8 @@ type Config struct {
 	// PoolSize is the total connection cap across all workers; defaults to
 	// NumWorkers*4.
 	PoolSize int
-	// MaxIdlePerWorker bounds each worker's idle list; default 2.
+	// MaxIdlePerWorker bounds each worker's idle list. Default (0): the
+	// larger of ceil(PoolSize / the number of workers) and 2.
 	// A negative value sets no per-worker cap: every open connection may stay
 	// idle, on any one worker's list, and the pool still never holds more
 	// than PoolSize connections in all.
