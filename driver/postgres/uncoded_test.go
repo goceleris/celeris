@@ -194,6 +194,40 @@ func TestScanRawDecodedTypes(t *testing.T) {
 		if err := scanRaw(&a, c.wire, codec, col, false); err != nil || a != c.any {
 			t.Errorf("%s into *any: %#v err %v, want %#v", c.name, a, err, c.any)
 		}
+		// The other destinations follow the decoded value, as for int4: a
+		// custom sql.Scanner and a sql.Null[any] get the decoded value (a
+		// string, an int64 for oid), not the wire bytes v1.5.11 handed them;
+		// a sql.Null[[]byte] gets the text bytes; the nullable strings and a
+		// **string get the text.
+		var sc bytesScanner
+		if err := scanRaw(&sc, c.wire, codec, col, false); err != nil || sc.got != c.any {
+			t.Errorf("%s into a custom Scanner: %#v err %v, want the decoded value %#v", c.name, sc.got, err, c.any)
+		}
+		var na sql.Null[any]
+		if err := scanRaw(&na, c.wire, codec, col, false); err != nil || !na.Valid || na.V != c.any {
+			t.Errorf("%s into *sql.Null[any]: %+v err %v, want %#v", c.name, na, err, c.any)
+		}
+		var nb sql.Null[[]byte]
+		if err := scanRaw(&nb, c.wire, codec, col, false); err != nil || !nb.Valid || string(nb.V) != c.text {
+			t.Errorf("%s into *sql.Null[[]byte]: %+v err %v, want the text %q", c.name, nb, err, c.text)
+		}
+		var ns sql.NullString
+		if err := scanRaw(&ns, c.wire, codec, col, false); err != nil || !ns.Valid || ns.String != c.text {
+			t.Errorf("%s into *sql.NullString: %+v err %v, want %q", c.name, ns, err, c.text)
+		}
+		var nt sql.Null[string]
+		if err := scanRaw(&nt, c.wire, codec, col, false); err != nil || !nt.Valid || nt.V != c.text {
+			t.Errorf("%s into *sql.Null[string]: %+v err %v, want %q", c.name, nt, err, c.text)
+		}
+		var pp *string
+		if err := scanRaw(&pp, c.wire, codec, col, false); err != nil || pp == nil || *pp != c.text {
+			t.Errorf("%s into **string: %v err %v, want %q", c.name, pp, err, c.text)
+		}
+		// NULL is still NULL.
+		sc = bytesScanner{got: "STALE"}
+		if err := scanRaw(&sc, nil, codec, col, false); err != nil || sc.got != nil {
+			t.Errorf("%s NULL into a custom Scanner: %#v err %v, want nil", c.name, sc.got, err)
+		}
 	}
 	// timetz and interval wire forms are 12 and 16 bytes.
 	for _, c := range []struct {
@@ -275,6 +309,16 @@ func TestStreamedRowBytesOfTheEightAreWireBytes(t *testing.T) {
 		var s string
 		if err := rows.Scan(&s); err != nil || s != c.text {
 			t.Errorf("oid %d streamed into *string: %q err %v, want %q", c.oid, s, err, c.text)
+		}
+		// A custom sql.Scanner gets the decoded value streamed as buffered (a
+		// string, an int64 for oid), not the wire bytes.
+		var want any = c.text
+		if c.oid == protocol.OIDOid {
+			want = int64(4294967295)
+		}
+		var sc bytesScanner
+		if err := rows.Scan(&sc); err != nil || sc.got != want {
+			t.Errorf("oid %d streamed into a custom Scanner: %#v err %v, want %#v", c.oid, sc.got, err, want)
 		}
 		_ = rows.Close()
 	}
