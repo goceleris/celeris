@@ -80,7 +80,9 @@ func TestStartRetriesAPortTakenInTheGap(t *testing.T) {
 		if r.Addr == foreign.Addr().String() {
 			tb.Fatalf("the helper handed over the foreign listener's address %s", r.Addr)
 		}
-		c, err := net.DialTimeout("tcp", r.Addr, 5*time.Second)
+		// 60 s: more than the kernel's SYN retransmits (1+2+4+8+16 s) after
+		// a SYN that a full conntrack table on a busy runner dropped.
+		c, err := net.DialTimeout("tcp", r.Addr, 60*time.Second)
 		if err != nil {
 			tb.Fatalf("dial %s: %v", r.Addr, err)
 		}

@@ -57,7 +57,9 @@ func TestStartAddrServesOnTheEnginesOwnPort(t *testing.T) {
 	if err != nil || port == "0" {
 		t.Fatalf("StartAddr returned %q; want a bound port", r.Addr)
 	}
-	cl := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	// 60 s: more than the kernel's SYN retransmits (1+2+4+8+16 s) after a
+	// SYN that a full conntrack table on a busy runner dropped.
+	cl := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	resp, err := cl.Get("http://" + r.Addr + "/who")
 	if err != nil {
 		t.Fatalf("GET: %v", err)

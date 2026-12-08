@@ -1,6 +1,7 @@
 package static
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -211,8 +213,19 @@ func wire888(t *testing.T, eng celeris.EngineType, reg func(s *celeris.Server)) 
 		return s
 	}, nativetest.Options[*celeris.Server]{}).Addr
 	return func(path string) (int, string) {
-		c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+		// The connect gets wire888DialTimeout, not 10 s: a SYN dropped by a
+		// full netfilter conntrack table on a busy runner (these tests make
+		// about 16,000 connections per run, each kept 120 s in conntrack) is
+		// resent by the kernel after 1, 2, 4, 8 and 16 s, so a connect can
+		// take 15 s or 31 s and still succeed; a 10 s bound turned that into
+		// a FAIL on hosted amd64 under -race (#1655 round 3). A refusal
+		// (ECONNREFUSED) is not waited for: it comes back at once and fails
+		// the test at once, which is what celeris#1653 is about.
+		c, err := net.DialTimeout("tcp", addr, wire888DialTimeout)
 		if err != nil {
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				t.Fatalf("connection to %s refused: the test's own server is not listening: %v", addr, err)
+			}
 			t.Fatalf("cannot connect to %s: %v", addr, err)
 		}
 		defer func() { _ = c.Close() }()
@@ -229,6 +242,10 @@ func wire888(t *testing.T, eng celeris.EngineType, reg func(s *celeris.Server)) 
 		return status, body
 	}
 }
+
+// wire888DialTimeout bounds one connect of wire888's request function: more
+// than the 1+2+4+8+16 s of the kernel's SYN retransmits (tcp_syn_retries 5).
+const wire888DialTimeout = 60 * time.Second
 
 // wireEngines888 is the engines the wire tests run on; an epoll engine is added
 // on Linux (wire_engines_888_linux_test.go).

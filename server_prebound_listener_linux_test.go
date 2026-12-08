@@ -35,7 +35,10 @@ func TestStartWithListener_DefaultEngine(t *testing.T) {
 		return s
 	})
 	s := r.Server
-	client := &http.Client{Timeout: 2 * time.Second}
+	// One request, no retry: 60 s covers a connect the kernel completes only
+	// after resending a SYN that a full conntrack table on a busy runner
+	// dropped (1+2+4+8+16 s); the readiness wait it replaces retried instead.
+	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Get("http://" + r.Addr + "/ping")
 	if err != nil {
 		t.Fatalf("GET /ping on %s: %v", r.Addr, err)

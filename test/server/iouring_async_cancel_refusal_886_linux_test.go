@@ -157,7 +157,11 @@ func TestServerAdaptiveStartsOnEpollWhenIOUringRefused886(t *testing.T) {
 		}
 	}()
 
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/ping")
+	// One request, no retry: 60 s covers a connect the kernel completes only
+	// after resending a SYN that a full conntrack table on a busy runner
+	// dropped (1+2+4+8+16 s); the /ping readiness loop it follows no longer
+	// absorbs that (#1655 round 3).
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Get("http://" + addr + "/ping")
 	if err != nil {
 		t.Fatalf("GET /ping: %v", err)
 	}
