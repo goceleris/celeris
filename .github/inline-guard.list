@@ -1,0 +1,5 @@
+# Functions that reviews relied on being inlinable (see .github/scripts/inline-guard.sh). One per line: <package directory> <function as the compiler prints it>.
+# SetHeaderTrust (cost 79 of 80 with the duplicate flag): its 9 call sites in the rate limit and request id middleware are inlined; a call there costs about 1 ns per request.
+. (*Context).SetHeaderTrust
+# delRespHeader: inlinable because the drop helper is go:noinline (its caller SetHeader keeps main's frame).
+. (*Context).delRespHeader

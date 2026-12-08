@@ -23,8 +23,12 @@ import (
 
 // PoolConfig controls the worker-affinity pool returned by Open.
 type PoolConfig struct {
-	DSN                string
-	MaxOpen            int
+	DSN     string
+	MaxOpen int
+	// MaxIdlePerWorker bounds each worker's idle list (WithMaxIdlePerWorker).
+	// A negative value sets no per-worker cap: every open connection may stay
+	// idle, on any one worker's list, and the pool still never holds more
+	// than MaxOpen connections in all.
 	MaxIdlePerWorker   int
 	MaxLifetime        time.Duration
 	MaxIdleTime        time.Duration
@@ -103,10 +107,22 @@ func WithEngine(sp ServerProvider) Option {
 	}
 }
 
-// WithMaxOpen sets the total connection cap. Default: NumWorkers * 4.
+// WithMaxOpen sets the total connection cap. Default: NumWorkers * 4. At the
+// cap, a call waits for a connection under its context. The server's
+// connection limit can hold the pool below the cap: a new connection the server
+// refuses with SQLSTATE 53300 while the pool has at least one open makes the
+// call wait the same way (see [Pool], "Connection limit of the server"). A
+// negative n means no cap; the pool then does not wait, and a refusal is
+// returned to the call. A pool meant to wait at the server's limit needs a
+// cap; any positive cap makes it wait as described above, and a cap at or under
+// the server's connection limit also keeps it from asking for more.
 func WithMaxOpen(n int) Option { return func(o *options) { o.cfg.MaxOpen = n } }
 
-// WithMaxIdlePerWorker bounds each worker's idle list. Default: 2.
+// WithMaxIdlePerWorker bounds each worker's idle list. Default (0): the larger
+// of ceil(MaxOpen, or its default, / the number of workers) and 2.
+// A negative n sets no per-worker cap: every open connection may stay idle,
+// on any one worker's list, and the pool still never holds more than MaxOpen
+// connections in all.
 func WithMaxIdlePerWorker(n int) Option { return func(o *options) { o.cfg.MaxIdlePerWorker = n } }
 
 // WithMaxLifetime sets the max age of a pooled conn. Default: 30m.
@@ -142,7 +158,20 @@ func WithMaxResultBytes(n int) Option {
 	return func(o *options) { o.maxResultBytes, o.maxResultSet = n, true }
 }
 
-// WithHealthCheck sets the background sweep interval. Zero disables it.
+// healthCheckPeriod is the sweep interval Open uses for the value d given to
+// [WithHealthCheck]: zero means the default; a negative value is kept, and the
+// pool starts no sweep for it.
+func healthCheckPeriod(d time.Duration) time.Duration {
+	if d == 0 {
+		return defaultHealthCheckPeriod
+	}
+	return d
+}
+
+// WithHealthCheck sets the background sweep interval. Zero (the value when the
+// option is not given) means the default of 30 s; a negative value disables the
+// sweep (and a call waiting at the server's connection limit then notices
+// [Pool.Close] within 2 s rather than at once).
 func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.HealthCheck = d } }
 
 // Pool is an alternative to database/sql.DB that keeps connections pinned to
@@ -176,6 +205,40 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // server before it has started the statement, the server ignores it, and the
 // call waits for the statement to finish or for the 30 second bound, whichever
 // comes first.
+//
+// # Connection limit of the server
+//
+// The pool opens connections on demand, up to MaxOpen ([WithMaxOpen]); at
+// MaxOpen a call waits for a connection to come back, under its context. A new
+// connection the server refuses with SQLSTATE 53300 (too_many_connections:
+// max_connections reached, "sorry, too many clients already", or a role's or a
+// database's CONNECTION LIMIT) is not the call's error while the pool has at
+// least one connection open or being opened: the call waits for a pooled
+// connection exactly as at MaxOpen, under the same context. A call whose
+// context ends while it waits returns at once with an error that starts
+// "celeris/pool: acquire blocked and timed out" and matches the context's error
+// with errors.Is (and, for the call the server refused, the server's *[PGError]
+// with errors.As). The pool then treats the number it has open as its ceiling
+// and tries to grow again, one connection at a time: a try that succeeds lets
+// the next one go at once, so the pool grows back while the server has room.
+// While calls wait at the server's limit, the pool asks the server for a new
+// connection after 100 ms and then at intervals that double up to 2 s, so a
+// pool held at the limit makes about one refused connection every 2 s, and
+// each refusal is a line in the server's log. That holds while the waiting
+// calls keep waiting: a call whose context ends while it waits gives its turn
+// back and lets the next queued call try once more, so each such call adds one
+// refused connection. With no connection open or being
+// opened, the server's error is returned to the call at once, as before.
+// MaxOpen does not change. When the Pool is closed, a call waiting at the
+// ceiling returns at once while the health check runs (the default); with the
+// health check turned off by a negative [WithHealthCheck], within 2 s.
+//
+// PgBouncer refuses a client over its max_client_conn (and over
+// max_db_client_connections and max_user_client_connections) with FATAL
+// SQLSTATE 08P01, "no more connections allowed (max_client_conn)", not 53300:
+// the pool returns that error to the call. Size MaxOpen within PgBouncer's
+// client limits; PgBouncer's own pool (default_pool_size) queues clients and
+// does not refuse them.
 //
 // # Session state
 //
@@ -310,9 +373,7 @@ func Open(dsnStr string, opts ...Option) (*Pool, error) {
 	if o.cfg.MaxIdleTime == 0 {
 		o.cfg.MaxIdleTime = defaultMaxIdleTime
 	}
-	if o.cfg.HealthCheck == 0 {
-		o.cfg.HealthCheck = defaultHealthCheckPeriod
-	}
+	o.cfg.HealthCheck = healthCheckPeriod(o.cfg.HealthCheck)
 
 	asyncCfg := async.PoolConfig{
 		MaxOpen:          o.cfg.MaxOpen,
@@ -331,6 +392,7 @@ func Open(dsnStr string, opts ...Option) (*Pool, error) {
 		cfg:         o.cfg,
 	}
 	p.inner = async.NewPool[*pgConn](asyncCfg, p.dial)
+	async.WaitAtRefusal(p.inner, isConnLimitRefusal, ErrPoolClosed)
 	return p, nil
 }
 
@@ -421,7 +483,17 @@ func (p *Pool) dial(ctx context.Context, workerID int) (*pgConn, error) {
 
 // Close closes the pool and releases the event loop if it was owned. Safe to
 // call concurrently with Acquire — Acquire returns ErrPoolClosed once Close
-// has set the closed flag.
+// has set the closed flag. A call that is waiting for a connection when Close
+// runs returns ErrPoolClosed too, and opens no new connection: a call waiting
+// at MaxOpen when a connection comes back, a call waiting at the server's
+// connection limit at once (within 2 s when a negative [WithHealthCheck] turned
+// the health check off). Before v1.6.0 a call queued at MaxOpen opened a new
+// connection after Close and ran its query (nothing waited at the server's
+// limit then). A call that already holds a connection finishes, and the
+// connection is closed when it comes back after Close has returned; one given
+// back while Close is still running can stay open in the closed pool's idle
+// list with nothing to close it (a race of Release and Close, as before
+// v1.6.0).
 func (p *Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
@@ -505,7 +577,7 @@ func (p *Pool) acquire(ctx context.Context) (*pgConn, error) {
 		}
 		c, err := p.inner.Acquire(ctx, hint)
 		if err != nil {
-			return nil, err
+			return nil, innerAcquireErr(err)
 		}
 		if !c.closed.Load() {
 			return c, nil
@@ -1746,4 +1818,22 @@ func infinityText(raw []byte, oid uint32, binaryFmt bool) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// innerAcquireErr is the inner pool's Acquire error as a caller of the Pool
+// sees it: the inner pool's closed error becomes ErrPoolClosed, so that a call
+// that passed the Pool's own closed check just before Close set the flag can
+// still be matched with errors.Is(err, ErrPoolClosed); every other error is
+// returned as it is. It is kept out of line (go:noinline) on purpose: inlined
+// into acquire, its errors.Is call made acquire's frame 16 bytes larger and
+// moved every stack offset of the success path; as a call on the error branch
+// it leaves acquire's success path, frame and offsets as they were. Do not
+// remove the pragma in a cleanup.
+//
+//go:noinline
+func innerAcquireErr(err error) error {
+	if errors.Is(err, async.ErrPoolClosed) {
+		return ErrPoolClosed
+	}
+	return err
 }

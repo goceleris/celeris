@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/limit"
 )
 
 // defaultEngine returns Adaptive on Linux and Std on other platforms.
@@ -169,6 +170,44 @@ type Config struct {
 	// a caller builds as a literal always starts un-normalised and gets
 	// the full default pass; it travels with the value on copy.
 	defaulted bool
+
+	// ReusePort lets several servers or processes listen on Addr: the kernel
+	// shares new connections among them, and each server counts and drains
+	// only its own. False (the default): the epoll and io_uring engines refuse
+	// to start on an address another socket already listens on, and so does
+	// the adaptive engine (internal/portcheck, celeris#1589). The check runs
+	// once, before the first loop binds; with ReusePort set there is none.
+	// See celeris.Config.ReusePort.
+	//
+	// The adaptive engine checks the address itself and sets ReusePort on the
+	// configs of its sub-engines, whose listeners share the port with each
+	// other's at a switch; with a pre-bound Listener its start sub-engine
+	// keeps the caller's value and checks after it has closed that listener.
+	//
+	// Appended at the end of the struct (the layout rule of the hot fields
+	// above).
+	ReusePort bool
+}
+
+// ConnLimit returns a new connection limiter for Resources.MaxConns, or nil
+// when that is 0 (no limit).
+//
+// The limiter is not a field of Config. Config is embedded by value in the hot
+// per-loop structs (epoll.Loop, iouring.Worker), and a field here moves every
+// field after it in them. Each engine holds the limiter it built (or, on the
+// adaptive engine, the one both sub-engines share) and hands it to its loops
+// and workers as an argument.
+//
+// It reads Resources.MaxConns, which holds the value the user set and nothing
+// else. It must never read Resources.Resolve().MaxConns: Resolve fills in a
+// default of 65536, and an engine that took it would limit every server.
+//
+// A value that is not positive is no limit, whatever reaches here: Start refuses
+// a negative MaxConns (celeris#1530), and a caller that builds a Config without
+// going through Start still gets no limiter, never a limit of -1 that would
+// refuse every connection.
+func (c Config) ConnLimit() *limit.Limiter {
+	return limit.New(c.Resources.MaxConns)
 }
 
 // maxSocketBusyPoll is the largest SO_BUSY_POLL budget the kernel takes: its
@@ -178,6 +217,13 @@ const maxSocketBusyPoll = math.MaxInt32 * time.Microsecond
 // Validate checks all config fields and returns any validation errors.
 func (c Config) Validate() []error {
 	var errs []error
+
+	// celeris#1589: ReusePort is never ignored silently. Outside Linux the
+	// kernel does not split new connections among listeners of one port, so
+	// the option is refused here, for a supplied Listener too.
+	if c.ReusePort && runtime.GOOS != "linux" {
+		errs = append(errs, fmt.Errorf("celeris: Config.ReusePort is supported on Linux only: on %s the kernel does not split new connections among listeners that share a port the way Linux's SO_REUSEPORT does", runtime.GOOS))
+	}
 
 	if c.Addr != "" {
 		_, port, err := net.SplitHostPort(c.Addr)

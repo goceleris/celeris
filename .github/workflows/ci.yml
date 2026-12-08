@@ -77,6 +77,15 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           go -C .github/tools run ./apidump -beta-since "$BASE_SHA"
+      # Some request-path functions sit close to the compiler's inlining budget
+      # (SetHeaderTrust is at cost 79 of 80). A change that pushes one over it
+      # turns every caller's inlined copy into a call and no test fails; this
+      # step fails instead. The functions are listed in .github/inline-guard.list
+      # (the reason each one is listed is named there).
+      - name: Inlining guard
+        run: .github/scripts/inline-guard.sh
+      - name: Inlining guard's own test
+        run: .github/scripts/inline-guard-test.sh
       # `mage tools` keeps an h2spec on PATH that says 2.6.0 unless its build
       # info names another version of h2spec's module (celeris#890). No go
       # test reaches magefiles, so this runs the real target on stand-ins.
@@ -318,6 +327,11 @@ jobs:
           # of its timeout) and without -race, with the clock skewed by +1 h, in the canary
           # step of the unit job.
           skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
+          # celeris#1589: the address-check tests (root package and
+          # internal/portcheck) run two io_uring servers at once, which the
+          # runner's 8 MiB memlock may not fund; they run in the step
+          # "celeris#1589 address check" below, memlock raised, skipping forbidden.
+          skip="$skip|1589$"
           # -timeout=600s: the tests that stay here took 179.5 s on the runner with the
           # other packages running beside them (run 38348908017; 596.4 s for the whole
           # package before the shards, run 38344043158). The longest binary of this step
@@ -329,7 +343,10 @@ jobs:
           # is in no shard lands here: the margin is what absorbs it until it is listed
           # in .github/root-test-shards.txt. timeout-headroom.sh below prints the longest
           # package's share of the timeout and warns above 75% (450 s). Refs #890.
-          root_timeout=600
+          # ./test/server in this step: 430.7 s on main a8e8de0f (run 47959794093), 560.0 s with #1573's shutdown
+          # tests (run 47941407258, 7 % headroom), and an integration draft with #1573 timed out at 600.2 s
+          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix.
+          root_timeout=870
           # shellcheck disable=SC2086  # word-splitting is intentional — `go test` wants one package per arg
           # CELERIS_REQUIRE_ZONED_PEER=1: the zoned-peer test of ./test/server fails rather
           # than skips when no up interface has an fe80:: address (a hosted runner's eth0 has one).
@@ -356,12 +373,19 @@ jobs:
           #     "celeris#662 tcp_synack_retries=0 guard" sets it and forbids the skip.
           #   * TestProbeNonLinux and TestValidateEngineRequiresLinux: they check
           #     the behaviour on other operating systems, so they skip on Linux.
+          #   * the six native subtests of TestDetachAfterTakingTheWriterWhileAWriteIsParked
+          #     (epoll, iouring, adaptive; WriteTimeout -1ns and 1s): under -race the
+          #     native engines report their own write hook against the goroutine's
+          #     write in that order (celeris#1577), so they skip here; the step
+          #     "celeris#1577 native Detach-after-writer order, without -race" below runs
+          #     them and forbids the skip. Whichever of #1571 and #1583 merges second
+          #     removes this entry (with #1583 the order is safe under -race).
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -631,6 +655,45 @@ jobs:
             echo "expected $top to run once and PASS, all six arms (iouring and epoll: settled, negctrl_async,"
             echo "negctrl_learning) to PASS, and no SKIP line -- was the rig renamed or removed, did an arm skip"
             echo "(a skip is not coverage), or did this runner fund fewer than two io_uring workers?"
+            exit 1
+          fi
+      # celeris#1589: a native server refuses an address another socket listens
+      # on, Config.ReusePort shares it on purpose, and the native restart is a
+      # new process started with ReusePort while the old one serves. Every test
+      # whose name ends in 1589 in the root package and internal/portcheck runs
+      # here (the root step skips them), memlock raised so that two io_uring
+      # servers can run at once, with CELERIS_REQUIRE_IOURING_WORKERS=1: no
+      # SKIP line of any kind, every top-level test PASS. The kernel tests of
+      # internal/portcheck log the runner's kernel (uname -r) with each rule
+      # they assert.
+      - name: celeris#1589 address check, every engine (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          # Strict here: the connections queued before a shutdown are every one
+          # answered (TestShutdownServesTheQueuedConnections1589), and the facts of the
+          # restart (TestNativeRestartWithReusePort1589, 5 rounds per cell: the new
+          # process serves, nothing is refused, the old one drains and exits, nothing it
+          # accepted goes unanswered). Reported only, never asserted: what the kernel
+          # decides at a listener's close (handshakes in flight, connections still queued)
+          # and the keep-alive race (celeris#1591), beside std's. Counts at 20 rounds per
+          # cell are in the pull request.
+          CELERIS_1589_RESTART_ROUNDS=5 go test -race -count=1 -timeout=900s -v -run '1589$' . ./internal/portcheck/ 2>&1 | tee /tmp/c1589.log
+          want=$(go test -list '1589$' . ./internal/portcheck/ | grep -cE '^Test')
+          passed=$(grep -cE '^--- PASS: Test[A-Za-z0-9_]*1589 \(' /tmp/c1589.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1589.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1589.log)
+          grep -E 'kernel [^ ]+ [^ ]+: ' /tmp/c1589.log | head -3 || true
+          grep -E 'celeris1589 (restart TOTAL|restart beside std|shutdown|queued before shutdown):' /tmp/c1589.log | cut -c1-400 || true
+          echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
             exit 1
           fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be
@@ -1447,12 +1510,17 @@ jobs:
           # exists for). Every such file must belong to an entry. test/server's
           # race761_off_test.go is the one that holds no guard: it only sets a constant
           # (raceOn761 = false) that makes the large-response tests run full size.
+          # The root package's detach_race_off_linux_test.go is the same kind: it only
+          # sets detachRaceOn = false, and the test that reads it
+          # (TestDetachAfterTakingTheWriterWhileAWriteIsParked) runs without -race in the
+          # step "celeris#1577 native Detach-after-writer order" (celeris#1577).
           declare -A listed=()
           for entry in "${entries[@]}"; do listed[${entry%% *}]=${entry#* }; done
           undiscovered=0
           while IFS= read -r f; do
             dir=$(dirname "$f")
             if [ "$dir" = test/server ]; then continue; fi
+            if [ "$f" = detach_race_off_linux_test.go ]; then continue; fi
             if [ -z "${listed[$dir]+set}" ]; then
               echo "$f is a //go:build !race test file of a package that the entries do not list"
               undiscovered=1
@@ -1532,6 +1600,33 @@ jobs:
             echo "expected $top to run once and PASS with its 48 subtests and no FAIL or SKIP line, on io_uring engines of several workers --"
             echo "was the test renamed or removed, did a case skip or fail, did a case change (the count of 48 is in the test's loops),"
             echo "or did the runner fund one worker (memlock not raised, or one CPU)?"
+            exit 1
+          fi
+      # celeris#1577: TestDetachAfterTakingTheWriterWhileAWriteIsParked takes the
+      # StreamWriter, has a goroutine write, then Detaches. Under -race its six native
+      # subtests skip (the race detector reports the engine's own write hook against
+      # the goroutine's write in that order; #1583 makes it safe). This step runs the
+      # test WITHOUT -race, with memlock raised so io_uring starts, and forbids the
+      # skip: the 6 native subtests and the 4 std ones all PASS, no SKIP, no FAIL.
+      - name: celeris#1577 native Detach-after-writer order, without -race (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          top='TestDetachAfterTakingTheWriterWhileAWriteIsParked'
+          go test -count=1 -timeout=300s -v -run "^${top}\$" . 2>&1 | tee /tmp/detach1577.log
+          ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/detach1577.log || true)
+          passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/detach1577.log || true)
+          native=$(grep -cE "^    --- PASS: ${top}/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s) \(" /tmp/detach1577.log || true)
+          subs=$(grep -cE "^    --- PASS: ${top}/" /tmp/detach1577.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL' /tmp/detach1577.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/detach1577.log)
+          echo "celeris#1577 detach-after-writer: RUN $ran PASS $passed (want 1), native subtests PASS $native (want 6), all subtests PASS $subs (want 10), FAIL lines $failed, SKIP lines $skipped"
+          if [ "$ran" -ne 1 ] || [ "$passed" -ne 1 ] || [ "$native" -ne 6 ] || [ "$subs" -ne 10 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $top to run once and PASS with its 6 native and 4 std subtests and no FAIL or SKIP line --"
+            echo "was the test renamed or removed, did a case skip or fail, or did its cases change?"
             exit 1
           fi
       # celeris#890 (celeris#968): -tags http2legacy, x/net's own HTTP/2 server
@@ -2576,7 +2671,7 @@ jobs:
   iouring-base-tier:
     name: io_uring base tier (CELERIS_MAX_IOURING_TIER=base, celeris#890)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       CELERIS_MAX_IOURING_TIER: base
     steps:
@@ -2609,7 +2704,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # -p 1: one test process at a time, so the runner's one memlock budget never funds two.
-          root_timeout=660
+          # ./test/server here: 487.8 s on main a8e8de0f (run 47959794093), 561.4 s with #1573's shutdown tests
+          # (run 47941407258, 18 % headroom). 820 s is about 1.45 times that 561.4 s. With the iouring step's 900 s
+          # the two limits add up to 28.7 min, so the job's limit is 35 min (it was 30).
+          root_timeout=820
           CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${root_timeout}s" -v -run 'Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain' . ./test/server 2>&1 | tee /tmp/base-root.log
           echo "root and test/server at the base tier took $((SECONDS - start)) s"
           .github/scripts/base-tier-tally.sh root /tmp/base-root.log
@@ -2872,6 +2970,13 @@ jobs:
             echo "expected no SKIP line -- a skip is not coverage"
             exit 1
           fi
+      # The Pool at the server's connection limit (celeris#1585): a second
+      # PostgreSQL 18.3 with max_connections=20 (a service cannot take server
+      # arguments), 40 calls against it, a limit raised while running, and no
+      # connection obtainable. Named tally, no SKIP.
+      - name: Postgres pool at the server's connection limit (max_connections=20)
+        shell: bash
+        run: bash .github/scripts/pg-ceiling.sh postgres:18.3
       # Since v1.6.0 a database/sql Connector dials direct connections unless it
       # has WithStreaming (or streaming=true in the DSN): the event-loop path is
       # an option, and the steps above no longer run it. The fixes made on that

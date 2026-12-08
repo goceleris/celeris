@@ -252,6 +252,7 @@ type Config struct, OnExpectContinue func(string, string, [][2]string) bool
 type Config struct, Protocol Protocol
 type Config struct, ReadHeaderTimeout time.Duration
 type Config struct, ReadTimeout time.Duration
+type Config struct, ReusePort bool
 type Config struct, ShutdownTimeout time.Duration
 type Config struct, SocketBusyPoll time.Duration
 type Config struct, SocketRecvBuf int
@@ -260,7 +261,7 @@ type Config struct, TrustedProxies []string
 type Config struct, Workers int
 type Config struct, WorkloadHint WorkloadHint
 type Config struct, WriteTimeout time.Duration
-type Config struct, field order Addr, Protocol, Engine, Workers, WorkloadHint, ReadTimeout, ReadHeaderTimeout, WriteTimeout, IdleTimeout, ShutdownTimeout, MaxFormSize, MaxRequestBodySize, MaxConcurrentStreams, MaxFrameSize, InitialWindowSize, MaxHeaderBytes, DisableKeepAlive, DisableDeferAccept, BufferSize, SocketRecvBuf, SocketSendBuf, SocketBusyPoll, MaxConns, MemoryLimitBytes, GCPercent, DisableMetrics, AsyncHandlers, OnExpectContinue, OnConnect, OnDisconnect, TrustedProxies, Logger, EnableH2Upgrade, DisableAutoHEAD, DisableAutoOPTIONS
+type Config struct, field order Addr, Protocol, Engine, Workers, WorkloadHint, ReadTimeout, ReadHeaderTimeout, WriteTimeout, IdleTimeout, ShutdownTimeout, MaxFormSize, MaxRequestBodySize, MaxConcurrentStreams, MaxFrameSize, InitialWindowSize, MaxHeaderBytes, DisableKeepAlive, DisableDeferAccept, BufferSize, SocketRecvBuf, SocketSendBuf, SocketBusyPoll, MaxConns, MemoryLimitBytes, GCPercent, DisableMetrics, AsyncHandlers, OnExpectContinue, OnConnect, OnDisconnect, TrustedProxies, Logger, EnableH2Upgrade, DisableAutoHEAD, DisableAutoOPTIONS, ReusePort
 type Config struct, not comparable
 type Context struct
 type Context struct, not comparable
@@ -317,6 +318,7 @@ type Validator interface
 type Validator interface, Validate(any) error
 type WorkloadHint int
 var ErrAcceptControlNotSupported error
+var ErrAddrInUse error
 var ErrAlreadyStarted error
 var ErrDetached error
 var ErrDuplicateRouteName error
@@ -329,6 +331,7 @@ var ErrNoValidator error
 var ErrResponseWritten error
 var ErrRouteNotFound error
 var ErrServiceUnavailable *HTTPError
+var ErrStreamEnded error
 var ErrStreamRefused error
 var ErrUnauthorized *HTTPError
 var ErrWaitBeforeDetach error

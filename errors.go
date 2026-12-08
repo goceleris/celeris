@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/goceleris/celeris/internal/conn"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
@@ -49,6 +50,14 @@ var ErrAcceptControlNotSupported = errors.New("celeris: engine does not support 
 // Use [Context.StreamWriter] or the relevant middleware's write API instead.
 var ErrDetached = errors.New("celeris: cannot write standard response on detached context")
 
+// ErrStreamEnded is what a [StreamWriter] call returns when the response
+// belongs to a handler that has returned: a goroutine kept the writer past the
+// handler (on the std engine and on HTTP/2 the response ends with the handler,
+// detached or not; see [Context.Detach] and [Context.EngineSupportsAsyncDetach])
+// and called it afterwards. The call sends nothing: no byte reaches the
+// response, or the response of another request. Test for it with errors.Is.
+var ErrStreamEnded = stream.ErrStreamEnded
+
 // ErrStreamRefused is what a [StreamWriter] write returns on an HTTP/1.1
 // connection of the epoll, io_uring or Adaptive engine once the engine has
 // refused bytes of the response: the response staged and not yet sent is at
@@ -76,6 +85,20 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 // handler may want to log it). The std engine and HTTP/2 do not return it:
 // they report their own errors.
 var ErrStreamRefused = conn.ErrWriteRefused
+
+// ErrAddrInUse is what a start error matches ([errors.Is]) when another
+// socket already listens on [Config.Addr], or on an address that overlaps it,
+// on every engine: the epoll, io_uring and adaptive engines check the address
+// before they bind (unless [Config.ReusePort] is set), and the std engine's
+// net.Listen refuses it. The error names the address and says whether
+// [Config.ReusePort] could share it. It also matches [syscall.EADDRINUSE].
+//
+// A sentinel of its own and not EADDRINUSE alone, because EADDRINUSE also
+// comes from a bind of the native loops that fails for other reasons (a
+// socket of another user in the port's SO_REUSEPORT group, a bound socket
+// that set no reuse option), while this error means a listener holds the
+// address and the server did not start on it.
+var ErrAddrInUse = portcheck.ErrAddrInUse
 
 // ErrWaitOnLoop is what [StreamWriter.WaitDrain] returns, at once and without
 // waiting, when it is called where waiting would stall an event loop. On
