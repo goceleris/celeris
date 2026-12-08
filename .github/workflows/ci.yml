@@ -1427,6 +1427,10 @@ jobs:
             'middleware/timeout TestNoTimeoutCommonPathSingleAlloc'
             'middleware/sse TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888'
             'middleware/websocket TestHubBroadcastFormatsOnce'
+            # celeris#1598: not an allocation guard. The kept-Context wire test is
+            # built without -race only (context_gap_1598_linux_norace_test.go says
+            # why), so it runs here, where a skip fails the step.
+            '. TestKeptContextGapCallLeavesTheNextRequestExact1598'
           )
           # Discovery: the list above is fixed, so a new `//go:build !race` test file in a
           # package that is not listed, or a Test function in a listed package's
@@ -1475,9 +1479,9 @@ jobs:
           done
           skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/allocguard.log)
           faillines=$(grep -cE '^[[:space:]]*--- FAIL' /tmp/allocguard.log || true)
-          echo "alloc guards: top-level PASS $total (want 18), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
-          if [ "$total" -ne 18 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
-            echo "expected the 18 guard tests of 11 packages to run and PASS with no SKIP or FAIL line --"
+          echo "alloc guards: top-level PASS $total (want 19), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
+          if [ "$total" -ne 19 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            echo "expected the 19 tests of 12 packages to run and PASS with no SKIP or FAIL line --"
             echo "was one renamed or removed, did one skip (alloc counts are skipped under -race, coverage and -short), or did one fail?"
             exit 1
           fi

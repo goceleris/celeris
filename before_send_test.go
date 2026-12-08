@@ -374,8 +374,9 @@ func TestBeforeSendStreamWriterRefusalIsSticky(t *testing.T) {
 }
 
 // A StreamWriter is allocated per streamed response, session or not: it must
-// stay in the 80-byte class it had before the before-send function (no field
-// may be added to it).
+// stay in the 80-byte class it had before the before-send function. It is 80
+// bytes exactly since celeris#1598 (refused became one atomic word, and prev
+// took the word it freed): no field may be added to it.
 func TestStreamWriterSize(t *testing.T) {
 	if n := unsafe.Sizeof(StreamWriter{}); n > 80 {
 		t.Fatalf("StreamWriter is %d bytes, want at most 80", n)
