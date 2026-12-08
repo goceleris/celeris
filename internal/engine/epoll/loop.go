@@ -699,6 +699,9 @@ func (l *Loop) run(ctx context.Context) {
 		}
 
 		l.loopSlot.Leave() // not in a batch while it waits
+		if lpDiag {        // LPCAUSE diag (lpcause_on.go): closes the batch the last epoll_wait opened; a false constant in the release build
+			lpcBeforeWait(l)
+		}
 		n, err := unix.EpollWait(l.epollFD, l.events, timeoutMs)
 		if err != nil {
 			if err == unix.EINTR {
@@ -706,6 +709,9 @@ func (l *Loop) run(ctx context.Context) {
 			}
 			l.logger.Error("epoll_wait error", "loop", l.id, "err", err)
 			continue
+		}
+		if lpDiag { // LPCAUSE diag (lpcause_on.go): opens a batch when events came back; a false constant in the release build
+			lpcAfterWait(l, n)
 		}
 		// The driver conns owed a turn from an earlier round. A conn that
 		// uses up its budget while this batch is dispatched waits for the
@@ -915,6 +921,9 @@ func (l *Loop) run(ctx context.Context) {
 		// Drain H2 async write queues (drainH2Writes).
 		if len(l.h2Conns) != 0 {
 			l.drainH2Writes()
+			if lpDiag { // LPCAUSE diag (lpcause_on.go): HTTP/2 waits, sampled once per ms; a false constant in the release build
+				lpcH2Sample(l)
+			}
 		}
 
 		// The read turns driver conns are owed (celeris#930), after this
@@ -929,6 +938,9 @@ func (l *Loop) run(ctx context.Context) {
 		// replaces per-request atomic.Add with one atomic per event loop
 		// iteration, eliminating cache-line bouncing under multi-worker
 		// contention.
+		if lpDiag { // LPCAUSE diag (lpcause_on.go); a false constant in the release build
+			lpcFlush(l, l.reqBatch, l.bytesReadBatch, l.bytesWrittenBatch)
+		}
 		if l.reqBatch > 0 {
 			l.reqCount.Add(l.reqBatch)
 			l.reqBatch = 0
@@ -1360,6 +1372,9 @@ func (l *Loop) acceptAll(ctx context.Context, now int64) acceptStop {
 		cs.writeFn = l.makeWriteFn(cs)
 		l.activeConns.Add(1)
 		l.acceptCount.Add(1)
+		if lpDiag { // LPCAUSE diag (lpcause_on.go); a false constant in the release build
+			lpcAccept(l)
+		}
 
 		if l.cfg.OnConnect != nil {
 			l.cfg.OnConnect(cs.remoteAddr)
@@ -5918,6 +5933,9 @@ func (l *Loop) shutdown() {
 // path); this is shutdown's copy, for what the loop's last work after that
 // flush added (celeris#874). Loop thread.
 func (l *Loop) flushBatchedCounters() {
+	if lpDiag { // LPCAUSE diag (lpcause_on.go): the last batches (this loop's line is written at the end); a false constant in the release build
+		lpcFlush(l, l.reqBatch, l.bytesReadBatch, l.bytesWrittenBatch)
+	}
 	if l.reqBatch > 0 {
 		l.reqCount.Add(l.reqBatch)
 		l.reqBatch = 0
@@ -5929,6 +5947,9 @@ func (l *Loop) flushBatchedCounters() {
 	if l.bytesWrittenBatch > 0 {
 		l.bytesWritten.Add(l.bytesWrittenBatch)
 		l.bytesWrittenBatch = 0
+	}
+	if lpDiag { // LPCAUSE diag (lpcause_on.go): this loop's line, on its way out; a false constant in the release build
+		lpcReport(l)
 	}
 }
 
