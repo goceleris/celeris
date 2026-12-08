@@ -1,0 +1,52 @@
+# Throwaway: per-test times of ./test/server under -race on main and on #1573's merged head, for the sharding issue. Runs only on a push to its own branch; never merged.
+name: test/server per-test times (throwaway)
+
+on:
+  push:
+    branches: [ab/test-server-times-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  times:
+    name: test/server times ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: main
+            sha: 0b828e454f6e330e6829e5b9493eae83ee0e54f6
+          - label: pr1573
+            sha: f84c6da96358fd20fc38098473467f9c3488aeb5
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.sha }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: go test -race -json ./test/server, then the slowest tests
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=1500s -json ./test/server > "$RUNNER_TEMP/t.json" || echo "go test exit $?"
+          python3 - "$RUNNER_TEMP/t.json" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys, json
+          top = {}; sub = 0; pkg = None
+          for line in open(sys.argv[1]):
+              try: e = json.loads(line)
+              except Exception: continue
+              if e.get("Action") in ("pass", "fail", "skip") and "Elapsed" in e:
+                  t = e.get("Test")
+                  if t is None: pkg = (e["Action"], e["Elapsed"])
+                  elif "/" not in t: top[t] = (e["Action"], e["Elapsed"])
+          print("## ./test/server: package %s in %.1f s; %d top-level tests; sum of their times %.1f s (tests in parallel overlap)" % (pkg[0] if pkg else "?", pkg[1] if pkg else 0, len(top), sum(v[1] for v in top.values())))
+          print("| test | result | seconds |"); print("|---|---|---|")
+          for t, (a, s) in sorted(top.items(), key=lambda kv: -kv[1][1])[:30]:
+              print("| %s | %s | %.2f |" % (t, a, s))
+          print("\nALL-TOP-LEVEL " + json.dumps({t: s for t, (a, s) in top.items()}))
+          EOF
