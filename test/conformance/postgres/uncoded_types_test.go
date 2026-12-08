@@ -185,7 +185,9 @@ func TestUncodedTypesOnTheCachedPathAreText(t *testing.T) {
 // return the same: a *string and a database/sql *string the server's text, an
 // *any the same text as a string (oid: an int64), and a native *[]byte the
 // value's wire bytes, as in v1.5.11 and as for int4 or numeric. The simple
-// protocol is untouched: the server's text, and an *any there is a []byte.
+// protocol returns the server's text, which the type's text decoder turns into
+// the same value: a *string is the text, an *any the same string (oid: the same
+// int64) as with arguments, and a *[]byte the text.
 func TestTextCodecTypesIntoString(t *testing.T) {
 	cached := openSettingsPool(t, dsnFromEnv(t))
 	unnamed := openSettingsPool(t, withParams(dsnFromEnv(t), "auto_cache_statements=false"))
@@ -241,8 +243,12 @@ func TestTextCodecTypesIntoString(t *testing.T) {
 			if err := cached.QueryRow(ctx, "SELECT "+c.lit+"::"+c.typ).Scan(&a); err != nil {
 				t.Fatalf("simple *any: %v", err)
 			}
-			if b, ok := a.([]byte); !ok || string(b) != c.text {
-				t.Errorf("simple *any: got %#v, want the server's text %q as []byte (v1.5.11)", a, c.text)
+			if a != c.anyWant {
+				t.Errorf("simple *any: got %#v, want %#v, the value a query with arguments gives", a, c.anyWant)
+			}
+			var b []byte
+			if err := cached.QueryRow(ctx, "SELECT "+c.lit+"::"+c.typ).Scan(&b); err != nil || string(b) != c.text {
+				t.Errorf("simple *[]byte: got %q err %v, want the server's text %q", b, err, c.text)
 			}
 		})
 	}
