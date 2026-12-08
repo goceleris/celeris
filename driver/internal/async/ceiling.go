@@ -26,9 +26,12 @@ import (
 //     token, which on a time-out, a close or a probe wake-up becomes the slot
 //     that Acquire releases or the acquirer dials with again. Probes, the
 //     close and the top-up release only tokens nobody owns (held - waiting).
-//   - p.openCount does not count a waiting acquirer: the dial wrapper takes
-//     back acquireInner's increment while it waits and puts it back before it
-//     dials again or returns an error.
+//   - p.openCount does not count a waiting acquirer: the ceiling does not
+//     touch p.openCount. The pool's own dial under it (capDialer, maxopen.go)
+//     counts a connection from before its dial, against MaxOpen, and takes
+//     the count back when the dial fails, so a refused acquirer is no longer
+//     counted while it waits, and its next dial is counted against MaxOpen
+//     like any other.
 //
 // Growing again: a probe lifts the ceiling by one connection
 // ceilingProbeFirst after it forms (the intervals run 100, 200, 400, 800,
@@ -132,9 +135,9 @@ func waitAtRefusal[C Conn](p *Pool[C], refused func(error) bool, closedErr error
 }
 
 // dialAtCeiling is the pool's dial when WaitAtRefusal is set. acquireInner
-// calls it with a semaphore slot held and openCount incremented for it; on an
-// error it decrements openCount and Acquire releases one slot, so every error
-// return leaves exactly that: openCount counted once and one slot to release.
+// calls it with a semaphore slot held; every error return leaves nothing
+// counted in openCount for the caller (capDialer takes back the count of a
+// failed dial) and one slot for Acquire to release.
 func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error) {
 	var zero C
 	p := c.p
@@ -151,11 +154,9 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 			c.failed(p)
 			return zero, err
 		}
-		atomic.AddInt64(&p.openCount, -1)
 		wakeAll, open, ok := c.hold(p)
 		if !ok {
 			// Nothing open: the server's error, as before.
-			atomic.AddInt64(&p.openCount, 1)
 			return zero, err
 		}
 		// This acquirer's slot is now a held token it owns. Wait as
@@ -168,32 +169,26 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 				// again. The token this caller held is unowned now; one
 				// unowned token goes, and Acquire releases the new slot.
 				c.giveBack(p)
-				atomic.AddInt64(&p.openCount, 1)
 				return zero, err
 			}
 		case <-c.wakeOne:
 			c.leave(p, true)
 			if closedChan(wakeAll) {
-				atomic.AddInt64(&p.openCount, 1)
 				return zero, err
 			}
 		case <-wakeAll:
 			// Nothing open and no dial in flight any more: the server's
 			// error, as with nothing open from the start.
 			c.leave(p, true)
-			atomic.AddInt64(&p.openCount, 1)
 			return zero, err
 		case <-c.done:
 			c.leave(p, true)
-			atomic.AddInt64(&p.openCount, 1)
 			return zero, c.closedErr
 		case <-ctx.Done():
 			c.leave(p, true)
-			atomic.AddInt64(&p.openCount, 1)
 			return zero, fmt.Errorf("celeris/pool: acquire blocked and timed out (MaxOpen=%d, held at %d open by the server's connection limit): %w (the server refused a new connection: %w)", p.cfg.MaxOpen, open, ctx.Err(), err)
 		}
 		if p.closed.Load() {
-			atomic.AddInt64(&p.openCount, 1)
 			return zero, c.closedErr
 		}
 		// A slot: a released connection, or a dial when there is none (one
@@ -201,7 +196,6 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 		if conn, ok := c.popAnyIdle(workerID); ok {
 			return conn, nil
 		}
-		atomic.AddInt64(&p.openCount, 1)
 		if ctx.Err() != nil {
 			return zero, fmt.Errorf("celeris/pool: acquire blocked and timed out (MaxOpen=%d, held at %d open by the server's connection limit): %w (the server refused a new connection: %w)", p.cfg.MaxOpen, open, ctx.Err(), err)
 		}
@@ -241,9 +235,10 @@ func (c *ceiling[C]) popAnyIdle(workerID int) (C, bool) {
 	return zero, false
 }
 
-// hold records a refusal. The caller's openCount increment is already taken
-// back and it holds one slot. With at least one connection open (established,
-// or a dial in flight whose outcome is not known yet: at a cold start every
+// hold records a refusal. The caller is not counted in openCount (capDialer
+// took the count of its refused dial back) and it holds one slot. With at
+// least one connection open (established, or a dial in flight whose outcome
+// is not known yet: at a cold start every
 // connection the server counts may still be in its startup) the slot becomes
 // a held token the caller owns, the held tokens are set to MaxOpen minus the
 // connections open now (as far as free room and unowned tokens allow), and it
@@ -298,11 +293,12 @@ func (c *ceiling[C]) nothingOpen(p *Pool[C]) {
 }
 
 // failed records a dial that failed with an error that is not a refusal; the
-// caller is still counted in openCount. If it was the last dial in flight and
-// nothing is established, the waiters get their refusals (nothingOpen).
+// caller is no longer counted in openCount (capDialer took it back). If it
+// was the last dial in flight and nothing is established, the waiters get
+// their refusals (nothingOpen).
 func (c *ceiling[C]) failed(p *Pool[C]) {
 	c.mu.Lock()
-	if !c.closed && c.waiting > 0 && atomic.LoadInt64(&p.openCount)-1 <= 0 {
+	if !c.closed && c.waiting > 0 && atomic.LoadInt64(&p.openCount) <= 0 {
 		c.nothingOpen(p)
 	}
 	c.mu.Unlock()

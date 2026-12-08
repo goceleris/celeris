@@ -27,6 +27,13 @@ func (p *Pool[C]) healthLoop() {
 // healthSweep does one pass over every worker's idle list. Conns that are
 // expired, idle-too-long, or fail Ping are closed and removed from the
 // pool. Per-worker locks are held only while mutating the idle slice.
+//
+// When the pool has MaxOpen, each connection the sweep takes off a list
+// holds a semaphore slot until it is back on the list or closed, as an
+// acquired connection does, so that a caller at MaxOpen counts it as in use
+// and finds another connection or room to dial (maxopen.go). The sweep takes
+// as many connections as there are free slots, the least recently used
+// first, and leaves the rest of the list for the next sweep.
 func (p *Pool[C]) healthSweep(now time.Time) {
 	for _, slot := range p.perWorker {
 		slot.mu.Lock()
@@ -34,15 +41,36 @@ func (p *Pool[C]) healthSweep(now time.Time) {
 			slot.mu.Unlock()
 			continue
 		}
+		k := len(slot.idle)
+		if p.sem != nil {
+			k = 0
+		slots:
+			for k < len(slot.idle) {
+				select {
+				case p.sem <- struct{}{}:
+					k++
+				default:
+					break slots
+				}
+			}
+			if k == 0 {
+				slot.mu.Unlock()
+				continue
+			}
+		}
 		// Snapshot and clear; inspect outside the lock so Ping does not
 		// block Acquire.
-		snapshot := make([]C, len(slot.idle))
+		snapshot := make([]C, k)
 		copy(snapshot, slot.idle)
 		var zero C
-		for i := range slot.idle {
+		rest := len(slot.idle) - k
+		for i := 0; i < rest; i++ {
+			slot.idle[i] = slot.idle[k+i]
+		}
+		for i := rest; i < len(slot.idle); i++ {
 			slot.idle[i] = zero
 		}
-		slot.idle = slot.idle[:0]
+		slot.idle = slot.idle[:rest]
 		slot.mu.Unlock()
 
 		var survivors []C
@@ -50,6 +78,7 @@ func (p *Pool[C]) healthSweep(now time.Time) {
 			if c.IsExpired(now) || c.IsIdleTooLong(now) {
 				_ = c.Close()
 				atomic.AddInt64(&p.openCount, -1)
+				releaseSlot(p.sem)
 				continue
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), pingTimeout(p.cfg.HealthCheck))
@@ -58,6 +87,7 @@ func (p *Pool[C]) healthSweep(now time.Time) {
 			if err != nil {
 				_ = c.Close()
 				atomic.AddInt64(&p.openCount, -1)
+				releaseSlot(p.sem)
 				continue
 			}
 			survivors = append(survivors, c)
@@ -76,6 +106,19 @@ func (p *Pool[C]) healthSweep(now time.Time) {
 			slot.idle = append(slot.idle, c)
 		}
 		slot.mu.Unlock()
+		for range survivors {
+			releaseSlot(p.sem)
+		}
+	}
+}
+
+// releaseSlot frees the semaphore slot of a connection the sweep held. It is
+// a plain function, not p.releaseSem: a call from healthSweep to another
+// method of Pool adds an entry to the dictionary that Pool's methods share,
+// ahead of the ones Acquire loads (see ceiling.go).
+func releaseSlot(sem chan struct{}) {
+	if sem != nil {
+		<-sem
 	}
 }
 
