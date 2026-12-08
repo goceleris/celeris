@@ -488,3 +488,64 @@ func TestStartWaitingPolicyNoDeadlock1595(t *testing.T) {
 		})
 	}
 }
+
+// TestStartUnsubscribeInOnConnect1595: OnConnect subscribes, two events are
+// published, and OnConnect unsubscribes (as a handler that subscribes, then
+// finds the request must be refused, does) and waits for the unsubscribe to
+// return. Before the start the drain waits for the start, which cannot come
+// while OnConnect waits, so the unsubscribe must not join the drain then: it
+// returns once the subscriber is removed. OnConnect then rejects the request
+// (the 403 is first, no event) or accepts it (the stream starts and what the
+// drain had is written after the headers, in order).
+func TestStartUnsubscribeInOnConnect1595(t *testing.T) {
+	for _, mode := range []string{"reject", "accept"} {
+		for _, row := range startRows() {
+			t.Run(mode+"/"+row.name, func(t *testing.T) {
+				b := sse.NewBroker(sse.BrokerConfig{SubscriberBuffer: 8})
+				t.Cleanup(b.Close)
+				unsubbed := make(chan bool, 1)
+				addr, _, _ := paceServer(t, celeris.Config{Engine: row.eng, AsyncHandlers: row.async}, func(s *celeris.Server) {
+					s.GET("/events", sse.New(sse.Config{
+						HeartbeatInterval: -1,
+						OnConnect: func(_ *celeris.Context, c *sse.Client) error {
+							u := b.Subscribe(c)
+							b.Publish(startEvent(1))
+							b.Publish(startEvent(2))
+							time.Sleep(20 * time.Millisecond) // the drain takes e01
+							done := make(chan struct{})
+							go func() { u(); close(done) }()
+							select {
+							case <-done:
+								unsubbed <- true
+							case <-time.After(3 * time.Second):
+								unsubbed <- false // the unsubscribe waited for the start
+							}
+							if mode == "reject" {
+								return celeris.NewHTTPError(403, "no")
+							}
+							return nil
+						},
+						Handler: func(c *sse.Client) { <-c.Context().Done() },
+					}))
+				})
+				conn, br := startDial(t, addr, "GET", "")
+				if !<-unsubbed {
+					t.Fatal("the unsubscribe called before the start did not return within 3 s: it waited for a start that cannot come while OnConnect waits")
+				}
+				if mode == "reject" {
+					_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+					first, err := br.ReadString('\n')
+					if err != nil || !strings.HasPrefix(first, "HTTP/1.1 403") {
+						t.Fatalf("rejected: first line %q (%v), want the 403", first, err)
+					}
+					return
+				}
+				r := startCollect(t, conn, br, 500*time.Millisecond)
+				r.check(t)
+				if got := startInOrder(t, r.data("e")); len(got) > 2 {
+					t.Errorf("events after an unsubscribe in OnConnect: %v, want at most the two published before it", got)
+				}
+			})
+		}
+	}
+}

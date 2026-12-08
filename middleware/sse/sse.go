@@ -59,13 +59,15 @@ type Client struct {
 	// queueClosed flips to true the instant the handler defer is about to
 	// close c.queue, so a Send racing the defer observes "closed" and
 	// returns ErrClientClosed instead of panicking on send-to-closed-chan.
-	// queueStarting is true until the stream has started: the queue then
-	// fills as for a client that reads nothing, since its drain starts only
-	// with the stream, and ClientPolicyBlock does not wait (see sendQueued).
-	// It sits in the padding after queueClosed, so no other field moves.
+	// starting is true while state is clientStarting (set in acquireClient,
+	// cleared by leaveStart), for the readers that do not take mu: a queued
+	// Send under ClientPolicyBlock does not wait then (see sendQueued), and a
+	// Broker unsubscribe does not join a drain that waits for the start (see
+	// Broker.Subscribe). It sits in the padding after queueClosed, so no
+	// other field moves.
 	queue         chan Event
 	queueClosed   atomic.Bool
-	queueStarting atomic.Bool
+	starting      atomic.Bool
 	drainDone     chan struct{}
 	onSlowClient  func(*Client, Event) ClientPolicy
 	droppedEvents atomic.Uint64
@@ -329,7 +331,7 @@ func (c *Client) sendQueued(e Event) (err error) {
 		// wait for it, through a Broker's OnSlowSubscriber callback): the Send
 		// fails at once, as on a loop thread, instead of waiting
 		// (celeris#1595). The event was not taken and is not counted.
-		if c.queueStarting.Load() {
+		if c.starting.Load() {
 			return celeris.ErrWaitBeforeDetach
 		}
 		// An event loop thread must not park on a full queue: the drain that
@@ -504,6 +506,7 @@ func (c *Client) Close() error {
 // start (awaitStart). Every way out of clientStarting goes through it.
 func (c *Client) leaveStart(s uint8) {
 	c.state = s
+	c.starting.Store(false)
 	if p := c.pre; p != nil {
 		c.pre = nil
 		if p.started != nil {
@@ -643,9 +646,6 @@ func (c *Client) open(missed []Event) error {
 		held = c.pre.held
 	}
 	c.leaveStart(clientOpen)
-	if c.queue != nil {
-		c.queueStarting.Store(false)
-	}
 	for i := range missed {
 		c.buf = formatEvent(c.buf, &missed[i])
 		if _, err := sw.Write(c.buf); err != nil {
@@ -688,7 +688,9 @@ func (c *Client) LastEventID() string {
 // clientStarting: until the stream's headers are written it holds what it is
 // given (celeris#1595).
 func acquireClient(ctx context.Context, sw *celeris.StreamWriter, cancel context.CancelFunc, lastEventID string) *Client {
-	return &Client{sw: sw, ctx: ctx, cancel: cancel, lastEventID: lastEventID, buf: make([]byte, 0, 256), state: clientStarting}
+	c := &Client{sw: sw, ctx: ctx, cancel: cancel, lastEventID: lastEventID, buf: make([]byte, 0, 256), state: clientStarting}
+	c.starting.Store(true)
+	return c
 }
 
 // releaseClient ends the Client for good: every later call returns
@@ -844,11 +846,10 @@ func New(config ...Config) celeris.HandlerFunc {
 		// queued Send made before the stream has started goes to the queue,
 		// which its drain empties only from the start: the queue fills as for
 		// a client that reads nothing, and OnSlowClient runs as for one
-		// (queueStarting, which Client.open clears, keeps Block from waiting).
+		// (Client.starting keeps Block from waiting).
 		client.replayStore = cfg.ReplayStore
 		if cfg.MaxQueueDepth > 0 {
 			client.queue = make(chan Event, cfg.MaxQueueDepth)
-			client.queueStarting.Store(true)
 			client.onSlowClient = cfg.OnSlowClient
 		}
 

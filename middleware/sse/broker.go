@@ -212,8 +212,10 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // (see [Broker]).
 // Returns an unsubscribe function the handler MUST defer; calling it
 // twice is safe. It waits for the drain goroutine to finish, except on an event
-// loop thread (a handler the engine runs inline), where it returns once the
-// subscriber is removed. On the native engines that wait can be for the client:
+// loop thread (a handler the engine runs inline) and before the Client's stream
+// has started (from [Config.OnConnect], or any goroutine then: the drain waits
+// for the start, which cannot come while OnConnect runs), where it returns once
+// the subscriber is removed. On the native engines that wait can be for the client:
 // when the handler returns while its context is live (after a Remove, after
 // [Broker.Close], or on its own), the drain writes out what is queued at the
 // client's pace, so the unsubscribe can last until the client has read it, until
@@ -260,8 +262,11 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 			// client (c.mu is held across the wait), which an event loop thread
 			// must not wait for: there the join is skipped. The drain exits on
 			// its own, and releaseClient waits for it (brokerRefs) before c
-			// goes back to its pool.
-			if !conn.OnLoopThread() {
+			// goes back to its pool. Before the stream has started the drain
+			// waits for the start (awaitStart), which cannot come while
+			// OnConnect, which may be the caller or wait for it, runs: the join
+			// is skipped then too (celeris#1595).
+			if !conn.OnLoopThread() && !c.starting.Load() {
 				<-s.done
 			}
 		})
