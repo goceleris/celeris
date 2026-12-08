@@ -44,9 +44,10 @@ type Conn interface {
 
 // PoolConfig controls pool sizing and lifetime.
 type PoolConfig struct {
-	// MaxOpen is the total connection cap across all workers.
-	// Zero means unlimited. With WaitAtRefusal the server's connection
-	// limit can hold the pool below it (Acquire).
+	// MaxOpen is the total connection cap across all workers: the pool
+	// never has more connections open (idle, in use and being dialled
+	// together). Zero means unlimited. With WaitAtRefusal the server's
+	// connection limit can hold the pool below it (Acquire).
 	MaxOpen int
 	// MaxIdlePerWorker bounds the idle pool held on each worker. Connections
 	// beyond this limit on Release are closed.
@@ -70,7 +71,8 @@ type PoolConfig struct {
 // Each worker owns an idle list guarded by its own lock. When MaxOpen > 0 a
 // buffered channel (sem) acts as a counting semaphore that limits concurrent
 // in-use connections. Acquire blocks (respecting the context deadline) until a
-// slot is available, matching database/sql.DB semantics.
+// slot is available, matching database/sql.DB semantics. The open count is
+// capped at MaxOpen separately, before each dial (maxopen.go).
 type Pool[C Conn] struct {
 	cfg  PoolConfig
 	dial func(ctx context.Context, workerID int) (C, error)
@@ -105,9 +107,9 @@ func NewPool[C Conn](cfg PoolConfig, dial func(ctx context.Context, workerID int
 	}
 	p := &Pool[C]{
 		cfg:       cfg,
-		dial:      dial,
 		perWorker: make([]*workerSlot[C], cfg.NumWorkers),
 	}
+	p.dial = (&capDialer[C]{p: p, raw: dial}).dial
 	if cfg.MaxOpen > 0 {
 		p.sem = make(chan struct{}, cfg.MaxOpen)
 	}
@@ -127,7 +129,10 @@ func NewPool[C Conn](cfg PoolConfig, dial func(ctx context.Context, workerID int
 //
 // When MaxOpen > 0 and all slots are in use, Acquire blocks until a slot is
 // released or the context expires (returning ctx.Err()). The semaphore tracks
-// in-use connections; idle connections do not hold slots.
+// in-use connections; idle connections do not hold slots. A caller with a
+// slot that finds no idle connection dials only while fewer than MaxOpen
+// connections are open; at MaxOpen it takes an idle connection instead, which
+// the slot accounting guarantees is there (maxopen.go).
 //
 // On a pool that WaitAtRefusal was called on, a dial the server refuses at its
 // connection limit, while the pool holds at least one connection open or being
@@ -186,11 +191,10 @@ func (p *Pool[C]) acquireInner(ctx context.Context, workerHint int) (C, error) {
 			return c, nil
 		}
 	}
-	// 3. Dial a new connection.
-	atomic.AddInt64(&p.openCount, 1)
+	// 3. Dial a new connection. p.dial counts it against MaxOpen before it
+	// dials, and at MaxOpen takes an idle connection instead (maxopen.go).
 	c, err := p.dial(ctx, workerHint)
 	if err != nil {
-		atomic.AddInt64(&p.openCount, -1)
 		return zero, err
 	}
 	return c, nil

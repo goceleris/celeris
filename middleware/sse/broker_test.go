@@ -801,3 +801,74 @@ func TestBrokerConfigNegativeSubscriberBuffer(t *testing.T) {
 	// New(cfg)(ctx) races the celeristest cleanup hook.
 	<-handlerDone
 }
+
+// TestBrokerPolicyCounters pins Broker.DroppedEvents, RemovedSubscribers and
+// ClosedSubscribers: with every subscriber's drain held at the gate and its queue
+// full, each further Publish is refused by every subscriber, and the counts move
+// by exactly that, under the default policy, an explicit Drop, Remove and Close.
+func TestBrokerPolicyCounters(t *testing.T) {
+	const subs, extra = 3, 5
+	t.Run("default-drop", func(t *testing.T) {
+		b := NewBroker(BrokerConfig{SubscriberBuffer: 1})
+		defer b.Close()
+		defer subscribeGatedSlow(t, b, subs)()
+		if got := b.DroppedEvents(); got != 0 {
+			t.Fatalf("DroppedEvents %d before any event was refused, want 0", got)
+		}
+		for range extra {
+			b.Publish(Event{Data: "x"})
+		}
+		if got := b.DroppedEvents(); got != subs*extra {
+			t.Fatalf("DroppedEvents %d, want %d", got, subs*extra)
+		}
+		if b.RemovedSubscribers() != 0 || b.ClosedSubscribers() != 0 || b.SubscriberCount() != subs {
+			t.Fatalf("removed %d closed %d subscribers %d, want 0 0 %d", b.RemovedSubscribers(), b.ClosedSubscribers(), b.SubscriberCount(), subs)
+		}
+	})
+	t.Run("callback-drop", func(t *testing.T) {
+		var calls atomic.Int64
+		b := NewBroker(BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy {
+			calls.Add(1)
+			return BrokerPolicyDrop
+		}})
+		defer b.Close()
+		defer subscribeGatedSlow(t, b, subs)()
+		for range extra {
+			b.Publish(Event{Data: "x"})
+		}
+		if got := b.DroppedEvents(); got != subs*extra || calls.Load() != subs*extra {
+			t.Fatalf("DroppedEvents %d, callback calls %d, want %d", got, calls.Load(), subs*extra)
+		}
+	})
+	t.Run("callback-remove", func(t *testing.T) {
+		b := NewBroker(BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy { return BrokerPolicyRemove }})
+		defer b.Close()
+		defer subscribeGatedSlow(t, b, subs)()
+		for range extra {
+			b.Publish(Event{Data: "x"})
+		}
+		if b.RemovedSubscribers() != subs || b.ClosedSubscribers() != 0 || b.DroppedEvents() != 0 || b.SubscriberCount() != 0 {
+			t.Fatalf("removed %d closed %d dropped %d registered %d, want %d 0 0 0", b.RemovedSubscribers(), b.ClosedSubscribers(), b.DroppedEvents(), b.SubscriberCount(), subs)
+		}
+	})
+	t.Run("callback-close", func(t *testing.T) {
+		b := NewBroker(BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy { return BrokerPolicyClose }})
+		defer b.Close()
+		defer subscribeGatedSlow(t, b, subs)()
+		for range extra {
+			b.Publish(Event{Data: "x"})
+		}
+		if b.ClosedSubscribers() != subs || b.RemovedSubscribers() != 0 || b.DroppedEvents() != 0 || b.SubscriberCount() != 0 {
+			t.Fatalf("closed %d removed %d dropped %d registered %d, want %d 0 0 0", b.ClosedSubscribers(), b.RemovedSubscribers(), b.DroppedEvents(), b.SubscriberCount(), subs)
+		}
+	})
+	t.Run("callback-panic", func(t *testing.T) {
+		b := NewBroker(BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy { panic("policy") }})
+		defer b.Close()
+		defer subscribeGatedSlow(t, b, subs)()
+		b.Publish(Event{Data: "x"})
+		if b.CallbackPanics() != subs || b.DroppedEvents() != 0 || b.RemovedSubscribers() != 0 || b.ClosedSubscribers() != 0 {
+			t.Fatalf("panics %d dropped %d removed %d closed %d, want %d 0 0 0", b.CallbackPanics(), b.DroppedEvents(), b.RemovedSubscribers(), b.ClosedSubscribers(), subs)
+		}
+	})
+}
