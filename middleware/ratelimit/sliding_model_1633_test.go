@@ -9,8 +9,9 @@ import (
 // Steady demand on the sliding-window limiter: one request every 10 us of a
 // synthetic clock for d, one key, RPS 200. The model is the configured rate
 // over the window: rate x d admitted, within a stated slack of 2 requests.
-// Invariant: no sliding window of length W (the limiter's window) holds more
-// than limit admitted requests.
+// Under steady demand, no interval of one window length holds more than limit
+// admitted requests; the check below covers steady demand from the first
+// request only (the boundary burst is covered by sliding_burst_1633_test.go).
 func TestSlidingWindowSteadyDemandModel(t *testing.T) {
 	const (
 		rps   = 200.0
@@ -30,8 +31,8 @@ func TestSlidingWindowSteadyDemandModel(t *testing.T) {
 		}
 		cancel()
 
-		// Invariant: for each admitted request, the admitted requests in the
-		// window (t-W, t] number at most limit.
+		// Under steady demand: for each admitted request, the admitted requests
+		// in (t-W, t] number at most limit.
 		w := l.windowNano
 		lo := 0
 		for i, t0 := range admitted {

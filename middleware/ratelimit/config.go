@@ -42,6 +42,10 @@ type Config struct {
 	Store Store
 
 	// RPS is the refill rate in requests per second per key. Default: 10.
+	//
+	// The default token bucket admits at most Burst + RPS*t requests in any
+	// interval of length t; at Burst 1, consecutive requests are at least
+	// 1/RPS apart.
 	RPS float64
 
 	// Burst is the maximum tokens (burst capacity). Default: 20.
@@ -92,6 +96,11 @@ type Config struct {
 	// the previous and current window counts, weighted by the elapsed
 	// fraction of the current window. This provides smoother rate limiting
 	// near window boundaries.
+	//
+	// Under steady demand the sliding window admits the configured limit
+	// (Burst) per window of Burst/RPS seconds. Being an approximation from
+	// two counters, it admits at most twice the limit in any window-long
+	// interval; it does not guarantee a minimum spacing between two requests.
 	SlidingWindow bool
 
 	// SkipFailedRequests, when true, refunds the token for requests
