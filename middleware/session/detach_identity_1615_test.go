@@ -230,8 +230,10 @@ func TestDetachedGoroutineReadsItsOwnSession1615(t *testing.T) {
 			t.Logf("login server: %v", err)
 		}
 	}()
-	for login.Addr() == nil {
-		time.Sleep(5 * time.Millisecond)
+	for deadline := time.Now().Add(15 * time.Second); login.Addr() == nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the login server has no listener within 15 s")
+		}
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	ids := map[string]string{}

@@ -56,11 +56,6 @@ func ToHandler(h HandlerFunc) http.Handler {
 		// is made when the handler first asks for c.Context(), and Release
 		// ends it (celeris#889).
 		s.BindParentContext(r.Context())
-		// As on the std engine: a function given to SetWSDetachClose runs when
-		// the request's context ends (the client went away), so a detached
-		// goroutine that watches for it can stop and call done.
-		rctx := r.Context()
-		s.OnWSDetachClose = func(fn func()) { context.AfterFunc(rctx, fn) }
 
 		scheme := "http"
 		if r.TLS != nil {
@@ -110,7 +105,7 @@ func ToHandler(h HandlerFunc) http.Handler {
 		s.EndStream = true
 		s.SetState(stream.StateHalfClosedRemote)
 
-		rw := &toStdlibResponseWriter{w: w}
+		rw := &toStdlibResponseWriter{w: w, s: s}
 		s.ResponseWriter = rw
 
 		c := acquireContext(s)
@@ -155,7 +150,20 @@ func ToHandler(h HandlerFunc) http.Handler {
 // for use in ToHandler.
 type toStdlibResponseWriter struct {
 	w       http.ResponseWriter
+	s       *stream.Stream // for StreamDetached
 	flushed bool
+}
+
+// StreamDetached (stream.DetachNotifier) runs when the handler detaches. As on
+// the std engine, a function given to [Context.SetWSDetachClose] from then on
+// runs when the request's context ends (the client went away), so a detached
+// goroutine that watches for it can stop and call done (celeris#1615). The
+// stream's context is bound to the request's and ends with it; ServeHTTP's
+// release ends it too, after done. Set here, not for every request: the hook
+// is a closure, an allocation only a detached request pays.
+func (rw *toStdlibResponseWriter) StreamDetached() {
+	ctx := rw.s.Context()
+	rw.s.OnWSDetachClose = func(fn func()) { context.AfterFunc(ctx, fn) }
 }
 
 func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, headers [][2]string, body []byte) error {
