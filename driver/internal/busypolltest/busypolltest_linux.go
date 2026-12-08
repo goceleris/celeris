@@ -31,6 +31,8 @@ func StartServer(t testing.TB, busyPoll time.Duration) *celeris.Server {
 	// celeris#1653). Any other Start error means the epoll engine cannot run
 	// on this host and skips the test; an address refusal is never read as
 	// that (it fails the test after the helper's retries).
+	// A server that does not bind fails the test, as it did (the
+	// helper never asks Skip or Absent about that).
 	r := nativetest.StartAddr(t, func(string) *celeris.Server { return NewServer(busyPoll) }, nativetest.Options[*celeris.Server]{
 		Skip: func(error) bool { return true },
 	})

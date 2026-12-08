@@ -54,9 +54,9 @@ const (
 	// answered with a new server on a fresh port before the test fails.
 	AddrInUseRetries = 5
 	// MemlockWindow is how long an io_uring start refused with ENOMEM is
-	// retried with a new server (the window of test/server's
-	// ringENOMEMWindow, the longest the tests' own helpers used).
-	MemlockWindow = 30 * time.Second
+	// retried with a new server: the window of the helpers this one
+	// replaced (the drain-order test's own loop, and the middleware tests').
+	MemlockWindow = 10 * time.Second
 	// ReadyTimeout bounds the wait for a started server to bind its address.
 	ReadyTimeout = 30 * time.Second
 	// StopTimeout is the Shutdown deadline of [Started.Stop], and the time
@@ -87,6 +87,10 @@ type Options[S Server] struct {
 	// the mode of an engine this host cannot run. A refusal of the address
 	// is never taken for an absent engine: it is retried, then fails.
 	Absent func(err error) bool
+
+	// NoMemlockRetry turns off the ENOMEM retry: such a start fails at once
+	// (or goes to Skip or Absent), for a test that must not wait on it.
+	NoMemlockRetry bool
 
 	// startAddr, set by StartAddr, starts the server on the address its
 	// Config holds (port 0), with no listener: Listen and Start are unused.
@@ -294,18 +298,25 @@ func StartOpts[S Server](t testing.TB, mk func() S, o Options[S]) *Started[S] {
 			_ = ln.Close()
 		}
 		r.abandon()
-		refused := errors.Is(err, portcheck.ErrAddrInUse)
+		// A refusal of the address, and the helper's own finding that the
+		// server did not bind (it hung, or returned nil, or bound another
+		// port), are never taken for an engine this host cannot run: Skip
+		// and Absent are not asked about them, and they are not retried as
+		// ENOMEM.
+		refused := errors.Is(err, portcheck.ErrAddrInUse) || errors.Is(err, syscall.EADDRINUSE)
+		var we *waitError
+		judged := !refused && !errors.As(err, &we)
 		switch {
-		case !refused && o.Skip != nil && o.Skip(err):
+		case judged && o.Skip != nil && o.Skip(err):
 			t.Skipf("nativetest: the server cannot start on this host: %v", err)
-		case !refused && o.Absent != nil && o.Absent(err):
+		case judged && o.Absent != nil && o.Absent(err):
 			t.Logf("nativetest: the server cannot start on this host, left out: %v", err)
 			return nil
 		case refused && inUse < AddrInUseRetries:
 			inUse++
 			t.Logf("nativetest: the start on %s was refused (%v); starting a new server on a fresh port (retry %d of %d)",
 				want, err, inUse, AddrInUseRetries)
-		case isMemlock(err) && time.Now().Before(memlockUntil):
+		case judged && !o.NoMemlockRetry && isMemlock(err) && time.Now().Before(memlockUntil):
 			memlock++
 			time.Sleep(pollEvery)
 		default:
@@ -329,7 +340,7 @@ func (r *Started[S]) waitBound(want string) (string, error) {
 		select {
 		case <-r.done:
 			if r.err == nil {
-				return "", errors.New("nativetest: Start returned nil before the server bound its address")
+				return "", &waitError{"nativetest: Start returned nil before the server bound its address"}
 			}
 			return "", r.err
 		default:
@@ -337,18 +348,18 @@ func (r *Started[S]) waitBound(want string) (string, error) {
 		if a := r.Server.Addr(); a != nil {
 			got := a.String()
 			if _, port, err := net.SplitHostPort(got); err != nil || port == "0" || (wantPort != "0" && port != wantPort) {
-				return "", fmt.Errorf("nativetest: the server reports %s, not the port of the listener it was given (%s)", got, want)
+				return "", &waitError{fmt.Sprintf("nativetest: the server reports %s, not the port of the listener it was given (%s)", got, want)}
 			}
 			return got, nil
 		}
 		select {
 		case <-r.done:
 			if r.err == nil {
-				return "", errors.New("nativetest: Start returned nil before the server bound its address")
+				return "", &waitError{"nativetest: Start returned nil before the server bound its address"}
 			}
 			return "", r.err
 		case <-timeout.C:
-			return "", fmt.Errorf("nativetest: the server did not bind %s within %v", want, ReadyTimeout)
+			return "", &waitError{fmt.Sprintf("nativetest: the server did not bind %s within %v", want, ReadyTimeout)}
 		case <-tick.C:
 		}
 	}
@@ -374,6 +385,12 @@ func (r *Started[S]) abandon() {
 		r.t.Errorf("nativetest: an abandoned Start did not return within %v of Shutdown", StopTimeout)
 	}
 }
+
+// waitError is the helper's own finding that a started server did not bind:
+// never a reason to skip, leave a mode out, or retry.
+type waitError struct{ msg string }
+
+func (e *waitError) Error() string { return e.msg }
 
 // isMemlock reports an io_uring ring that could not be set up because the
 // memory of an earlier ring is still charged to RLIMIT_MEMLOCK: the engine's

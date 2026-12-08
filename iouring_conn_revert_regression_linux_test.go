@@ -62,12 +62,17 @@ func startIOUringRevert(t *testing.T, routes func(*celeris.Server)) (*celeris.Se
 	// server's own address once it is bound. Any other Start error skips the
 	// test (fails it under CELERIS_REQUIRE_IOURING_WORKERS=1); an address
 	// refusal is never read as an io_uring that cannot run.
+	// A server that does not bind fails the test, as it did (the
+	// helper never asks Skip or Absent about that).
 	r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
 		s := celeris.New(celeris.Config{Engine: celeris.IOUring, AsyncHandlers: true, Workers: 2, Addr: addr})
 		routes(s)
 		return s
 	}, nativetest.Options[*celeris.Server]{
 		Skip: func(error) bool { return os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") != "1" },
+		// As before: under REQUIRE=1 any Start error fails at once, ENOMEM
+		// included; without it, it skips.
+		NoMemlockRetry: true,
 	})
 	return r.Server, r.Addr
 }

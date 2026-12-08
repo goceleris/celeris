@@ -34,6 +34,8 @@ func startIOUringServer(t *testing.T) *celeris.Server {
 	// (nativetest.StartAddr, celeris#1653). Any other Start error means this
 	// host cannot run io_uring and the mode is left out; an address refusal
 	// is never read as that (it fails the test after the helper's retries).
+	// A server that does not bind now fails the test, where it used to
+	// drop the mode (the helper never asks Absent about that).
 	r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
 		return celeris.New(celeris.Config{Addr: addr, Engine: celeris.IOUring})
 	}, nativetest.Options[*celeris.Server]{

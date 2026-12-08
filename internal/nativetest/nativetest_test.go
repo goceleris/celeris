@@ -37,7 +37,7 @@ func (r *recorder) Logf(format string, args ...any) {
 	r.mu.Lock()
 	r.logs = append(r.logs, msg)
 	r.mu.Unlock()
-	r.TB.Log(msg)
+	r.Log(msg)
 }
 
 func (r *recorder) die(msg string) {
@@ -281,5 +281,70 @@ func TestAbsentNeverTakesARefusal(t *testing.T) {
 	})
 	if rec.failed || asked != 0 || len(rec.retries()) != 1 {
 		t.Fatalf("refusal: failed=%v (%q), Absent asked %d times, %d retries; want a retry and no question", rec.failed, rec.fatal, asked, len(rec.retries()))
+	}
+}
+
+// TestSkipNeverTakesARefusalOrADidNotBind: a Skip that says yes to every
+// error is still not asked about an address refusal (retried) or the
+// helper's own finding that the server did not bind (a Start that returned
+// nil first here; a hang is the same error type): that fails the test, as
+// the sites' own "never bound" checks did.
+func TestSkipNeverTakesARefusalOrADidNotBind(t *testing.T) {
+	asked := 0
+	skip := func(error) bool { asked++; return true }
+	built := 0
+	rec := run(t, func(tb testing.TB) {
+		r := nativetest.StartOpts(tb, func() *fake {
+			built++
+			if built == 1 {
+				return newFake(inUse("127.0.0.1:1"), 0)
+			}
+			return newFake(nil, 0)
+		}, nativetest.Options[*fake]{Skip: skip})
+		if r == nil {
+			tb.Fatalf("no server")
+		}
+	})
+	if rec.failed || asked != 0 || len(rec.retries()) != 1 {
+		t.Fatalf("refusal: failed=%v (%q), Skip asked %d times, %d retries; want one retry and no question", rec.failed, rec.fatal, asked, len(rec.retries()))
+	}
+	rec = run(t, func(tb testing.TB) {
+		nativetest.StartOpts(tb, func() *fake {
+			f := newFake(nil, time.Hour)
+			f.early = true
+			return f
+		}, nativetest.Options[*fake]{Skip: skip, Absent: skip})
+		tb.Fatalf("harness: Start returned for a server that never bound")
+	})
+	if !rec.failed || asked != 0 || !strings.Contains(rec.fatal, "before the server bound") {
+		t.Fatalf("did not bind: failed=%v (%q), Skip/Absent asked %d times; want the test failed and no question", rec.failed, rec.fatal, asked)
+	}
+}
+
+// TestNoMemlockRetryFailsAtOnce: with NoMemlockRetry an ENOMEM start fails
+// at the first attempt; without it, it is retried with a new server.
+func TestNoMemlockRetryFailsAtOnce(t *testing.T) {
+	enomem := errors.New("worker 0 ring setup: io_uring_setup: cannot allocate memory")
+	built := 0
+	rec := run(t, func(tb testing.TB) {
+		nativetest.StartOpts(tb, func() *fake { built++; return newFake(enomem, 0) },
+			nativetest.Options[*fake]{NoMemlockRetry: true})
+		tb.Fatalf("harness: Start returned for a server that never started")
+	})
+	if !rec.failed || built != 1 {
+		t.Fatalf("NoMemlockRetry: failed=%v after %d servers; want a failure at the first", rec.failed, built)
+	}
+	built = 0
+	rec = run(t, func(tb testing.TB) {
+		nativetest.StartOpts(tb, func() *fake {
+			built++
+			if built < 3 {
+				return newFake(enomem, 0)
+			}
+			return newFake(nil, 0)
+		}, nativetest.Options[*fake]{})
+	})
+	if rec.failed || built != 3 {
+		t.Fatalf("ENOMEM retry: failed=%v (%q) after %d servers; want a start at the third", rec.failed, rec.fatal, built)
 	}
 }

@@ -64,6 +64,8 @@ func rigProvider(t *testing.T, eng rigEngine) engine.EventLoopProvider {
 	// (nativetest.StartAddr, celeris#1653). Any other Start error means this
 	// host cannot run the engine and skips the test; an address refusal is
 	// never read as that (it fails the test after the helper's retries).
+	// A server that does not bind fails the test, as it did (the
+	// helper never asks Skip or Absent about that).
 	srv := nativetest.StartAddr(t, func(addr string) *celeris.Server {
 		return celeris.New(celeris.Config{Addr: addr, Engine: kind})
 	}, nativetest.Options[*celeris.Server]{

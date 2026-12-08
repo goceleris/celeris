@@ -33,6 +33,8 @@ func startServer(t *testing.T, et celeris.EngineType) *celeris.Server {
 	// host cannot run that engine and the mode is left out; an address
 	// refusal is never read as that (it fails the test after the helper's
 	// retries).
+	// A server that does not bind now fails the test, where it used to
+	// drop the mode (the helper never asks Absent about that).
 	r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
 		return celeris.New(celeris.Config{Addr: addr, Engine: et})
 	}, nativetest.Options[*celeris.Server]{

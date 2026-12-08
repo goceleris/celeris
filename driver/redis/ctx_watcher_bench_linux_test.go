@@ -20,6 +20,8 @@ func benchStarted(b *testing.B, et celeris.EngineType) *celeris.Server {
 	// The engine binds 127.0.0.1:0 and holds the port itself
 	// (nativetest.StartAddr, celeris#1653). Any other Start error leaves the
 	// mode out (nil); an address refusal is never read as that.
+	// A server that does not bind now fails the test, where it used to
+	// drop the mode (the helper never asks Absent about that).
 	r := nativetest.StartAddr(b, func(addr string) *celeris.Server {
 		return celeris.New(celeris.Config{Addr: addr, Engine: et})
 	}, nativetest.Options[*celeris.Server]{
