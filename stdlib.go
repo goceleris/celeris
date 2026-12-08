@@ -54,7 +54,12 @@ const maxToHandlerBodySize = maxBodySize
 // without Detach, or done was called) returns [ErrStreamEnded] and sends
 // nothing, as on the std engine: net/http's ResponseWriter must not be used
 // after ServeHTTP returns. The calls are serialized, and one in progress when
-// the request ends is cut by a write deadline in the past.
+// the request ends is cut by a write deadline in the past. If the
+// http.ResponseWriter in front of ToHandler cannot take a deadline (a wrapper
+// that does not unwrap to the server's own), such a call is waited for: with no
+// WriteTimeout and a client that stays connected and reads nothing, ServeHTTP
+// then does not return. Streaming after the request is over is misuse; keep
+// WriteTimeout set, or let such wrappers unwrap.
 //
 // This is the reverse of [Adapt] / [AdaptFunc] which wrap net/http handlers
 // for use inside celeris.
