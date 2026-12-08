@@ -34,7 +34,9 @@ import (
 // moment before the leave until well after it, so asks land on both sides of
 // the swap. Without the lock the race detector fails the test; with it the
 // test passes, and every answer is the same figure, because the swap moves the
-// bytes between the two slices without changing their sum.
+// bytes between the two slices without changing their sum. The detector reports
+// a pair of racing accesses once per process, so with -count above 1 only the
+// first run fails.
 func TestUnsentOrderedWithTheCloseFlush1610(t *testing.T) {
 	ring := newTestRing(t)
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
