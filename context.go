@@ -702,9 +702,11 @@ func (c *Context) GetString(key string) (string, bool) {
 // back to the pool. Callbacks fire in LIFO order (like defer), before fields
 // are cleared, so context state is still accessible. Panics in callbacks are
 // recovered and silently discarded. A function registered on a Context that
-// was already released (a goroutine kept it past its handler) is dropped: it
-// never runs, and the next request on the Context does not run it either
-// (celeris#1598).
+// was already released (a goroutine kept it past its handler) does not run at
+// the end of the next request: that request's acquire drops it. On epoll,
+// io_uring and Adaptive over HTTP/1.1, if the connection closes before another
+// request, it can run once, at the engine's release on the close, with the
+// Context's state already cleared (celeris#1598).
 func (c *Context) OnRelease(fn func()) {
 	c.extended = true
 	c.onRelease = append(c.onRelease, fn)
