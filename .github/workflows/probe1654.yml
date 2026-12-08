@@ -47,3 +47,13 @@ jobs:
           go test -v -count=3 -timeout=120s -run '^TestCopyElsewhere1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-copy.log
           echo "---- PROBE1654 COPY lines ----"
           grep 'PROBE1654 COPY ' /tmp/probe1654-copy.log
+      - name: TestKeepForm1654 (three runs; #1654 form K, K3 holds the copy as user nobody through sudo -n)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          id
+          sudo -n true && echo "sudo -n: allowed" || echo "sudo -n: NOT allowed (K3 will log cannot and skip)"
+          go test -v -count=3 -timeout=180s -run '^TestKeepForm1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-keep.log
+          echo "---- PROBE1654 K lines ----"
+          grep -E 'PROBE1654 K[123] |--- (PASS|FAIL|SKIP)' /tmp/probe1654-keep.log
