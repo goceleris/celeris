@@ -277,9 +277,9 @@ func kw1598Run(t *testing.T, srv *kw1598Server, rd *kw1598Round) (got, gap []byt
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	local := c.LocalAddr().String()
-	fmt.Fprintf(c, "GET /r1/%d HTTP/1.1\r\nHost: x\r\n\r\n", id)
+	_, _ = fmt.Fprintf(c, "GET /r1/%d HTTP/1.1\r\nHost: x\r\n\r\n", id)
 	_, rest, err := kw1598ReadResp(c, nil)
 	if err != nil {
 		t.Fatalf("round %d: response 1: %v", id, err)
@@ -301,7 +301,7 @@ func kw1598Run(t *testing.T, srv *kw1598Server, rd *kw1598Round) (got, gap []byt
 		gap = append(rest, kw1598ReadFor(c, 30*time.Millisecond)...)
 		rest = nil
 	}
-	fmt.Fprintf(c, "GET /r2/%d HTTP/1.1\r\nHost: x\r\n\r\n", id)
+	_, _ = fmt.Fprintf(c, "GET /r2/%d HTTP/1.1\r\nHost: x\r\n\r\n", id)
 	var r2 string
 	select {
 	case r2 = <-rd.r2:
@@ -314,7 +314,7 @@ func kw1598Run(t *testing.T, srv *kw1598Server, rd *kw1598Round) (got, gap []byt
 	if rd.moment != "M1" && rd.spawn {
 		waitLate()
 	}
-	fmt.Fprintf(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+	_, _ = fmt.Fprintf(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
 	buf := rest
 	for !bytes.HasSuffix(buf, []byte("pong")) {
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
