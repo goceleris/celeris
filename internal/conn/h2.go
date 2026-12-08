@@ -100,7 +100,13 @@ type H2Config struct {
 	Logger *slog.Logger
 }
 
-// withDefaults returns a copy of cfg with zero fields set to RFC 7540 defaults.
+// withDefaults returns a copy of cfg with zero fields set to 100 concurrent
+// streams, a 65535-byte initial stream window (the RFC 9113 initial value) and
+// a 1 MiB maximum frame size (larger than the RFC's 16384). These are the
+// values for an H2Config that resource.Config.WithDefaults has not resolved;
+// the engines hand over one that it has, whose InitialWindowSize is already
+// 1 MiB, so the 65535 here is not what a server started from celeris.Config
+// advertises.
 func (cfg H2Config) withDefaults() H2Config {
 	if cfg.MaxConcurrentStreams == 0 {
 		cfg.MaxConcurrentStreams = 100

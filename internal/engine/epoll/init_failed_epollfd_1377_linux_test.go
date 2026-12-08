@@ -39,6 +39,11 @@ func TestFailedListenSocketLeavesNoClosedEpollFD1377(t *testing.T) {
 		Protocol:  celerisengine.HTTP1,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Resources: resource.Resources{Workers: 2},
+		// The fixture holds the address with a plain listener to force the
+		// failure this test pins, the loop's own bind; without ReusePort the
+		// start's address check (celeris#1589) would refuse it first, before
+		// any loop exists.
+		ReusePort: true,
 	}, respondingHandler{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
