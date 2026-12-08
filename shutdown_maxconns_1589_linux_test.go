@@ -25,12 +25,12 @@ import (
 // io_uring's drain accepted without a slot, served all six and left the count
 // at -6.) On epoll, io_uring and adaptive.
 func TestShutdownDrainHonoursMaxConns1589(t *testing.T) {
-	const max, queued = 2, 6
+	const maxConns, queued = 2, 6
 	for _, e := range nativeEngines1589 {
 		t.Run(e.String(), func(t *testing.T) {
 			requireEngine1589(t, e)
 			addr := "127.0.0.1:" + strconv.Itoa(port1589(t))
-			s := New(Config{Engine: e, Workers: 2, MaxConns: max, Addr: addr, ShutdownTimeout: 10 * time.Second})
+			s := New(Config{Engine: e, Workers: 2, MaxConns: maxConns, Addr: addr, ShutdownTimeout: 10 * time.Second})
 			s.GET("/x", func(c *Context) error { return c.String(http.StatusOK, "x") })
 			done := make(chan error, 1)
 			go func() { done <- s.Start() }()
@@ -78,7 +78,7 @@ func TestShutdownDrainHonoursMaxConns1589(t *testing.T) {
 				_ = resp.Body.Close()
 				return true
 			}
-			for i := range max {
+			for i := range maxConns {
 				if !answered(dial(), 5*time.Second) {
 					t.Fatalf("kept-alive connection %d was not served", i)
 				}
@@ -110,12 +110,12 @@ func TestShutdownDrainHonoursMaxConns1589(t *testing.T) {
 				}
 			}
 			after := lim.Count()
-			t.Logf("celeris1589 drain under MaxConns: engine=%v max=%d queued_past_the_limit=%d served_of_them=%d limiter_count before shutdown %d, after %d", e, max, queued, servedPast, before, after)
-			if before != max {
-				t.Errorf("PREMISE: the limiter counted %d before the shutdown, want %d", before, max)
+			t.Logf("celeris1589 drain under MaxConns: engine=%v max=%d queued_past_the_limit=%d served_of_them=%d limiter_count before shutdown %d, after %d", e, maxConns, queued, servedPast, before, after)
+			if before != maxConns {
+				t.Errorf("PREMISE: the limiter counted %d before the shutdown, want %d", before, maxConns)
 			}
-			if servedPast > max {
-				t.Errorf("%d of the %d connections queued past MaxConns=%d were served by the shutdown: more than the slots that can free up", servedPast, queued, max)
+			if servedPast > maxConns {
+				t.Errorf("%d of the %d connections queued past MaxConns=%d were served by the shutdown: more than the slots that can free up", servedPast, queued, maxConns)
 			}
 			if after != 0 {
 				t.Errorf("the limiter's count is %d after the server stopped, want 0 (a slot given back that was never taken)", after)
