@@ -225,11 +225,12 @@ func TestConcurrentUndoNoErrorUnderCASContention(t *testing.T) {
 	}
 }
 
-// runSustained hammers one key from callers goroutines for d and returns
-// how many calls were allowed and how long the run took.
-func runSustained(t *testing.T, s *Store, key string, callers int, d time.Duration) (int64, time.Duration) {
+// runSustained hammers one key from callers goroutines for d. It returns
+// how many calls were allowed, how many returned an error (retry cap
+// exhausted), and how long the run took.
+func runSustained(t *testing.T, s *Store, key string, callers int, d time.Duration) (int64, int64, time.Duration) {
 	t.Helper()
-	var allowed atomic.Int64
+	var allowed, errs atomic.Int64
 	var wg sync.WaitGroup
 	start := time.Now()
 	deadline := start.Add(d)
@@ -238,22 +239,29 @@ func runSustained(t *testing.T, s *Store, key string, callers int, d time.Durati
 		go func() {
 			defer wg.Done()
 			for time.Now().Before(deadline) {
-				if ok, _, _, err := s.Allow(key); err == nil && ok {
+				ok, _, _, err := s.Allow(key)
+				switch {
+				case err != nil:
+					errs.Add(1)
+				case ok:
 					allowed.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	return allowed.Load(), time.Since(start)
+	return allowed.Load(), errs.Load(), time.Since(start)
 }
 
-// sustainedCeiling is the most a token bucket may admit over elapsed:
-// the burst plus refill. The slack covers integer rounding only; the
-// check is an upper bound, because CAS losses legitimately over-throttle.
-func sustainedCeiling(burst int, rps float64, elapsed time.Duration) int64 {
-	const slack = 2
-	return int64(float64(burst)+elapsed.Seconds()*rps) + slack
+// sustainedBounds returns the admitted-count window for a sustained run.
+// The upper bound is burst plus refill, plus 2 for integer rounding: a
+// CAS limiter must never admit more than the rate allows. The lower bound
+// is 50 % of that ceiling. It is a starvation guard, not a precision
+// check: calls that exhaust the retry cap are denied, and measured live
+// admission on this branch ranged 0.71x to 0.95x of the ceiling.
+func sustainedBounds(burst int, rps float64, elapsed time.Duration) (lo, hi int64) {
+	ceiling := float64(burst) + elapsed.Seconds()*rps
+	return int64(0.5 * ceiling), int64(ceiling) + 2
 }
 
 // TestSustainedLoadRespectsRateUpperBound: 16 callers on one key for 2 s
@@ -265,9 +273,14 @@ func TestSustainedLoadRespectsRateUpperBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	got, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
-	if max := sustainedCeiling(1, 200, elapsed); got > max {
-		t.Fatalf("sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, max, s.RetriesTotal())
+	got, errs, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
+	lo, hi := sustainedBounds(1, 200, elapsed)
+	t.Logf("sustained: admitted %d, errors %d, window [%d, %d], retries=%d", got, errs, lo, hi, s.RetriesTotal())
+	if got > hi {
+		t.Fatalf("sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, hi, s.RetriesTotal())
+	}
+	if got < lo {
+		t.Fatalf("sustained: admitted %d in %v, floor %d: limiter starved (errors=%d)", got, elapsed, lo, errs)
 	}
 }
 

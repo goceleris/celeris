@@ -157,8 +157,13 @@ func TestRatelimitMemcachedLive_SustainedRateUpperBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	got, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
-	if max := sustainedCeiling(1, 200, elapsed); got > max {
-		t.Fatalf("live sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, max, s.RetriesTotal())
+	got, errs, elapsed := runSustained(t, s, "sustained", 16, 2*time.Second)
+	lo, hi := sustainedBounds(1, 200, elapsed)
+	t.Logf("live sustained: admitted %d, errors %d, window [%d, %d], retries=%d", got, errs, lo, hi, s.RetriesTotal())
+	if got > hi {
+		t.Fatalf("live sustained: admitted %d in %v, ceiling %d (retries=%d)", got, elapsed, hi, s.RetriesTotal())
+	}
+	if got < lo {
+		t.Fatalf("live sustained: admitted %d in %v, floor %d: limiter starved (errors=%d)", got, elapsed, lo, errs)
 	}
 }
