@@ -187,6 +187,30 @@ type Config struct {
 	// Appended at the end of the struct (the layout rule of the hot fields
 	// above).
 	ReusePort bool
+
+	// DisableCapacityWeighting turns off what the native engines do on a host
+	// whose CPUs differ in capacity: the loops placed fastest first and new
+	// connections weighted by the capacity of each loop's CPU
+	// (internal/capweight). See celeris.Config.DisableCapacityWeighting.
+	// celeris.Config sets it also when ReusePort is set, and so do the
+	// hand-off of an inherited listener and the adaptive engine for a caller
+	// whose ReusePort is set: the group may then hold listeners that are not
+	// this engine's (CapacityWeighted).
+	//
+	// In the struct's tail padding after ReusePort: the size of Config, and
+	// with it the offsets of the per-loop structs that embed it, is unchanged.
+	DisableCapacityWeighting bool
+}
+
+// CapacityWeighted reports whether the epoll and io_uring engines place their
+// loops by CPU capacity and weigh new connections by it, on a host whose
+// CPUs differ in capacity: not with DisableCapacityWeighting, and not with a
+// ReusePort of the caller's. A sub-engine of the adaptive engine has ReusePort
+// set for its own switch (see ReusePort), so there ReusePort alone does not
+// turn it off: the adaptive engine sets DisableCapacityWeighting for a caller
+// whose ReusePort is set.
+func (c Config) CapacityWeighted() bool {
+	return !c.DisableCapacityWeighting && (!c.ReusePort || c.Engine == engine.Adaptive)
 }
 
 // ConnLimit returns a new connection limiter for Resources.MaxConns, or nil

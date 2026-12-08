@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
@@ -209,13 +210,20 @@ func (e *Engine) Listen(ctx context.Context) error {
 
 	topo := detectNUMA()
 	// celeris#909: the CPU of loop i is the i-th member of the process's
-	// allowed set (the NUMA nodes in turn). The plan holds one loop per
-	// worker, GOMAXPROCS by default, on every host: the CPUs' capacities
-	// (big.LITTLE) do not enter it, and a loop is never planned outside the
-	// allowed set.
-	plan := planWorkerCPUs(resolved.Workers, false)
+	// allowed set (the NUMA nodes in turn), fastest first on a host whose CPUs
+	// differ in capacity (big.LITTLE) unless the weighting is off. The plan
+	// holds one loop per worker, GOMAXPROCS by default, on every host, and a
+	// loop is never planned outside the allowed set.
+	weigh := e.cfg.CapacityWeighted()
+	plan := planWorkerCPUs(resolved.Workers, weigh)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
+	// On such a host new connections are shared by the capacity of each
+	// loop's CPU (internal/capweight): from here every listen(2) and every
+	// close of a listener of this address goes through its model of the
+	// SO_REUSEPORT group, until Listen returns. Nil on every other host.
+	capReg := capweight.Register(e.cfg.Addr, plan, weigh, e.cfg.Logger, "epoll")
+	defer capReg.End()
 
 	resolved.MaxEvents = splitMaxEvents(resolved.MaxEvents, topo, plan.Allowed)
 
@@ -276,6 +284,8 @@ func (e *Engine) Listen(ctx context.Context) error {
 	releaseCheck()
 	// Every loop has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "epoll", plan, takePinFailures(loops))
+	// Every loop listens: the one line on how new connections are shared.
+	capReg.Report()
 
 	// Every loop has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe

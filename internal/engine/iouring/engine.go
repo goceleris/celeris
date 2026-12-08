@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
@@ -470,10 +471,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	resolved := e.cfg.Resources.Resolve()
 
 	// celeris#909: the CPU of worker i is the i-th member of the process's
-	// allowed set (the NUMA nodes in turn). The plan holds one worker per
-	// worker asked for, GOMAXPROCS by default, on every host: the CPUs'
-	// capacities (big.LITTLE) do not enter it, and a worker is never planned
-	// outside the allowed set.
+	// allowed set (the NUMA nodes in turn), fastest first on a host whose CPUs
+	// differ in capacity (big.LITTLE) unless the weighting is off. The plan
+	// holds one worker per worker asked for, GOMAXPROCS by default, on every
+	// host, and a worker is never planned outside the allowed set.
 	//
 	// RLIMIT_MEMLOCK bounds the request before it is planned. Each worker locks ~12 MB
 	// for its ring + buffers; the systemd / kernel default of 8 MB only fits
@@ -481,9 +482,16 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// the limit with ENOMEM; capping lets a default-ulimit cloud VM keep
 	// running on fewer workers (and logs the cap, only when it binds, so the
 	// operator can raise the limit if they want full parallelism).
-	plan := planWithinMemlock(resolved.Workers, false, e.cfg.Logger)
+	weigh := e.cfg.CapacityWeighted()
+	plan := planWithinMemlock(resolved.Workers, weigh, e.cfg.Logger)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
+	// On such a host new connections are shared by the capacity of each
+	// worker's CPU (internal/capweight): from here every listen(2) and every
+	// close of a listener of this address goes through its model of the
+	// SO_REUSEPORT group, until Listen returns. Nil on every other host.
+	capReg := capweight.Register(e.cfg.Addr, plan, weigh, e.cfg.Logger, "io_uring")
+	defer capReg.End()
 
 	// Probe for the highest working tier by test-creating a ring.
 	tier := e.tier
@@ -547,6 +555,8 @@ func (e *Engine) Listen(ctx context.Context) error {
 	releaseCheck()
 	// Every worker has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "io_uring", plan, takePinFailures(workers))
+	// Every worker listens: the one line on how new connections are shared.
+	capReg.Report()
 
 	// Every worker has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe

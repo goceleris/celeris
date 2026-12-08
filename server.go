@@ -1152,6 +1152,9 @@ func (s *Server) prepareWithListener(ln net.Listener) (engine.Engine, error) {
 		// there: its address is shared on purpose for this start.
 		if sharedByHandOff(ln) {
 			cfg.ReusePort = true
+			// The old process's listeners are in the group: no capacity
+			// weighting (see Config.DisableCapacityWeighting).
+			cfg.DisableCapacityWeighting = true
 		}
 	})
 	// celeris#737: the caller handed ln over and may not close it, so a start

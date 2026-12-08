@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/deferlinger"
@@ -3010,6 +3011,11 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	// accept it now instead and serve it like any other connection
 	// (celeris#662).
 	w.acceptQueuedOnPause(ctx, lfd)
+	// The accept is cancelled and its last CQE handled (or given up on), the
+	// queue served: the group's model records the leave, which unhashes the
+	// socket whatever reference a given-up accept still holds
+	// (internal/capweight).
+	capweight.Leave(lfd)
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
@@ -3147,6 +3153,7 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	if graceful {
 		queued, accepted, left = w.drainQueueAtShutdown(ctx, lfd)
 	}
+	capweight.Leave(lfd) // the group's model records the leave (internal/capweight)
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
@@ -3192,9 +3199,11 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 	keptZC = w.retainZCSendBufsAfterExit()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Shutdown(w.listenFD, unix.SHUT_RD)
 	}
 	if w.closingFD > 0 {
+		capweight.Leave(int(w.closingFD) - 1)
 		_ = unix.Shutdown(int(w.closingFD)-1, unix.SHUT_RD)
 	}
 	if w.ring != nil {
@@ -8947,6 +8956,7 @@ func (w *Worker) shutdown() {
 	// retracts it — the sweep does not run after shutdown.
 	w.sweepRetract()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1 // a Goexit in a later step must not close the number twice (leaveGroupAfterExit)
 	}
@@ -9062,6 +9072,7 @@ func (w *Worker) releaseFailedInit() {
 	// unchanged.
 	w.wakeFD.Close()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1
 		// Keep the invariant the running loop maintains (celeris#656): the
@@ -9118,7 +9129,10 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		closeFD(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
+	// listen(2) through the model of the address's group, when the address is
+	// weighted by CPU capacity (internal/capweight): the join is recorded and
+	// the program attached again.
+	if err := capweight.Listen(fd, 4096, addr); err != nil {
 		diag := bindiag.Format(fd, sa)
 		closeFD(fd)
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)

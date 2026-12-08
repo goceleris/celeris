@@ -155,12 +155,13 @@ type Config struct {
 	//
 	// On Linux the native engines (epoll, io_uring) pin each loop to one CPU the
 	// process is allowed to use: loop i to the i-th CPU of the thread's
-	// sched_getaffinity mask, taking the NUMA nodes the mask covers in turn. The
-	// plan is the same on every host: the capacities of the CPUs do not enter
-	// it, so on a big.LITTLE host (12 CPUs, 4 of them little) the default is 12
-	// loops, one pinned to each CPU, the little ones included, as in v1.5.11.
-	// The kernel spreads new connections over the loops without regard for the
-	// capacity of a loop's CPU.
+	// sched_getaffinity mask, taking the NUMA nodes the mask covers in turn. On a
+	// big.LITTLE host (12 CPUs, 4 of them little) the default is 12 loops, one
+	// pinned to each CPU, the little ones included, as in v1.5.11; there the
+	// order is fastest first (capacity descending, then the order above), and
+	// new connections are shared among the loops in proportion to the capacity
+	// of each loop's CPU, where the kernel alone would spread them evenly (see
+	// [Config.DisableCapacityWeighting], which turns both off).
 	//
 	// Under a mask smaller than the machine (a container with a CPU set, taskset,
 	// a cgroup cpuset) the plan is over the allowed CPUs only, and a loop is never
@@ -169,12 +170,13 @@ type Config struct {
 	// mask of one CPU every loop is on that CPU. A Workers larger than the number
 	// of allowed CPUs fills every allowed CPU with a loop before any CPU gets a
 	// second one, then wraps in the same order, so no CPU holds more than one loop
-	// above any other. A CPU quota (a container's cpu.max) with the whole mask
-	// lowers GOMAXPROCS and not the mask: the default is then GOMAXPROCS loops on
-	// the first CPUs of the mask, which on a big.LITTLE host can be little CPUs
-	// (a quota of 4 CPUs on the 12-CPU host above gives 4 loops on CPUs 0 to 3;
-	// Go rounds a quota up and sets at least 2, so --cpus 1 gives 2 loops, as
-	// v1.5.11 did).
+	// above any other (on a big.LITTLE host the fastest CPUs take a second loop
+	// first). A CPU quota (a container's cpu.max) with the whole mask lowers
+	// GOMAXPROCS and not the mask: the default is then GOMAXPROCS loops on the
+	// first CPUs of that order, so on a big.LITTLE host the fastest ones (a quota
+	// of 4 CPUs on the 12-CPU host above gives 4 loops on its 4 fastest CPUs; with
+	// DisableCapacityWeighting on CPUs 0 to 3, two of them little). Go rounds a
+	// quota up and sets at least 2, so --cpus 1 gives 2 loops, as v1.5.11 did.
 	// On io_uring a count is still capped by RLIMIT_MEMLOCK
 	// (each worker locks memory for its ring and buffers), and the cap keeps the
 	// first loops of the plan. The loops started are Metrics.Workers of
@@ -1111,6 +1113,55 @@ type Config struct {
 	// new connections among the listeners of one port the way Linux does
 	// (FreeBSD's SO_REUSEPORT_LB would, and is not used today).
 	ReusePort bool
+
+	// DisableCapacityWeighting turns off the capacity weighting: on a Linux
+	// host whose CPUs differ in capacity (arm64 big.LITTLE, where the kernel
+	// exports /sys/devices/system/cpu/cpuN/cpu_capacity and the values are
+	// not all equal), the epoll, io_uring and adaptive engines share new
+	// connections among their loops in proportion to the capacity of each
+	// loop's CPU, and place a loop count other than the CPU count fastest
+	// first. On every other host (CPUs alike, no capacity exported: most x86
+	// hosts), on macOS and with the std engine, nothing changes and the field
+	// has no effect. Default: false, the weighting on.
+	//
+	// How: every loop listens on its own socket of the address's
+	// SO_REUSEPORT group, and the kernel spreads new connections over the
+	// group evenly. The engines attach a classic BPF program to the group
+	// (SO_ATTACH_REUSEPORT_CBPF, which needs no privilege; Linux 4.6 or
+	// later) that picks loop i with probability w_i / sum(w), w_i being the
+	// capacity of loop i's CPU divided by the loops on that CPU. On the
+	// 12-CPU host the plan was measured on (4 little CPUs of capacity 279, 8
+	// big of 866 to 1024) each little CPU's loop gets about 3.2% of new
+	// connections, each big one's 10 to 12%, where the even spread gives
+	// every loop 8.3%. The engines follow the group through every listen and
+	// close of their listeners (a pause, a resume, a loop that exits, the
+	// adaptive engine's switch) and attach the program again after each. A
+	// connection is never sent to a listener that has closed: an index past
+	// the group falls back to the kernel's even spread. Already-open
+	// connections are not moved.
+	//
+	// The loop count is unchanged: Workers, GOMAXPROCS by default, one loop
+	// per allowed CPU (see [Config.Workers]). A count below the allowed CPUs
+	// (a Workers set lower, or GOMAXPROCS lowered by a CPU quota) leaves the
+	// slowest CPUs without a loop, and a count above them gives the fastest
+	// CPUs a second loop first, round-robin.
+	//
+	// When the program cannot be attached (a kernel before 4.6, a refusal of
+	// the option, more than 2048 loops, a loop whose thread is not pinned to
+	// one CPU, or capacities readable for some CPUs only) the even spread
+	// stays and the engine logs one line saying why; the server starts as
+	// usual. On a host that exports no capacity that line is at Debug level.
+	// Each engine logs one Info line with the shares when the program is
+	// attached.
+	//
+	// With [Config.ReusePort] set, or a listener handed over through
+	// [InheritListener] from a process that still listens, the weighting is
+	// off whatever this field says: the group may then hold another
+	// process's listeners, whose places in it no program of this process can
+	// know. With it off, the loops are placed in the order of the allowed CPUs
+	// (see [Config.Workers]) and the kernel spreads new connections evenly, as
+	// on a host whose CPUs are alike.
+	DisableCapacityWeighting bool
 }
 
 // EngineMetrics is a point-in-time snapshot of engine-level performance counters.
@@ -1153,6 +1204,9 @@ func (c Config) toResourceConfig() resource.Config {
 		DisableDeferAccept:   c.DisableDeferAccept,
 		Logger:               c.Logger,
 		ReusePort:            c.ReusePort,
+		// With ReusePort the group may hold other processes' listeners,
+		// whose indexes no weighting can know: off.
+		DisableCapacityWeighting: c.DisableCapacityWeighting || c.ReusePort,
 	}
 
 	// Not behind a "> 0" guard, so that Validate sees a negative value: a
