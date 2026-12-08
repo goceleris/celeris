@@ -132,7 +132,11 @@ const respHdrBufCap = 24
 //
 // A race build (go test -race) and a validation build (-tags validation)
 // therefore allocate a new Context for every request: do not benchmark with
-// -race or -tags validation, or report the numbers of such a build.
+// -race or -tags validation, or report the numbers of such a build. (The std
+// engine over HTTP/1.1 allocates one for every request in every build: each
+// request gets a stream of its own, the Context is cached on that stream, and
+// the stream's release drops it. Over h2c it reuses Contexts from the pool, as
+// the native engines do.)
 type Context struct {
 	stream      *stream.Stream
 	index       int16

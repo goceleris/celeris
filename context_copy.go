@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"unsafe"
+
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // RequestCopy is a read-only copy of a request's values, made by
@@ -17,8 +19,9 @@ import (
 // one allocation of its own, so the strings, and the copy's own slices and map,
 // stay valid for as long as the copy is kept, whatever the connection serves
 // next. A value stored with [Context.Set] that is not a string is the one the
-// handler stored, and it is valid only for as long as whoever stored it keeps
-// it (see [Context.Copy]).
+// handler stored (or, for the values middleware/jwt and middleware/session
+// recycle, a snapshot of it), and it is valid only for as long as whoever
+// stored it keeps it (see [Context.Copy]).
 //
 // It has no method that writes: no response method, no Next, Abort, Detach,
 // StreamWriter, Hijack or Set. To keep writing the response, call
@@ -64,11 +67,13 @@ type RequestCopy struct {
 // Any other value stored with Set is shared, not cloned: the copy's map is its
 // own, but a pointer, a slice, a map or a struct in it is the same one the
 // handler stored, and it is valid only for as long as whoever stored it keeps
-// it. Some middleware recycle what they store when the request ends:
-// middleware/session's session (with its data map) and middleware/jwt's token
-// and claims go back to their pools and serve later requests. Read what you
-// need from such a value before the handler returns; a goroutine that reads or
-// changes one through the copy afterwards can reach another request's.
+// it. The in-tree middleware that give what they store back to a pool when the
+// request ends say what a copy holds instead, a snapshot taken at the call:
+// middleware/jwt's token and map claims are cloned, and middleware/session's
+// session is a read-only snapshot of its ID and data (a change made through it
+// is not saved: change the session before the handler returns, or Detach).
+// A value you pool yourself and store with Set is held as the same pointer: do
+// not give it back to your pool while a copy that holds it can still be read.
 //
 // The copy does not hold the request body, so that an upload is not held
 // twice: copy what you need from [Context.Body] (or use [Context.BodyCopy])
@@ -82,8 +87,11 @@ type RequestCopy struct {
 // Copy costs nothing unless it is called. A call makes three allocations (the
 // copy, the strings, and the headers with the parameters). When values are
 // stored it adds the copy's map, and one allocation for each stored string
-// (a string stored with Set or SetString, and the request ID). On HTTP/2 the
-// first call that asks for the request's context in a request makes it.
+// (a string stored with Set or SetString, and the request ID). A snapshot of a
+// middleware's value adds its own: about 10 allocations and 300 ns for
+// middleware/jwt's token and claims, 6 and 200 ns for a session of a few
+// entries (darwin/arm64). On HTTP/2 the first call that asks for the
+// request's context in a request makes it.
 func (c *Context) Copy() *RequestCopy {
 	if keptContextCheck {
 		c.panicIfKept("Copy")
@@ -159,6 +167,12 @@ func (c *Context) Copy() *RequestCopy {
 		for k, v := range c.keys {
 			if s, ok := v.(string); ok {
 				v = a.put(s)
+			} else if snap, keep := ctxkit.CopySnapshot(v); keep {
+				// A value a middleware recycles when the request ends is
+				// held as its snapshot (ctxkit.RegisterCopySnapshot).
+				v = snap
+			} else {
+				continue
 			}
 			r.keys[a.put(k)] = v
 		}
