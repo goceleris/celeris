@@ -65,3 +65,12 @@ jobs:
           go test -v -count=5 -timeout=120s -run '^TestClearOption1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-clear.log
           echo "---- PROBE1654 C2 lines ----"
           grep -E 'PROBE1654 C2 |PROBE1654 kernel|--- (PASS|FAIL|SKIP)' /tmp/probe1654-clear.log
+      - name: TestD1b1654 (three runs; #1656 round 3 part A, a later SO_REUSEPORT bind after form C's refused start, three shapes)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          sysctl net.ipv6.bindv6only || true
+          go test -v -count=3 -timeout=300s -run '^TestD1b1654$' ./test/probe1654/ 2>&1 | tee /tmp/probe1654-d1b.log
+          echo "---- PROBE1654 D1B table ----"
+          grep -E 'PROBE1654 D1B |PROBE1654 kernel|--- (PASS|FAIL|SKIP)' /tmp/probe1654-d1b.log
