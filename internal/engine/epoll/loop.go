@@ -781,7 +781,6 @@ func (l *Loop) runLoop(ctx context.Context) {
 			now = l.cachedNow
 			l.loopSlot.Enter(now) // the batch below runs handlers: a stuck one shows (celeris#1170)
 		}
-		timerOnly := false // the batch is the sweep timer's tick and nothing else (celeris#1194)
 		for i := range n {
 			ev := &l.events[i]
 			fd := int(ev.Fd)
@@ -820,7 +819,6 @@ func (l *Loop) runLoop(ctx context.Context) {
 				if l.sweepDue(mono.Now()) {
 					l.checkTimeouts()
 				}
-				timerOnly = n == 1
 				continue
 			}
 
@@ -940,13 +938,15 @@ func (l *Loop) runLoop(ctx context.Context) {
 		// Adaptive timeout tracking. A round that collected nothing counts as
 		// an idle one only if the loop was willing to wait: a queued driver
 		// conn forced the timeout to 0, which says nothing about idleness
-		// (celeris#885 item 42). So does a round whose only event is the tick
-		// of the sweep timer (celeris#1194): that is the loop waking itself,
-		// every 25 ms, and counted as activity it started the backoff over
-		// each time (a wait of 1 ms ten times, then 2 ms, where an idle loop
-		// settles at 4 ms), which is 675 wakeups a second on an idle loop
-		// where 215 are enough (measured, docker arm64).
-		if n > 0 && !timerOnly {
+		// (celeris#885 item 42). A round whose only event is the tick of the
+		// sweep timer counts as activity like any other and restarts the backoff:
+		// after each tick an idle loop waits 1 ms again (ten rounds, then 2 ms) and
+		// wakes about 650 times a second, as it did before celeris#1197. Counting
+		// the tick as idle (celeris#1197) brought that to about 230 a second (the
+		// 4 ms wait) and delivered fewer events under load on arm64; request
+		// performance comes before idle CPU. The timers' being enforced on time
+		// (celeris#1194) does not depend on this.
+		if n > 0 {
 			l.consecutiveEmpty = 0
 		} else if owedDriverReads == 0 {
 			l.consecutiveEmpty++
@@ -6149,10 +6149,32 @@ func (l *Loop) h2PoolSettled() bool {
 // the loop's context is cancelled (celeris#759). The loop may go on turning
 // after that, for as long as its HTTP/2 conns keep it (h2PoolSettled), and it
 // used to accept and serve new connections meanwhile, which were then cut at
-// the budget; net/http's Shutdown closes its listeners first. What is still
-// in the kernel's accept queue is reset, as the close in shutdown did.
-// Idempotent. Loop thread.
+// the budget; net/http's Shutdown closes its listeners first.
+//
+// After an Engine.Shutdown (a Server.Shutdown, or a cancel of
+// StartWithContext's context, which goes through it) the listener first
+// empties its accept queue once (drainQueueAtShutdown, celeris#1589): those
+// connections are accepted, their requests read and answered, instead of
+// being reset by the close. A cancel of Listen's context with no Shutdown
+// closes at once, and what is still in the kernel's accept queue is reset, as
+// the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
+	if l.listenFD < 0 {
+		return
+	}
+	if l.drainBudget != nil && l.drainBudget.Load() != nil {
+		l.drainQueueAtShutdown() // closes the listener after its accept pass
+		return
+	}
+	l.closeListenerNow()
+}
+
+// closeListenerNow takes the listener out of the epoll set and closes it, with
+// no drain: what is in its accept queue is reset. stopAccepting's close, and
+// the one of a loop whose goroutine ended without returning (reportLoopExit),
+// which must not accept on a loop that will not serve. Idempotent. Loop
+// thread.
+func (l *Loop) closeListenerNow() {
 	if l.listenFD < 0 {
 		return
 	}

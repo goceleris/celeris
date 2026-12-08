@@ -53,7 +53,11 @@ type Config struct {
 	// MaxOpen is the total connection cap across all workers. Zero means
 	// NumWorkers * 4.
 	MaxOpen int
-	// MaxIdlePerWorker bounds each worker's idle list; default 2.
+	// MaxIdlePerWorker bounds each worker's idle list. Default (0): the
+	// larger of ceil(MaxOpen, or its default, / the number of workers) and 2.
+	// A negative value sets no per-worker cap: every open connection may stay
+	// idle, on any one worker's list, and the pool still never holds more
+	// than MaxOpen connections in all.
 	MaxIdlePerWorker int
 	// DialTimeout bounds the TCP dial and, separately, the binary-protocol
 	// handshake (a VERSION round trip) of a new conn; default 5s. A server that
@@ -96,6 +100,9 @@ func WithProtocol(p Protocol) Option { return func(c *Config) { c.Protocol = p }
 func WithMaxOpen(n int) Option { return func(c *Config) { c.MaxOpen = n } }
 
 // WithMaxIdlePerWorker bounds each worker's idle list.
+// A negative n sets no per-worker cap: every open connection may stay idle,
+// on any one worker's list, and the pool still never holds more than MaxOpen
+// connections in all.
 func WithMaxIdlePerWorker(n int) Option { return func(c *Config) { c.MaxIdlePerWorker = n } }
 
 // WithDialTimeout sets [Config.DialTimeout]: the bound of the TCP dial and of the

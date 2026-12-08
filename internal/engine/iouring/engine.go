@@ -18,6 +18,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -406,7 +407,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// If a listener was provided (StartWithListener), use its bound address
 	// and close the Go-managed listener so our raw sockets can bind with
 	// SO_REUSEPORT. Log the ownership transfer so users see it.
+	var handedInode uint64
 	if e.cfg.Listener != nil {
+		// celeris#1589: the socket's inode, to tell after the close below
+		// whether the same socket still listens (its descriptor open in
+		// another process).
+		handedInode = portcheck.ListenerInode(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		if e.cfg.Logger != nil {
 			e.cfg.Logger.Info("iouring: closing supplied listener to rebind via SO_REUSEPORT",
@@ -431,6 +437,34 @@ func (e *Engine) Listen(ctx context.Context) error {
 	e.cfg.Addr = concrete
 	if portHoldHook != nil {
 		portHoldHook(concrete)
+	}
+
+	// celeris#1589: refuse an address another socket already listens on,
+	// once, before the first worker binds, unless the config shares it on
+	// purpose. A supplied listener was closed above, so it never trips the
+	// check; a port 0 was given a port nothing is bound to and is not
+	// checked. Never at a resume or a listener re-create: those bind beside
+	// this engine's other workers, which are listening.
+	// A handed-over listener whose socket still listens after the close is
+	// open in another process: no socket of this engine can bind beside it,
+	// whatever ReusePort says, and the error says so and names the way that
+	// works (celeris#1589).
+	if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
+		return fmt.Errorf("io_uring: %w", err)
+	}
+	releaseCheck := func() {}
+	// hold != nil: the address had port 0, and the engine holds the port the
+	// kernel just gave it, which nothing else listens on; the probe would only
+	// meet that hold (it refuses a socket without SO_REUSEPORT).
+	if !e.cfg.ReusePort && hold == nil {
+		release, err := portcheck.Start(e.cfg.Addr, parseAddr)
+		if err != nil {
+			return fmt.Errorf("io_uring: %w", err)
+		}
+		// Released once every worker listens (below), or on any return
+		// before that.
+		releaseCheck = release
+		defer release()
 	}
 
 	resolved := e.cfg.Resources.Resolve()
@@ -509,6 +543,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 			return initErr
 		}
 	}
+	// Every worker listens: a second engine of this process may probe now,
+	// and is refused.
+	releaseCheck()
 	// Every worker has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "io_uring", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(workers))
 
