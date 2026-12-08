@@ -171,14 +171,31 @@
 //     closed subscriber may be registered for a moment longer; see
 //     [Broker.PublishPrepared]). The stream's own goroutine, which runs
 //     [Config.Handler], is not on a loop thread.
-//   - [Broker] subscribers, [Client.WritePreparedEvent] and the heartbeat do
-//     not wait for the client (off a loop thread a [Client.WritePreparedEvent]
-//     still queues behind a Send of the same Client that waits): a subscriber's
-//     drain goroutine writes each event as it takes it, so on epoll, io_uring and adaptive over HTTP/1.1 a
-//     subscriber whose client reads more slowly than the broker publishes is
-//     cut at 64 MiB unsent and removed, and the slow-subscriber policy runs
-//     only for a queue that fills before that. A [Broker] has no block policy:
-//     [Broker.Publish] never waits for a subscriber.
+//   - [Broker] subscribers on epoll, io_uring and adaptive over HTTP/1.1: the
+//     subscriber's own drain goroutine waits for a client that is behind. It
+//     looks at the client's backlog once per megabyte it writes, not per
+//     event, and when more than 4 MiB of the response are unsent it waits
+//     until the client has read that down to 1 MiB. The subscriber's queue
+//     then fills and the [BrokerConfig.OnSlowSubscriber] policy runs
+//     ([BrokerPolicyDrop], which is also the default when no callback is set,
+//     [BrokerPolicyRemove], [BrokerPolicyClose]), so the engine holds a few
+//     MiB for a slow client and not the 64 MiB at which it cuts a stream. With
+//     no callback the default Drop discards the events of such a client, and
+//     [Broker.DroppedEvents] counts them. The wait is in the drain: a [Broker]
+//     has no block policy, and [Broker.Publish] does not wait for a drain or a
+//     client, except that off an event loop thread it waits for the
+//     OnSlowSubscriber callbacks, and a callback that writes to its Client
+//     waits for the drain's wait. The wait ends as the waits of [Client.Send] do
+//     (the context, the connection, the engine's cut), and a subscriber the
+//     policy Remove took out, or a closed [Broker], writes out what is queued at
+//     the client's pace, as on std: the handler's unsubscribe, off a loop
+//     thread, joins that, and can last until the client has read the queue,
+//     until WriteTimeout ends it, or without end with WriteTimeout -1. While the
+//     drain waits it holds the Client's lock: off a loop thread a
+//     [Client.Send], [Client.SendComment], [Client.WritePreparedEvent] or
+//     heartbeat write of that Client queues behind it; on one they return
+//     [celeris.ErrWaitOnLoop]. On std and over HTTP/2 the drain does not add a
+//     wait.
 //   - HTTP/2 (h2c) on epoll, io_uring and adaptive: an event written from the
 //     worker pool, the route marked Async, waits for the peer's flow-control
 //     window in the write itself, bounded by WriteTimeout, and the middleware
