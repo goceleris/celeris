@@ -96,6 +96,14 @@ func startStall(t *testing.T, cell stallCell, hold time.Duration, start func(s *
 // startStallWith is startStall with the server's ShutdownTimeout given.
 func startStallWith(t *testing.T, cell stallCell, timeout, hold time.Duration, start func(s *celeris.Server, ctx context.Context) error) *stallRun {
 	t.Helper()
+	return startStallAt(t, cell, timeout, hold, false, start)
+}
+
+// startStallAt is startStallWith with the form of the address given: with
+// port0 the server is given "127.0.0.1:0" and r.addr is the port the engine
+// chose (Server.Addr); otherwise it is given a port the test picked.
+func startStallAt(t *testing.T, cell stallCell, timeout, hold time.Duration, port0 bool, start func(s *celeris.Server, ctx context.Context) error) *stallRun {
+	t.Helper()
 	r := &stallRun{
 		t: t, cell: cell,
 		done:       make(chan error, 1),
@@ -112,6 +120,9 @@ func startStallWith(t *testing.T, cell stallCell, timeout, hold time.Duration, s
 		}
 		r.addr = ln.Addr().String()
 		_ = ln.Close()
+		if port0 {
+			r.addr = "127.0.0.1:0"
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.cancel = cancel
 		s := celeris.New(celeris.Config{Engine: cell.eng, Addr: r.addr, ShutdownTimeout: timeout})
@@ -146,7 +157,15 @@ func startStallWith(t *testing.T, cell stallCell, timeout, hold time.Duration, s
 			r.startErr.Store(errBox{err})
 			r.done <- err
 		}()
-		err = waitDrainOrderReady(r.addr, r.done)
+		if port0 {
+			err = waitBoundAddr(s, r.done)
+			if err == nil {
+				r.addr = s.Addr().String()
+			}
+		}
+		if err == nil {
+			err = waitDrainOrderReady(r.addr, r.done)
+		}
 		if err == nil {
 			t.Cleanup(cancel)
 			return r
@@ -159,6 +178,26 @@ func startStallWith(t *testing.T, cell stallCell, timeout, hold time.Duration, s
 		}
 		t.Fatalf("%s: the server did not start: %v", cell.name, err)
 	}
+}
+
+// waitBoundAddr waits until s reports the address it is bound to, or its
+// Start call has returned.
+func waitBoundAddr(s *celeris.Server, startDone <-chan error) error {
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		select {
+		case err := <-startDone:
+			if err == nil {
+				err = errors.New("start returned nil before the server was bound")
+			}
+			return err
+		default:
+		}
+		if s.Addr() != nil {
+			return nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return errors.New("the server reported no address within 15s")
 }
 
 func (r *stallRun) releaseHandler() {
@@ -498,6 +537,58 @@ func TestShutdownTimeoutSecondStart(t *testing.T) {
 			if gs > baseGoroutines+goroutineMargin {
 				t.Errorf("goroutines did not return to the baseline: %d, was %d (margin %d)", gs, baseGoroutines, goroutineMargin)
 			}
+		})
+	}
+}
+
+// TestShutdownTimeoutPort0SecondStart is TestShutdownTimeoutSecondStart for a
+// server started on port 0: the port the engine chose is released at the
+// return too. The standalone epoll and io_uring engines hold a port 0 with a
+// socket that never listens (celeris#895) until Listen returns, which after
+// an abandon is when the stuck handler returns; the abandon must release that
+// hold, or a plain bind of the port and a second Server on it without
+// Config.ReusePort are refused while the handler runs.
+func TestShutdownTimeoutPort0SecondStart(t *testing.T) {
+	for _, cell := range stallCells {
+		t.Run(cell.name, func(t *testing.T) {
+			r := startStallAt(t, cell, stallTimeout, stallHold, true, func(s *celeris.Server, ctx context.Context) error { return s.StartWithContext(ctx) })
+			res := r.hang()
+			r.cancel()
+			if err := r.waitReturn(); err != nil {
+				t.Fatalf("Start returned %v", err)
+			}
+			if !r.handlerRunning() {
+				t.Fatal("the handler had returned: the case does not exercise a handler that outlives the deadline")
+			}
+			t.Logf("%s: the server chose %s", cell.name, r.addr)
+
+			// A plain bind (SO_REUSEADDR, no SO_REUSEPORT), as net.Listen
+			// makes: a hold left on the port refuses it.
+			ln, err := net.Listen("tcp", r.addr)
+			if err != nil {
+				t.Errorf("the port is not free right after the return: %v", err)
+			} else {
+				_ = ln.Close()
+			}
+
+			// A second Server on the port, without ReusePort, while the first
+			// handler still runs.
+			cancel2, done2 := startSecond(t, r, 3*time.Second)
+			client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+			resp, err := client.Get("http://" + r.addr + "/ping")
+			if err != nil {
+				t.Errorf("the second server did not answer: %v", err)
+			} else {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			cancel2()
+			if err := <-done2; err != nil {
+				t.Errorf("the second server returned %v", err)
+			}
+			r.releaseHandler()
+			<-r.handlerEnd
+			<-res
 		})
 	}
 }
