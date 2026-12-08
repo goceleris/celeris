@@ -40,9 +40,10 @@ type Client struct {
 	closed      bool
 	// paced is true for a stream the Client paces against the client's reading
 	// (see waitRoom): HTTP/1.1 on the epoll, io_uring and Adaptive engines,
-	// where Write queues and returns. Set before the stream's goroutine starts
-	// the handler, the drain and the heartbeat, and false everywhere else:
-	// std and HTTP/2 wait in Write itself, and before Detach a wait cannot help.
+	// where Write queues and returns. Set before OnConnect runs (which can start
+	// a Broker's drain goroutine, a reader of it) and never written after, and
+	// false everywhere else: std and HTTP/2 wait in Write itself, and before
+	// Detach a wait cannot help.
 	// It sits beside closed, in its padding, so no other field moves.
 	paced bool
 	// waiting is true while a paced write holds mu and waits for the client
@@ -557,6 +558,13 @@ func New(config ...Config) celeris.HandlerFunc {
 		// a proper HTTP error code to the client.
 		ctx, cancel := context.WithCancel(c.Context())
 		client := acquireClient(ctx, sw, cancel, lastEventID)
+		// The stream is paced against the client's reading when it will have a
+		// goroutine of its own (see waitRoom). Decided here, before OnConnect,
+		// which can subscribe the Client to a Broker: the drain goroutine that
+		// starts then reads the flag, and nothing orders that read with a write
+		// made after OnConnect returns. A Send from OnConnect does not wait (the
+		// stream is not detached yet).
+		client.paced = c.EngineSupportsAsyncDetach()
 
 		if onConnect != nil {
 			if err := onConnect(c, client); err != nil {
@@ -827,10 +835,8 @@ func New(config ...Config) celeris.HandlerFunc {
 
 		if c.EngineSupportsAsyncDetach() {
 			// The stream has a goroutine of its own and the engine's write
-			// does not wait for the client: pace against its reading (see
-			// waitRoom). Set before the goroutine starts, which starts the
-			// drain, the heartbeat and the handler, the only users.
-			client.paced = true
+			// does not wait for the client: it is paced against its reading (see
+			// waitRoom; client.paced was set before OnConnect).
 			go runStream()
 			return nil
 		}
