@@ -3123,11 +3123,16 @@ func (w *Worker) cancelAccept(ctx context.Context, lfd int) {
 // drain began (sendDrainDone, celeris#1229). Each wait can
 // last the whole budget, and the worker accepted and served new connections
 // meanwhile, which were then cut at its end, or kept it serving; net/http's
-// Shutdown closes its listeners first. What is still in the kernel's accept queue is reset, as
-// the close in shutdown did. Only then, not on every shutdown: the cancel
-// submits the SQ ring and handles its completions, and a shutdown whose
-// send drain is done within its first 250 ms goes straight on, leaving the
-// driver conns' queued ops to shutdown (TestDriverShutdownReleasesDescriptors).
+// Shutdown closes its listeners first. After an Engine.Shutdown the
+// listener's accept queue is emptied once first (drainQueueAtShutdown,
+// celeris#1589) and the connections it held are served; after a cancel of
+// Listen's context with no Shutdown, what is still in the kernel's accept
+// queue is reset, as the close in shutdown did. Only then, not on every
+// shutdown: the cancel submits the SQ ring and handles its completions, and a
+// shutdown whose send drain is done within its first 250 ms goes straight on,
+// leaving the driver conns' queued ops to shutdown
+// (TestDriverShutdownReleasesDescriptors), unless its listener still holds
+// something to serve (leaveOwedAtDone).
 // Idempotent. Worker thread.
 func (w *Worker) stopAccepting(ctx context.Context) {
 	if w.listenFD < 0 {
@@ -3137,9 +3142,17 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	w.listenFD = -1 // before the cancel's completions: handleAccept re-arms on a listenFD >= 0
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
+	graceful := w.gracefulShutdown()
+	var queued, accepted, left int
+	if graceful {
+		queued, accepted, left = w.drainQueueAtShutdown(ctx, lfd)
+	}
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
+	if graceful {
+		w.afterShutdownDrain(queued, accepted, left)
+	}
 }
 
 // leaveGroupAfterExit takes the listener of a worker whose goroutine ended

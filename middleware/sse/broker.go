@@ -48,6 +48,22 @@ type BrokerConfig struct {
 	// dropped WS frame would corrupt the message-boundary contract,
 	// so the safer default is to evict the bad peer.
 	//
+	// On epoll, io_uring and Adaptive over HTTP/1.1 the callback now runs for a
+	// subscriber whose client is more than 4 MiB behind: the subscriber's drain
+	// waits for the client, so its queue fills (see [Broker]). Before, those
+	// engines took every write at once and the callback ran only for a queue
+	// that filled before the engine cut the stream at 64 MiB unsent. With no
+	// callback the Drop default applies to such a client too: on those engines
+	// it discards events, and the Broker keeps no count of them. A callback
+	// that writes to its Client (Send, SendComment, WritePreparedEvent) queues
+	// behind the drain's wait for the client, which can last until the client
+	// has read down to 1 MiB, until WriteTimeout ends it (60 s by default;
+	// unbounded with WriteTimeout -1) or until the context ends, and a Publish
+	// off an event loop thread waits for the callback for that long (measured:
+	// 3.0 to 3.4 s per Publish at WriteTimeout 3 s), holding one
+	// [BrokerConfig.SlowSubscriberConcurrency] slot meanwhile. That is what std
+	// does for such a callback.
+	//
 	// From a handler running on the event loop a removed or closed subscriber
 	// may still be registered for a moment after Publish returns (see
 	// [Broker.PublishPrepared]).
@@ -99,12 +115,27 @@ func DefaultBrokerSlowConcurrency() int { return runtime.GOMAXPROCS(0) * 4 }
 // A subscriber's queue fills only when its drain goroutine is held up. On std
 // a write blocks until the client has read, so a slow client fills it and the
 // slow-subscriber policy runs. On epoll, io_uring and Adaptive over HTTP/1.1 a
-// write queues and returns, and the drain does not wait for the client (it is
-// not paced as [Client.Send] is): a subscriber whose client reads more slowly
-// than the broker publishes is cut by the engine at 64 MiB unsent
-// (celeris.ErrStreamRefused) and removed, and the policy runs only for a
-// queue that fills before that. There is no block policy: [Broker.Publish]
-// never waits for a subscriber.
+// write queues and returns, so the drain waits for the client itself: once per
+// megabyte it writes (not per event) it looks at how much of the response is
+// unsent, and when that is more than 4 MiB it waits until the client has read
+// it down to 1 MiB, the marks of [Client.Send]. The queue then fills and the
+// policy runs (the default, no OnSlowSubscriber, is [BrokerPolicyDrop]); what
+// the engine holds for one subscriber is the 4 MiB mark plus the megabyte
+// between two looks and an event or two, not the 64 MiB at which it cuts a
+// stream (celeris.ErrStreamRefused). The wait is in the drain, not in Publish:
+// there is no block policy, and [Broker.Publish] does not wait for a drain or a
+// client (it does wait, off an event loop thread, for the OnSlowSubscriber
+// callbacks, and a callback that writes to its Client waits for the drain's
+// wait: see [BrokerConfig.OnSlowSubscriber]). A wait ends when the Client's
+// context is done, the connection ends (WriteTimeout, 60 s by default, closes a
+// peer that took nothing for that long) or the engine cuts the response. Remove
+// and Broker.Close leave a wait in progress: the drain writes out what is queued
+// at the client's pace, as on std. While the drain waits it holds the Client's
+// lock: off an event loop thread a [Client.Send], [Client.SendComment],
+// [Client.WritePreparedEvent] or heartbeat write of that Client queues behind
+// it, and on one they return [celeris.ErrWaitOnLoop]. On the native engines the
+// default Drop discards the events of a client that cannot keep up, silently.
+// On std and over HTTP/2 the drain adds no wait.
 type Broker struct {
 	cfg BrokerConfig
 
@@ -126,6 +157,16 @@ type Broker struct {
 	// [Broker.CallbackPanics] so operators can alert on a misbehaving
 	// callback instead of having panics swallowed silently.
 	callbackPanics atomic.Uint64
+
+	// droppedEvents, removedSubscribers and closedSubscribers count what the
+	// slow-subscriber policy has done, for [Broker.DroppedEvents],
+	// [Broker.RemovedSubscribers] and [Broker.ClosedSubscribers]. They are
+	// written only when a subscriber's queue is full at Publish time, never for
+	// a subscriber that accepts the event, and they sit after the fields the
+	// fan-out loop reads.
+	droppedEvents      atomic.Uint64
+	removedSubscribers atomic.Uint64
+	closedSubscribers  atomic.Uint64
 }
 
 type brokerSubscriber struct {
@@ -166,12 +207,26 @@ func NewBroker(cfg BrokerConfig) *Broker {
 }
 
 // Subscribe registers c to receive every subsequent Publish. Spawns a
-// drain goroutine that writes each event as [Client.WritePreparedEvent]
-// does, without waiting for the client on the native engines.
+// drain goroutine that writes each event as [Client.WritePreparedEvent] does
+// and, on the native engines over HTTP/1.1, waits for a client that is behind
+// (see [Broker]).
 // Returns an unsubscribe function the handler MUST defer; calling it
 // twice is safe. It waits for the drain goroutine to finish, except on an event
-// loop thread (a handler the engine runs inline), where it returns once the
-// subscriber is removed: the drain can be waiting behind a [Client.Send] of c
+// loop thread (a handler the engine runs inline) and before the Client's stream
+// has started (from [Config.OnConnect], or any goroutine then: the drain waits
+// for the start, which cannot come while OnConnect runs), where it returns once
+// the subscriber is removed. On the native engines that wait can be for the client:
+// when the handler returns while its context is live (after a Remove, after
+// [Broker.Close], or on its own), the drain writes out what is queued at the
+// client's pace, so the unsubscribe can last until the client has read it, until
+// WriteTimeout ends it (60 s by default; unbounded with WriteTimeout -1) or until
+// the context ends. A Client may be subscribed from [Config.OnConnect], on
+// every engine: nothing reaches the connection before its stream has written
+// its headers. Until then the drain waits, as for a client that reads
+// nothing: the subscriber's queue fills and the slow-subscriber policy runs,
+// and what the queue holds is written right after the headers, in publish
+// order (see [Config.OnConnect]). On the loop thread the drain can be waiting behind a
+// [Client.Send] of c
 // that waits for its client, and events already queued for the subscriber, up
 // to [BrokerConfig.SubscriberBuffer], can still reach the wire after it returns.
 //
@@ -207,8 +262,11 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 			// client (c.mu is held across the wait), which an event loop thread
 			// must not wait for: there the join is skipped. The drain exits on
 			// its own, and releaseClient waits for it (brokerRefs) before c
-			// goes back to its pool.
-			if !conn.OnLoopThread() {
+			// goes back to its pool. Before the stream has started the drain
+			// waits for the start (awaitStart), which cannot come while
+			// OnConnect, which may be the caller or wait for it, runs: the join
+			// is skipped then too (celeris#1595).
+			if !conn.OnLoopThread() && !c.starting.Load() {
 				<-s.done
 			}
 		})
@@ -227,6 +285,11 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 // (celeris#926). context.AfterFunc costs nothing per event; a select on
 // the context in this loop measured +36% on the fan-out benchmark.
 //
+// On a paced stream (epoll, io_uring and Adaptive over HTTP/1.1: Client.paced)
+// the loop is drainPaced, which also waits for the client now and then so that
+// the queue fills for a slow client; every other stream runs the loop below
+// unchanged.
+//
 // However the drain exits (a failed write included), it unsubscribes before
 // it is done (deferred calls run last to first): the AfterFunc may still be
 // on its way, and a Client must not reach its pool, once brokerRefs drops,
@@ -237,6 +300,10 @@ func (b *Broker) drain(c *Client, s *brokerSubscriber) {
 	defer b.removeSubscriber(c, s)
 	stop := context.AfterFunc(c.Context(), func() { b.removeSubscriber(c, s) })
 	defer stop()
+	if c.paced && (paceDefaultPolicy || b.cfg.OnSlowSubscriber != nil) {
+		b.drainPaced(c, s)
+		return
+	}
 	for pe := range s.queue {
 		if err := c.writePrepared(pe); err != nil {
 			return
@@ -321,6 +388,7 @@ func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 			if policy == nil {
 				// Default is BrokerPolicyDrop — nothing to clean up: the
 				// event was dropped by this non-blocking send.
+				b.droppedEvents.Add(1)
 				continue
 			}
 			// The slow path uses c after the lock is released. Count it
@@ -401,13 +469,16 @@ func (b *Broker) settleSlow(policy func(*Client, *PreparedEvent) BrokerPolicy, p
 			case BrokerPolicyDrop:
 				// Keep the subscriber registered; this Publish dropped
 				// its event but future ones may land.
+				b.droppedEvents.Add(1)
 			case BrokerPolicyRemove:
 				// The drain writes out what is queued and exits; the
 				// handler's unsubscribe joins it. Waiting for it here
 				// would wait for the slow client (celeris#926).
 				b.removeSubscriber(c, state)
+				b.removedSubscribers.Add(1)
 			case BrokerPolicyClose:
 				b.removeSubscriber(c, state)
+				b.closedSubscribers.Add(1)
 				// Cancel now, without c.mu: the handler, Send and the
 				// heartbeat see the close at once.
 				c.cancel()
@@ -450,6 +521,31 @@ func (b *Broker) SubscriberCount() int {
 // to avoid silent callback breakage.
 func (b *Broker) CallbackPanics() uint64 {
 	return b.callbackPanics.Load()
+}
+
+// DroppedEvents returns the cumulative number of events the Broker's
+// subscribers' queues refused under [BrokerPolicyDrop]: the default, when
+// [BrokerConfig.OnSlowSubscriber] is nil, and each time the callback answered
+// Drop. It is the Broker-wide counterpart of [Client.DroppedEvents]: one count
+// for every subscriber, one per event and subscriber. On the native engines a
+// client that cannot keep up is dropped for exactly this way (see [Broker]), so
+// a rising count is the operator's sign of such a client. An event refused
+// while the callback answered [BrokerPolicyRemove] or [BrokerPolicyClose], or
+// panicked ([Broker.CallbackPanics]), is not counted here.
+func (b *Broker) DroppedEvents() uint64 {
+	return b.droppedEvents.Load()
+}
+
+// RemovedSubscribers returns the cumulative number of subscribers the
+// OnSlowSubscriber callback removed ([BrokerPolicyRemove]).
+func (b *Broker) RemovedSubscribers() uint64 {
+	return b.removedSubscribers.Load()
+}
+
+// ClosedSubscribers returns the cumulative number of subscribers the
+// OnSlowSubscriber callback closed ([BrokerPolicyClose]).
+func (b *Broker) ClosedSubscribers() uint64 {
+	return b.closedSubscribers.Load()
 }
 
 // Close unsubscribes every current subscriber and blocks new Subscribe
