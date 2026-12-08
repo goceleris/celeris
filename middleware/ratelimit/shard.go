@@ -93,6 +93,9 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64, i
 	}
 
 	l.advanceWindow(w, now)
+	// Read under the shard lock: after Unlock another request may advance
+	// the bucket, and this request's token must name the window it counted in.
+	ws := w.windowStart
 
 	elapsed := now - w.windowStart
 	if elapsed < 0 {
@@ -119,7 +122,7 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64, i
 		}
 		s.mu.Unlock()
 		// Return remaining clamped to 0, not remaining+1 (issue #4).
-		return false, remaining, resetNano, w.windowStart
+		return false, remaining, resetNano, ws
 	}
 
 	w.currCount++
@@ -128,10 +131,9 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64, i
 	}
 	resetNano := w.windowStart + l.windowNano
 	s.mu.Unlock()
-	return true, remaining, resetNano, w.windowStart
+	return true, remaining, resetNano, ws
 }
 
-// undo removes one count from the current window, clamped at zero.
 // undo gives back the request counted in the window that starts at token (the
 // value allow returned). The refund goes to that window's count while it is
 // the current window, or the previous one; a window older than that has
@@ -250,7 +252,8 @@ func newShardedLimiter(ctx context.Context, shardCount int, rps float64, burst i
 }
 
 // allow checks if a request for the given key is allowed.
-// Returns (allowed bool, remaining int, resetUnixNano int64).
+// Returns (allowed bool, remaining int, resetUnixNano int64, window int64); the
+// token bucket has no window and returns 0 for window.
 func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64, int64) {
 	idx := fnv1a.Hash(key) & l.mask
 	s := &l.shards[idx]

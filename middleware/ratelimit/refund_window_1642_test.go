@@ -2,6 +2,8 @@ package ratelimit
 
 import (
 	"context"
+	"math/rand"
+	"sync"
 	"testing"
 	"time"
 )
@@ -11,7 +13,7 @@ import (
 // bound holds with the skip option set.
 
 // TestSlidingWindowLoginShapeKeepsLimit: SkipSuccessfulRequests on a login
-// route. Dense demand at 300/s, limit 3 (window 10 ms). Every other admitted
+// route. Dense demand at 300/s, limit 3 (window 10 ms). Every third admitted
 // request is a success, refunded 6 ms after it was admitted (after the window
 // may have moved on); the others are failures, which are kept. Failures are
 // kept requests: per fixed window they must not exceed the limit, and in any
@@ -102,5 +104,56 @@ func TestSlidingWindowRefundOlderThanPreviousIsDropped(t *testing.T) {
 	}
 	if c {
 		t.Fatal("C was admitted: the refund of A (window 0, two windows old) was applied to window 2")
+	}
+}
+
+// TestSlidingWindowConcurrentRefundsKeepLimit: 16 goroutines on one key with
+// the real clock, a window of 2 ms and limit 4. Half of the admitted requests
+// are refunded after up to 3 ms, so refunds land across window boundaries
+// while other goroutines advance the bucket. Kept requests are grouped by the
+// window token allow returned; no window may hold more than the limit. Run
+// under -race: reading the token after the shard lock is released is a data
+// race, and it names the wrong window.
+func TestSlidingWindowConcurrentRefundsKeepLimit(t *testing.T) {
+	const limit = 4
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := newSlidingWindowLimiter(ctx, 4, 2000, limit, time.Hour)
+	var mu sync.Mutex
+	kept := map[int64]int{}
+	var wg sync.WaitGroup
+	stop := time.Now().Add(300 * time.Millisecond)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(g)))
+			for time.Now().Before(stop) {
+				ok, _, _, tok := l.allow("c", time.Now().UnixNano())
+				if !ok {
+					time.Sleep(50 * time.Microsecond)
+					continue
+				}
+				time.Sleep(time.Duration(rng.Intn(3000)) * time.Microsecond)
+				if rng.Intn(2) == 0 {
+					l.undo("c", tok)
+				} else {
+					mu.Lock()
+					kept[tok]++
+					mu.Unlock()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	most := 0
+	for _, n := range kept {
+		if n > most {
+			most = n
+		}
+	}
+	t.Logf("concurrent: %d windows with kept requests, most kept in one window %d (limit %d)", len(kept), most, limit)
+	if most > limit {
+		t.Fatalf("kept in one window %d, above the limit %d", most, limit)
 	}
 }

@@ -6,12 +6,12 @@ import (
 	"time"
 )
 
-// The bounds in the Config.RPS and Config.SlidingWindow godocs hold only when
-// neither SkipFailedRequests nor SkipSuccessfulRequests is set. With either
-// set, a refund gives capacity back that later requests can use, and no bound
-// holds. The tests below refund every request at once, which admits far more
-// than the no-refund bound, and show that a refund still takes effect; the
-// late-refund test shows kept requests exceed the bound.
+// These tests show that a refund takes effect. Every admitted request is
+// refunded at once, and the count of admitted requests, refunded ones
+// included, is far above the no-refund bound for both limiters. Kept requests
+// are a different count: with a skip option set, the sliding window bounds
+// them (refund_window_1642_test.go). The token bucket's bound does not hold
+// with refunds, and its godoc says so.
 
 // refundDense: one request every 10 us for 100 ms, each admitted request
 // refunded at once. Returns how many were admitted.
@@ -39,7 +39,7 @@ func TestRefundsBreakTheTokenBucketBound(t *testing.T) {
 	}, func() { lim.undo("refund", undoToken(lim, "refund")) })
 	t.Logf("token bucket with every request refunded: admitted %d in 100 ms (bound without refunds %.0f)", got, bound)
 	if float64(got) <= bound+1 {
-		t.Fatalf("admitted %d with refunds, not above the no-refund bound %.0f: the godoc exclusion would be unnecessary", got, bound)
+		t.Fatalf("admitted %d with every request refunded, not above the no-refund bound %.0f: the refund does not take effect", got, bound)
 	}
 }
 
@@ -57,7 +57,7 @@ func TestRefundsBreakTheSlidingWindowBound(t *testing.T) {
 	}, func() { lim.undo("refund", undoToken(lim, "refund")) })
 	t.Logf("sliding window with every request refunded: admitted %d in 100 ms (bound without refunds %d)", got, bound)
 	if got <= bound+1 {
-		t.Fatalf("admitted %d with refunds, not above the no-refund bound %d: the godoc exclusion would be unnecessary", got, bound)
+		t.Fatalf("admitted %d with every request refunded, not above the no-refund bound %d: the refund does not take effect", got, bound)
 	}
 }
 
