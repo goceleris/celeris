@@ -78,9 +78,12 @@ func (sr *stuckRoutes) hold() {
 }
 
 // newStuckServer builds a server of the cell's engine on addr with the stuck
-// routes /hang/str, /hang/file and /hang/stream and /ping.
-func newStuckServer(cell stallCell, addr string, workers int, timeout time.Duration, sr *stuckRoutes, file string) *celeris.Server {
-	s := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, Workers: workers, ShutdownTimeout: timeout})
+// routes /hang/str, /hang/file and /hang/stream and /ping. reusePort sets
+// Config.ReusePort: a server that shares addr with another server on purpose
+// (a blue-green hand-over, where the new one starts while the old one still
+// listens) sets it, on the old server and on the new one.
+func newStuckServer(cell stallCell, addr string, workers int, timeout time.Duration, sr *stuckRoutes, file string, reusePort bool) *celeris.Server {
+	s := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, Workers: workers, ShutdownTimeout: timeout, ReusePort: reusePort})
 	s.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
 	mark := func(r *celeris.Route) {
 		if cell.async {
@@ -262,7 +265,9 @@ func workersOf(s *celeris.Server) int {
 //   - second-shutdown: server 1 is stopped by Shutdown, server 2 started after
 //     it, and Shutdown is called again, as a deferred Shutdown does.
 //   - blue-green: server 2 is bound before server 1's Shutdown begins, and its
-//     connections are made while server 1's workers shut down.
+//     connections are made while server 1's workers shut down. Both servers
+//     set Config.ReusePort, as a restart that shares the address on purpose
+//     does; without it server 2 is refused while server 1 listens.
 func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(file, make([]byte, 300<<10), 0o600); err != nil {
@@ -274,7 +279,9 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 				addr := freeAddr(t)
 				sr := newStuckRoutes()
 				t.Cleanup(sr.let)
-				s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 500*time.Millisecond, sr, file) }, addr)
+				// Only blue-green starts server 2 while server 1 listens.
+				reuse := mode == "blue-green"
+				s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 500*time.Millisecond, sr, file, reuse) }, addr)
 				workers := workersOf(s1)
 				idle := dialServed(addr, 150, 2*time.Second)
 				// A known number of handlers inside before the deadline: one per
@@ -294,7 +301,7 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 					}
 				}
 				mk2 := func() *celeris.Server {
-					s2 := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, ShutdownTimeout: 5 * time.Second})
+					s2 := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, ShutdownTimeout: 5 * time.Second, ReusePort: reuse})
 					s2.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
 					return s2
 				}
@@ -366,7 +373,9 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 // old one's Shutdown, while the old one has idle connections (their numbers
 // are reissued to the new one's) and a handler that holds past its deadline.
 // Several clients of the new server are checked before, at and after the old
-// one's deadline. None is cut.
+// one's deadline. None is cut. Every server sets Config.ReusePort: each one
+// shares the address with the server it replaces, and then with the server
+// that replaces it.
 func TestShutdownTimeoutBlueGreenStress(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(file, make([]byte, 20<<10), 0o600); err != nil {
@@ -387,7 +396,7 @@ func TestShutdownTimeoutBlueGreenStress(t *testing.T) {
 			addr := freeAddr(t)
 			var curSR *stuckRoutes
 			mk := func(sr *stuckRoutes) func() *celeris.Server {
-				return func() *celeris.Server { return newStuckServer(cell, addr, 4, 150*time.Millisecond, sr, file) }
+				return func() *celeris.Server { return newStuckServer(cell, addr, 4, 150*time.Millisecond, sr, file, true) }
 			}
 			curSR = newStuckRoutes()
 			cur, curDone := startPlain(t, cell, mk(curSR), addr)
@@ -450,7 +459,7 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			addr := freeAddr(t)
 			sr := newStuckRoutes()
 			t.Cleanup(sr.let)
-			s, done := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 400*time.Millisecond, sr, file) }, addr)
+			s, done := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 400*time.Millisecond, sr, file, false) }, addr)
 			workers := workersOf(s)
 			var stuck []net.Conn
 			wantPer := map[string]int{}
@@ -618,7 +627,7 @@ func TestShutdownTimeoutHTTP2PoolStream(t *testing.T) {
 			addr := freeAddr(t)
 			sr := newStuckRoutes()
 			t.Cleanup(sr.let)
-			s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 4, 500*time.Millisecond, sr, file) }, addr)
+			s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 4, 500*time.Millisecond, sr, file, false) }, addr)
 			type h2res struct {
 				body string
 				err  error
