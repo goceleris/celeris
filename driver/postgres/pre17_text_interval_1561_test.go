@@ -2,6 +2,9 @@ package postgres
 
 import (
 	"database/sql"
+	"encoding/binary"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/goceleris/celeris/internal/driver/postgres/protocol"
@@ -70,6 +73,51 @@ func TestOidTextIntoUint32(t *testing.T) {
 		var u uint32
 		if err := scanRaw(&u, []byte(bad), codec, col, true); err == nil {
 			t.Errorf("oid %q into *uint32 on the text path = %d with no error, want an error", bad, u)
+		}
+	}
+}
+
+// A native *uint32 of int2, int4 or int8 scans on the text path (a query
+// without arguments) as on the binary path: the value, or the same range error.
+func TestIntTextIntoUint32(t *testing.T) {
+	for _, c := range []struct {
+		oid  uint32
+		text string
+		want uint32
+		ok   bool
+	}{
+		{protocol.OIDInt2, "7", 7, true},
+		{protocol.OIDInt2, "-1", 0, false},
+		{protocol.OIDInt4, "7", 7, true},
+		{protocol.OIDInt4, "-1", 0, false},
+		{protocol.OIDInt8, "4294967295", 4294967295, true},
+		{protocol.OIDInt8, "4294967296", 0, false},
+		{protocol.OIDInt8, "-1", 0, false},
+	} {
+		codec := protocol.LookupOID(c.oid)
+		var txt uint32
+		terr := scanRaw(&txt, []byte(c.text), codec, protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatText}, true)
+		if c.ok && (terr != nil || txt != c.want) {
+			t.Errorf("oid %d %q into *uint32 on the text path = %d err %v, want %d", c.oid, c.text, txt, terr, c.want)
+		}
+		if !c.ok && (terr == nil || !strings.Contains(terr.Error(), "out of range for uint32")) {
+			t.Errorf("oid %d %q into *uint32 on the text path = %d err %v, want the range error", c.oid, c.text, txt, terr)
+		}
+		// The binary path gives the same value or the same kind of error.
+		n, _ := strconv.ParseInt(c.text, 10, 64)
+		var wire []byte
+		switch c.oid {
+		case protocol.OIDInt2:
+			wire = binary.BigEndian.AppendUint16(nil, uint16(int16(n)))
+		case protocol.OIDInt4:
+			wire = binary.BigEndian.AppendUint32(nil, uint32(int32(n)))
+		default:
+			wire = binary.BigEndian.AppendUint64(nil, uint64(n))
+		}
+		var bin uint32
+		berr := scanRaw(&bin, wire, codec, protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatBinary}, false)
+		if (berr == nil) != (terr == nil) || bin != txt {
+			t.Errorf("oid %d %q: text path %d err %v, binary path %d err %v, want the same", c.oid, c.text, txt, terr, bin, berr)
 		}
 	}
 }

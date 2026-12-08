@@ -113,35 +113,77 @@ func TestBinaryTextCodecsSameValueWithAndWithoutArguments(t *testing.T) {
 	}
 }
 
-// Under the default IntervalStyle (postgres) an interval is the same string
-// with and without arguments. Under another IntervalStyle the simple protocol
-// returns the server's text in the session's style (the text decoder returns
-// it as it is), and a query with arguments the postgres form (the binary form
-// carries no style).
+// The IntervalStyle rule of the driver's doc, both halves: an interval read
+// with query arguments is in the postgres style whatever the session's
+// IntervalStyle; read without arguments it is the server's own text, which
+// follows IntervalStyle. Pinned under iso_8601 and sql_standard (and
+// postgres_verbose), with postgres, the default, where the two are the same
+// string. With arguments: the native Pool's cached and unnamed paths and
+// database/sql's cached and unnamed paths. Without: the native Pool and
+// database/sql, each equal to the server's own ::text under that style and to
+// the literal the test states. A decoder that follows the session's style with
+// arguments too is issue #1622.
 func TestBinaryTextCodecsIntervalStyleOnBothPaths(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	const lit = "'1 year 2 mons -3 days 04:05:06.789'::interval"
 	const pg = "1 year 2 mons -3 days +04:05:06.789"
 	for _, c := range []struct {
-		style  string
-		simple string
+		style   string
+		without string
 	}{
 		{"postgres", pg},
 		{"iso_8601", "P1Y2M-3DT4H5M6.789S"},
 		{"sql_standard", "+1-2 -3 +4:05:06.789"},
 		{"postgres_verbose", "@ 1 year 2 mons -3 days 4 hours 5 mins 6.789 secs"},
 	} {
-		pool := openSettingsPool(t, settingsRole(t, "IntervalStyle = '"+c.style+"'"))
-		var simple, ext any
-		if err := pool.QueryRow(ctx, "SELECT "+lit).Scan(&simple); err != nil {
-			t.Fatalf("%s simple: %v", c.style, err)
-		}
-		if err := pool.QueryRow(ctx, "SELECT "+lit+" WHERE $1::int = 1", 1).Scan(&ext); err != nil {
-			t.Fatalf("%s extended: %v", c.style, err)
-		}
-		if simple != c.simple || ext != pg {
-			t.Errorf("IntervalStyle %s: simple %T(%v), extended %T(%v); want string %q and string %q", c.style, simple, simple, ext, ext, c.simple, pg)
-		}
+		t.Run(c.style, func(t *testing.T) {
+			dsn := settingsRole(t, "IntervalStyle = '"+c.style+"'")
+			cached := openSettingsPool(t, dsn)
+			unnamed := openSettingsPool(t, withParams(dsn, "auto_cache_statements=false"))
+			db, err := sql.Open(driverName, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			dbNC, err := sql.Open(driverName, withParams(dsn, "auto_cache_statements=false"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = dbNC.Close() })
+			var style, server string
+			if err := cached.QueryRow(ctx, "SHOW IntervalStyle").Scan(&style); err != nil || style != c.style {
+				t.Fatalf("SHOW IntervalStyle: %q err %v, want %q", style, err, c.style)
+			}
+			if err := cached.QueryRow(ctx, "SELECT ("+lit+")::text").Scan(&server); err != nil {
+				t.Fatal(err)
+			}
+			if server != c.without {
+				t.Fatalf("the server prints %q under %s, the test states %q", server, c.style, c.without)
+			}
+			withArgs := "SELECT " + lit + " WHERE $1::int = 1"
+			// With query arguments: the postgres style.
+			for name, scan := range map[string]func(*any) error{
+				"pool cached":          func(a *any) error { return cached.QueryRow(ctx, withArgs, 1).Scan(a) },
+				"pool unnamed":         func(a *any) error { return unnamed.QueryRow(ctx, withArgs, 1).Scan(a) },
+				"database/sql cached":  func(a *any) error { return db.QueryRowContext(ctx, withArgs, 1).Scan(a) },
+				"database/sql unnamed": func(a *any) error { return dbNC.QueryRowContext(ctx, withArgs, 1).Scan(a) },
+			} {
+				var a any
+				if err := scan(&a); err != nil || a != pg {
+					t.Errorf("IntervalStyle %s, with arguments, %s: %T(%v) err %v, want the postgres style %q", c.style, name, a, a, err, pg)
+				}
+			}
+			// Without arguments: the server's own text, which follows IntervalStyle.
+			for name, scan := range map[string]func(*any) error{
+				"pool":         func(a *any) error { return cached.QueryRow(ctx, "SELECT "+lit).Scan(a) },
+				"database/sql": func(a *any) error { return db.QueryRowContext(ctx, "SELECT "+lit).Scan(a) },
+			} {
+				var a any
+				if err := scan(&a); err != nil || a != server {
+					t.Errorf("IntervalStyle %s, without arguments, %s: %T(%v) err %v, want the server's own text %q", c.style, name, a, a, err, server)
+				}
+			}
+		})
 	}
 }

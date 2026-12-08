@@ -44,15 +44,19 @@
 // with a decoder (scan into a string for text). The text equals the server's
 // ::text for the value, under the default settings, with two named exceptions:
 // inet follows the type's output function, which leaves /32 and /128 off (the
-// text(inet) cast keeps them, and so does cidr's), and interval is always in the
-// IntervalStyle postgres form, whatever the session's IntervalStyle, because the
-// binary form carries no style. For example, under IntervalStyle=iso_8601 the
-// server prints P1Y2M-3DT4H5M6.789S for the interval '1 year 2 mons -3 days
-// 04:05:06.789'; a query with arguments returns 1 year 2 mons -3 days
-// +04:05:06.789 on every path, and the simple protocol returns the server's text
-// in the session's style. The interval with months, days and microseconds all at
-// their largest (smallest) value is infinity (-infinity) on PostgreSQL 17 and
-// later and an ordinary finite interval before: the driver reads the server's
+// text(inet) cast keeps them, and so does cidr's), and interval, which follows
+// this rule: an interval read with query arguments is in the postgres style
+// whatever the session's IntervalStyle; read without arguments it is the
+// server's own text, which follows IntervalStyle. For example, under
+// IntervalStyle=iso_8601 the interval '1 year 2 mons -3 days 04:05:06.789' reads
+// as 1 year 2 mons -3 days +04:05:06.789 with arguments (on every path) and as
+// P1Y2M-3DT4H5M6.789S without; under sql_standard as the same postgres form with
+// arguments and as +1-2 -3 +4:05:06.789 without. Under the default IntervalStyle
+// (postgres) the two are the same string. The binary form carries no style; a
+// decoder that follows the session's IntervalStyle on the path with arguments
+// too is issue #1622 (v1.6.1). The interval with months, days and
+// microseconds all at their largest (smallest) value is infinity (-infinity)
+// on PostgreSQL 17 and later and an ordinary finite interval before: the driver reads the server's
 // version from the connection's own ParameterStatus (the one [Conn.ServerParam]
 // returns, updated by a later report) and prints what that server prints. Behind a
 // connection pooler that is the version the pooler reports at connect (PgBouncer
@@ -67,13 +71,10 @@
 // database/sql any get a string (oid: an int64, read over the whole unsigned
 // range; a text that is not an oid is an error) on both paths, as for int4 or
 // numeric. A *string gets the text on both; a *[]byte gets the bytes as the
-// server sent them, the wire bytes with arguments and the text without. Under
-// the default IntervalStyle (postgres) an interval is the same string on both
-// paths; under another IntervalStyle the simple protocol gives the session's
-// form (P1Y2M-3DT4H5M6.789S under iso_8601) and a query with arguments the
-// postgres form. An interval, time or timetz is not decoded to a Go time
-// or duration: scan it into a string, or cast it in the query
-// (EXTRACT(EPOCH FROM ...)). Arrays of these types have no decoder and are
+// server sent them, the wire bytes with arguments and the text without. An
+// interval follows the IntervalStyle rule above. An interval, time or timetz
+// is not decoded to a Go time or duration: scan it into a string, or cast it
+// in the query (EXTRACT(EPOCH FROM ...)). Arrays of these types have no decoder and are
 // read as the types below.
 //
 // Through database/sql, macaddr and macaddr8 are text: scan into a string and
