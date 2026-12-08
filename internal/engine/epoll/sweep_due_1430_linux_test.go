@@ -251,9 +251,10 @@ type row1430 struct {
 }
 
 // TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430: each row has one connection in
-// the state, on a loop that holds nothing else and is past its first 100 empty
-// rounds before the state is entered, so that whatever the loop does to wait
-// longer is engaged. The row asserts that the connection is met by a walk (it is
+// the state, on a loop that holds nothing else and is idle (at least
+// idleEmpties1381 empty rounds behind its last walk; a tick of the sweep timer
+// restarts the count, so an idle loop never gets past a few tens) before the
+// state is entered, so that whatever the loop does to wait longer is engaged. The row asserts that the connection is met by a walk (it is
 // in liveConns) and closed within [earliest-50 ms, latest+200 ms]: the bounds of
 // celeris#1194. The rows pass before the change; they are what keeps the
 // deadline source of the new walk honest.
@@ -365,11 +366,12 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			eng, addr, p, log := startRows1430(t, r.async, r.h, r.mut)
 			loops := eng.loopSnapshot()
-			// Every loop past 100 empty rounds: the wait is at its longest tier.
+			// Every loop idle: at least idleEmpties1381 empty rounds at its last walk,
+			// which a tick has restarted, so the loop is in its waits between two ticks.
 			for dl := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 				ok := true
 				for _, l := range loops {
-					if p.idleRounds(l) <= 100 {
+					if p.idleRounds(l) < idleEmpties1381 {
 						ok = false
 					}
 				}
@@ -377,7 +379,7 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 					break
 				}
 				if time.Now().After(dl) {
-					t.Fatal("PREMISE: the loops did not reach 100 empty rounds in 30 s")
+					t.Fatalf("PREMISE: the loops did not reach %d empty rounds at a walk in 30 s", idleEmpties1381)
 				}
 			}
 			c, t0 := r.drive(t, addr)
