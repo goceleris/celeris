@@ -1537,7 +1537,13 @@ func (c *Context) DiscardBufferedResponse() {
 
 // SetResponseBody replaces the buffered response body. Only valid after
 // BufferResponse + c.Next(). Used by transform middleware (compress, etc.).
+//
+// It marks the Context extended, so the release and the next acquire clear
+// the body: called without buffering, or on a released Context, it reached the
+// next request's captured body (a CaptureResponse answered by NoContent read
+// it; celeris#1598).
 func (c *Context) SetResponseBody(body []byte) {
+	c.extended = true
 	c.capturedBody = append(c.capturedBody[:0], body...)
 }
 
@@ -1818,6 +1824,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // must return to free the event loop thread.
 // A StreamWriter call made after its request has ended (its handler returned
 // without [Context.Detach]) returns an error and sends nothing, on every engine.
+// A call from another goroutine that races the handler's return is not covered:
+// one that passed its refusal check just before the request ended can still
+// write; finish the stream or Detach before returning (celeris#1575).
 //
 // On the std engine, Detach changes how the request's timeouts apply. net/http
 // arms one write deadline for the whole response (WriteTimeout); Detach clears
@@ -2099,6 +2108,9 @@ func appendClone(buf *[]byte, s string) string {
 //
 // A StreamWriter call made after its request has ended (its handler returned
 // without [Context.Detach]) returns an error and sends nothing, on every engine.
+// A call from another goroutine that races the handler's return is not covered:
+// one that passed its refusal check just before the request ended can still
+// write; finish the stream or Detach before returning (celeris#1575).
 type StreamWriter struct {
 	// refused, when set, holds the error every call returns, touching nothing:
 	// the writer of a Context whose stream's use was over when the writer was
