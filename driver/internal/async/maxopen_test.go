@@ -484,3 +484,81 @@ func TestPoolAtMaxOpenWaysOut1601(t *testing.T) {
 		atomic.AddInt64(&p.openCount, -1)
 	})
 }
+
+// TestPoolNegativeMaxIdlePerWorker1601: a negative MaxIdlePerWorker reaches
+// the pool unchanged from all three drivers (they default only zero). The
+// pool caps an idle list only when MaxIdlePerWorker > 0 (Release and the
+// health check), so a negative value lets every open connection stay idle on
+// one worker's list. MaxOpen still caps the total: before #1601 a negative
+// value left the open count with no bound at all.
+func TestPoolNegativeMaxIdlePerWorker1601(t *testing.T) {
+	const maxOpen, nw, callers = 3, 4, 32
+	var dials atomic.Int64
+	var closed atomic.Int64
+	p := NewPool(PoolConfig{NumWorkers: nw, MaxOpen: maxOpen, MaxIdlePerWorker: -1, HealthCheck: time.Millisecond},
+		func(ctx context.Context, w int) (*pingConn, error) {
+			dials.Add(1)
+			runtime.Gosched()
+			c := &pingConn{fakeConn: newFake(w)}
+			c.ping = func() error { return nil }
+			return c, nil
+		})
+	defer func() { _ = p.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Every connection open on worker 0's list: none is closed for the list's length.
+	var held []*pingConn
+	for i := 0; i < maxOpen; i++ {
+		c, err := p.Acquire(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	for _, c := range held {
+		p.Release(c)
+	}
+	st := p.Stats()
+	if st.Open != maxOpen || st.PerWorker[0].Idle != maxOpen {
+		t.Fatalf("after releasing %d onto worker 0: Open=%d PerWorker=%v, want all %d idle on worker 0", maxOpen, st.Open, st.PerWorker, maxOpen)
+	}
+	for _, c := range held {
+		if c.closed.Load() {
+			closed.Add(1)
+		}
+	}
+	if closed.Load() != 0 {
+		t.Fatalf("%d connections closed on release with no idle cap", closed.Load())
+	}
+
+	// Under load, with the health check running, the total stays at MaxOpen.
+	s := startOpenSampler(maxOpen)
+	s.watch(&p.openCount)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 2000; j++ {
+				c, err := p.Acquire(ctx, -1)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				runtime.Gosched()
+				p.Release(c)
+			}
+		}()
+	}
+	wg.Wait()
+	s.end(t)
+	st = p.Stats()
+	t.Logf("MaxIdlePerWorker=-1: %d dials for %d acquires; at rest Open=%d Idle=%d PerWorker=%v", dials.Load(), callers*2000+maxOpen, st.Open, st.Idle, st.PerWorker)
+	if st.Open > maxOpen || st.Idle != st.Open {
+		t.Fatalf("at rest: Open=%d Idle=%d, want at most %d, all idle", st.Open, st.Idle, maxOpen)
+	}
+	if d := dials.Load(); d != maxOpen {
+		t.Errorf("dials=%d, want %d: with no idle cap nothing is closed, so nothing is dialled again", d, maxOpen)
+	}
+}

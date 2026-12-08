@@ -40,6 +40,9 @@ type Config struct {
 	// NumWorkers*4.
 	PoolSize int
 	// MaxIdlePerWorker bounds each worker's idle list; default 2.
+	// A negative value sets no per-worker cap: every open connection may stay
+	// idle, on any one worker's list, and the pool still never holds more
+	// than PoolSize connections in all.
 	MaxIdlePerWorker int
 	// MaxLifetime is the max age of a pooled conn; default 30m.
 	MaxLifetime time.Duration
@@ -115,6 +118,9 @@ func WithWriteTimeout(d time.Duration) Option { return func(c *Config) { c.Write
 func WithPoolSize(n int) Option { return func(c *Config) { c.PoolSize = n } }
 
 // WithMaxIdlePerWorker bounds each worker's idle list.
+// A negative n sets no per-worker cap: every open connection may stay idle,
+// on any one worker's list, and the pool still never holds more than PoolSize
+// connections in all.
 func WithMaxIdlePerWorker(n int) Option { return func(c *Config) { c.MaxIdlePerWorker = n } }
 
 // WithMaxLifetime sets the pooled conn lifetime.
