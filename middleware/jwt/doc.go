@@ -38,6 +38,12 @@
 // claim from [MapClaims], from [RegisteredClaims], or from your own claims
 // struct when it embeds [RegisteredClaims].
 //
+// A claims struct that embeds *[RegisteredClaims] (or reaches it through
+// another pointer) refuses, with a 401 that says why, a token that carries no
+// registered claims, unless it has a Valid of its own that does not read
+// through that nil pointer; embedding [RegisteredClaims] by value accepts such
+// a token.
+//
 // A token without an exp claim is accepted; there is no option to require
 // one yet. Set exp when you issue a token.
 //
