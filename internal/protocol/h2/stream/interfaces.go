@@ -225,6 +225,18 @@ type DetachNotifier interface {
 	StreamDetached()
 }
 
+// TakeNotifier is implemented by a ResponseWriter that has work to do when a
+// handler takes its StreamWriter (Context.StreamWriter): the std engine wraps
+// its net/http writer in a guard that refuses a call made after the handler
+// returned, which net/http does not survive. StreamTaken runs on the handler's
+// goroutine, before any goroutine can hold the StreamWriter, once per call
+// (it must be idempotent), and never from a detached Context's goroutine. The
+// native engines' writers do not implement it, so the check costs a request
+// that takes a StreamWriter one failed type assertion.
+type TakeNotifier interface {
+	StreamTaken()
+}
+
 // UseStreamer is a Streamer whose calls are tied to one use of a stream
 // object (celeris#904). A stream is pooled, and on HTTP/2 its use ends when
 // its handler returns, detached or not (Context.Detach); a StreamWriter that a

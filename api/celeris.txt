@@ -329,6 +329,7 @@ var ErrNoValidator error
 var ErrResponseWritten error
 var ErrRouteNotFound error
 var ErrServiceUnavailable *HTTPError
+var ErrStreamEnded error
 var ErrStreamRefused error
 var ErrUnauthorized *HTTPError
 var ErrWaitBeforeDetach error

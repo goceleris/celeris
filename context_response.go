@@ -655,7 +655,10 @@ func (c *Context) NoContent(code int) error {
 	return nil
 }
 
-// SetHeader sets a response header, replacing any existing value for the key.
+// SetHeader sets a response header, replacing any existing value for the key:
+// exactly one value is left, in the place of the first one, and the values
+// that [Context.AddHeader] added after it are dropped. Use AddHeader for a
+// header that is sent more than once (set-cookie).
 // Keys are lowercased for HTTP/2 compliance (RFC 7540 §8.1.2).
 // CRLF characters are stripped to prevent header injection.
 func (c *Context) SetHeader(key, value string) {
@@ -680,14 +683,50 @@ func (c *Context) SetHeader(key, value string) {
 	for i, h := range c.respHeaders {
 		if h[0] == k {
 			c.respHeaders[i][1] = v
+			if c.respMulti {
+				c.dropRespHeaders(i+1, k)
+			}
 			return
 		}
 	}
 	c.respHeaders = append(c.respHeaders, [2]string{k, v})
 }
 
+// dropRespHeaders removes every entry of k from respHeaders[from:], in place
+// and without allocating. The slots the list shrinks out of are cleared, so
+// reset (which clears up to len) leaves no stale header pointing into a
+// request buffer. It first scans without writing, so a list that holds no
+// duplicate is left untouched.
+//
+// Not inlined, on purpose: it runs only when respMulti says a duplicate may
+// exist, and inlined it would give SetHeader a larger frame on the path of a
+// key that is set once.
+//
+//go:noinline
+func (c *Context) dropRespHeaders(from int, k string) {
+	hs := c.respHeaders
+	// Read-only scan to the first entry to drop.
+	j := from
+	for j < len(hs) && hs[j][0] != k {
+		j++
+	}
+	if j == len(hs) {
+		return
+	}
+	for r := j + 1; r < len(hs); r++ {
+		if hs[r][0] != k {
+			hs[j] = hs[r]
+			j++
+		}
+	}
+	clear(hs[j:])
+	c.respHeaders = hs[:j]
+}
+
 // SetHeaderTrust replaces an existing header with the same key (or
-// appends a new one if absent) without sanitizing key or value. The
+// appends a new one if absent) without sanitizing key or value. Like
+// [Context.SetHeader] it leaves exactly one value for the key: the first
+// match takes the value and any later match is dropped. The
 // caller MUST guarantee:
 //
 //   - key is lowercase ASCII (no characters in [A-Z]) and contains no
@@ -704,13 +743,29 @@ func (c *Context) SetHeader(key, value string) {
 // validated input (e.g. request-id middleware writing a generated UUID
 // under a config-validated header name).
 func (c *Context) SetHeaderTrust(key, value string) {
-	for i, h := range c.respHeaders {
-		if h[0] == key {
-			c.respHeaders[i][1] = value
+	h := c.respHeaders
+	for i := range h {
+		if h[i][0] == key {
+			h[i][1] = value
+			if !c.respMulti {
+				return
+			}
+			// A duplicate may exist (see Context.respMulti): drop the later
+			// entries. Written out here, with no call, so the function stays
+			// inlinable into its callers (inline cost under 80).
+			w := i + 1
+			for _, e := range h[w:] {
+				if e[0] != key {
+					h[w] = e
+					w++
+				}
+			}
+			clear(h[w:])
+			c.respHeaders = h[:w]
 			return
 		}
 	}
-	c.respHeaders = append(c.respHeaders, [2]string{key, value})
+	c.respHeaders = append(h, [2]string{key, value})
 }
 
 // AppendRespHeader appends a response header without sanitization or
@@ -730,6 +785,7 @@ func (c *Context) SetHeaderTrust(key, value string) {
 // Use [Context.SetHeader] when any of these invariants might not hold
 // — it is the safe default.
 func (c *Context) AppendRespHeader(key, value string) {
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{key, value})
 }
 
@@ -753,6 +809,7 @@ func (c *Context) AddHeader(key, value string) {
 			break
 		}
 	}
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{k, v})
 }
 
@@ -765,6 +822,7 @@ func (c *Context) varyOn(name string) {
 			return
 		}
 	}
+	c.respMulti = true
 	c.respHeaders = append(c.respHeaders, [2]string{"vary", name})
 }
 
@@ -819,6 +877,7 @@ func (c *Context) ResponseHeaders() [][2]string {
 // to replay stored responses. The provided headers are copied; the caller
 // retains ownership of the slice.
 func (c *Context) SetResponseHeaders(headers [][2]string) {
+	c.respMulti = true
 	if len(headers) <= len(c.respHdrBuf) {
 		copy(c.respHdrBuf[:len(headers)], headers)
 		c.respHeaders = c.respHdrBuf[:len(headers)]
@@ -849,6 +908,11 @@ func (c *Context) DeleteCookie(name, path string) {
 func (c *Context) Redirect(code int, url string) error {
 	if code < 300 || code > 308 {
 		return fmt.Errorf("%w: %d", ErrInvalidRedirectCode, code)
+	}
+	if c.written || c.detached {
+		// NoContent's answer (ErrResponseWritten, ErrDetached), without the
+		// header: a detached Context's goroutine must not touch respHeaders.
+		return c.NoContent(code)
 	}
 	// Before the header is set: a refused send leaves no Location behind for
 	// the answer that replaces this one.
@@ -1294,17 +1358,12 @@ func (c *Context) FileFromFS(name string, fsys fs.FS) error {
 	return c.Blob(200, contentType, data)
 }
 
-// delRespHeader removes the response header key (lowercase, as SetHeader
-// stores it) if it is set.
+// delRespHeader removes every value of the response header key (lowercase, as
+// SetHeader stores it), if it is set.
 func (c *Context) delRespHeader(key string) {
-	for i, h := range c.respHeaders {
-		if h[0] == key {
-			last := len(c.respHeaders) - 1
-			copy(c.respHeaders[i:], c.respHeaders[i+1:])
-			// The slot past the new end is cleared, so reset (which clears up to
-			// len) leaves no stale header pointing into a request buffer.
-			c.respHeaders[last] = [2]string{}
-			c.respHeaders = c.respHeaders[:last]
+	for i := range c.respHeaders {
+		if c.respHeaders[i][0] == key {
+			c.dropRespHeaders(i, key)
 			return
 		}
 	}
@@ -1517,6 +1576,16 @@ func (c *Context) BytesWritten() int {
 // does, so the path, params, headers, query, cookies and body read from the
 // Context after Hijack are copies.
 //
+// With [Config.MaxConns] set the returned net.Conn is a wrapper that holds the
+// connection's slot until it is closed (or garbage collected, if it is dropped
+// without a Close), and a type assertion to *net.TCPConn on it fails; its
+// NetConn method returns the connection the engine accepted, a *net.TCPConn
+// (on the std engine behind a TLS listener, a *tls.Conn), reached with an
+// assertion to interface{ NetConn() net.Conn }. CloseWrite, CloseRead,
+// SetKeepAlive, SetKeepAlivePeriod, SetNoDelay, SetLinger, SyscallConn, File,
+// ReadFrom and WriteTo are forwarded. With no limit it is the *net.TCPConn
+// itself.
+//
 // On io_uring's multishot receive mode, Hijack can fail when the engine's
 // submission queue is full: the receive still armed on the socket has to be
 // cancelled before the socket can be handed over, and the cancel needs a free
@@ -1695,6 +1764,14 @@ func (c *Context) SetWSIdleDeadline(ns int64) {
 //     net/http server treats the response as finished and may
 //     close the conn underneath the still-running goroutine.
 //
+// A goroutine that does write on std after the handler returned (a Detach
+// without this check, or no Detach at all) does not crash the process and
+// cannot reach another response: a call of a StreamWriter that its handler took
+// returns [ErrStreamEnded] and sends nothing. The call that is inside net/http
+// when the handler returns is cut (the client sees a truncated body). This
+// holds for the writer of a request that took a StreamWriter; a request that
+// wrote with [Context.Blob] or [Context.JSON] has no writer to keep.
+//
 // Added in celeris v1.4.4 to fix the engine asymmetry that caused
 // goceleris/probatorium#103 to file celeris#273: SSE responses were
 // hanging on native engines because the middleware ran the user
@@ -1721,11 +1798,15 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // WriteTimeout -1), and when Shutdown's budget runs out the writes of the
 // streams still running fail. A handler that detaches for a long-poll or a
 // stream of its own gets the same. The writes may come from more than one
-// goroutine, as far as the response writer allows it; the bound is kept per
-// stream. The native engines apply neither timeout to a detached connection as
+// goroutine; on std they are serialized (one at a time), and the bound is kept
+// per stream. The native engines apply neither timeout to a detached connection as
 // a whole: ReadTimeout and IdleTimeout not at all, WriteTimeout only as "no
 // progress for WriteTimeout" on the bytes the engine has queued for the peer
 // (see [Config.WriteTimeout]).
+//
+// On epoll, io_uring and Adaptive over HTTP/1, start the goroutines that write
+// to a [StreamWriter] after Detach: a write that is in flight while Detach runs
+// races with the engine's switch of the write path (celeris#1577).
 //
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the
@@ -1750,6 +1831,11 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // On HTTP/2 the engine ends the stream when the handler returns, detached or
 // not, so [Context.Context] is cancelled then; it stays the request's
 // context, cancelled, when called after that.
+//
+// On the std engine and on HTTP/2 a goroutine that reads the request after the
+// handler returned (Header, Body and the like) races with the stream's reset:
+// it reads before the handler returns, as above, or may see empty values. (On
+// native HTTP/1 the detached stream is kept for the goroutine.)
 //
 // What the Context reads from the stream at call time is not the request's
 // after that: Header, RequestHeaders, Body, RemoteAddr and the :authority Host
@@ -2357,6 +2443,10 @@ func (c *Context) StreamWriter() *StreamWriter {
 	var gen uint64
 	if !c.detached {
 		rw, gen = c.stream.ResponseWriter, c.stream.Gen()
+		// std: guard the writer against a call after the handler returned.
+		if n, ok := rw.(stream.TakeNotifier); ok {
+			n.StreamTaken()
+		}
 	} else {
 		// A detached Context's goroutine may call this after the handler
 		// returned, when on HTTP/2 the stream has ended and the pooled object
