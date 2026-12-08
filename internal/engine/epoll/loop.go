@@ -405,6 +405,14 @@ type Loop struct {
 	limiter     *limit.Limiter
 	limWaiter   *limit.Waiter
 	acceptGated bool
+
+	// adoptFD is the listener handed to StartWithListener that Listen kept
+	// (celeris#1654), plus one, for loop 0 to take as its first listen socket
+	// instead of binding one; 0 (the zero value, so a Loop built as a literal
+	// adopts nothing) on every other loop and once taken. Set before the loop
+	// runs; loop thread only after. Appended at the end of the struct: no
+	// field before it moves.
+	adoptFD int
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -568,6 +576,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 
 	epollFD, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
 	if err != nil {
+		l.closeAdopted()
 		l.ready <- fmt.Errorf("loop %d: epoll_create1: %w", l.id, err)
 		return
 	}
@@ -575,7 +584,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 	l.epollFD = epollFD
 	l.ctlMu.Unlock()
 
-	listenFD, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+	listenFD, err := l.firstListenSocket()
 	if err != nil {
 		// Not a bare Close: l.epollFD must not name a closed number (celeris#1377).
 		l.closeEpollFD()
@@ -6271,6 +6280,48 @@ func (l *Loop) sendDrainWait(start time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	return min(left, shutdownSendDrainPoll), true
+}
+
+// firstListenSocket is the loop's first listen socket: the kept handed
+// listener on loop 0 when Listen kept one (celeris#1654), else a socket of its
+// own bound to the address. A re-create after a pause always binds its own.
+func (l *Loop) firstListenSocket() (int, error) {
+	if fd := l.adoptFD - 1; fd >= 0 {
+		l.adoptFD = 0
+		return adoptListenSocket(fd, !l.cfg.DisableDeferAccept)
+	}
+	return createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+}
+
+// closeAdopted closes a kept listener the loop did not get to take, on a
+// start that fails first.
+func (l *Loop) closeAdopted() {
+	if fd := l.adoptFD - 1; fd >= 0 {
+		l.adoptFD = 0
+		_ = unix.Close(fd)
+	}
+}
+
+// adoptListenSocket readies a kept handed listener (celeris#1654), already
+// bound, listening and with SO_REUSEPORT (portcheck.Keep), as a listen socket
+// of this engine: the options createListenSocket sets on a socket it makes,
+// and its backlog (a listen on a listening socket only changes the backlog).
+// It closes fd when it fails.
+func adoptListenSocket(fd int, deferAccept bool) (int, error) {
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+	if deferAccept {
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_DEFER_ACCEPT, 1)
+	}
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_FASTOPEN, 256)
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("kept listener: O_NONBLOCK: %w", err)
+	}
+	if err := unix.Listen(fd, 4096); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("kept listener: listen: %w", err)
+	}
+	return fd, nil
 }
 
 // createListenSocket binds and listens on addr. deferAccept asks for

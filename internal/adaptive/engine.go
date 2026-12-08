@@ -328,9 +328,12 @@ func chooseStartEngine(p engine.CapabilityProfile, cfg resource.Config) engine.E
 //
 // Pre-bound listeners (Server.StartWithListener, socket activation, graceful
 // restart) are handed to the START sub-engine, which owns them: epoll and
-// io_uring both close the supplied listener in Listen and rebind their own
-// SO_REUSEPORT sockets on its address. The standby is built later, from the
-// address alone, and joins that group. See the address-resolution block below.
+// io_uring both keep the supplied listener's socket as their first loop's
+// listen socket (celeris#1654; one from InheritListener they close instead)
+// and bind their other SO_REUSEPORT sockets beside it. The standby is built
+// later, from the address alone, and joins that group; a switch pauses the
+// start sub-engine, which closes the kept socket as it closes all of its own.
+// See the address-resolution block below.
 //
 // Without a pre-bound listener, New binds Config.Addr (a ":0" port becomes a
 // concrete one) and keeps it bound, without listening, so that no other socket
@@ -490,8 +493,9 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// has checked it above, and a sub-engine that probed would find the other
 	// one's listeners at a switch and refuse to start. The one exception is a
 	// start engine given a pre-bound Listener: New took no hold and ran no
-	// check for it, and the start engine's Listen closes the listener first,
-	// then checks as a standalone engine does, with the caller's ReusePort.
+	// check for it, and the start engine's Listen keeps the listener's socket
+	// (celeris#1654), or closes it first and then checks as a standalone
+	// engine does, with the caller's ReusePort.
 	//
 	// The other exception closes the gap of a shared hold (or none): taken
 	// beside the TIME_WAIT ends of a listener without SO_REUSEPORT, the hold

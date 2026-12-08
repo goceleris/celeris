@@ -39,7 +39,9 @@ const (
 	ShareNo
 	// ShareHandedOver: the holder is the very listener handed to
 	// StartWithListener, its descriptor still open elsewhere (a passed
-	// descriptor the old process kept, or a copy such as File() made).
+	// descriptor the old process kept, or a copy such as File() made), on the
+	// path where the engine closed it instead of keeping it (celeris#1654:
+	// a listener from InheritListener, or one Keep refused).
 	ShareHandedOver
 )
 
@@ -64,10 +66,11 @@ func (e *InUseError) Error() string {
 		return head + "; it does not share the address (it has no SO_REUSEPORT, or it belongs to another user), so Config.ReusePort cannot help: stop it first"
 	case ShareHandedOver:
 		return head + ": it is the listener handed to StartWithListener, whose descriptor is still open elsewhere (in another process, or a copy in this one). " +
-			"The epoll, io_uring and adaptive engines close the listener they are given and bind their own sockets, " +
-			"which cannot share a port with a listener that stays open elsewhere. " +
+			"The epoll, io_uring and adaptive engines closed this listener and bound their own sockets " +
+			"(it came from InheritListener, already had SO_REUSEPORT, or the kernel let no socket bind beside it), " +
+			"and their sockets cannot share a port with a listener that stays open elsewhere. " +
 			"To restart without refusing connections on these engines, start the new process with Config.ReusePort " +
-			"while the old one serves, then stop the old one; a descriptor hand-off works on the std engine only"
+			"while the old one serves, then stop the old one; the descriptor hand-off of InheritListener works on the std engine only"
 	}
 	return head + "; set Config.ReusePort to share the address on purpose"
 }

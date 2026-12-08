@@ -1032,6 +1032,14 @@ type Worker struct {
 	acceptGated       bool
 	acceptPoll        bool
 	acceptLimitCancel bool
+
+	// adoptFD is the listener handed to StartWithListener that Listen kept
+	// (celeris#1654), plus one, for worker 0 to take as its first listen
+	// socket instead of binding one; 0 (the zero value, so a Worker built as
+	// a literal adopts nothing) on every other worker and once taken. Set
+	// before the worker runs; worker thread only after. Appended at the end
+	// of the struct: no field before it moves.
+	adoptFD int
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1485,7 +1493,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 	// Create the listen socket on the worker's NUMA node. Each worker has its
 	// own listen socket via SO_REUSEPORT; kernel allocates socket internals
 	// (accept queue, buffers) on the current thread's NUMA node.
-	listenFD, err := createListenSocket(w.cfg.Addr, !w.cfg.DisableDeferAccept)
+	listenFD, err := w.firstListenSocket()
 	if err != nil {
 		w.ready <- fmt.Errorf("worker %d: listen socket: %w", w.id, err)
 		return
@@ -9089,6 +9097,38 @@ func (w *Worker) releaseFailedInit() {
 		// is a state the field's own doc does not describe.
 		w.listenFDClosed.Store(true)
 	}
+}
+
+// firstListenSocket is the worker's first listen socket: the kept handed
+// listener on worker 0 when Listen kept one (celeris#1654), else a socket of
+// its own bound to the address. A re-create after a pause always binds its own.
+func (w *Worker) firstListenSocket() (int, error) {
+	if fd := w.adoptFD - 1; fd >= 0 {
+		w.adoptFD = 0
+		return adoptListenSocket(fd, !w.cfg.DisableDeferAccept)
+	}
+	return createListenSocket(w.cfg.Addr, !w.cfg.DisableDeferAccept)
+}
+
+// adoptListenSocket readies a kept handed listener (celeris#1654), already
+// bound, listening and with SO_REUSEPORT (portcheck.Keep), as a listen socket
+// of this engine: the options createListenSocket sets on a socket it makes,
+// and its backlog (a listen on a listening socket only changes the backlog).
+// It closes fd when it fails.
+func adoptListenSocket(fd int, deferAccept bool) (int, error) {
+	if deferAccept {
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_DEFER_ACCEPT, 1)
+	}
+	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_FASTOPEN, 256)
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("kept listener: O_NONBLOCK: %w", err)
+	}
+	if err := unix.Listen(fd, 4096); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("kept listener: listen: %w", err)
+	}
+	return fd, nil
 }
 
 // createListenSocket binds and listens on addr. deferAccept asks for

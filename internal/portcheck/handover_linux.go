@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -57,9 +58,18 @@ func HandedOver(addr string, parse func(string) (unix.Sockaddr, error), inode ui
 	return &InUseError{Addr: addr, Err: unix.EADDRINUSE, Share: ShareHandedOver}
 }
 
+// handedOverReads counts the reads of /proc/net/tcp and tcp6 that
+// inodeListens makes, for the test of celeris#1654 (d): a start that is not
+// refused makes none.
+var handedOverReads atomic.Int64
+
+// HandedOverReads returns how many times HandedOver has read /proc. For tests.
+func HandedOverReads() int64 { return handedOverReads.Load() }
+
 // inodeListens reports whether /proc/net/tcp or /proc/net/tcp6 lists a LISTEN
 // socket on port with that inode.
 func inodeListens(inode uint64, port int) bool {
+	handedOverReads.Add(1)
 	want := strconv.FormatUint(inode, 10)
 	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		f, err := os.Open(file)

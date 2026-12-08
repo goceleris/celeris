@@ -187,6 +187,16 @@ type Config struct {
 	// Appended at the end of the struct (the layout rule of the hot fields
 	// above).
 	ReusePort bool
+
+	// ListenerHandOff marks a Listener that came from celeris.InheritListener
+	// (celeris#1589): a hand-off from a process that may still listen on it.
+	// The epoll and io_uring engines then close Listener and bind their own
+	// sockets, checking the address after the close, as before celeris#1654;
+	// any other Listener they keep as the first loop's listen socket
+	// (portcheck.Keep). Appended after ReusePort, in the struct's trailing
+	// padding: the size of Config and the offset of every field before it
+	// are unchanged.
+	ListenerHandOff bool
 }
 
 // ConnLimit returns a new connection limiter for Resources.MaxConns, or nil
