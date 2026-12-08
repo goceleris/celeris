@@ -140,6 +140,7 @@ func TestOpenOuterClientInnerClosedUnderCommand(t *testing.T) {
 
 	t.Run("cluster Get, node left the topology", func(t *testing.T) {
 		cc, key, refresh := clusterLosingNode1(t)
+		cc.beforeLostPrimaryCheck = func() { t.Error("the refusal took the lost-primary path, not rerouteRefused") }
 		ctx := newInnerCloseCtx(t, refresh)
 		v, err := cc.Get(ctx, key)
 		if !ctx.fired.Load() {
