@@ -1,0 +1,38 @@
+# Throwaway probe (bot msg_351a691bcd86, 8 Dec 2026): never merges. Runs only on pushes to its own branch.
+# TestRowsStaleCloseConcurrent on windows-latest, 300 times, on #1611's head and on main, in separate jobs with the same count.
+# It failed once on #1611's Windows Portable fallback job ("a stale Close reached another query"). The whole output stays in the job log.
+name: pg stale-close probe
+on:
+  push:
+    branches: [ab/pg-stale-1611-20261208]
+permissions:
+  contents: read
+jobs:
+  stale:
+    name: windows-latest x300 (${{ matrix.arm }})
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: head-1611-ffb2d085
+            ref: ffb2d08530a5052633e3c1d0811ef0e57e44ba27
+          - arm: main-0f0f4ce6
+            ref: 0f0f4ce65e4cfb88abb1e7ff6d823b22172e1579
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: The test, 300 times, every run kept (no -failfast)
+        shell: bash
+        run: |
+          go version; git rev-parse HEAD
+          go test -count=300 -timeout 4200s -v -run '^TestRowsStaleCloseConcurrent$' ./driver/postgres > stale.log 2>&1 || true
+          echo "RUNS PASS: $(grep -c -- '--- PASS: TestRowsStaleCloseConcurrent' stale.log)  FAIL: $(grep -c -- '--- FAIL: TestRowsStaleCloseConcurrent' stale.log)"
+          echo "disturbed lines:"; grep -E 'saw their rows or conn disturbed|stale Close reached|wsarecv|bind:' stale.log | head -60 || true
+          grep -E -- '--- FAIL|^(ok|FAIL)' stale.log | tail -20
