@@ -176,7 +176,7 @@ func (s *Store) Allow(key string) (bool, int, time.Time, error) {
 			}
 		} else {
 			ok, casErr := s.client.CASBytes(ctx, full, blob, cas, s.ttl)
-			if casErr != nil {
+			if casErr != nil && !isCASRetry(casErr) {
 				return false, 0, time.Time{}, casErr
 			}
 			if !ok {
@@ -222,7 +222,7 @@ func (s *Store) Undo(key string) error {
 		var buf [16]byte
 		blob := encodeBucketInto(buf[:], state)
 		ok, casErr := s.client.CASBytes(ctx, full, blob, item.CAS, s.ttl)
-		if casErr != nil {
+		if casErr != nil && !isCASRetry(casErr) {
 			return casErr
 		}
 		if ok {
@@ -231,6 +231,15 @@ func (s *Store) Undo(key string) error {
 		s.retries.Add(1)
 	}
 	return fmt.Errorf("ratelimit/memcachedstore: Undo CAS loop exhausted for key %q", key)
+}
+
+// isCASRetry reports whether a failed CAS means "try again" rather than a
+// store fault. ErrCASConflict is a lost race: another writer changed the
+// bucket between our Gets and CAS. ErrCacheMiss is the key expiring or
+// being evicted in that same window; the next Gets sees the miss and takes
+// the first-write path (Allow) or finds nothing to undo (Undo).
+func isCASRetry(err error) bool {
+	return errors.Is(err, celmc.ErrCASConflict) || errors.Is(err, celmc.ErrCacheMiss)
 }
 
 // RetriesTotal returns the number of CAS retries observed since

@@ -134,3 +134,89 @@ func TestConcurrentAllowRespectsBurst(t *testing.T) {
 	}
 	t.Logf("winners=%d/20 (retries=%d) — CAS safety holds", got, s.RetriesTotal())
 }
+
+// TestConcurrentAllowNoErrorUnderCASContention runs many Allow calls on
+// one key at once. Losers of a CAS race must retry (ErrCASConflict is a
+// retry, not a failure): no call may return an error, and exactly Burst
+// calls may be allowed. RPS is tiny so refill inside the test is nil.
+func TestConcurrentAllowNoErrorUnderCASContention(t *testing.T) {
+	c := newTestClient(t)
+	s, err := New(c, Options{RPS: 0.001, Burst: 5})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	const callers = 16
+	var allowed, errs atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ok, _, _, err := s.Allow("cas-contended")
+			if err != nil {
+				errs.Add(1)
+				return
+			}
+			if ok {
+				allowed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if n := errs.Load(); n != 0 {
+		t.Fatalf("concurrent Allow: %d of %d calls returned an error (retries=%d)", n, callers, s.RetriesTotal())
+	}
+	if got := allowed.Load(); got != 5 {
+		t.Fatalf("concurrent Allow: allowed=%d, want exactly burst 5 (retries=%d)", got, s.RetriesTotal())
+	}
+	if s.RetriesTotal() == 0 {
+		t.Fatal("no CAS conflict was exercised; the test does not cover the retry path")
+	}
+}
+
+// TestConcurrentUndoNoErrorUnderCASContention drains the bucket, then
+// returns tokens with concurrent Undo calls on one key. No Undo may
+// return an error, and exactly the returned tokens must be spendable.
+func TestConcurrentUndoNoErrorUnderCASContention(t *testing.T) {
+	c := newTestClient(t)
+	s, err := New(c, Options{RPS: 0.001, Burst: 8})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if ok, _, _, err := s.Allow("undo-contended"); err != nil || !ok {
+			t.Fatalf("drain Allow %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	const undoers = 5
+	var errs atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < undoers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := s.Undo("undo-contended"); err != nil {
+				errs.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if n := errs.Load(); n != 0 {
+		t.Fatalf("concurrent Undo: %d of %d calls returned an error (retries=%d)", n, undoers, s.RetriesTotal())
+	}
+	var spent int
+	for i := 0; i < 8; i++ {
+		if ok, _, _, err := s.Allow("undo-contended"); err == nil && ok {
+			spent++
+		}
+	}
+	if spent != undoers {
+		t.Fatalf("after %d Undo calls: %d tokens spendable, want %d", undoers, spent, undoers)
+	}
+}
