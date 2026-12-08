@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/deferlinger"
@@ -486,6 +487,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 		Events: unix.EPOLLIN | unix.EPOLLET,
 		Fd:     int32(listenFD),
 	}); err != nil {
+		capweight.Leave(listenFD)
 		_ = unix.Close(listenFD)
 		l.listenFD = -1
 		l.closeEpollFD()
@@ -507,6 +509,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 		}
 	}
 	if efd < 0 && l.limiter != nil {
+		capweight.Leave(listenFD)
 		_ = unix.Close(listenFD)
 		l.listenFD = -1
 		l.closeEpollFD()
@@ -554,8 +557,8 @@ func (l *Loop) runLoop(ctx context.Context) {
 	if prev, err := platform.SaveThreadAffinity(); err == nil {
 		defer func() { _ = prev.Restore() }()
 	}
-	// celeris#909: a loop whose pin failed (the planner plans none unpinned
-	// since celeris#1036; a test plan can) has cpuID -1 and no NUMA node to
+	// celeris#909: a loop whose pin failed (the planner plans none unpinned;
+	// a test plan can) has cpuID -1 and no NUMA node to
 	// bind to.
 	l.pinOwnThread()
 
@@ -1612,6 +1615,7 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// socket goes: the close would otherwise abort them (celeris#662).
 	l.acceptQueuedOnPause(ctx)
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
+	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
 	// No listen fd to drain — clear the re-arm flag so it doesn't pin
@@ -5872,6 +5876,12 @@ func (l *Loop) shutdown() {
 	// loop's own flush is untouched.
 	defer l.flushBatchedCounters()
 
+	// A listener re-created at a resume whose epoll registration failed was
+	// closed in the loop, without a Leave, right before this shutdown: the
+	// group's model drops it now, before the handlers and the send drain
+	// below are waited for (internal/capweight).
+	capweight.Sweep()
+
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet (celeris#658).
@@ -6031,6 +6041,7 @@ func (l *Loop) shutdown() {
 	l.sweepRetract()
 
 	if l.listenFD >= 0 {
+		capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Close(l.listenFD)
 		l.listenFD = -1 // a Goexit in a later step must not close the number twice (reportLoopExit)
 	}
@@ -6149,14 +6160,37 @@ func (l *Loop) h2PoolSettled() bool {
 // the loop's context is cancelled (celeris#759). The loop may go on turning
 // after that, for as long as its HTTP/2 conns keep it (h2PoolSettled), and it
 // used to accept and serve new connections meanwhile, which were then cut at
-// the budget; net/http's Shutdown closes its listeners first. What is still
-// in the kernel's accept queue is reset, as the close in shutdown did.
-// Idempotent. Loop thread.
+// the budget; net/http's Shutdown closes its listeners first.
+//
+// After an Engine.Shutdown (a Server.Shutdown, or a cancel of
+// StartWithContext's context, which goes through it) the listener first
+// empties its accept queue once (drainQueueAtShutdown, celeris#1589): those
+// connections are accepted, their requests read and answered, instead of
+// being reset by the close. A cancel of Listen's context with no Shutdown
+// closes at once, and what is still in the kernel's accept queue is reset, as
+// the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
 	if l.listenFD < 0 {
 		return
 	}
+	if l.drainBudget != nil && l.drainBudget.Load() != nil {
+		l.drainQueueAtShutdown() // closes the listener after its accept pass
+		return
+	}
+	l.closeListenerNow()
+}
+
+// closeListenerNow takes the listener out of the epoll set and closes it, with
+// no drain: what is in its accept queue is reset. stopAccepting's close, and
+// the one of a loop whose goroutine ended without returning (reportLoopExit),
+// which must not accept on a loop that will not serve. Idempotent. Loop
+// thread.
+func (l *Loop) closeListenerNow() {
+	if l.listenFD < 0 {
+		return
+	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
+	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
 	l.listenHot = false
@@ -6300,7 +6334,10 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
+	// listen(2) through the model of the address's group, when the address is
+	// weighted by CPU capacity (internal/capweight): the join is recorded and
+	// the program attached again.
+	if err := capweight.Listen(fd, 4096, addr); err != nil {
 		diag := bindiag.Format(fd, sa)
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)

@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/deferlinger"
@@ -1465,8 +1466,8 @@ func (w *Worker) runLoop(ctx context.Context) {
 	if prev, err := platform.SaveThreadAffinity(); err == nil {
 		defer func() { _ = prev.Restore() }()
 	}
-	// celeris#909: a worker whose pin failed (the planner plans none unpinned
-	// since celeris#1036; a test plan can) has cpuID
+	// celeris#909: a worker whose pin failed (the planner plans none unpinned;
+	// a test plan can) has cpuID
 	// -1: no NUMA node to bind to, and NewRingCPU sets no SQPOLL affinity.
 	w.pinOwnThread()
 
@@ -3010,6 +3011,11 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	// accept it now instead and serve it like any other connection
 	// (celeris#662).
 	w.acceptQueuedOnPause(ctx, lfd)
+	// The accept is cancelled and its last CQE handled (or given up on), the
+	// queue served: the group's model records the leave, which unhashes the
+	// socket whatever reference a given-up accept still holds
+	// (internal/capweight).
+	capweight.Leave(lfd)
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
@@ -3123,11 +3129,16 @@ func (w *Worker) cancelAccept(ctx context.Context, lfd int) {
 // drain began (sendDrainDone, celeris#1229). Each wait can
 // last the whole budget, and the worker accepted and served new connections
 // meanwhile, which were then cut at its end, or kept it serving; net/http's
-// Shutdown closes its listeners first. What is still in the kernel's accept queue is reset, as
-// the close in shutdown did. Only then, not on every shutdown: the cancel
-// submits the SQ ring and handles its completions, and a shutdown whose
-// send drain is done within its first 250 ms goes straight on, leaving the
-// driver conns' queued ops to shutdown (TestDriverShutdownReleasesDescriptors).
+// Shutdown closes its listeners first. After an Engine.Shutdown the
+// listener's accept queue is emptied once first (drainQueueAtShutdown,
+// celeris#1589) and the connections it held are served; after a cancel of
+// Listen's context with no Shutdown, what is still in the kernel's accept
+// queue is reset, as the close in shutdown did. Only then, not on every
+// shutdown: the cancel submits the SQ ring and handles its completions, and a
+// shutdown whose send drain is done within its first 250 ms goes straight on,
+// leaving the driver conns' queued ops to shutdown
+// (TestDriverShutdownReleasesDescriptors), unless its listener still holds
+// something to serve (leaveOwedAtDone).
 // Idempotent. Worker thread.
 func (w *Worker) stopAccepting(ctx context.Context) {
 	if w.listenFD < 0 {
@@ -3137,9 +3148,18 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	w.listenFD = -1 // before the cancel's completions: handleAccept re-arms on a listenFD >= 0
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
+	graceful := w.gracefulShutdown()
+	var queued, accepted, left int
+	if graceful {
+		queued, accepted, left = w.drainQueueAtShutdown(ctx, lfd)
+	}
+	capweight.Leave(lfd) // the group's model records the leave (internal/capweight)
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
+	if graceful {
+		w.afterShutdownDrain(queued, accepted, left)
+	}
 }
 
 // leaveGroupAfterExit takes the listener of a worker whose goroutine ended
@@ -3179,9 +3199,11 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 	keptZC = w.retainZCSendBufsAfterExit()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Shutdown(w.listenFD, unix.SHUT_RD)
 	}
 	if w.closingFD > 0 {
+		capweight.Leave(int(w.closingFD) - 1)
 		_ = unix.Shutdown(int(w.closingFD)-1, unix.SHUT_RD)
 	}
 	if w.ring != nil {
@@ -8934,6 +8956,7 @@ func (w *Worker) shutdown() {
 	// retracts it — the sweep does not run after shutdown.
 	w.sweepRetract()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1 // a Goexit in a later step must not close the number twice (leaveGroupAfterExit)
 	}
@@ -9049,6 +9072,7 @@ func (w *Worker) releaseFailedInit() {
 	// unchanged.
 	w.wakeFD.Close()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1
 		// Keep the invariant the running loop maintains (celeris#656): the
@@ -9105,7 +9129,10 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		closeFD(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
+	// listen(2) through the model of the address's group, when the address is
+	// weighted by CPU capacity (internal/capweight): the join is recorded and
+	// the program attached again.
+	if err := capweight.Listen(fd, 4096, addr); err != nil {
 		diag := bindiag.Format(fd, sa)
 		closeFD(fd)
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)

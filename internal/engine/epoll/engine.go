@@ -11,12 +11,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 	"github.com/goceleris/celeris/internal/tcpack"
@@ -144,7 +146,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// If a listener was provided (StartWithListener), use its bound address
 	// and close the Go-managed listener so our raw epoll sockets can bind
 	// with SO_REUSEPORT. Log the ownership transfer so users see it.
+	var handedInode uint64
 	if e.cfg.Listener != nil {
+		// celeris#1589: the socket's inode, to tell after the close below
+		// whether the same socket still listens (its descriptor open in
+		// another process).
+		handedInode = portcheck.ListenerInode(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		if e.cfg.Logger != nil {
 			e.cfg.Logger.Info("epoll: closing supplied listener to rebind via SO_REUSEPORT",
@@ -171,18 +178,53 @@ func (e *Engine) Listen(ctx context.Context) error {
 		portHoldHook(concrete)
 	}
 
+	// celeris#1589: refuse an address another socket already listens on,
+	// once, before the first loop binds, unless the config shares it on
+	// purpose. A supplied listener was closed above, so it never trips the
+	// check; a port 0 was given a port nothing is bound to and is not
+	// checked. Never at a resume or a listener re-create: those bind beside
+	// this engine's other loops, which are listening.
+	// A handed-over listener whose socket still listens after the close is
+	// open in another process: no socket of this engine can bind beside it,
+	// whatever ReusePort says, and the error says so and names the way that
+	// works (celeris#1589).
+	if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
+		return fmt.Errorf("epoll: %w", err)
+	}
+	releaseCheck := func() {}
+	// hold != nil: the address had port 0, and the engine holds the port the
+	// kernel just gave it, which nothing else listens on; the probe would only
+	// meet that hold (it refuses a socket without SO_REUSEPORT).
+	if !e.cfg.ReusePort && hold == nil {
+		release, err := portcheck.Start(e.cfg.Addr, parseAddr)
+		if err != nil {
+			return fmt.Errorf("epoll: %w", err)
+		}
+		// Released once every loop listens (below), or on any return
+		// before that.
+		releaseCheck = release
+		defer release()
+	}
+
 	resolved := e.cfg.Resources.Resolve()
 
 	topo := detectNUMA()
-	// celeris#909: the CPU of loop i is the i-th member of the process's
-	// allowed set, and on a big.LITTLE host never a little CPU. The plan sets
-	// the loop count (celeris#1036): on a big.LITTLE host it holds one loop
-	// per non-little CPU, fewer than the default GOMAXPROCS, every one pinned;
-	// on a host of alike CPUs it holds one loop per worker, GOMAXPROCS by
-	// default.
-	plan := planWorkerCPUs(resolved.Workers, e.cfg.Resources.Workers > 0, e.cfg.Addr)
+	// celeris#909: the CPU of loop i is the i-th CPU of an order of the
+	// process's allowed set: ascending, the NUMA nodes in turn, or fastest
+	// first on a host whose CPUs differ in capacity (big.LITTLE) unless the
+	// weighting is off. The plan
+	// holds one loop per worker, GOMAXPROCS by default, on every host, and a
+	// loop is never planned outside the allowed set.
+	weigh := e.cfg.CapacityWeighted()
+	plan := planWorkerCPUs(resolved.Workers, weigh)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
+	// On such a host new connections are shared by the capacity of each
+	// loop's CPU (internal/capweight): from here every listen(2) and every
+	// close of a listener of this address goes through its model of the
+	// SO_REUSEPORT group, until Listen returns. Nil on every other host.
+	capReg := capweight.Register(e.cfg.Addr, plan, weigh, e.cfg.Logger, "epoll")
+	defer capReg.End()
 
 	resolved.MaxEvents = splitMaxEvents(resolved.MaxEvents, topo, plan.Allowed)
 
@@ -238,8 +280,13 @@ func (e *Engine) Listen(ctx context.Context) error {
 			return initErr
 		}
 	}
+	// Every loop listens: a second engine of this process may probe now,
+	// and is refused.
+	releaseCheck()
 	// Every loop has pinned (or failed to) before it reported ready.
-	platform.LogPinOutcome(e.cfg.Logger, "epoll", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(loops))
+	platform.LogPinOutcome(e.cfg.Logger, "epoll", plan, takePinFailures(loops))
+	// Every loop listens: the one line on how new connections are shared.
+	capReg.Report()
 
 	// Every loop has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe
@@ -294,9 +341,11 @@ func (e *Engine) Listen(ctx context.Context) error {
 // is done, but no longer than the config's WriteTimeout while that is set,
 // and for at least shutdownSendDrainFloor, ending as soon as nothing is left
 // to send, before its conn is closed (see Loop.sendDrainWait).
-// Server.Shutdown calls it before it cancels Listen's context, and a cancel
-// of StartWithContext's context reaches the loops first but the watcher's
-// Shutdown follows at once, within the drain's floor.
+// Server.Shutdown calls it before it cancels Listen's context, and so does a
+// cancel of StartWithContext's context, through the watcher's Server.Shutdown
+// (celeris#1589). It does not wait: each loop empties its listener's accept
+// queue once when it sees the cancel, and only after a Shutdown
+// (Loop.stopAccepting).
 func (e *Engine) Shutdown(ctx context.Context) error {
 	// First: a response written from here on says Connection: close, one a
 	// handler is still writing included (see conn.H1State.Shutdown).

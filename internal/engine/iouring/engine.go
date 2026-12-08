@@ -12,12 +12,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -406,7 +408,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// If a listener was provided (StartWithListener), use its bound address
 	// and close the Go-managed listener so our raw sockets can bind with
 	// SO_REUSEPORT. Log the ownership transfer so users see it.
+	var handedInode uint64
 	if e.cfg.Listener != nil {
+		// celeris#1589: the socket's inode, to tell after the close below
+		// whether the same socket still listens (its descriptor open in
+		// another process).
+		handedInode = portcheck.ListenerInode(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		if e.cfg.Logger != nil {
 			e.cfg.Logger.Info("iouring: closing supplied listener to rebind via SO_REUSEPORT",
@@ -433,24 +440,59 @@ func (e *Engine) Listen(ctx context.Context) error {
 		portHoldHook(concrete)
 	}
 
+	// celeris#1589: refuse an address another socket already listens on,
+	// once, before the first worker binds, unless the config shares it on
+	// purpose. A supplied listener was closed above, so it never trips the
+	// check; a port 0 was given a port nothing is bound to and is not
+	// checked. Never at a resume or a listener re-create: those bind beside
+	// this engine's other workers, which are listening.
+	// A handed-over listener whose socket still listens after the close is
+	// open in another process: no socket of this engine can bind beside it,
+	// whatever ReusePort says, and the error says so and names the way that
+	// works (celeris#1589).
+	if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
+		return fmt.Errorf("io_uring: %w", err)
+	}
+	releaseCheck := func() {}
+	// hold != nil: the address had port 0, and the engine holds the port the
+	// kernel just gave it, which nothing else listens on; the probe would only
+	// meet that hold (it refuses a socket without SO_REUSEPORT).
+	if !e.cfg.ReusePort && hold == nil {
+		release, err := portcheck.Start(e.cfg.Addr, parseAddr)
+		if err != nil {
+			return fmt.Errorf("io_uring: %w", err)
+		}
+		// Released once every worker listens (below), or on any return
+		// before that.
+		releaseCheck = release
+		defer release()
+	}
+
 	resolved := e.cfg.Resources.Resolve()
 
-	// celeris#909: the CPU of worker i is the i-th member of the process's
-	// allowed set, and on a big.LITTLE host never a little CPU. The plan sets
-	// the worker count (celeris#1036): on a big.LITTLE host it holds at most
-	// one worker per non-little CPU, fewer than the default GOMAXPROCS, every
-	// one pinned; on a host of alike CPUs it holds the workers asked for,
-	// GOMAXPROCS by default.
+	// celeris#909: the CPU of worker i is the i-th CPU of an order of the
+	// process's allowed set: ascending, the NUMA nodes in turn, or fastest
+	// first on a host whose CPUs differ in capacity (big.LITTLE) unless the
+	// weighting is off. The plan
+	// holds one worker per worker asked for, GOMAXPROCS by default, on every
+	// host, and a worker is never planned outside the allowed set.
 	//
-	// RLIMIT_MEMLOCK bounds the plan, not the request. Each worker locks ~12 MB
+	// RLIMIT_MEMLOCK bounds the request before it is planned. Each worker locks ~12 MB
 	// for its ring + buffers; the systemd / kernel default of 8 MB only fits
 	// one. Without a cap, the engine would error out on the first worker past
 	// the limit with ENOMEM; capping lets a default-ulimit cloud VM keep
 	// running on fewer workers (and logs the cap, only when it binds, so the
 	// operator can raise the limit if they want full parallelism).
-	plan := planWithinMemlock(resolved.Workers, e.cfg.Resources.Workers > 0, e.cfg.Addr, e.cfg.Logger)
+	weigh := e.cfg.CapacityWeighted()
+	plan := planWithinMemlock(resolved.Workers, weigh, e.cfg.Logger)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
+	// On such a host new connections are shared by the capacity of each
+	// worker's CPU (internal/capweight): from here every listen(2) and every
+	// close of a listener of this address goes through its model of the
+	// SO_REUSEPORT group, until Listen returns. Nil on every other host.
+	capReg := capweight.Register(e.cfg.Addr, plan, weigh, e.cfg.Logger, "io_uring")
+	defer capReg.End()
 
 	// Probe for the highest working tier by test-creating a ring.
 	tier := e.tier
@@ -509,8 +551,13 @@ func (e *Engine) Listen(ctx context.Context) error {
 			return initErr
 		}
 	}
+	// Every worker listens: a second engine of this process may probe now,
+	// and is refused.
+	releaseCheck()
 	// Every worker has pinned (or failed to) before it reported ready.
-	platform.LogPinOutcome(e.cfg.Logger, "io_uring", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(workers))
+	platform.LogPinOutcome(e.cfg.Logger, "io_uring", plan, takePinFailures(workers))
+	// Every worker listens: the one line on how new connections are shared.
+	capReg.Report()
 
 	// Every worker has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe

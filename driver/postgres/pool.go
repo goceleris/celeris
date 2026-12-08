@@ -526,8 +526,8 @@ type workerCtxKey struct{}
 // worker has no idle connection takes an idle connection of another worker (or
 // dials one), so consecutive calls with the same hint can run on different
 // connections. The default number of loops is GOMAXPROCS (see Config.Workers of the
-// celeris package), fewer on a big.LITTLE host or under an io_uring memlock
-// cap. The Pool's own count, len(Stats().PerWorker), is the number to
+// celeris package), on every host (big.LITTLE hosts included, one loop per
+// allowed CPU), fewer only under an io_uring memlock cap. The Pool's own count, len(Stats().PerWorker), is the number to
 // use (the engine's observe.EngineMetrics.Workers is the loops started, summed
 // over both sub-engines for the adaptive engine). Code that used GOMAXPROCS as
 // the worker count should read it instead.

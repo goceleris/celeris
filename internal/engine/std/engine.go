@@ -16,6 +16,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/limit"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 
@@ -275,7 +276,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	if e.cfg.Listener != nil {
 		ln = e.cfg.Listener
 	} else {
-		ln, err = net.Listen("tcp", e.cfg.Addr)
+		// celeris#1589: SO_REUSEPORT when Config.ReusePort is set (Linux; it
+		// is refused elsewhere), and a taken address is refused with an error
+		// that matches ErrAddrInUse as on the native engines.
+		ln, err = portcheck.StdListen(e.cfg.Addr, e.cfg.ReusePort)
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}

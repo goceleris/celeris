@@ -17,7 +17,6 @@ import (
 	"github.com/goceleris/celeris/internal/engine/epoll"
 	"github.com/goceleris/celeris/internal/engine/iouring"
 	"github.com/goceleris/celeris/internal/limit"
-	"github.com/goceleris/celeris/internal/platform"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -184,6 +183,10 @@ type Engine struct {
 	// was written for the episode in progress (one line per episode, not one per
 	// recommendation). Cleared once a switch finds headroom.
 	limitDeferLogged atomic.Bool
+
+	// refused is New's address check's refusal (celeris#1589), returned by
+	// Listen before the start engine binds anything; nil otherwise.
+	refused error
 }
 
 // ioUringViable reports whether io_uring is worth running at all on this host:
@@ -213,8 +216,8 @@ type Engine struct {
 //     fast tier (DEFER_TASKRUN + SINGLE_ISSUER + MULTISHOT_RECV + PROVIDED_BUFFERS).
 //   - Memlock: io_uring's provided-buffer rings need locked pages per worker
 //     (minMemlockPerWorker). If RLIMIT_MEMLOCK can't fund the workers the
-//     engines will start (startedLoops: the requested count, or the shorter
-//     big.LITTLE plan), io_uring caps to a fraction of them and its
+//     engines will start (the resolved worker count: one loop per worker on
+//     every host), io_uring caps to a fraction of them and its
 //     throughput collapses; epoll does not memlock buffer rings, so it keeps
 //     all workers. In that case io_uring is never the right engine.
 func ioUringViable(p engine.CapabilityProfile, cfg resource.Config) bool {
@@ -226,34 +229,68 @@ func ioUringViable(p engine.CapabilityProfile, cfg resource.Config) bool {
 	if !bundlesEra && !fastTier {
 		return false
 	}
-	// The loops the engines START, not the request: iouring.planWithinMemlock
-	// caps the plan, and on a big.LITTLE host the plan is shorter than the
-	// request (celeris#886 item 30). Comparing the request kept the engine off
-	// io_uring for a ceiling between the plan and the request.
-	wantWorkers := startedLoops(cfg.Resources.Resolve().Workers, cfg.Resources.Workers > 0)
+	// The loops the engines start: the resolved worker count, one loop per
+	// worker on every host (the CPU plan has one entry per worker).
+	wantWorkers := cfg.Resources.Resolve().Workers
 	if maxW := maxWorkersForMemlock(); maxW != -1 && maxW < wantWorkers {
 		return false
 	}
 	return true
 }
 
-// planLoopCPUs is the platform's CPU plan, the one the sub-engines plan their
-// loops from, behind a var so tests can stand in a big.LITTLE host.
-var planLoopCPUs = platform.PlanWorkerCPUsFor
+// memlockHoldsIOUringOff reports whether the only thing that keeps io_uring out
+// of the adaptive engine on this host is RLIMIT_MEMLOCK: the protocol is one
+// that uses io_uring (an h2c server never does, whatever the limit), the kernel
+// has the fast tier and the limit funds fewer workers (funded) than the engines
+// start (want). It reads what ioUringViable reads and answers the same way for
+// the memlock gate.
+func memlockHoldsIOUringOff(p engine.CapabilityProfile, cfg resource.Config) (funded, want int, held bool) {
+	if cfg.Protocol == engine.H2C {
+		return 0, 0, false
+	}
+	if !p.IOUringTier.Available() {
+		return 0, 0, false
+	}
+	bundlesEra := p.KernelMajor > 6 || (p.KernelMajor == 6 && p.KernelMinor >= 10)
+	fastTier := p.DeferTaskrun && p.SingleIssuer && p.MultishotRecv && p.ProvidedBuffers
+	if !bundlesEra && !fastTier {
+		return 0, 0, false
+	}
+	want = cfg.Resources.Resolve().Workers
+	if maxW := maxWorkersForMemlock(); maxW != -1 && maxW < want {
+		return maxW, want, true
+	}
+	return 0, 0, false
+}
 
-// startedLoops is how many loops the engines will start for a request of
-// `requested` workers (explicit: Config.Resources.Workers was set by the
-// user): the length of the platform's CPU plan. On a big.LITTLE host that is
-// one loop per non-little CPU, fewer than GOMAXPROCS (celeris#1036, #1049); on
-// a host of alike CPUs it is `requested`. The plan is made without the
-// listen address, so the rx-port rule that may leave a few more CPUs out is
-// not applied: the count is the upper bound of what the engines start, and the
-// memlock test below never says "viable" for fewer loops than they start. It
-// plans on the CPU affinity of the thread that calls New, the sub-engines on
-// the one that calls Listen (sched_getaffinity is per thread): they differ
-// only if an application narrows the mask of one thread.
-func startedLoops(requested int, explicit bool) int {
-	return len(planLoopCPUs(requested, explicit, "").CPUs)
+// memlockLimitBytes and memlockBytesFor are the memlock figures the start-up
+// line carries, behind vars so a test can stand in a limit.
+var (
+	memlockLimitBytes = iouring.MemlockLimit
+	memlockBytesFor   = iouring.MemlockBytesFor
+)
+
+// logMemlockHeldIOUringOff says, once at New, that the adaptive engine starts
+// without io_uring (and never switches to it) because RLIMIT_MEMLOCK funds fewer
+// workers than the engine starts: it names the limit found and the value that
+// would be enough. Nothing is logged when the operator chose the engine with
+// CELERIS_ADAPTIVE_START, or when something other than memlock rules io_uring
+// out.
+func logMemlockHeldIOUringOff(logger *slog.Logger, p engine.CapabilityProfile, cfg resource.Config) {
+	if v := os.Getenv("CELERIS_ADAPTIVE_START"); v == "iouring" || v == "epoll" {
+		return
+	}
+	funded, want, held := memlockHoldsIOUringOff(p, cfg)
+	if !held {
+		return
+	}
+	cur, _ := memlockLimitBytes()
+	logger.Warn("adaptive engine: io_uring is not used, RLIMIT_MEMLOCK funds fewer workers than the engine starts",
+		"memlock_limit_bytes", cur,
+		"workers_funded", funded,
+		"workers_needed", want,
+		"memlock_needed_bytes", memlockBytesFor(want),
+		"hint", "raise the limit to at least memlock_needed_bytes (`ulimit -l`, systemd LimitMEMLOCK=, or a container's --ulimit memlock) to let the engine use io_uring")
 }
 
 // maxWorkersForMemlock is the io_uring memlock worker-ceiling probe behind a var
@@ -395,6 +432,11 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		logger = slog.Default()
 	}
 	var hold *os.File
+	// exclusiveHold: New holds the port with the exclusive hold, which refuses
+	// every later probe, so the start engine need not check again
+	// (celeris#1589).
+	exclusiveHold := false
+	var refused error
 	defer func() {
 		if hold != nil {
 			_ = hold.Close()
@@ -408,7 +450,25 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		}
 		cfg.Addr = lnAddr
 	case cfg.Addr != "":
+		// celeris#1589: refuse an address another socket already listens
+		// on, once, here, before the hold is taken (a probe cannot bind
+		// beside the exclusive hold, nor the hold beside a probe), unless
+		// the config shares it on purpose. Never at a switch or a resume.
+		// The refusal is returned by Listen, before the start engine binds:
+		// an address conflict surfaces from Listen, as it did when the start
+		// engine's bind reported it, and as it does on epoll and io_uring. No
+		// hold is taken, and the address is left as given.
+		unlock := func() {}
+		if !cfg.ReusePort {
+			u, err := checkAddr(cfg.Addr)
+			if err != nil {
+				refused = err
+				break
+			}
+			unlock = u
+		}
 		resolved, h, exclusive, err := holdPort(cfg.Addr)
+		unlock()
 		if err != nil {
 			// The address is left as given, as it was when net.Listen could
 			// not bind it either (see holdPort). The start engine binds that
@@ -424,12 +484,16 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 				"addr", resolved)
 		}
 		cfg.Addr, hold = resolved, h
+		exclusiveHold = exclusive
 	}
 
 	// probe.Probe() reads kernel version + io_uring setup feature bits WITHOUT
 	// constructing an engine, so it is cheap enough for the start decision.
 	profile := probe.Probe()
 	startType := chooseStartEngine(profile, cfg)
+	if startType == engine.Epoll {
+		logMemlockHeldIOUringOff(logger, profile, cfg)
+	}
 
 	sampler := newLiveSampler(cpuMon)
 
@@ -455,9 +519,35 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// with SO_REUSEPORT (see epoll/iouring createListenSocket). The only
 	// listener shape adaptive genuinely cannot serve is a non-TCP one, and
 	// reusePortAddr above rejects that at New() rather than at switch time.
+	// The caller's ReusePort turns the capacity weighting off for both
+	// sub-engines: the group may hold other processes' listeners. Read before
+	// the lines below set ReusePort for the adaptive engine's own reasons,
+	// which resource.Config.CapacityWeighted does not count.
+	if cfg.ReusePort {
+		cfg.DisableCapacityWeighting = true
+	}
 	startCfg := cfg
 	standbyCfg := cfg
 	standbyCfg.Listener = nil
+	// celeris#1589: the sub-engines never check the address themselves. New
+	// has checked it above, and a sub-engine that probed would find the other
+	// one's listeners at a switch and refuse to start. The one exception is a
+	// start engine given a pre-bound Listener: New took no hold and ran no
+	// check for it, and the start engine's Listen closes the listener first,
+	// then checks as a standalone engine does, with the caller's ReusePort.
+	//
+	// The other exception closes the gap of a shared hold (or none): taken
+	// beside the TIME_WAIT ends of a listener without SO_REUSEPORT, the hold
+	// has SO_REUSEADDR and does not refuse another server's probe, so a second
+	// server could pass its check between this New and this engine's Listen.
+	// There the start engine checks again in its Listen, under the process's
+	// lock of the port and right before its loops bind (a probe binds beside
+	// the shared hold, so the hold never trips it): another server that
+	// started listening since New is found then, and this start is refused.
+	standbyCfg.ReusePort = true
+	if cfg.Listener == nil && (exclusiveHold || cfg.ReusePort) {
+		startCfg.ReusePort = true
+	}
 
 	// Constructors for each slot. The standby's constructor is stored on the
 	// Engine and only invoked on the first switch. The io_uring constructor
@@ -486,6 +576,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		logger:    logger,
 		startType: startType,
 		limiter:   lim,
+		refused:   refused,
 	}
 
 	var startEngine engine.Engine
@@ -595,6 +686,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// and the incoming engine's are not up yet (celeris#886 item 19). A hold
 	// that is a never-listening SO_REUSEPORT socket takes no connection.
 	defer e.releasePortHold()
+	if e.refused != nil {
+		return e.refused
+	}
 
 	innerCtx, innerCancel := context.WithCancel(ctx)
 	defer innerCancel()

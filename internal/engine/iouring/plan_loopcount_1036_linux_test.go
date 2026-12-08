@@ -13,18 +13,17 @@ import (
 	"github.com/goceleris/celeris/internal/platform/pintest"
 )
 
-// celeris#1036: the plan sets the loop count. On a big.LITTLE host the planner
-// returns fewer entries than the workers asked for (one per non-little CPU);
-// the engine must start len(plan.CPUs) loops, not the number it asked for. The
-// test host's CPUs are alike (the planner would return every worker), so the
-// planner is stood in for by one that returns fewer entries.
+// The plan is the worker count: the engine starts len(plan.CPUs) workers, pinned
+// to the plan's CPUs, whatever number it asked for. The planner makes one entry
+// per worker on every host (it holds no loop back for a little CPU), so a plan
+// with fewer entries is stood in for here to show the engine follows the plan
+// and not the request.
 //
-// The test also holds on a runner whose RLIMIT_MEMLOCK funds one worker: the
-// planner is asked for the whole request there, so a request of 2 is shortened
-// to a plan of 1 and the engine's count comes from the plan.
+// RLIMIT_MEMLOCK bounds the request before it is planned (planWithinMemlock): on
+// a runner whose limit funds one worker the planner is asked for one, and the
+// stub's plan then cannot be shorter than the request.
 //
-// Two requests: a user-set count (Config.Workers: the engine tells the planner
-// the count is explicit) and the default (it does not).
+// Two requests: a user-set count (Config.Workers) and the default.
 func TestLoopCountIsThePlanLength1036(t *testing.T) {
 	if !pintest.InOwnProcess(t) {
 		pintest.RunInOwnProcess(t, 2*time.Minute)
@@ -36,78 +35,43 @@ func TestLoopCountIsThePlanLength1036(t *testing.T) {
 	}
 	base, _ := pintest.StartupMask()
 	for _, tc := range []struct {
-		name         string
-		workers      int // Resources.Workers; 0 = the default
-		planLen      int
-		wantExplicit bool
-		rxFree       bool // the plan carries what the rx-port rule decided
+		name    string
+		workers int // Resources.Workers; 0 = the default
+		planLen int
 	}{
-		{"user-set 6, plan holds 3", 6, 3, true, false},
-		{"default, plan holds 2", 0, 2, false, false},
-		// The rx-port rule (celeris#1036 item 1) shortens the default plan by
-		// the CPUs it frees: the engine starts the plan's loops, whatever the
-		// reason it is short, and says what the rule did on its Info line.
-		{"default, the rx-port rule freed two CPUs", 0, 2, false, true},
+		{"user-set 6, plan holds 3", 6, 3},
+		{"default, plan holds 2", 0, 2},
 	} {
 		func() {
 			old := planWorkerCPUs
 			defer func() { planWorkerCPUs = old }()
 			var gotN int
-			var gotExplicit bool
-			var gotAddr string
 			var stub []int
-			// The planner is asked first and RLIMIT_MEMLOCK bounds what it
-			// returns (celeris#1036), so it is asked for the whole request even
-			// where memlock funds one worker (the CI runners' 8 MiB). The stub
-			// shortens whatever it is asked for, so the shortening is exercised
-			// there too: a request of 2 gets a plan of 1.
-			planWorkerCPUs = func(n int, explicit bool, addr string) platform.CPUPlan {
-				gotN, gotExplicit, gotAddr = n, explicit, addr
+			planWorkerCPUs = func(n int, _ bool) platform.CPUPlan {
+				gotN = n
 				stub = make([]int, max(min(tc.planLen, n-1), 1))
 				for i := range stub {
 					stub[i] = cpus[i%len(cpus)]
 				}
-				p := platform.CPUPlan{CPUs: append([]int(nil), stub...), Allowed: cpus, Requested: n,
-					Heterogeneous: true, Note: "test plan: fewer loops than asked for"}
-				if tc.rxFree {
-					p.RxFree = platform.RxFree{Port: "enp49s0", SharePercent: 73, Freed: []int{6, 8}}
-				}
-				return p
+				return platform.CPUPlan{CPUs: append([]int(nil), stub...), Allowed: cpus}
 			}
 			var log lockedBuf
 			eng, stop := start909(t, tc.workers, &log)
 			defer stop()
-			// What the engine must run, from the test's own reading of the
-			// limit: the plan, held to what memlock funds.
+			// What the engine must run: the plan, which was asked for the
+			// request held to what memlock funds.
 			planLen := len(stub)
-			if m := MaxWorkersForMemlock(); m > 0 {
-				planLen = min(planLen, m)
-			}
-			want := stub[:planLen]
+			want := stub
 			wantAsked := tc.workers
 			if wantAsked == 0 {
 				wantAsked = max(runtime.GOMAXPROCS(0), 2)
 			}
-			// The planner is given the concrete address the engine binds.
-			if gotAddr != eng.Addr().String() {
-				t.Errorf("%s: the planner was given the address %q, the engine listens on %q", tc.name, gotAddr, eng.Addr())
-			}
-			if tc.rxFree {
-				for _, w := range []string{"freed_cpus=6,8", "rx_port=enp49s0", "rx_share_pct=73"} {
-					if !strings.Contains(log.String(), w) {
-						t.Errorf("%s: the plan's Info line lacks %q:\n%s", tc.name, w, log.String())
-					}
-				}
-			}
-			if gotExplicit != tc.wantExplicit {
-				t.Errorf("%s: the engine told the planner explicit=%v, want %v", tc.name, gotExplicit, tc.wantExplicit)
+			if m := MaxWorkersForMemlock(); m > 0 {
+				wantAsked = min(wantAsked, m)
 			}
 			if gotN != wantAsked {
-				t.Errorf("%s: the planner was asked for %d workers, want the whole request, %d (memlock bounds the plan, not the request)",
+				t.Errorf("%s: the planner was asked for %d workers, want the request held to memlock, %d",
 					tc.name, gotN, wantAsked)
-			}
-			if len(stub) >= gotN {
-				t.Errorf("%s: premise: the stub plan holds %d for a request of %d, nothing was shortened", tc.name, len(stub), gotN)
 			}
 			if got := len(eng.workers); got != planLen {
 				t.Errorf("%s: %d loops started, the plan holds %d", tc.name, got, planLen)
@@ -123,7 +87,6 @@ func TestLoopCountIsThePlanLength1036(t *testing.T) {
 					t.Errorf("%s: loop %d: CPUID() = %d, want %d", tc.name, i, got, c)
 				}
 			}
-			// The "listening" line, not the plan's own line, which reads the plan.
 			listening := listeningLine1036(t, &log)
 			if !strings.Contains(listening, fmt.Sprintf(" workers=%d", planLen)) {
 				t.Errorf("%s: the listening line does not say workers=%d:\n%s", tc.name, planLen, log.String())

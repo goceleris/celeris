@@ -327,6 +327,11 @@ jobs:
           # of its timeout) and without -race, with the clock skewed by +1 h, in the canary
           # step of the unit job.
           skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
+          # celeris#1589: the address-check tests (root package and
+          # internal/portcheck) run two io_uring servers at once, which the
+          # runner's 8 MiB memlock may not fund; they run in the step
+          # "celeris#1589 address check" below, memlock raised, skipping forbidden.
+          skip="$skip|1589$"
           # -timeout=600s: the tests that stay here took 179.5 s on the runner with the
           # other packages running beside them (run 38348908017; 596.4 s for the whole
           # package before the shards, run 38344043158). The longest binary of this step
@@ -506,7 +511,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
           CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
-          allowed='TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
+          # The two TestCapWeightIOUring tests need one worker per CPU and skip when the
+          # runner's memlock does not fund them; the step "capacity weighting, every
+          # engine" runs them with memlock raised and forbids the skip.
+          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
           # other step enforces them (they are not in the nine above):
@@ -647,6 +655,115 @@ jobs:
             echo "expected $top to run once and PASS, all six arms (iouring and epoll: settled, negctrl_async,"
             echo "negctrl_learning) to PASS, and no SKIP line -- was the rig renamed or removed, did an arm skip"
             echo "(a skip is not coverage), or did this runner fund fewer than two io_uring workers?"
+            exit 1
+          fi
+      # celeris#1589: a native server refuses an address another socket listens
+      # on, Config.ReusePort shares it on purpose, and the native restart is a
+      # new process started with ReusePort while the old one serves. Every test
+      # whose name ends in 1589 in the root package and internal/portcheck runs
+      # here (the root step skips them), memlock raised so that two io_uring
+      # servers can run at once, with CELERIS_REQUIRE_IOURING_WORKERS=1: no
+      # SKIP line of any kind, every top-level test PASS. The kernel tests of
+      # internal/portcheck log the runner's kernel (uname -r) with each rule
+      # they assert.
+      - name: celeris#1589 address check, every engine (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          # Strict here: the connections queued before a shutdown are every one
+          # answered (TestShutdownServesTheQueuedConnections1589), and the facts of the
+          # restart (TestNativeRestartWithReusePort1589, 5 rounds per cell: the new
+          # process serves, nothing is refused, the old one drains and exits, nothing it
+          # accepted goes unanswered). Reported only, never asserted: what the kernel
+          # decides at a listener's close (handshakes in flight, connections still queued)
+          # and the keep-alive race (celeris#1591), beside std's. Counts at 20 rounds per
+          # cell are in the pull request.
+          CELERIS_1589_RESTART_ROUNDS=5 go test -race -count=1 -timeout=900s -v -run '1589$' . ./internal/portcheck/ 2>&1 | tee /tmp/c1589.log
+          want=$(go test -list '1589$' . ./internal/portcheck/ | grep -cE '^Test')
+          passed=$(grep -cE '^--- PASS: Test[A-Za-z0-9_]*1589 \(' /tmp/c1589.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1589.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1589.log)
+          grep -E 'kernel [^ ]+ [^ ]+: ' /tmp/c1589.log | head -3 || true
+          grep -E 'celeris1589 (restart TOTAL|restart beside std|shutdown|queued before shutdown):' /tmp/c1589.log | cut -c1-400 || true
+          echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
+            exit 1
+          fi
+      # The capacity weighting (internal/capweight, Config.DisableCapacityWeighting):
+      # every TestCapWeight test of internal/capweight and of the three engines runs
+      # here, memlock raised so that one io_uring worker per CPU starts, with
+      # CELERIS_REQUIRE_IOURING_WORKERS=1 and CELERIS_REQUIRE_UPSWITCH=1: no SKIP line
+      # of any kind, every top-level test PASS. After every change of the SO_REUSEPORT
+      # group (start, pause, resume, a pause withdrawn half way, a loop's exit, an
+      # adaptive switch both ways) the tests check that the model's index i is the
+      # listener the kernel picks (the mapping test) and that connections are shared
+      # by weight. The io_uring tests skip in the package step above at the runner's
+      # memlock (its allow-list names them).
+      - name: capacity weighting, every engine (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_UPSWITCH: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          pkgs="./internal/capweight/ ./internal/engine/epoll/ ./internal/engine/iouring/ ./internal/adaptive/"
+          # shellcheck disable=SC2086  # word-splitting is intentional: one package per arg
+          go test -race -count=1 -timeout=600s -v -run '^TestCapWeight' $pkgs 2>&1 | tee /tmp/capweight.log
+          # shellcheck disable=SC2086
+          want=$(go test -list '^TestCapWeight' $pkgs | grep -cE '^Test')
+          passed=$(grep -cE '^--- PASS: TestCapWeight[A-Za-z0-9_]* \(' /tmp/capweight.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/capweight.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/capweight.log)
+          echo "capacity weighting tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected every TestCapWeight test to PASS with no SKIP line"
+            exit 1
+          fi
+      # celeris#909 under fastest-first: the runner's CPUs are alike, so the pin
+      # tests above only ever check the ascending order. Here the two of them run
+      # again with CELERIS_909_CAPACITIES, a capacity fixture that the child
+      # process stands in for the kernel's cpu_capacity files: even CPUs 1024,
+      # odd 279, over every CPU of the runner. The tests narrow the mask to drop
+      # the lowest CPU and check loops per CPU against the fastest-first order
+      # they compute themselves (on a 4-CPU runner, mask 1-3: CPU 2 takes the
+      # second loop, where the ascending order gives it to CPU 1). Memlock raised
+      # so that io_uring starts its four workers; no SKIP line, both PASS, and
+      # both RESULT lines must say fixture=true.
+      - name: celeris#909 pin tests with an unlike-cores capacity fixture (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          caps=""
+          for ((c = 0; c < $(nproc); c++)); do
+            if ((c % 2 == 0)); then v=1024; else v=279; fi
+            caps="${caps:+$caps,}$c:$v"
+          done
+          export CELERIS_909_CAPACITIES="$caps"
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc), CELERIS_909_CAPACITIES=$CELERIS_909_CAPACITIES"
+          go test -race -count=1 -timeout=300s -v -run '^(TestLoopsPinInsideTheAllowedSet909|TestWorkersPinInsideTheAllowedSet909)$' \
+            ./internal/engine/epoll/ ./internal/engine/iouring/ 2>&1 | tee /tmp/pin909-fixture.log
+          passed=$(grep -cE '^--- PASS: (TestLoopsPinInsideTheAllowedSet909|TestWorkersPinInsideTheAllowedSet909) \(' /tmp/pin909-fixture.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/pin909-fixture.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/pin909-fixture.log)
+          fixture=$(grep -cE 'celeris909 RESULT engine=(epoll|io_uring) mask=.* fixture=true' /tmp/pin909-fixture.log || true)
+          grep -E 'celeris909 RESULT engine=(epoll|io_uring) mask=' /tmp/pin909-fixture.log | sed -E 's/.*(celeris909 RESULT)/\1/' || true
+          echo "celeris#909 with the capacity fixture: PASS $passed (want 2), FAIL lines $failed, SKIP lines $skipped (want 0), RESULT lines with fixture=true $fixture (want 2)"
+          if [ "$passed" -ne 2 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$fixture" -ne 2 ]; then
+            echo "expected both celeris#909 pin tests to PASS under the fixture with no SKIP line"
             exit 1
           fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be

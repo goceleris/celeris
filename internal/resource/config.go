@@ -170,6 +170,47 @@ type Config struct {
 	// a caller builds as a literal always starts un-normalised and gets
 	// the full default pass; it travels with the value on copy.
 	defaulted bool
+
+	// ReusePort lets several servers or processes listen on Addr: the kernel
+	// shares new connections among them, and each server counts and drains
+	// only its own. False (the default): the epoll and io_uring engines refuse
+	// to start on an address another socket already listens on, and so does
+	// the adaptive engine (internal/portcheck, celeris#1589). The check runs
+	// once, before the first loop binds; with ReusePort set there is none.
+	// See celeris.Config.ReusePort.
+	//
+	// The adaptive engine checks the address itself and sets ReusePort on the
+	// configs of its sub-engines, whose listeners share the port with each
+	// other's at a switch; with a pre-bound Listener its start sub-engine
+	// keeps the caller's value and checks after it has closed that listener.
+	//
+	// Appended at the end of the struct (the layout rule of the hot fields
+	// above).
+	ReusePort bool
+
+	// DisableCapacityWeighting turns off what the native engines do on a host
+	// whose CPUs differ in capacity: the loops placed fastest first and new
+	// connections weighted by the capacity of each loop's CPU
+	// (internal/capweight). See celeris.Config.DisableCapacityWeighting.
+	// celeris.Config sets it also when ReusePort is set, and so do the
+	// hand-off of an inherited listener and the adaptive engine for a caller
+	// whose ReusePort is set: the group may then hold listeners that are not
+	// this engine's (CapacityWeighted).
+	//
+	// In the struct's tail padding after ReusePort: the size of Config, and
+	// with it the offsets of the per-loop structs that embed it, is unchanged.
+	DisableCapacityWeighting bool
+}
+
+// CapacityWeighted reports whether the epoll and io_uring engines place their
+// loops by CPU capacity and weigh new connections by it, on a host whose
+// CPUs differ in capacity: not with DisableCapacityWeighting, and not with a
+// ReusePort of the caller's. A sub-engine of the adaptive engine has ReusePort
+// set for its own switch (see ReusePort), so there ReusePort alone does not
+// turn it off: the adaptive engine sets DisableCapacityWeighting for a caller
+// whose ReusePort is set.
+func (c Config) CapacityWeighted() bool {
+	return !c.DisableCapacityWeighting && (!c.ReusePort || c.Engine == engine.Adaptive)
 }
 
 // ConnLimit returns a new connection limiter for Resources.MaxConns, or nil
@@ -200,6 +241,13 @@ const maxSocketBusyPoll = math.MaxInt32 * time.Microsecond
 // Validate checks all config fields and returns any validation errors.
 func (c Config) Validate() []error {
 	var errs []error
+
+	// celeris#1589: ReusePort is never ignored silently. Outside Linux the
+	// kernel does not split new connections among listeners of one port, so
+	// the option is refused here, for a supplied Listener too.
+	if c.ReusePort && runtime.GOOS != "linux" {
+		errs = append(errs, fmt.Errorf("celeris: Config.ReusePort is supported on Linux only: on %s the kernel does not split new connections among listeners that share a port the way Linux's SO_REUSEPORT does", runtime.GOOS))
+	}
 
 	if c.Addr != "" {
 		_, port, err := net.SplitHostPort(c.Addr)

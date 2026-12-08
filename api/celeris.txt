@@ -230,6 +230,7 @@ type Config struct, AsyncHandlers bool
 type Config struct, BufferSize int
 type Config struct, DisableAutoHEAD bool
 type Config struct, DisableAutoOPTIONS bool
+type Config struct, DisableCapacityWeighting bool
 type Config struct, DisableDeferAccept bool
 type Config struct, DisableKeepAlive bool
 type Config struct, DisableMetrics bool
@@ -252,6 +253,7 @@ type Config struct, OnExpectContinue func(string, string, [][2]string) bool
 type Config struct, Protocol Protocol
 type Config struct, ReadHeaderTimeout time.Duration
 type Config struct, ReadTimeout time.Duration
+type Config struct, ReusePort bool
 type Config struct, ShutdownTimeout time.Duration
 type Config struct, SocketBusyPoll time.Duration
 type Config struct, SocketRecvBuf int
@@ -260,7 +262,7 @@ type Config struct, TrustedProxies []string
 type Config struct, Workers int
 type Config struct, WorkloadHint WorkloadHint
 type Config struct, WriteTimeout time.Duration
-type Config struct, field order Addr, Protocol, Engine, Workers, WorkloadHint, ReadTimeout, ReadHeaderTimeout, WriteTimeout, IdleTimeout, ShutdownTimeout, MaxFormSize, MaxRequestBodySize, MaxConcurrentStreams, MaxFrameSize, InitialWindowSize, MaxHeaderBytes, DisableKeepAlive, DisableDeferAccept, BufferSize, SocketRecvBuf, SocketSendBuf, SocketBusyPoll, MaxConns, MemoryLimitBytes, GCPercent, DisableMetrics, AsyncHandlers, OnExpectContinue, OnConnect, OnDisconnect, TrustedProxies, Logger, EnableH2Upgrade, DisableAutoHEAD, DisableAutoOPTIONS
+type Config struct, field order Addr, Protocol, Engine, Workers, WorkloadHint, ReadTimeout, ReadHeaderTimeout, WriteTimeout, IdleTimeout, ShutdownTimeout, MaxFormSize, MaxRequestBodySize, MaxConcurrentStreams, MaxFrameSize, InitialWindowSize, MaxHeaderBytes, DisableKeepAlive, DisableDeferAccept, BufferSize, SocketRecvBuf, SocketSendBuf, SocketBusyPoll, MaxConns, MemoryLimitBytes, GCPercent, DisableMetrics, AsyncHandlers, OnExpectContinue, OnConnect, OnDisconnect, TrustedProxies, Logger, EnableH2Upgrade, DisableAutoHEAD, DisableAutoOPTIONS, ReusePort, DisableCapacityWeighting
 type Config struct, not comparable
 type Context struct
 type Context struct, not comparable
@@ -317,6 +319,7 @@ type Validator interface
 type Validator interface, Validate(any) error
 type WorkloadHint int
 var ErrAcceptControlNotSupported error
+var ErrAddrInUse error
 var ErrAlreadyStarted error
 var ErrDetached error
 var ErrDuplicateRouteName error
