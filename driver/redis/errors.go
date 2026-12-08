@@ -91,6 +91,44 @@ func acquireRefused(err error) bool {
 	return errors.Is(err, ErrClosed) && (errors.Is(err, async.ErrPoolClosed) || errors.Is(err, eventloop.ErrLoopClosed))
 }
 
+// dialError is the error of a failed dial of a pool connection: the TCP connect,
+// or the handshake (HELLO, AUTH, SELECT) on the new connection. A command that
+// meets it was never written, because a command is written only on a
+// connection the pool has handed out. A ClusterClient retries a command on the
+// slot's new primary only after an error that proves this (sentNothing).
+// Error and Unwrap are those of the dial's own error, so errors.Is and
+// errors.As see the cause as before.
+type dialError struct{ err error }
+
+func (e *dialError) Error() string { return e.err.Error() }
+
+func (e *dialError) Unwrap() error { return e.err }
+
+// dialFailed marks err as the error of a dial (dialError). It is out of line
+// and called only on the error branch of a pool's dial.
+//
+//go:noinline
+func dialFailed(err error) error {
+	return &dialError{err: err}
+}
+
+// sentNothing reports whether err proves that the command it ended was never
+// written: a refusal before the write (acquireRefused), or a failed dial of a
+// new connection (dialError). Any other error that is not a server reply,
+// such as a connection closed or a timeout after the command was written,
+// proves nothing: the server may have applied the command (see "Errors from
+// writes" in the package documentation). It is out of line and called only on
+// error branches.
+//
+//go:noinline
+func sentNothing(err error) bool {
+	if acquireRefused(err) {
+		return true
+	}
+	var d *dialError
+	return errors.As(err, &d)
+}
+
 // refusedCause is the error an open ClusterClient or SentinelClient returns for
 // an acquireRefused error it does not retry: the inner pool's or event loop's
 // own error, without the ErrClosed wrap. ErrClosed means that the client the

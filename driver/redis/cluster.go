@@ -80,6 +80,32 @@ var ErrClusterMaxRedirects = errors.New("celeris-redis: cluster max redirects ex
 // ClusterClient is a Redis Cluster client. It maintains a slot-to-node mapping,
 // routes commands by key hash slot, and handles MOVED/ASK redirects
 // transparently. Each cluster node gets its own Client with its own pool.
+//
+// # Errors from a lost primary
+//
+// An error from a write does not prove that the write was not applied (see
+// "Errors from writes" in the package documentation). A keyed command whose
+// error is not a server reply (a -MOVED or -ASK redirect is followed as
+// before) is run again on another node only when that error proves that the
+// command was never sent:
+//
+//   - Run again on the primary that now owns the slot: a refusal before the
+//     write (a topology refresh closed the node's Client under the command)
+//     and a failed dial of a new connection to the node (the TCP connect or
+//     the handshake that follows it). After a failed dial the node is marked
+//     failing and the slot map is read again first.
+//   - Returned to the caller: any other error that is not a server reply, such
+//     as a connection closed or a timeout after the command was written. The
+//     primary may have applied the command, so running Incr, Decr or another
+//     non-idempotent command again could apply it twice. The node is marked
+//     failing and the slot map is read again before the error is returned, so
+//     the next command goes to the primary that now owns the slot. Reads are
+//     handled by the same rule.
+//
+// The one exception is a read routed to a replica ([ClusterConfig].ReadOnly,
+// [ClusterConfig].RouteByLatency): when the replica fails with an error that is
+// not a server reply, the read is run once on the slot's primary. Only
+// read-only commands are routed to replicas.
 type ClusterClient struct {
 	cfg ClusterConfig
 
@@ -865,15 +891,21 @@ func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn 
 			if c.beforeLostPrimaryCheck != nil {
 				c.beforeLostPrimaryCheck()
 			}
-			// Non-Redis error on a primary means the master just died
-			// (crash, network partition, container stop). Without an
+			// Non-Redis error on a primary means the master may have
+			// died (crash, network partition, container stop). Without an
 			// immediate topology refresh the caller would spin on the
 			// dead node until the background refreshLoop fires (60s
 			// ticker, first tick after the crash may also pick the dead
 			// node as the "any" probe and fail its own refresh). Mark
-			// the node failing, force a synchronous refresh, and retry
-			// on whichever primary now owns the slot. One retry only —
-			// if the refresh also fails we bubble the original error up.
+			// the node failing and force a synchronous refresh, so that
+			// the next command goes to the primary that now owns the slot.
+			// The command itself is run again there (once) only when the
+			// error proves it was never written (sentNothing: a refusal
+			// before the write, or a failed dial). An error after the
+			// write (the connection closed, a timeout) is returned: the
+			// lost primary may have applied the command, and running a
+			// write such as INCR again would apply it twice (celeris#1619;
+			// "Errors from writes" in the package documentation).
 			if c.isPrimary(node) && !triedPrimaryRefresh {
 				node.failing.Store(true)
 				triedPrimaryRefresh = true
@@ -884,7 +916,7 @@ func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn 
 				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				refreshErr := c.refreshTopologySince(rctx, mark)
 				cancel()
-				if refreshErr == nil {
+				if refreshErr == nil && sentNothing(err) {
 					if newPrim := c.route(slot); newPrim != nil && newPrim != node {
 						node = newPrim
 						continue

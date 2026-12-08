@@ -107,7 +107,9 @@
 // An error from a write does not prove that the write was not applied: a
 // connection that closes right after the server answered can be reported as a
 // failure (celeris#1460); do not blindly retry Incr, Decr or other
-// non-idempotent commands on a connection error.
+// non-idempotent commands on a connection error. [ClusterClient] follows the
+// same rule when a primary is lost: it runs a command again on the new primary
+// only when the error proves the command was never sent.
 //
 // # Documentation
 //
