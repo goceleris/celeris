@@ -9,10 +9,14 @@ package celeris
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -179,5 +183,156 @@ func TestReleaseHooksSeeTheRequestsOwnWritten1598(t *testing.T) {
 			t.Fatal("a Context released twice does not read as written")
 		}
 		s.Release()
+	}
+}
+
+// gapArg is a plausible argument of type t for a method called in the gap: the
+// sweep below is about the released Context, not about bad arguments.
+func gapArg(t reflect.Type) reflect.Value {
+	switch t {
+	case reflect.TypeFor[context.Context]():
+		return reflect.ValueOf(context.WithValue(context.Background(), gapCtxKey{}, "late"))
+	case reflect.TypeFor[io.Reader]():
+		return reflect.ValueOf(strings.NewReader("@@LATE@@"))
+	case reflect.TypeFor[fs.FS]():
+		return reflect.ValueOf(fstest.MapFS{"f.txt": {Data: []byte("late file")}})
+	case reflect.TypeFor[*Cookie]():
+		return reflect.ValueOf(&Cookie{Name: "late", Value: "@@LATE@@"})
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return reflect.ValueOf("x-late").Convert(t)
+	case reflect.Int, reflect.Int64, reflect.Int32, reflect.Int16:
+		return reflect.ValueOf(int64(302)).Convert(t)
+	case reflect.Bool:
+		return reflect.ValueOf(true)
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return reflect.ValueOf([]byte("@@LATE@@"))
+		}
+		v := reflect.MakeSlice(t, 1, 1)
+		v.Index(0).Set(gapArg(t.Elem()))
+		return v
+	case reflect.Array:
+		v := reflect.New(t).Elem()
+		for i := range t.Len() {
+			v.Index(i).Set(gapArg(t.Elem()))
+		}
+		return v
+	case reflect.Func:
+		return reflect.MakeFunc(t, func([]reflect.Value) []reflect.Value {
+			out := make([]reflect.Value, t.NumOut())
+			for i := range out {
+				out[i] = reflect.Zero(t.Out(i))
+			}
+			return out
+		})
+	case reflect.Interface:
+		return reflect.ValueOf(&struct{ K string }{"@@LATE@@"})
+	case reflect.Pointer:
+		return reflect.New(t.Elem())
+	}
+	return reflect.Zero(t)
+}
+
+type gapCtxKey struct{}
+
+// gapStreams are the two shapes a kept Context is reused in: an HTTP/1
+// connection's cached Context, and an HTTP/2 connection's (the processor's
+// InlineCachedCtx, here set on the stream by hand).
+func gapStreams() map[string]func() *stream.Stream {
+	return map[string]func() *stream.Stream{
+		"h1": func() *stream.Stream { return newGapStream(&mockResponseWriter{}) },
+		"h2": func() *stream.Stream {
+			s, _ := newTestStream("GET", "/r")
+			return s
+		},
+	}
+}
+
+// celeris#1598, round 2: EVERY exported method of a released Context, called
+// in the gap, returns without a panic; nothing it does reaches the read-only
+// stand-in stream (byte-identical afterwards), and the next request on the
+// connection inherits nothing.
+func TestEveryContextMethodInTheGap1598(t *testing.T) {
+	standIn := func() string { return fmt.Sprintf("%+v", stream.Released()) }
+	before := standIn()
+	ct := reflect.TypeFor[*Context]()
+	for shape, mk := range gapStreams() {
+		for i := range ct.NumMethod() {
+			m := ct.Method(i)
+			t.Run(shape+"/"+m.Name, func(t *testing.T) {
+				s := mk()
+				defer s.Release()
+				c := acquireContext(s)
+				if !s.IsH1() {
+					s.CachedCtx = c // as the HTTP/2 processor's InlineCachedCtx
+				}
+				if err := c.Blob(200, "text/plain", []byte("r1-body")); err != nil {
+					t.Fatal(err)
+				}
+				releaseContext(c)
+				if c.stream != stream.Released() {
+					t.Fatal("a released Context does not point at the stand-in")
+				}
+
+				args := []reflect.Value{reflect.ValueOf(c)}
+				for j := 1; j < m.Type.NumIn(); j++ {
+					in := m.Type.In(j)
+					if m.Type.IsVariadic() && j == m.Type.NumIn()-1 {
+						in = in.Elem()
+					}
+					args = append(args, gapArg(in))
+				}
+				func() {
+					defer func() {
+						if p := recover(); p != nil {
+							t.Fatalf("%s in the gap panicked: %v", m.Name, p)
+						}
+					}()
+					m.Func.Call(args)
+				}()
+				if after := standIn(); after != before {
+					t.Fatalf("%s in the gap changed the stand-in stream:\nbefore %s\nafter  %s", m.Name, before, after)
+				}
+
+				c2 := acquireContext(s)
+				if c2 != c {
+					t.Fatal("the stream did not hand back its cached Context")
+				}
+				gapInherited(t, m.Name, c2, s)
+				releaseContext(c2)
+			})
+		}
+	}
+}
+
+// gapInherited fails if the freshly acquired Context carries anything a gap
+// call left.
+func gapInherited(t *testing.T, name string, c *Context, s *stream.Stream) {
+	t.Helper()
+	var bad []string
+	chk := func(ok bool, what string) {
+		if !ok {
+			bad = append(bad, what)
+		}
+	}
+	chk(!c.written && !c.aborted && !c.hijacked && !c.detached, "written/aborted/hijacked/detached")
+	chk(c.bytesWritten == 0 && len(c.respHeaders) == 0, "bytesWritten/respHeaders")
+	chk(c.statusCode == 200 && c.index == -1 && !c.extended, "statusCode/index/extended")
+	// The capture buffer's backing array is kept across requests by design
+	// (reset); a late SetResponseBody leaves bytes in it that nothing can read:
+	// ResponseBody is gated by the flags, and every writer of it starts at [:0].
+	chk(c.bufferDepth == 0 && !c.captureBody && !c.buffered && c.ResponseBody() == nil, "buffering/capture")
+	chk(c.streamWriter == nil && !c.streamTakenOnly && !c.streamUsed.Load(), "streamWriter")
+	chk(len(c.onRelease) == 0 && c.beforeSend.Load() == nil, "onRelease/beforeSend")
+	chk(c.requestID == "" && c.rawQuery == "" && c.method == "GET" && c.path == "/r", "requestID/rawQuery/method/path")
+	chk(len(c.keys) == 0 && len(c.stringKeys) == 0, "keys")
+	chk(c.clientIPOverride == "" && c.schemeOverride == "" && c.hostOverride == "", "overrides")
+	chk(!c.queryCached && !c.cookieCached && !c.formParsed && c.formValues == nil, "request caches")
+	chk(c.Context().Value(gapCtxKey{}) == nil, "ctx")
+	chk(c.stream == s, "stream")
+	if len(bad) > 0 {
+		t.Fatalf("after %s in the gap the next request inherited: %v", name, bad)
 	}
 }

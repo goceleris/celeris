@@ -486,9 +486,22 @@ func (c *Context) Context() context.Context {
 }
 
 // SetContext sets the request's context. The provided ctx must be non-nil.
+// On a released Context (a goroutine kept it past its handler) it does
+// nothing: on HTTP/2 the next request's acquire does not set ctx, so the
+// value would reach that request (celeris#1598).
 func (c *Context) SetContext(ctx context.Context) {
+	if c.released() {
+		return
+	}
 	c.ctx = ctx
 }
+
+// released reports whether the Context has been released and not yet handed
+// to its next request: its stream is the read-only stand-in (celeris#1598).
+// Request accessors need no test (they read empty values from the stand-in);
+// what would store into the stream, or leave state the next acquire does not
+// clear, tests this first.
+func (c *Context) released() bool { return c.stream == stream.Released() }
 
 // WorkerID returns the numeric ID of the event-loop worker handling this
 // request, or -1 if no worker identity is available (std engine, tests
@@ -684,7 +697,10 @@ func (c *Context) reset() {
 			c.onRelease[i]()
 		}()
 	}
-	c.stream = nil
+	// Not nil: the read-only stand-in (stream.Released), so a goroutine that
+	// kept the Context reads empty request values in the gap instead of
+	// dereferencing a nil stream (celeris#1598). Context.released tests it.
+	c.stream = stream.Released()
 	c.trustedNets = nil
 	c.index = -1
 	// Clear handler references so closures can be GCed, but only when
@@ -803,6 +819,9 @@ func (c *Context) resetExtended() {
 		c.onRelease[i] = nil
 	}
 	c.onRelease = c.onReleaseBuf[:0]
+	// reset clears it too; here for a SetRequestID made in the gap, which
+	// marks the Context extended (celeris#1598).
+	c.requestID = ""
 	c.beforeSend.Store(nil)
 	c.beforeSendChain = nil
 	c.extended = false

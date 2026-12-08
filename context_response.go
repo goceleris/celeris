@@ -1596,6 +1596,9 @@ func (c *Context) Hijack() (net.Conn, error) {
 //  4. WSRawWriteFn() — returns the raw write fn (Hijack-like; nil before Detach)
 //  5. WSReadPauser() — returns engine pause/resume callbacks (after Detach)
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
+	if c.released() {
+		return false // not supported: the request is over (celeris#1598)
+	}
 	if c.stream.OnWSUpgrade == nil {
 		return false
 	}
@@ -1633,6 +1636,9 @@ func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 // (also for an h2c stream there). No-op on HTTP/2 streams on the native
 // engines.
 func (c *Context) SetWSDetachClose(fn func()) {
+	if c.released() {
+		return
+	}
 	if c.stream.OnWSDetachClose != nil {
 		c.stream.OnWSDetachClose(fn)
 	}
@@ -1642,6 +1648,9 @@ func (c *Context) SetWSDetachClose(fn func()) {
 // bypassing chunked encoding. Returns nil if not available (e.g., before
 // Detach or on the std engine). Must be called AFTER [Context.Detach].
 func (c *Context) WSRawWriteFn() func([]byte) {
+	if c.released() {
+		return nil
+	}
 	if c.stream.OnWSRawWrite == nil {
 		return nil
 	}
@@ -1662,6 +1671,9 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // Detach race window is not lost. No-op on engines that do not support
 // engine-integrated detached streams (e.g. std, H2).
 func (c *Context) SetWSErrorHandler(fn func(error)) {
+	if c.released() {
+		return
+	}
 	if c.stream.OnWSSetError != nil {
 		c.stream.OnWSSetError(fn)
 	}
@@ -1672,6 +1684,9 @@ func (c *Context) SetWSErrorHandler(fn func(error)) {
 // backpressure (e.g. std). Must be called AFTER [Context.Detach]. The
 // returned callbacks are safe to call from any goroutine.
 func (c *Context) WSReadPauser() (pause, resume func()) {
+	if c.released() {
+		return nil, nil
+	}
 	if c.stream.OnWSReadPauser == nil {
 		return nil, nil
 	}
@@ -1684,6 +1699,9 @@ func (c *Context) WSReadPauser() (pause, resume func()) {
 // May be called repeatedly to extend the deadline. No-op on engines that
 // do not support engine-integrated WebSocket.
 func (c *Context) SetWSIdleDeadline(ns int64) {
+	if c.released() {
+		return
+	}
 	if c.stream.OnWSSetIdleDeadline != nil {
 		c.stream.OnWSSetIdleDeadline(ns)
 	}
@@ -1776,6 +1794,13 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 func (c *Context) Detach() (done func()) {
 	if c.detached {
 		return func() {} // already detached — return no-op done
+	}
+	if c.released() {
+		// Released (a goroutine kept the Context past its handler): the
+		// request is over and its stream is the read-only stand-in. Nothing to
+		// detach; a no-op done, and the Context is not marked detached
+		// (celeris#1598).
+		return func() {}
 	}
 	c.cloneRequestValues()
 	// On HTTP/2 Context() asks the stream for its context, and the H2
@@ -2255,7 +2280,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	if sw := c.streamWriter; sw != nil && sw.refused.Load() != nil {
 		return sw
 	}
-	if c.stream == nil {
+	if c.released() {
 		// A Context used after it was released (done() was called, or a
 		// handler kept a Context it never detached). Not a streaming engine's
 		// answer (nil): a refusal, so a goroutine that writes through it gets

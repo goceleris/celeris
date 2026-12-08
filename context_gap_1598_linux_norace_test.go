@@ -3,7 +3,9 @@
 package celeris_test
 
 // celeris#1598 (i) and (ii) on the wire: a goroutine keeps request 1's Context
-// past its handler (no Detach) and calls one response method in the gap, after
+// past its handler (no Detach) and calls one response method (or, since round
+// 2, the request accessors, the setters the next acquire does not clear,
+// Detach or UpgradeWebSocket) in the gap, after
 // the release and before request 2 is sent on the same connection. The call
 // must return (an error where it has an error result), never panic, and
 // request 2 and the GET /ping behind it must be byte for byte those of the
@@ -23,6 +25,7 @@ package celeris_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"testing"
 
@@ -67,7 +70,35 @@ var kw1598GapCalls = []struct {
 	{"Abort", func(c *celeris.Context, _ string) error { c.Abort(); return nil }, false},
 	{"BufferResponse", func(c *celeris.Context, _ string) error { c.BufferResponse(); return nil }, false},
 	{"CaptureResponse", func(c *celeris.Context, _ string) error { c.CaptureResponse(); return nil }, false},
+	// Round 2: not only the response methods. The request accessors read the
+	// read-only stand-in (empty values); the setters whose field the next
+	// acquire does not clear are refused; Detach and the WebSocket hooks refuse.
+	{"accessors", func(c *celeris.Context, _ string) error {
+		_ = c.Param("id") + c.Header("host") + c.Query("q") + c.RemoteAddr() + c.Host() + c.ClientIP() + c.Scheme()
+		_, _ = c.Cookie("late")
+		_ = c.Body()
+		_ = c.RequestHeaders()
+		_ = c.Context().Value("k")
+		return nil
+	}, false},
+	{"setters", func(c *celeris.Context, tag string) error {
+		c.SetContext(context.WithValue(context.Background(), kw1598Key{}, tag))
+		c.SetRawQuery("late=" + tag)
+		c.SetRequestID(tag)
+		c.SetPath("/" + tag)
+		c.SetMethod("POST")
+		return nil
+	}, false},
+	{"Detach", func(c *celeris.Context, _ string) error { c.Detach()(); return nil }, false},
+	{"UpgradeWebSocket", func(c *celeris.Context, _ string) error {
+		if c.UpgradeWebSocket(func([]byte) {}) {
+			return fmt.Errorf("UpgradeWebSocket on a released Context said yes")
+		}
+		return nil
+	}, false},
 }
+
+type kw1598Key struct{}
 
 func TestKeptContextGapCallLeavesTheNextRequestExact1598(t *testing.T) {
 	for _, e := range kw1598Engines {
@@ -117,6 +148,9 @@ func TestKeptContextGapCallLeavesTheNextRequestExact1598(t *testing.T) {
 							}
 							if m.wantErr && late[m.name] == nil {
 								t.Errorf("%s round %d: %s in the gap returned nil, want an error", variant, i, m.name)
+							}
+							if !m.wantErr && late[m.name] != nil {
+								t.Errorf("%s round %d: %s in the gap: %v", variant, i, m.name, late[m.name])
 							}
 							if len(gap) > 0 || !bytes.Equal(ref, got) {
 								t.Errorf("%s round %d: gap bytes %q; request 2 and /ping got\n%q\nwant\n%q", variant, i, gap, got, ref)
