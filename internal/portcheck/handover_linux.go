@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -61,7 +62,7 @@ func HandedOver(addr string, parse func(string) (unix.Sockaddr, error), inode ui
 // socket on port with that inode.
 func inodeListens(inode uint64, port int) bool {
 	want := strconv.FormatUint(inode, 10)
-	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+	for _, file := range procNetFiles() {
 		f, err := os.Open(file)
 		if err != nil {
 			continue
@@ -184,4 +185,46 @@ func hostV6Only() int {
 		return -1
 	}
 	return v
+}
+
+// procNetDir is where HandedOver reads the kernel's TCP tables; a test points
+// it at a directory that does not exist to model a /proc that cannot be read
+// (SetProcNetDirForTest).
+var procNetDir atomic.Pointer[string]
+
+func procNetFiles() []string {
+	dir := "/proc/net"
+	if d := procNetDir.Load(); d != nil {
+		dir = *d
+	}
+	return []string{dir + "/tcp", dir + "/tcp6"}
+}
+
+// ProcNetReadable reports whether HandedOver can read the kernel's TCP table
+// of addr's family. When it cannot (a sandbox, a hardened /proc), HandedOver
+// sees no copy of a handed socket and says nothing, so a refusal cannot be
+// put down to the moment between the close and the bind (TakenInGap): the
+// engines keep the probe's wording then (celeris#1654).
+func ProcNetReadable(addr string, parse func(string) (unix.Sockaddr, error)) bool {
+	files := procNetFiles()
+	file := files[0]
+	if sa, err := parse(addr); err == nil {
+		if _, v6 := sa.(*unix.SockaddrInet6); v6 {
+			file = files[1]
+		}
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+// SetProcNetDirForTest points HandedOver and ProcNetReadable at dir instead of
+// /proc/net and returns the func that puts /proc/net back. Not for use outside
+// tests.
+func SetProcNetDirForTest(dir string) (restore func()) {
+	prev := procNetDir.Swap(&dir)
+	return func() { procNetDir.Store(prev) }
 }

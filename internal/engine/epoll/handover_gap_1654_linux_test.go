@@ -144,3 +144,51 @@ func TestHandOverGapTakenIsWorded1654(t *testing.T) {
 		t.Logf("celeris1654 epoll refusal: %v", err)
 	}
 }
+
+// TestHandOverRefusalWithoutProcIsNotTheGap1654: a handed listener whose
+// socket is still open elsewhere (a copy File made) is refused by the probe.
+// With /proc readable the refusal names the copy (ShareHandedOver). When /proc
+// cannot be read (a sandbox, a hardened /proc: here a test seam), HandedOver
+// sees no copy, and the refusal must not say the port was taken in the moment
+// between the close and the bind, which is false there: it keeps the probe's
+// wording, as on main.
+func TestHandOverRefusalWithoutProcIsNotTheGap1654(t *testing.T) {
+	for _, procReadable := range []bool{true, false} {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := ln.(*net.TCPListener).File() // the copy that keeps the socket listening
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !procReadable {
+			restore := portcheck.SetProcNetDirForTest(t.TempDir() + "/no-such-dir")
+			defer restore()
+		}
+		e, err := New(handedConfig1654(ln), okHandler658{})
+		if err != nil {
+			t.Fatalf("epoll engine: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err = e.Listen(ctx)
+		cancel()
+		_ = f.Close()
+		var inUse *portcheck.InUseError
+		if !errors.Is(err, portcheck.ErrAddrInUse) || !errors.As(err, &inUse) {
+			t.Fatalf("procReadable=%v: Listen = %v; want a refusal (ErrAddrInUse)", procReadable, err)
+		}
+		if procReadable {
+			if inUse.Share != portcheck.ShareHandedOver {
+				t.Errorf("/proc readable: Listen = %v; want the copy named (ShareHandedOver)", err)
+			}
+			continue
+		}
+		want := (&portcheck.InUseError{Addr: inUse.Addr, Err: inUse.Err, Share: portcheck.ShareNo}).Error()
+		if inUse.Share != portcheck.ShareNo || !strings.HasSuffix(err.Error(), want) ||
+			strings.Contains(err.Error(), "had no listener for a moment") {
+			t.Errorf("/proc unreadable: Listen = %v; want the probe's wording %q, not the taken-in-the-moment text", err, want)
+		}
+		t.Logf("celeris1654 epoll refusal without /proc: %v", err)
+	}
+}

@@ -95,7 +95,9 @@ func (e *InUseError) Unwrap() error { return e.Err }
 // closed a listener handed to StartWithListener, worded as ShareTakenInGap
 // when it is an *InUseError; any other error is returned as it is. The engine
 // calls it only for a listener whose own bind proved nothing else listened
-// there (HandedAlone) and that is not still open elsewhere (HandedOver).
+// there (HandedAlone) and that is not still open elsewhere (HandedOver), and
+// only when HandedOver could read /proc (ProcNetReadable): without it a copy
+// open elsewhere is refused alike, and the probe's wording is kept.
 func TakenInGap(err error) error {
 	var inUse *InUseError
 	if !errors.As(err, &inUse) {

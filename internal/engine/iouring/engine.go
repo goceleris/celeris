@@ -477,7 +477,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 			if herr := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); herr != nil {
 				return fmt.Errorf("io_uring: %w", herr)
 			}
-			if handedAlone {
+			// Only when /proc could be read: otherwise HandedOver could not
+			// have seen a copy open elsewhere, which the probe refuses alike.
+			if handedAlone && portcheck.ProcNetReadable(e.cfg.Addr, parseAddr) {
 				err = portcheck.TakenInGap(err)
 			}
 			return fmt.Errorf("io_uring: %w", err)
