@@ -1,0 +1,31 @@
+# Hosted x86-64 router table, layout-neutral (v1.5.11, main before #1529, main, candidates E and F, four link layouts each). Runs only on a push to its own throwaway branch; never on main, never on a pull request.
+name: Router x86-64 table, layout-neutral (hosted)
+
+on:
+  push:
+    branches: [ab/bench-router-x86-table-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  table:
+    # Three identical jobs: hosted amd64 runners are Intel or AMD at random. Each prints its CPU; a job is read only if its control is under 2 %.
+    name: router x86 table (${{ matrix.copy }})
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [a, b, c]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      - name: Build eighteen arms and run interleaved rounds
+        shell: bash
+        run: bash .github/benchx86/run.sh
