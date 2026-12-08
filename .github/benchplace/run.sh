@@ -27,6 +27,9 @@ for arm in "${ARMS[@]}"; do
       echo "package celeris"
       echo "// Dead padding for the placement experiment: never called, kept by padKeep. Never merged."
       printf 'var padKeep = []func() int{'; for i in $(seq 1 $k); do printf 'padF%d, ' $i; done; echo '}'
+      # Reachable from an init, or the linker drops the padding as dead code (run 47959228111: search did not move).
+      echo 'var padSink int'
+      echo 'func init() { for _, f := range padKeep { padSink += f() } }'
       for i in $(seq 1 $k); do echo "//go:noinline"; echo "func padF$i() int { return $i }"; done
     } > $work/wt-$arm/aa_pad.go
   fi

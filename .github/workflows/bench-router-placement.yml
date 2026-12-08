@@ -10,7 +10,12 @@ permissions:
 
 jobs:
   place:
-    name: router placement amd64
+    # Three identical jobs: hosted amd64 runners are Intel or AMD at random, and the swing was seen on an Intel Xeon. Each job prints its CPU.
+    name: router placement amd64 (${{ matrix.copy }})
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [a, b, c]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
