@@ -48,8 +48,17 @@ func acquireTestContext(s *stream.Stream) *Context { return acquireContext(s) }
 // releaseTestContext returns a Context to the pool, firing OnRelease callbacks.
 func releaseTestContext(c *Context) { releaseContext(c) }
 
-// testStream returns the underlying stream, or nil.
-func testStream(c *Context) *stream.Stream { return c.stream }
+// testStream returns the underlying stream, or nil. A released Context has
+// none of the caller's: its stream is the shared read-only stand-in
+// (stream.Released), which celeristest.ReleaseContext must never reset and
+// put into the stream pool, as a second release of one test Context (the
+// celeris#512 shape) would otherwise do (celeris#1598).
+func testStream(c *Context) *stream.Stream {
+	if c.released() {
+		return nil
+	}
+	return c.stream
+}
 
 // setTestStartTime sets the start time on a test context.
 func setTestStartTime(c *Context, t time.Time) { c.startTime = t }
@@ -299,6 +308,21 @@ func acquireContext(s *stream.Stream) *Context {
 	c.stream = s
 	c.index = -1
 	c.statusCode = 200
+	// Every field a response method can write, cleared here and not only at
+	// the release: a goroutine that kept the Context past its handler can call
+	// one in the gap between the release and this request (celeris#1598). The
+	// release leaves written set (see releaseContext); a late SetHeader,
+	// Redirect or Abort leaves its header or its abort; a late BufferResponse,
+	// CaptureResponse or OnRelease leaves extended state, which resetExtended
+	// clears. Without this the request inherited them: its own response was
+	// refused as already written, and it was never answered.
+	c.written = false
+	c.aborted = false
+	c.bytesWritten = 0
+	c.respHeaders = c.respHeaders[:0]
+	if c.extended {
+		c.resetExtended()
+	}
 	c.maxFormSize = DefaultMaxFormSize
 	if s.IsH1() {
 		// context.Background(), set here as before: a detached HTTP/1
@@ -339,6 +363,15 @@ func releaseContext(c *Context) {
 	// mode the race detector pinned.
 	cached := !c.detached && c.stream != nil && c.stream.CachedCtx == c
 	c.reset()
+	// Released, the Context reads as written until acquireContext hands it
+	// to the next request: a goroutine that kept it past its handler (without
+	// Detach) and calls Blob, NoContent, Redirect, FlushResponse or Hijack
+	// now gets ErrResponseWritten from the test each of them makes first,
+	// before it can touch the stream reset has cleared (celeris#1598). Nothing
+	// reads written between here and acquireContext: the collector has read
+	// the status before the release, and the onRelease hooks ran in reset.
+	// Before the Put: the next Get must find the store done.
+	c.written = true
 	if !cached {
 		c.pooled = true
 		contextPool.Put(c)
@@ -470,9 +503,22 @@ func (c *Context) Context() context.Context {
 }
 
 // SetContext sets the request's context. The provided ctx must be non-nil.
+// On a released Context (a goroutine kept it past its handler) it does
+// nothing: on HTTP/2 the next request's acquire does not set ctx, so the
+// value would reach that request (celeris#1598).
 func (c *Context) SetContext(ctx context.Context) {
+	if c.released() {
+		return
+	}
 	c.ctx = ctx
 }
+
+// released reports whether the Context has been released and not yet handed
+// to its next request: its stream is the read-only stand-in (celeris#1598).
+// Request accessors need no test (they read empty values from the stand-in);
+// what would store into the stream, or leave state the next acquire does not
+// clear, tests this first.
+func (c *Context) released() bool { return c.stream == stream.Released() }
 
 // WorkerID returns the numeric ID of the event-loop worker handling this
 // request, or -1 if no worker identity is available (std engine, tests
@@ -655,7 +701,12 @@ func (c *Context) GetString(key string) (string, bool) {
 // OnRelease registers a function to be called when this Context is released
 // back to the pool. Callbacks fire in LIFO order (like defer), before fields
 // are cleared, so context state is still accessible. Panics in callbacks are
-// recovered and silently discarded.
+// recovered and silently discarded. A function registered on a Context that
+// was already released (a goroutine kept it past its handler) does not run at
+// the end of the next request: that request's acquire drops it. On epoll,
+// io_uring and Adaptive over HTTP/1.1, if the connection closes before another
+// request, it can run once, at the engine's release on the close, with the
+// Context's state already cleared (celeris#1598).
 func (c *Context) OnRelease(fn func()) {
 	c.extended = true
 	c.onRelease = append(c.onRelease, fn)
@@ -668,7 +719,10 @@ func (c *Context) reset() {
 			c.onRelease[i]()
 		}()
 	}
-	c.stream = nil
+	// Not nil: the read-only stand-in (stream.Released), so a goroutine that
+	// kept the Context reads empty request values in the gap instead of
+	// dereferencing a nil stream (celeris#1598). Context.released tests it.
+	c.stream = stream.Released()
 	c.trustedNets = nil
 	c.index = -1
 	// Clear handler references so closures can be GCed, but only when
@@ -732,54 +786,68 @@ func (c *Context) reset() {
 	c.startTimeNs = 0
 	c.startTime = time.Time{}
 	if c.extended {
-		clear(c.keys)
-		if c.stringKeys != nil {
-			clear(c.stringKeys)
-		}
-		c.queryCache = nil
-		c.queryCached = false
-		c.queryErr = nil
-		c.cookieCache = c.cookieCache[:0]
-		c.cookieCached = false
-		if c.multipartForm != nil {
-			_ = c.multipartForm.RemoveAll()
-			c.multipartForm = nil
-		}
-		c.formParsed = false
-		c.formErr = nil
-		c.formValues = nil
-		c.captureBody = false
-		// Retain the capturedBody backing array across pool cycles so the
-		// next Buffer/Capture request's append doesn't start from nil.
-		// Cap retention at 64 KiB so an outlier response doesn't bloat
-		// every pooled Context forever.
-		if cap(c.capturedBody) > capturedBodyMaxRetained {
-			c.capturedBody = nil
-		} else {
-			c.capturedBody = c.capturedBody[:0]
-		}
-		c.capturedStatus = 0
-		c.capturedType = ""
-		c.bufferDepth = 0
-		c.buffered = false
-		c.streamWriter = nil
-		c.streamTakenOnly = false
-		c.streamUsed.Store(false)
-		c.detached = false
-		c.detachGen = 0
-		c.detachDone = nil
-		c.detachSnap = nil
-		c.clientIPOverride = ""
-		c.schemeOverride = ""
-		c.hostOverride = ""
-		for i := range c.onRelease {
-			c.onRelease[i] = nil
-		}
-		c.onRelease = c.onReleaseBuf[:0]
-		c.beforeSend.Store(nil)
-		c.beforeSendChain = nil
-		c.extended = false
+		c.resetExtended()
 	}
+}
+
+// resetExtended clears the state that only an extended request sets (see
+// Context.extended). reset calls it at the end of every extended request, and
+// acquireContext when a call on the Context in the gap after its release (a
+// goroutine that kept it) set extended state again (celeris#1598).
+func (c *Context) resetExtended() {
+	clear(c.keys)
+	if c.stringKeys != nil {
+		clear(c.stringKeys)
+	}
+	c.queryCache = nil
+	c.queryCached = false
+	c.queryErr = nil
+	c.cookieCache = c.cookieCache[:0]
+	c.cookieCached = false
+	if c.multipartForm != nil {
+		_ = c.multipartForm.RemoveAll()
+		c.multipartForm = nil
+	}
+	c.formParsed = false
+	c.formErr = nil
+	c.formValues = nil
+	c.captureBody = false
+	// Retain the capturedBody backing array across pool cycles so the
+	// next Buffer/Capture request's append doesn't start from nil.
+	// Cap retention at 64 KiB so an outlier response doesn't bloat
+	// every pooled Context forever.
+	if cap(c.capturedBody) > capturedBodyMaxRetained {
+		c.capturedBody = nil
+	} else {
+		c.capturedBody = c.capturedBody[:0]
+	}
+	c.capturedStatus = 0
+	c.capturedType = ""
+	c.bufferDepth = 0
+	c.buffered = false
+	// After the onRelease hooks (they run first, in reset), which may
+	// still end a stream through its writer.
+	c.endStreamWriters()
+	c.streamWriter = nil
+	c.streamTakenOnly = false
+	c.streamUsed.Store(false)
+	c.detached = false
+	c.detachGen = 0
+	c.detachDone = nil
+	c.detachSnap = nil
+	c.clientIPOverride = ""
+	c.schemeOverride = ""
+	c.hostOverride = ""
+	for i := range c.onRelease {
+		c.onRelease[i] = nil
+	}
+	c.onRelease = c.onReleaseBuf[:0]
+	// reset clears it too; here for a SetRequestID made in the gap, which
+	// marks the Context extended (celeris#1598).
+	c.requestID = ""
+	c.beforeSend.Store(nil)
+	c.beforeSendChain = nil
+	c.extended = false
 }
 
 // beforeSendChain runs the functions registered on a Context in registration
