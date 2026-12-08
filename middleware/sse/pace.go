@@ -23,7 +23,7 @@ var paceHigh, paceLow atomic.Int64
 // OnSlowSubscriber: Drop). False: only a Broker with OnSlowSubscriber set paces
 // its drains, and one without it is as it was before the wait existed. The
 // condition is in Broker.drain and nowhere else.
-const paceDefaultPolicy = true
+const paceDefaultPolicy = false
 
 // paceEvery is how many bytes a [Broker] subscriber's drain writes between two
 // looks at how far its client is behind (see drainPaced). A variable for the
