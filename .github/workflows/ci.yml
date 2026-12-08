@@ -338,7 +338,10 @@ jobs:
           # is in no shard lands here: the margin is what absorbs it until it is listed
           # in .github/root-test-shards.txt. timeout-headroom.sh below prints the longest
           # package's share of the timeout and warns above 75% (450 s). Refs #890.
-          root_timeout=600
+          # ./test/server in this step: 430.7 s on main a8e8de0f (run 47959794093), 560.0 s with #1573's shutdown
+          # tests (run 47941407258, 7 % headroom), and an integration draft with #1573 timed out at 600.2 s
+          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix.
+          root_timeout=870
           # shellcheck disable=SC2086  # word-splitting is intentional — `go test` wants one package per arg
           # CELERIS_REQUIRE_ZONED_PEER=1: the zoned-peer test of ./test/server fails rather
           # than skips when no up interface has an fe80:: address (a hosted runner's eth0 has one).
@@ -2624,7 +2627,7 @@ jobs:
   iouring-base-tier:
     name: io_uring base tier (CELERIS_MAX_IOURING_TIER=base, celeris#890)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       CELERIS_MAX_IOURING_TIER: base
     steps:
@@ -2657,7 +2660,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # -p 1: one test process at a time, so the runner's one memlock budget never funds two.
-          root_timeout=660
+          # ./test/server here: 487.8 s on main a8e8de0f (run 47959794093), 561.4 s with #1573's shutdown tests
+          # (run 47941407258, 18 % headroom). 820 s is about 1.45 times that 561.4 s. With the iouring step's 900 s
+          # the two limits add up to 28.7 min, so the job's limit is 35 min (it was 30).
+          root_timeout=820
           CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${root_timeout}s" -v -run 'Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain' . ./test/server 2>&1 | tee /tmp/base-root.log
           echo "root and test/server at the base tier took $((SECONDS - start)) s"
           .github/scripts/base-tier-tally.sh root /tmp/base-root.log
