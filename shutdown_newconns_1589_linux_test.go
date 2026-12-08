@@ -103,7 +103,7 @@ func TestShutdownServesTheQueuedConnections1589(t *testing.T) {
 	const n = 32
 	for _, e := range nativeEngines1589 {
 		for _, how := range []string{"shutdown", "cancel"} {
-			t.Run(e.String()+"/"+how, func(t *testing.T) {
+			t.Run(how+"/"+e.String(), func(t *testing.T) {
 				requireEngine1589(t, e)
 				port := port1589(t)
 				addr := "127.0.0.1:" + strconv.Itoa(port)
@@ -264,7 +264,7 @@ func TestShutdownUnderNewConnections1589(t *testing.T) {
 	}
 	for _, e := range allEngines1589 {
 		for _, how := range []string{"shutdown", "cancel"} {
-			t.Run(e.String()+"/"+how, func(t *testing.T) {
+			t.Run(how+"/"+e.String(), func(t *testing.T) {
 				requireEngine1589(t, e)
 				var served, refused, lost, other, dials, accepts, hsReset int
 				var lostAt []string
