@@ -236,40 +236,64 @@ func insertStatic(parent *node, text string) *node {
 }
 
 func search(n *node, path string, params *Params) ([]HandlerFunc, string, bool) {
-	for _, ch := range n.children {
-		switch ch.nType {
-		case static:
-			// The first byte is compared before the prefix, so a child that does not
-			// start the path costs one byte test and no call to the string compare.
-			// path[0] is in range: len(path) >= len(ch.path) >= 1, as a static
-			// node's path is never empty (insertStatic builds one only from
-			// non-empty text, and a split leaves two non-empty halves);
-			// TestStaticNodePathsAreNeverEmpty holds that.
-			if len(path) >= len(ch.path) && path[0] == ch.path[0] && path[:len(ch.path)] == ch.path {
-				remaining := path[len(ch.path):]
-				if remaining == "" {
-					if ch.handlers != nil {
-						return ch.handlers, ch.fullPath, ch.async
-					}
-					for _, gc := range ch.children {
-						if gc.nType == catchAll {
-							// A request that ends at the prefix gives "/", as
-							// the catch-all below gives "/" and the rest.
-							*params = append(*params, Param{Key: gc.paramKey, Value: "/"})
-							return gc.handlers, gc.fullPath, gc.async
-						}
-					}
-					// This node takes the whole request but holds no route, as the
-					// shared prefix of two longer static routes does ("se" of
-					// "settings" and "search"). The siblings that follow, a
-					// parameter or a catch-all, still get their turn.
-					continue
-				}
-				if handlers, fp, as := search(ch, remaining, params); handlers != nil {
-					return handlers, fp, as
+	children := n.children
+	// i is unsigned so that the compiler proves children[i] in range in the
+	// second loop, which starts where this one stops.
+	i := uint(0)
+	// The static children come first (insertSorted), and no two of them start
+	// with the same byte: insertStatic splits a node that shares a first byte
+	// with new text (TestStaticSiblingsStartWithDistinctBytes). So the first
+	// static child whose first byte is the path's is the only one that can take
+	// the path, and the loop stops there; a child that does not start the path
+	// costs one byte test and no call to the string compare. path[0] and
+	// ch.path[0] are in range: find never gives search an empty path and a
+	// recursive call gets a non-empty rest (TestSearchIsNeverGivenAnEmptyPath),
+	// and a static node's path is never empty (TestStaticNodePathsAreNeverEmpty).
+	for ; i < uint(len(children)); i++ {
+		ch := children[i]
+		if ch.nType != static {
+			break
+		}
+		if path[0] != ch.path[0] {
+			continue
+		}
+		// A one-byte prefix ("/" before a parameter) is matched by the byte
+		// test alone.
+		if len(path) > len(ch.path) && (len(ch.path) == 1 || path[:len(ch.path)] == ch.path) {
+			if handlers, fp, as := search(ch, path[len(ch.path):], params); handlers != nil {
+				return handlers, fp, as
+			}
+			// The loop goes on, although no later static sibling can match:
+			// staying in the loop on this side, and leaving it on the
+			// full-match side below, is what has the compiler lay out the
+			// recursive call, not the full-match block, as the fall-through.
+			continue
+		}
+		if len(path) == len(ch.path) && (len(path) == 1 || path == ch.path) {
+			if ch.handlers != nil {
+				return ch.handlers, ch.fullPath, ch.async
+			}
+			// The catch-all, if any, is the last child (insertSorted; a node has
+			// at most one). A request that ends at the prefix gives "/", as the
+			// catch-all below gives "/" and the rest.
+			if k := len(ch.children); k > 0 {
+				if gc := ch.children[k-1]; gc.nType == catchAll {
+					*params = append(*params, Param{Key: gc.paramKey, Value: "/"})
+					return gc.handlers, gc.fullPath, gc.async
 				}
 			}
-
+			// This node takes the whole request but holds no route, as the
+			// shared prefix of two longer static routes does ("se" of
+			// "settings" and "search"). The parameter and the catch-all
+			// siblings below still get their turn.
+		}
+		// No later static sibling starts with this byte.
+		i++
+		break
+	}
+	for ; i < uint(len(children)); i++ {
+		ch := children[i]
+		switch ch.nType {
 		case param:
 			end := findSegmentEnd(path)
 			if end == 0 {

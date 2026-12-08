@@ -64,6 +64,69 @@ func TestStaticNodePathsAreNeverEmpty(t *testing.T) {
 	}
 }
 
+// search stops at the first static child whose first byte is the path's, and
+// looks for a catch-all only in the last child. That is right only if the
+// static children of a node come first and start with distinct bytes, and a
+// node has at most one catch-all child, after every other child. This test
+// holds all three in every registration order of a set of routes that share
+// prefixes and split each other's nodes, and in the 200-route tree.
+func TestStaticSiblingsStartWithDistinctBytes(t *testing.T) {
+	check := func(name string, r *router) {
+		t.Helper()
+		for _, root := range r.trees {
+			if root == nil {
+				continue
+			}
+			walkNodes(root, func(n *node) {
+				seen := map[byte]bool{}
+				for i, ch := range n.children {
+					if i > 0 && ch.nType < n.children[i-1].nType {
+						t.Errorf("%s: children of %q out of order: %d after %d", name, n.path, ch.nType, n.children[i-1].nType)
+					}
+					if ch.nType == catchAll && i != len(n.children)-1 {
+						t.Errorf("%s: a catch-all under %q is not the last child", name, n.path)
+					}
+					if ch.nType != static || ch.path == "" {
+						continue
+					}
+					if seen[ch.path[0]] {
+						t.Errorf("%s: two static children of %q start with %q", name, n.path, ch.path[0])
+					}
+					seen[ch.path[0]] = true
+				}
+			})
+		}
+	}
+	check("200-route tree", bench200Router(t))
+
+	patterns := []string{"/a", "/ab", "/abc/:id", "/abd", "/a/:x", "/b/*rest", "/ab:y", "/b/c"}
+	var perm func(k int, cur []string)
+	count := 0
+	perm = func(k int, cur []string) {
+		if k == len(cur) {
+			r := newRouter()
+			for _, p := range cur {
+				func() {
+					defer func() { _ = recover() }() // a refused pattern registers nothing
+					r.addRoute("GET", p, []HandlerFunc{noopHandler})
+				}()
+			}
+			check("order "+cur[0]+" ...", r)
+			count++
+			return
+		}
+		for i := k; i < len(cur); i++ {
+			cur[k], cur[i] = cur[i], cur[k]
+			perm(k+1, cur)
+			cur[k], cur[i] = cur[i], cur[k]
+		}
+	}
+	perm(0, append([]string(nil), patterns...))
+	if count != 40320 {
+		t.Fatalf("checked %d registration orders, want 40320", count)
+	}
+}
+
 // find hands search a non-empty path: "" and "//" clean to "/", which is
 // answered before search, one leading slash is dropped from a longer path, and
 // search passes a non-empty remainder to its recursive calls. Every form of an
