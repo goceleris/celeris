@@ -155,8 +155,12 @@ func detach1615Run(t *testing.T, base string, late bool, reports <-chan detach16
 	for range kept {
 		select {
 		case r := <-reports:
-			if r.got != r.want {
+			switch {
+			case r.got == r.want:
+			case strings.HasPrefix(r.got, "keep-") || strings.HasPrefix(r.got, "busy-"):
 				t.Errorf("a detached goroutine read %q 200 ms after its handler returned; its handler had read %q: ANOTHER IDENTITY'S VALUE", r.got, r.want)
+			default:
+				t.Errorf("a detached goroutine read %q 200 ms after its handler returned; its handler had read %q", r.got, r.want)
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("a detached goroutine did not report within 10 s")
