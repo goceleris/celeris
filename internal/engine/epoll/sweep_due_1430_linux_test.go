@@ -280,6 +280,17 @@ func TestLoopThatHoldsIdleConnectionsWalksThemAboutOncePerSecond1430(t *testing.
 	}
 }
 
+// takesNothing1630 is the receive buffer the write rows' client sets before it
+// connects (celeris#1630). "Peer takes nothing" was true of the client's
+// application, not of its kernel: with the default buffer (tcp_rmem 131072)
+// the kernel goes on accepting the response, about 96 KiB of it after the
+// write-rate rule's baseline, which passes the first window (parkedMinAcked)
+// and restarts the closing drain's clock, so the parked row always closed
+// after two windows. With the buffer set before the connect, the advertised
+// window is the small one from the first segment, the kernel takes a few KiB
+// before the baseline and nothing after, and the rows test what they claim.
+const takesNothing1630 = 4096
+
 // row1430 is one state a connection can hold a deadline in: the engine's
 // configuration, the connection's story, and the window the close must fall in
 // (measured from t0, which the story returns).
@@ -429,14 +440,18 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 				c.Resources.SocketSend = 16 << 10
 			},
 			drive: func(t *testing.T, addr string) (net.Conn, time.Time) {
-				c := dial1430(t, addr)
+				c := dialRcvBuf885(t, addr, takesNothing1630)
 				t0 := time.Now()
 				if _, err := fmt.Fprint(c, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 					t.Fatal(err)
 				}
 				return c, t0
 			},
-			earliest: time.Second, latest: 2*time.Second + 100*time.Millisecond, trace: true,
+			// One window: the rule's baseline at the first walk after the park,
+			// closed at the first walk a WriteTimeout later. A loop that met the
+			// parked response only at the safety cap (no lowering at armEpollOut)
+			// takes its baseline about a second late and fails the bound.
+			earliest: time.Second, latest: 1400 * time.Millisecond, trace: true,
 		},
 		{
 			name: "closing drain, peer takes nothing (WriteTimeout 1 s)", h: h,
@@ -446,14 +461,18 @@ func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 				c.Resources.SocketSend = 16 << 10
 			},
 			drive: func(t *testing.T, addr string) (net.Conn, time.Time) {
-				c := dial1430(t, addr)
+				c := dialRcvBuf885(t, addr, takesNothing1630)
 				t0 := time.Now()
 				if _, err := fmt.Fprint(c, "GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); err != nil {
 					t.Fatal(err)
 				}
 				return c, t0
 			},
-			earliest: 500 * time.Millisecond, latest: 2 * time.Second, trace: true,
+			// The drain's clock runs from the close request; with nothing taken
+			// after the first sample it is closed at the first walk past
+			// WriteTimeout. (A missed lowering at markClosing does not show here:
+			// the walk at the safety cap still comes before the bound.)
+			earliest: 500 * time.Millisecond, latest: 1500 * time.Millisecond, trace: true,
 		},
 	}
 	for _, r := range rows {

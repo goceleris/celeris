@@ -2685,7 +2685,9 @@ func (l *Loop) noteClosingAcked(cs *connState, now int64) {
 // never the stalled peer this bounds. WriteTimeout 0 is "no bound" for a live
 // conn, but a closing conn has no handler and no request to wait for, so one
 // whose peer reads nothing would hold its descriptor for ever; it gets
-// closingDrainFloor, as io_uring's drain does.
+// closingDrainFloor. io_uring's bound is not the same: it is the larger of its
+// 5 s floor and WriteTimeout (iouring's closingDrainBound), so with a
+// WriteTimeout under 5 s this engine cuts a stalled closing drain sooner.
 func (l *Loop) closingDrainBound() time.Duration {
 	if wt := l.cfg.WriteTimeout; wt > 0 {
 		return wt
@@ -5287,6 +5289,13 @@ func (l *Loop) checkTimeouts() {
 			due = min(due, last+idle+1)
 		}
 	}
+	// The walk's own answer replaces nextDue, so a lowerNextDue made DURING the
+	// walk would be lost (celeris#1630). None is made for a conn this walk can
+	// skip: the HTTP/1 hooks (armEpollOut, handleWritable, markClosing) are not
+	// reached from the walk, and the one path in it that writes responses,
+	// sweepH2Deadlines, runs only on a loop that holds an HTTP/2 conn, which
+	// sweepDue walks at every tick whatever nextDue says. A hook added inside the
+	// walk must keep that true, or fold its time in here.
 	l.nextDue = due
 }
 
