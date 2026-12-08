@@ -4,6 +4,7 @@ package iouring
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 )
@@ -156,15 +158,11 @@ func (respondingHandler) HandleStream(_ context.Context, s *stream.Stream) error
 // replies, so the send path runs.
 func startRespondingEngine(t *testing.T) (*Engine, func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("probe listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
+	// Port 0: the engine picks the port and holds it until its workers have
+	// bound it; a port picked here and closed could be taken by another
+	// server first, and the start refused (celeris#1653).
 	cfg := resource.Config{
-		Addr:      addr,
+		Addr:      "127.0.0.1:0",
 		Engine:    engine.IOUring,
 		Protocol:  engine.HTTP1,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -178,6 +176,17 @@ func startRespondingEngine(t *testing.T) (*Engine, func()) {
 	done := make(chan error, 1)
 	go func() { done <- e.Listen(ctx) }()
 	for dl := time.Now().Add(5 * time.Second); e.Addr() == nil && time.Now().Before(dl); {
+		select {
+		case lerr := <-done:
+			// Listen's error is read, not left behind a skip: a refused
+			// address is not an io_uring this host cannot run.
+			cancel()
+			if errors.Is(lerr, portcheck.ErrAddrInUse) {
+				t.Fatalf("iouring engine Listen: %v", lerr)
+			}
+			t.Skipf("engine never bound: Listen returned %v", lerr)
+		default:
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	if e.Addr() == nil {

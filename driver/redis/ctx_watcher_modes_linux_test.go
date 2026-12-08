@@ -3,13 +3,11 @@
 package redis
 
 import (
-	"context"
-	"net"
 	"testing"
-	"time"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/driver/internal/busypolltest"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 // ctxWatcherStartedModes are the modes that need a platform's own engine: an
@@ -31,35 +29,23 @@ func ctxWatcherStartedModes(t *testing.T) map[string][]Option {
 // startIOUringServer runs a celeris server on the io_uring engine, with no routes,
 // and returns it once it is listening, or nil if this host cannot run one.
 func startIOUringServer(t *testing.T) *celeris.Server {
-	srv := celeris.New(celeris.Config{Addr: "127.0.0.1:0", Engine: celeris.IOUring})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.StartWithListener(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
+	t.Helper()
+	// The engine binds 127.0.0.1:0 and holds the port itself
+	// (nativetest.StartAddr, celeris#1653). Any other Start error means this
+	// host cannot run io_uring and the mode is left out; an address refusal
+	// is never read as that (it fails the test after the helper's retries).
+	r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
+		return celeris.New(celeris.Config{Addr: addr, Engine: celeris.IOUring})
+	}, nativetest.Options[*celeris.Server]{
+		Absent: func(error) bool { return true },
 	})
-	deadline := time.Now().Add(10 * time.Second)
-	for srv.Addr() == nil && time.Now().Before(deadline) {
-		select {
-		case <-done:
-			t.Log("the io_uring engine cannot run on this host: no io_uring mode")
-			return nil
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	if srv.Addr() == nil || srv.EventLoopProvider() == nil {
-		t.Log("the io_uring server did not start: no io_uring mode")
+	if r == nil {
+		t.Log("the io_uring engine cannot run on this host: no io_uring mode")
 		return nil
 	}
-	return srv
+	if r.Server.EventLoopProvider() == nil {
+		t.Log("the io_uring server has no EventLoopProvider: no io_uring mode")
+		return nil
+	}
+	return r.Server
 }

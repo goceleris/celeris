@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 )
@@ -46,16 +46,14 @@ func startTestEngine(t *testing.T) (*Engine, func()) {
 	// RLIMIT_MEMLOCK the kernel may not have uncharged the rings of the
 	// engines the tests before this one stopped (ring_budget_linux_test.go).
 	waited, tries, err := retryRingENOMEM(func() error {
-		// Use a TCP listener to capture a free port, then hand the address
-		// to the engine. Engine rebinds via SO_REUSEPORT.
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		cfg.Addr = ln.Addr().String()
-		_ = ln.Close()
+		// Port 0: the engine picks the port and holds it until its workers
+		// have bound it. A port picked here and closed could be taken by
+		// another server before the workers bind, and the start refused
+		// (celeris#1653).
+		cfg.Addr = "127.0.0.1:0"
 
 		var h stream.Handler = testHandler{}
+		var err error
 		e, err = New(cfg, h)
 		if err != nil {
 			t.Skipf("iouring engine unavailable: %v", err)
@@ -116,6 +114,11 @@ func startTestEngine(t *testing.T) (*Engine, func()) {
 		t.Logf("engine start retried on ring ENOMEM: %d tries over %v", tries, waited.Round(time.Millisecond))
 	}
 	if err != nil {
+		// A refused address is not an io_uring this host cannot run: a
+		// skip would take the test out of the run without a word.
+		if errors.Is(err, portcheck.ErrAddrInUse) {
+			t.Fatalf("iouring engine Listen: %v", err)
+		}
 		if ioUringUnavailable639(err) {
 			skipUnlessIOUringUnusable(t, err)
 		}

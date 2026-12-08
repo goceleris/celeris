@@ -17,6 +17,7 @@ import (
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/internal/engine/iouring"
+	"github.com/goceleris/celeris/internal/nativetest"
 	"github.com/goceleris/celeris/internal/probe"
 )
 
@@ -116,43 +117,46 @@ func TestServerIOUringFailsToStartWhenAsyncCancelRejected886(t *testing.T) {
 func TestServerAdaptiveStartsOnEpollWhenIOUringRefused886(t *testing.T) {
 	refusedProbe886(t)
 	t.Setenv("CELERIS_ADAPTIVE_START", "iouring")
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
 	// The listener is handed to the server, not closed and bound again: adaptive
 	// gives it to the epoll fallback when the io_uring start engine is refused
-	// before Listen, and the port is not free between the pick and the bind
-	// until that engine rebinds it (celeris#1104).
-	addr := ln.Addr().String()
-
+	// before Listen (celeris#1104). That engine still closes it and rebinds the
+	// port, and another server can take the port in between and answer a
+	// /ping on it, so nativetest waits for this server's own address, fails at
+	// once on a Start error, and starts again on a fresh port when the port
+	// was taken (celeris#1653). Config.Addr is the listener's own address.
 	var logs lockedBuf886
-	s := celeris.New(celeris.Config{
-		Engine:  celeris.Adaptive,
-		Addr:    addr,
-		Workers: 2,
-		Logger:  slog.New(slog.NewTextHandler(&logs, nil)),
+	var lnAddr string
+	r := nativetest.StartContextOpts(t, func() *celeris.Server {
+		s := celeris.New(celeris.Config{
+			Engine:  celeris.Adaptive,
+			Addr:    lnAddr,
+			Workers: 2,
+			Logger:  slog.New(slog.NewTextHandler(&logs, nil)),
+		})
+		s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "ok") })
+		return s
+	}, nativetest.Options[*celeris.Server]{
+		Listen: func() (net.Listener, error) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err == nil {
+				lnAddr = ln.Addr().String()
+			}
+			return ln, err
+		},
 	})
-	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "ok") })
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- s.StartWithListenerAndContext(ctx, ln) }()
+	addr := r.Addr
 	defer func() {
-		cancel()
+		r.Cancel()
 		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer scancel()
-		_ = s.Shutdown(sctx)
+		_ = r.Server.Shutdown(sctx)
 		select {
-		case <-done:
+		case <-r.Done():
 		case <-time.After(10 * time.Second):
 			t.Error("Start did not return after Shutdown")
 		}
 	}()
 
-	client := &http.Client{Timeout: 300 * time.Millisecond}
-	if !waitReady(t, client, "http://"+addr+"/ping", done) {
-		t.Fatalf("adaptive server with a refused io_uring start engine never became ready on %s; log:\n%s", addr, logs.String())
-	}
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + addr + "/ping")
 	if err != nil {
 		t.Fatalf("GET /ping: %v", err)

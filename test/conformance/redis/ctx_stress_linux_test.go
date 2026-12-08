@@ -3,13 +3,11 @@
 package redis_test
 
 import (
-	"context"
-	"net"
 	"testing"
-	"time"
 
 	"github.com/goceleris/celeris"
 	celredis "github.com/goceleris/celeris/driver/redis"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 func stressPlatformModes(t *testing.T) map[string][]celredis.Option {
@@ -25,41 +23,28 @@ func stressPlatformModes(t *testing.T) map[string][]celredis.Option {
 	return m
 }
 
-// startServer runs a celeris server on engine et, on a loopback listener and with
+// startServer runs a celeris server on engine et, on a port it binds itself and with
 // no routes, and returns it once it is listening; nil when this host cannot run
 // that engine (the mode is then left out).
 func startServer(t *testing.T, et celeris.EngineType) *celeris.Server {
-	srv := celeris.New(celeris.Config{Addr: "127.0.0.1:0", Engine: et})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil
-	}
-	done := make(chan struct{})
-	go func() {
-		_ = srv.StartWithListener(ln)
-		close(done)
-	}()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
+	t.Helper()
+	// The engine binds 127.0.0.1:0 and holds the port itself
+	// (nativetest.StartAddr, celeris#1653). Any other Start error means this
+	// host cannot run that engine and the mode is left out; an address
+	// refusal is never read as that (it fails the test after the helper's
+	// retries).
+	r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
+		return celeris.New(celeris.Config{Addr: addr, Engine: et})
+	}, nativetest.Options[*celeris.Server]{
+		Absent: func(error) bool { return true },
 	})
-	for i := 0; i < 2000 && srv.Addr() == nil; i++ {
-		select {
-		case <-done:
-			t.Logf("the %v engine cannot run on this host: no such mode", et)
-			return nil
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	if srv.Addr() == nil || srv.EventLoopProvider() == nil {
-		t.Logf("the %v server did not start: no such mode", et)
+	if r == nil {
+		t.Logf("the %v engine cannot run on this host: no such mode", et)
 		return nil
 	}
-	return srv
+	if r.Server.EventLoopProvider() == nil {
+		t.Logf("the %v server has no EventLoopProvider: no such mode", et)
+		return nil
+	}
+	return r.Server
 }

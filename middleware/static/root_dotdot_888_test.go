@@ -1,7 +1,6 @@
 package static
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/celeristest"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 // A Root that is made of ".." segments names the directory it resolves to, and
@@ -198,59 +198,36 @@ func TestDotDotRootsFileFromDir888(t *testing.T) {
 // and body. The server is stopped with the test.
 func wire888(t *testing.T, eng celeris.EngineType, reg func(s *celeris.Server)) func(path string) (int, string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// The engine binds 127.0.0.1:0 itself and holds the port from the pick to
+	// its loops' bind (nativetest.StartAddr). The test once handed a listener
+	// to StartWithListener: a native engine closes it and rebinds the port,
+	// and another test binary's server took the port in between, refused
+	// this one's start and answered every request (celeris#1653). The helper
+	// fails the test on a Start error and hands over the server's own
+	// address only once it is bound.
+	addr := nativetest.StartAddr(t, func(addr string) *celeris.Server {
+		s := celeris.New(celeris.Config{Engine: eng, Addr: addr})
+		reg(s)
+		return s
+	}, nativetest.Options[*celeris.Server]{}).Addr
+	return func(path string) (int, string) {
+		c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+		if err != nil {
+			t.Fatalf("cannot connect to %s: %v", addr, err)
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path)
+		b, _ := io.ReadAll(c)
+		resp := string(b)
+		var status int
+		_, _ = fmt.Sscanf(resp, "HTTP/1.1 %d", &status)
+		body := ""
+		if i := strings.Index(resp, "\r\n\r\n"); i >= 0 {
+			body = resp[i+4:]
+		}
+		return status, body
 	}
-	s := celeris.New(celeris.Config{Engine: eng})
-	reg(s)
-	done := make(chan error, 1)
-	go func() { done <- s.StartWithListener(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = s.Shutdown(ctx)
-		if err := <-done; err != nil {
-			t.Logf("Start returned %v", err)
-		}
-	})
-	do := func(path string) (int, string) {
-		var lastErr error
-		for range 200 {
-			c, err := net.Dial("tcp", ln.Addr().String())
-			if err != nil {
-				lastErr = err
-				time.Sleep(20 * time.Millisecond)
-				continue
-			}
-			defer func() { _ = c.Close() }()
-			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-			_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path)
-			b, _ := io.ReadAll(c)
-			resp := string(b)
-			var status int
-			_, _ = fmt.Sscanf(resp, "HTTP/1.1 %d", &status)
-			body := ""
-			if i := strings.Index(resp, "\r\n\r\n"); i >= 0 {
-				body = resp[i+4:]
-			}
-			return status, body
-		}
-		t.Fatalf("cannot connect: %v", lastErr)
-		return 0, ""
-	}
-	// The server is ready when something answers: a native engine closes the
-	// listener it was given and rebinds it, so an early connection is dropped.
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		if status, _ := do("/ready-probe"); status != 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the server did not answer in 30 s")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return do
 }
 
 // wireEngines888 is the engines the wire tests run on; an epoll engine is added
