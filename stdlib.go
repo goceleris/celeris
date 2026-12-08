@@ -1,6 +1,7 @@
 package celeris
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
@@ -32,6 +33,17 @@ const maxToHandlerBodySize = maxBodySize
 // returning it. There is no Server here, so no custom error handler
 // ([Server.OnError]) runs. A panic is answered 500 as before.
 //
+// A handler that calls [Context.Detach] is served as the celeris server serves
+// it: the returned handler's ServeHTTP does not return until done is called,
+// and the Context is released (its OnRelease functions run, and it goes back
+// to the pool) only then. Its goroutine writes the response through
+// [Context.StreamWriter], which ToHandler supports, while net/http still holds
+// the request. A request whose context ends while ServeHTTP waits ends the
+// wait the way it does on the router: [Context.Context] is cancelled with it,
+// and a function given to [Context.SetWSDetachClose] runs, so a goroutine that
+// watches either calls done; ServeHTTP returns once done is called. A done
+// that is never called keeps ServeHTTP from returning (celeris#1615).
+//
 // This is the reverse of [Adapt] / [AdaptFunc] which wrap net/http handlers
 // for use inside celeris.
 func ToHandler(h HandlerFunc) http.Handler {
@@ -44,6 +56,11 @@ func ToHandler(h HandlerFunc) http.Handler {
 		// is made when the handler first asks for c.Context(), and Release
 		// ends it (celeris#889).
 		s.BindParentContext(r.Context())
+		// As on the std engine: a function given to SetWSDetachClose runs when
+		// the request's context ends (the client went away), so a detached
+		// goroutine that watches for it can stop and call done.
+		rctx := r.Context()
+		s.OnWSDetachClose = func(fn func()) { context.AfterFunc(rctx, fn) }
 
 		scheme := "http"
 		if r.TLS != nil {
@@ -100,18 +117,31 @@ func ToHandler(h HandlerFunc) http.Handler {
 		c.startTime = time.Now()
 		defer func() {
 			if rv := recover(); rv != nil {
-				if !rw.flushed {
+				// A detached Context's response is its goroutine's.
+				if !c.detached && !rw.flushed {
 					c.statusCode = 500
 					w.WriteHeader(500)
 					_, _ = w.Write([]byte("Internal Server Error"))
 				}
+			}
+			// A detached Context is its goroutine's until done is called, as
+			// on the router (recoverAndRelease): the release runs its
+			// OnRelease functions (middleware/jwt's token and claims and
+			// middleware/session's session go back to their pools) and puts
+			// the Context back into the pool, so it waits for done, and so
+			// does ServeHTTP, because the goroutine writes through w
+			// (celeris#1615).
+			if c.detached {
+				<-c.detachDone
 			}
 			releaseContext(c)
 		}()
 
 		c.handlers = []HandlerFunc{h}
 		if err := c.Next(); err != nil {
-			if !rw.flushed {
+			// A detached Context's response is its goroutine's: it may be
+			// writing it now.
+			if !c.detached && !rw.flushed {
 				// ToHandler has no Server, so no custom error handler: the
 				// error is answered as the default error handling answers it,
 				// headers set before the error included.
@@ -146,3 +176,31 @@ func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, he
 	}
 	return nil
 }
+
+// WriteHeader, Write, Flush and Close make the writer a stream.Streamer, so
+// [Context.StreamWriter] works under ToHandler, a detached goroutine's
+// included (celeris#1615). Close flushes; net/http ends the response when
+// ServeHTTP returns.
+func (rw *toStdlibResponseWriter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
+	h := rw.w.Header()
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
+	rw.w.WriteHeader(status)
+	rw.flushed = true
+	return nil
+}
+
+func (rw *toStdlibResponseWriter) Write(_ *stream.Stream, data []byte) error {
+	_, err := rw.w.Write(data)
+	return err
+}
+
+func (rw *toStdlibResponseWriter) Flush(_ *stream.Stream) error {
+	if f, ok := rw.w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
+}
+
+func (rw *toStdlibResponseWriter) Close(s *stream.Stream) error { return rw.Flush(s) }
