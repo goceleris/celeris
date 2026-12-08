@@ -3141,6 +3141,15 @@ func (l *Loop) initProtocol(cs *connState) {
 			// below): the hook runs on a conn that goes on after the panic unless it
 			// is on the promoted async path.
 			h1 := cs.h1State
+			// A StreamWriter call that a goroutine already has in flight runs the
+			// pre-Detach write hook and query, which read this conn's state (detachMu,
+			// the pending bytes) with no lock: hold new calls off and wait for that one
+			// before anything below changes, and let the calls go on, on the detached
+			// side, only when this hook is done, or on the old side again if it panicked
+			// and was rolled back (#1577). Registered first, so it runs last.
+			cs.h1State.HoldStream()
+			streamSwitched := false
+			defer func() { cs.h1State.ReleaseStream(streamSwitched) }()
 			prevWrite, prevMu, prevPending := cs.writeFn, cs.detachMu, cs.asyncDetachPending
 			var prevRaw func([]byte)
 			var prevPause, prevResume func()
@@ -3170,14 +3179,15 @@ func (l *Loop) initProtocol(cs *connState) {
 				// promoted path closes the conn instead (the deferred hook below).
 				// Assignments only, under no lock: this goroutine owns the conn's
 				// state here, as it did when the hook installed it (#889 item 34).
+				// The adapter's part is under the stream hold taken above.
 				defer func() {
 					if finished {
 						return
 					}
 					cs.writeFn = prevWrite
 					if h1 != nil {
-						h1.UpdateWriteFn(prevWrite)
-						h1.SetWriteErrQuery(cs)
+						h1.SwitchStreamHooks(prevWrite, cs)
+						streamSwitched = false
 						h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv = prevRaw, prevPause, prevResume
 					}
 					cs.detachMu = prevMu
@@ -3378,8 +3388,11 @@ func (l *Loop) initProtocol(cs *connState) {
 			cs.writeFn = guarded
 			// Also update the response adapter so StreamWriter writes
 			// go through the guarded path (not the stale pre-Detach writeFn).
-			cs.h1State.UpdateWriteFn(guarded)
-			cs.h1State.SetWriteErrQuery(&detachedStreamErr{cs: cs, mu: mu})
+			// The hook and the query together, under the stream hold: a call that
+			// found the new hook with the old query would read the engine's state
+			// with no lock (#1577).
+			cs.h1State.SwitchStreamHooks(guarded, &detachedStreamErr{cs: cs, mu: mu})
+			streamSwitched = true
 			if unlockDetachMu {
 				if f := detachPreFlagHook.Load(); f != nil {
 					(*f)() // test seam, celeris#844 item 2 (before the flag)
