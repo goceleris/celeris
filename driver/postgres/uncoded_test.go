@@ -170,6 +170,9 @@ func TestScanRawDecodedTypes(t *testing.T) {
 		{protocol.OIDCidr, "cidr", []byte{2, 8, 1, 4, 10, 0, 0, 0}, "10.0.0.0/8", "10.0.0.0/8"},
 		{protocol.OIDMacaddr, "macaddr", []byte{8, 0, 0x2b, 1, 2, 3}, "08:00:2b:01:02:03", "08:00:2b:01:02:03"},
 		{protocol.OIDMacaddr8, "macaddr8", []byte{8, 0, 0x2b, 1, 2, 3, 4, 5}, "08:00:2b:01:02:03:04:05", "08:00:2b:01:02:03:04:05"},
+		// timetz and interval wire forms are 12 and 16 bytes.
+		{protocol.OIDTimetz, "timetz", []byte{0, 0, 0, 0x0a, 0x8b, 0xe6, 0x26, 0x08, 0xff, 0xff, 0xb2, 0xa8}, "12:34:56.789+05:30", "12:34:56.789+05:30"},
+		{protocol.OIDInterval, "interval", []byte{0x00, 0x00, 0x00, 0x01, 0xb8, 0x1e, 0xe6, 0x00, 0, 0, 0, 1, 0, 0, 0, 0}, "1 day 02:03:04", "1 day 02:03:04"},
 	} {
 		codec := protocol.LookupOID(c.oid)
 		if codec == nil || codec.DecodeBinary == nil {
@@ -227,26 +230,6 @@ func TestScanRawDecodedTypes(t *testing.T) {
 		sc = bytesScanner{got: "STALE"}
 		if err := scanRaw(&sc, nil, codec, col, false); err != nil || sc.got != nil {
 			t.Errorf("%s NULL into a custom Scanner: %#v err %v, want nil", c.name, sc.got, err)
-		}
-	}
-	// timetz and interval wire forms are 12 and 16 bytes.
-	for _, c := range []struct {
-		oid  uint32
-		wire []byte
-		text string
-	}{
-		{protocol.OIDTimetz, []byte{0, 0, 0, 0x0a, 0x8b, 0xe6, 0x26, 0x08, 0xff, 0xff, 0xb2, 0xa8}, "12:34:56.789+05:30"},
-		{protocol.OIDInterval, []byte{0x00, 0x00, 0x00, 0x01, 0xb8, 0x1e, 0xe6, 0x00, 0, 0, 0, 1, 0, 0, 0, 0}, "1 day 02:03:04"},
-	} {
-		codec := protocol.LookupOID(c.oid)
-		col := protocol.ColumnDesc{TypeOID: c.oid, FormatCode: protocol.FormatBinary}
-		var b []byte
-		if err := scanRaw(&b, c.wire, codec, col, false); err != nil || !slices.Equal(b, c.wire) {
-			t.Errorf("oid %d into *[]byte: %x err %v, want the wire bytes", c.oid, b, err)
-		}
-		var s string
-		if err := scanRaw(&s, c.wire, codec, col, false); err != nil || s != c.text {
-			t.Errorf("oid %d into *string: %q err %v, want %q", c.oid, s, err, c.text)
 		}
 	}
 }
