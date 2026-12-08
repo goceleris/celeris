@@ -86,7 +86,10 @@ type Session struct {
 	fresh       bool // true for newly created sessions
 	destroyed   bool
 	readOnly    bool // true when session was obtained via Handler.GetByID
-	pooledMap   bool // data slice was drawn from sessionDataPool and must be returned
+	// copySnapshot is true for the read-only copy a Context.Copy holds
+	// (copy_snapshot.go): every mutator panics before it changes anything.
+	copySnapshot bool
+	pooledMap    bool // data slice was drawn from sessionDataPool and must be returned
 
 	// Early cookie emission. The middleware installs the resolved cookie
 	// template before c.Next() so the FIRST mutation can put Set-Cookie on
@@ -449,6 +452,7 @@ func (s *Session) GetFloat64(key string) float64 {
 // session; a change made after the response was sent is saved after the
 // handler chain returns.
 func (s *Session) Set(key string, value any) {
+	s.refuseOnCopy("Set")
 	if key == absExpKey {
 		return
 	}
@@ -459,6 +463,7 @@ func (s *Session) Set(key string, value any) {
 // Delete removes a key from the session. The session is marked as modified
 // only if the key was actually present.
 func (s *Session) Delete(key string) {
+	s.refuseOnCopy("Delete")
 	if _, ok := s.data[key]; !ok {
 		return
 	}
@@ -469,6 +474,7 @@ func (s *Session) Delete(key string) {
 // Clear removes all user data from the session and marks it as modified.
 // The internal _abs_exp timestamp is preserved.
 func (s *Session) Clear() {
+	s.refuseOnCopy("Clear")
 	absExp, hasAbsExp := s.data[absExpKey]
 	clear(s.data)
 	if hasAbsExp {
@@ -525,6 +531,7 @@ func (s *Session) Len() int {
 // earlier mutation has done so already.
 // Returns [ErrSessionDestroyed] if the session has been destroyed.
 func (s *Session) Save() error {
+	s.refuseOnCopy("Save")
 	if s.destroyed {
 		return ErrSessionDestroyed
 	}
@@ -555,6 +562,7 @@ func (s *Session) Save() error {
 // so Destroy too must run before the response body is written. No session
 // cookie is emitted for the rest of the request.
 func (s *Session) Destroy() error {
+	s.refuseOnCopy("Destroy")
 	if s.readOnly {
 		panic("session: Destroy called on a read-only session returned by GetByID; use the middleware pipeline for writes")
 	}
@@ -579,6 +587,7 @@ func (s *Session) Destroy() error {
 // Applications MUST call Regenerate after authentication state changes
 // (e.g., login, privilege escalation) to prevent session fixation attacks.
 func (s *Session) Regenerate() error {
+	s.refuseOnCopy("Regenerate")
 	if s.readOnly {
 		panic("session: Regenerate called on a read-only session returned by GetByID; use the middleware pipeline for writes")
 	}
@@ -600,6 +609,7 @@ func (s *Session) Regenerate() error {
 // The post-handler save uses this value instead of the config-level
 // [Config].IdleTimeout. Pass 0 to revert to the config default.
 func (s *Session) SetIdleTimeout(d time.Duration) {
+	s.refuseOnCopy("SetIdleTimeout")
 	s.idleOverride = d
 	s.markModified()
 }
@@ -613,6 +623,7 @@ func (s *Session) SetIdleTimeout(d time.Duration) {
 // but the old session ID is retained. Callers should handle the returned
 // error accordingly.
 func (s *Session) Reset() error {
+	s.refuseOnCopy("Reset")
 	s.Clear()
 	return s.Regenerate()
 }
@@ -625,8 +636,10 @@ func (s *Session) Reset() error {
 // handler, when done is called), so it may not be kept past that. A
 // [celeris.Context.Copy] holds a read-only snapshot of it, taken at the copy:
 // its ID and a copy of its data, read with Get(ContextKey). A change made
-// through the snapshot is not saved (Save, Destroy, Regenerate and Reset panic
-// on it); to change the session, do it before the handler returns, or Detach.
+// through the snapshot is never saved: every method that would change it
+// (Set, Delete, Clear, SetIdleTimeout, Save, Destroy, Regenerate and Reset)
+// panics before it changes anything. To change the session, do it before the
+// handler returns, or through Detach.
 func FromContext(c *celeris.Context) *Session {
 	v, ok := c.Get(ContextKey)
 	if !ok {

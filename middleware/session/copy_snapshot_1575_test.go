@@ -76,13 +76,17 @@ func TestCopyHoldsASnapshotOfItsSessionWhileThePoolsServeOthers1575(t *testing.T
 	if len(bad) > 0 {
 		t.Fatalf("the copy read another request's session: %v", bad[0])
 	}
-	// A change through the snapshot stays in it: Save panics, as on GetByID's.
-	snap.Set("user", "changed")
+	// A change through the copy is refused before it changes anything
+	// (TestEveryMutatorPanicsOnACopiedSessionBeforeChangingIt1575 has each
+	// method), and the store keeps request 1's data.
 	func() {
 		defer func() { _ = recover() }()
-		_ = snap.Save()
-		t.Error("Save on the snapshot did not panic")
+		snap.Set("user", "changed")
+		t.Error("Set on the copy did not panic")
 	}()
+	if snap.GetString("user") != "owner-1" {
+		t.Fatalf("the copy holds %q after a refused Set", snap.GetString("user"))
+	}
 	raw, err := kv.Get(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
