@@ -320,10 +320,7 @@ func gapInherited(t *testing.T, name string, c *Context, s *stream.Stream) {
 	chk(!c.written && !c.aborted && !c.hijacked && !c.detached, "written/aborted/hijacked/detached")
 	chk(c.bytesWritten == 0 && len(c.respHeaders) == 0, "bytesWritten/respHeaders")
 	chk(c.statusCode == 200 && c.index == -1 && !c.extended, "statusCode/index/extended")
-	// The capture buffer's backing array is kept across requests by design
-	// (reset); a late SetResponseBody leaves bytes in it that nothing can read:
-	// ResponseBody is gated by the flags, and every writer of it starts at [:0].
-	chk(c.bufferDepth == 0 && !c.captureBody && !c.buffered && c.ResponseBody() == nil, "buffering/capture")
+	chk(c.bufferDepth == 0 && !c.captureBody && !c.buffered && len(c.capturedBody) == 0, "buffering/capture")
 	chk(c.streamWriter == nil && !c.streamTakenOnly && !c.streamUsed.Load(), "streamWriter")
 	chk(len(c.onRelease) == 0 && c.beforeSend.Load() == nil, "onRelease/beforeSend")
 	chk(c.requestID == "" && c.rawQuery == "" && c.method == "GET" && c.path == "/r", "requestID/rawQuery/method/path")
@@ -334,5 +331,45 @@ func gapInherited(t *testing.T, name string, c *Context, s *stream.Stream) {
 	chk(c.stream == s, "stream")
 	if len(bad) > 0 {
 		t.Fatalf("after %s in the gap the next request inherited: %v", name, bad)
+	}
+	// What a logger that captures bodies reads: a NoContent writes no body,
+	// so the captured body is whatever the buffer still holds.
+	c.CaptureResponse()
+	if err := c.NoContent(204); err != nil {
+		t.Fatalf("after %s in the gap the next request's NoContent: %v", name, err)
+	}
+	if b := c.ResponseBody(); len(b) != 0 {
+		t.Fatalf("after %s in the gap the next request captured %q, want nothing", name, b)
+	}
+}
+
+// SetResponseBody's bytes never reach the next request's captured body, from
+// the gap or from a live request that calls it without buffering (that one
+// predates celeris#1598; the same fix closes it).
+func TestSetResponseBodyDoesNotReachTheNextRequest1598(t *testing.T) {
+	for _, gap := range []bool{true, false} {
+		s := newGapStream(&mockResponseWriter{})
+		c := acquireContext(s)
+		if !gap {
+			c.SetResponseBody([]byte("@@REQUEST-1-BODY@@"))
+		}
+		_ = c.Blob(200, "text/plain", []byte("r1"))
+		releaseContext(c)
+		if gap {
+			c.SetResponseBody([]byte("@@PREVIOUS-REQUEST@@"))
+		}
+		c2 := acquireContext(s)
+		if c2 != c {
+			t.Fatal("the stream did not hand back its cached Context")
+		}
+		c2.CaptureResponse()
+		if err := c2.NoContent(204); err != nil {
+			t.Fatal(err)
+		}
+		if b := c2.ResponseBody(); len(b) != 0 {
+			t.Fatalf("gap=%v: the next request captured %q, want nothing", gap, b)
+		}
+		releaseContext(c2)
+		s.Release()
 	}
 }

@@ -48,8 +48,17 @@ func acquireTestContext(s *stream.Stream) *Context { return acquireContext(s) }
 // releaseTestContext returns a Context to the pool, firing OnRelease callbacks.
 func releaseTestContext(c *Context) { releaseContext(c) }
 
-// testStream returns the underlying stream, or nil.
-func testStream(c *Context) *stream.Stream { return c.stream }
+// testStream returns the underlying stream, or nil. A released Context has
+// none of the caller's: its stream is the shared read-only stand-in
+// (stream.Released), which celeristest.ReleaseContext must never reset and
+// put into the stream pool, as a second release of one test Context (the
+// celeris#512 shape) would otherwise do (celeris#1598).
+func testStream(c *Context) *stream.Stream {
+	if c.released() {
+		return nil
+	}
+	return c.stream
+}
 
 // setTestStartTime sets the start time on a test context.
 func setTestStartTime(c *Context, t time.Time) { c.startTime = t }
@@ -684,7 +693,10 @@ func (c *Context) GetString(key string) (string, bool) {
 // OnRelease registers a function to be called when this Context is released
 // back to the pool. Callbacks fire in LIFO order (like defer), before fields
 // are cleared, so context state is still accessible. Panics in callbacks are
-// recovered and silently discarded.
+// recovered and silently discarded. A function registered on a Context that
+// was already released (a goroutine kept it past its handler) is dropped: it
+// never runs, and the next request on the Context does not run it either
+// (celeris#1598).
 func (c *Context) OnRelease(fn func()) {
 	c.extended = true
 	c.onRelease = append(c.onRelease, fn)
