@@ -1181,6 +1181,10 @@ func (s *SentinelClient) Do(ctx context.Context, args ...any) (*Value, error) {
 	return v, err
 }
 
+// Pipeline returns a Pipeline on the current master's Client. The Pipeline
+// belongs to that one node: an error from it that matches ErrClosed means
+// that node's client was closed (a failover moved the master), not the
+// SentinelClient you hold; take a new Pipeline.
 func (s *SentinelClient) Pipeline() *Pipeline {
 	s.mu.RLock()
 	c := s.client

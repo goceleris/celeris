@@ -1489,7 +1489,10 @@ func (c *ClusterClient) Do(ctx context.Context, args ...any) (*Value, error) {
 
 // ForEachNode calls fn on every node's Client. Used for cluster-wide
 // operations like FLUSHDB or DBSIZE. The ctx argument is kept for API
-// symmetry; cancellation is not honored.
+// symmetry; cancellation is not honored. Each Client passed to fn belongs to
+// one node: an error from it that matches ErrClosed means that node's client
+// was closed (a topology change removed or replaced it), not the ClusterClient
+// you hold; call ForEachNode again.
 func (c *ClusterClient) ForEachNode(_ context.Context, fn func(*Client) error) error {
 	c.mu.RLock()
 	nodes := make([]*clusterNode, 0, len(c.nodes))
