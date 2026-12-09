@@ -239,6 +239,12 @@ func (c *ceiling[C]) dialAtCeiling(ctx context.Context, workerID int) (C, error)
 			continue
 		}
 		if !ok {
+			if p.closed.Load() {
+				// hold found the pool closed (a Close that landed while
+				// this dial, a dial again, was in flight): the closed
+				// error, as every waiter gets, not the server's refusal.
+				return zero, c.closedErr
+			}
 			// Nothing open: the server's error, as before.
 			return zero, err
 		}
