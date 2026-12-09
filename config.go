@@ -370,8 +370,12 @@ type Config struct {
 	// that begins with a HEADERS frame without END_HEADERS and is not complete this
 	// long after that frame ends the connection with GOAWAY(ENHANCE_YOUR_CALM).
 	ReadHeaderTimeout time.Duration
-	// WriteTimeout is the max duration for writing the response; what it
-	// bounds differs by engine, as the paragraphs below set out.
+	// WriteTimeout is, on the native engines (epoll, io_uring, adaptive), a
+	// bound on how long a queued response may go without progress, not a limit
+	// on the whole response (on the std engine it is net/http's deadline for
+	// writing the whole response); what counts as progress, and the bound a
+	// closing connection gets, differ by engine, as the paragraphs below set
+	// out.
 	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
 	// is refused when the server starts.
 	//
