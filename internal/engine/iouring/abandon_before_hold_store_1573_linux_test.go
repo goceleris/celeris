@@ -67,7 +67,7 @@ func TestAbandonBeforePortHoldStore1573(t *testing.T) {
 	if left := owned.stillOpen(); len(left) != 0 {
 		t.Fatalf("sockets the engine opened are still open: %s", strings.Join(left, "; "))
 	}
-	if f := e.portHold.Load(); f != nil {
+	if f := e.portHold.Load(); f != nil && f != abandonedHold {
 		t.Fatalf("portHold still holds %v after Listen returned", f)
 	}
 	ln, err := net.Listen("tcp", addr)

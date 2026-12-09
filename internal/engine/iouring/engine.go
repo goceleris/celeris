@@ -147,16 +147,32 @@ type Engine struct {
 	connLimitRejected atomic.Uint64
 
 	// portHold is the port 0 hold Listen took (bindiag.ResolvePort0,
-	// celeris#895), nil for an address with a port. Listen closes it as it
-	// returns, and Abandon at the shutdown deadline, when Listen may not
-	// return until a handler does; releasePortHold's Swap hands it to one of
-	// them. Declared last, cold, so that no other field moves.
+	// celeris#895), nil for an address with a port, or abandonedHold once
+	// Abandon has run. Listen closes the hold as it returns, and Abandon at
+	// the shutdown deadline, when Listen may not return until a handler does;
+	// the Swaps hand it to one of them. An Abandon that runs before Listen has
+	// published the hold leaves abandonedHold, and Listen, finding it, closes
+	// the hold itself and starts nothing. Declared last, cold, so that no
+	// other field moves.
 	portHold atomic.Pointer[os.File]
 }
 
-// releasePortHold closes the port 0 hold, once, from any goroutine.
+// abandonedHold is the mark Abandon leaves in portHold. It is never a socket
+// and never closed.
+var abandonedHold = new(os.File)
+
+// releasePortHold closes the port 0 hold, once, from any goroutine: Listen's
+// return.
 func (e *Engine) releasePortHold() {
-	if f := e.portHold.Swap(nil); f != nil {
+	if f := e.portHold.Swap(nil); f != nil && f != abandonedHold {
+		_ = f.Close()
+	}
+}
+
+// abandonPortHold is releasePortHold for Abandon: it leaves abandonedHold, so a
+// Listen that has not published its hold yet closes it and starts nothing.
+func (e *Engine) abandonPortHold() {
+	if f := e.portHold.Swap(abandonedHold); f != nil && f != abandonedHold {
 		_ = f.Close()
 	}
 }
@@ -458,7 +474,12 @@ func (e *Engine) Listen(ctx context.Context) error {
 	if hold != nil && portHoldStoreHook != nil {
 		portHoldStoreHook(concrete)
 	}
-	e.portHold.Store(hold)
+	if hold != nil && !e.portHold.CompareAndSwap(nil, hold) {
+		// Abandon ran first (celeris#1573): the shutdown gave up before the
+		// start, and Listen's ctx is already cancelled. Serve nothing.
+		_ = hold.Close()
+		return nil
+	}
 	defer e.releasePortHold()
 	e.cfg.Addr = concrete
 	if portHoldHook != nil {
@@ -721,10 +742,11 @@ func fallbackTier(current TierStrategy) TierStrategy {
 // The listener is found by its inode (Worker.listenIno), the connections
 // through the conn table under connsMu. Driver connections are not touched.
 // A port 0 hold is closed first, so the port is free to any bind, not only to
-// one with SO_REUSEPORT.
+// one with SO_REUSEPORT; one that Listen has not published yet is closed by
+// Listen, which then starts nothing (abandonPortHold).
 // Idempotent; never waits for a worker or a handler.
 func (e *Engine) Abandon() {
-	e.releasePortHold()
+	e.abandonPortHold()
 	var port int
 	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
 		port = tcp.Port
