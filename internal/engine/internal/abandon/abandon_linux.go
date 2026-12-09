@@ -69,6 +69,18 @@ func Dup(fd int) (int, error) {
 
 // ShutdownDup is Shutdown for a duplicate made by Dup; it closes nfd.
 func ShutdownDup(nfd int, wantIno uint64, port int) Counts {
+	return shutdownDup(nfd, wantIno, port, kindAny)
+}
+
+// What a pass shuts down: every socket, the listeners alone, or everything but
+// the listeners.
+const (
+	kindAny = iota
+	kindListeners
+	kindConns
+)
+
+func shutdownDup(nfd int, wantIno uint64, port int, kind int) Counts {
 	defer func() { _ = unix.Close(nfd) }()
 	var st unix.Stat_t
 	if err := unix.Fstat(nfd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK {
@@ -97,9 +109,15 @@ func ShutdownDup(nfd int, wantIno uint64, port int) Counts {
 		return Counts{}
 	}
 	if acc, err := unix.GetsockoptInt(nfd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN); err == nil && acc == 1 {
+		if kind == kindConns {
+			return Counts{}
+		}
 		if unix.Shutdown(nfd, unix.SHUT_RD) == nil {
 			return Counts{Listeners: 1}
 		}
+		return Counts{}
+	}
+	if kind == kindListeners {
 		return Counts{}
 	}
 	if unix.Shutdown(nfd, unix.SHUT_RDWR) == nil {
@@ -155,7 +173,8 @@ func ShutdownByInode(inodes map[uint64]struct{}, port int) (c Counts, ok bool) {
 var AfterEpollSetRead atomic.Pointer[func()]
 
 // ShutdownEpollSet shuts down every TCP socket bound to local port port that
-// is registered in the epoll instance epfd, as Shutdown does. The caller holds
+// is registered in the epoll instance epfd, as Shutdown does, the listeners
+// first and the connections after them (celeris#1573). The caller holds
 // epfd open for the call (it duplicates it here, so a close afterwards is
 // harmless). The set is read from /proc/self/fdinfo; where that cannot be read
 // nothing is done and ok is false.
@@ -188,8 +207,32 @@ func ShutdownEpollSet(epfd, port int) (c Counts, ok bool) {
 	if h := AfterEpollSetRead.Load(); h != nil {
 		(*h)()
 	}
-	for _, e := range entries {
-		c = c.Add(Shutdown(e.fd, e.ino, port))
+	// Listeners first, so that no connection is queued on, or accepted from, a
+	// listener of the set while the connections are being shut down: that walk
+	// takes time proportional to the connections, and the listener stayed open
+	// for all of it when the entries were taken in the order the kernel lists
+	// them. The order does not change when the port is free (a listener's
+	// shutdown frees the address at once, whatever else is still open); it only
+	// moves the listener's shutdown to the start of the pass. A second pass
+	// takes the rest; an entry that is not a listener costs the first pass one
+	// duplicate and the checks up to its SO_ACCEPTCONN read, nothing more.
+	// A listener shut down in the first pass no longer reports SO_ACCEPTCONN,
+	// so it is marked and skipped in the second.
+	listener := make([]bool, len(entries))
+	for i, e := range entries {
+		if nfd, err := Dup(e.fd); err == nil {
+			lc := shutdownDup(nfd, e.ino, port, kindListeners)
+			listener[i] = lc.Listeners > 0
+			c = c.Add(lc)
+		}
+	}
+	for i, e := range entries {
+		if listener[i] {
+			continue
+		}
+		if nfd, err := Dup(e.fd); err == nil {
+			c = c.Add(shutdownDup(nfd, e.ino, port, kindConns))
+		}
 	}
 	return c, true
 }

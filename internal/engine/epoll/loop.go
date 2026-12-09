@@ -405,6 +405,14 @@ type Loop struct {
 	limiter     *limit.Limiter
 	limWaiter   *limit.Waiter
 	acceptGated bool
+
+	// abandoned points at the engine's mark of an Abandon that has run
+	// (Engine.abandoned, celeris#1573). Read once per shutdown drain, after the
+	// accept pass and before the drained connections are served
+	// (drainQueueAtShutdown), never on the serving path. nil in a loop built
+	// without an engine (tests). Declared last, cold, so that no other field
+	// moves.
+	abandoned *atomic.Bool
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,

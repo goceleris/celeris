@@ -120,6 +120,15 @@ type Engine struct {
 	// the hold itself and starts nothing. Declared last, cold, so that no
 	// other field moves.
 	portHold atomic.Pointer[os.File]
+
+	// abandoned goes up first thing in Abandon and stays up (celeris#1573).
+	// A loop's shutdown drain looks at it once, after its accept pass and
+	// before it serves what that pass accepted (Loop.drainQueueAtShutdown):
+	// a connection registered after Abandon read the loop's epoll set is in no
+	// set Abandon will shut down, so the drain shuts it down itself instead of
+	// answering it. Read nowhere else, never on the serving path. Declared
+	// last, cold, so that no other field moves.
+	abandoned atomic.Bool
 }
 
 // abandonedHold is the mark Abandon leaves in portHold. It is never a socket
@@ -295,6 +304,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 		l.pause = &e.pause
 		l.drainBudget = &e.drainBudget
 		l.shutdownBegun = &e.shutdownBegun
+		l.abandoned = &e.abandoned
 		e.loops[i] = l
 	}
 	e.mu.Unlock()
@@ -411,8 +421,19 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // free to any bind, not only to one with SO_REUSEPORT; one that Listen has not
 // published yet is closed by Listen, which then starts nothing
 // (abandonPortHold).
+//
+// Nothing is served after the return that was not read before it, and nothing a
+// handler writes reaches a client: the mark (abandoned) goes up before any set
+// is read, so a loop that is not stuck and accepts a connection in its shutdown
+// drain after the read finds the mark and shuts that connection down instead of
+// answering it (celeris#1573). A request a loop had already read may still run;
+// its writes are refused, and its connection is closed.
 // Idempotent; never waits for a loop or a handler.
 func (e *Engine) Abandon() {
+	// Before anything is read or shut down: a loop's drain that registers a
+	// connection after this point either sees the mark, or registered it before
+	// the Store and so before the set read below, which then finds it.
+	e.abandoned.Store(true)
 	e.abandonPortHold()
 	var port int
 	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
@@ -438,6 +459,9 @@ func (e *Engine) Abandon() {
 		}
 		l.ctlMu.RUnlock()
 		if epfd >= 0 {
+			// Each loop's listener is shut down before its connections
+			// (abandon.ShutdownEpollSet): a listener left open for the whole
+			// walk of a large table could queue connections meanwhile.
 			c, ok := abandon.ShutdownEpollSet(epfd, port)
 			_ = unix.Close(epfd)
 			total = total.Add(c)
