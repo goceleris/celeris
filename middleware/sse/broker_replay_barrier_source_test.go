@@ -16,16 +16,23 @@ package sse
 //     takes b.mu exclusively (Lock, then Unlock) before it clears inTail and
 //     before it discards the queue;
 //  3. fanOut sets catchingUp back to true only in the queue-full branch of its
-//     queue send.
+//     queue send, and nothing else in the package sets it true but the
+//     registration of a replaying subscriber (replayStart).
 //
 // Whoever changes one of these functions so that a fact fails re-proves the
-// barrier, and the regression test, for the new shape.
+// barrier, and the regression test, for the new shape. The check is a tripwire
+// that sends the next author to the regression test and the report, not a proof.
+// Its stated limits: a lock or unlock made through a helper method between the
+// read and the send is not seen; a barrier inside a closure that never runs is
+// not seen.
 
 import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -133,9 +140,9 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 		var rlocks, runlocks, reads, sends []token.Pos
 		walk1538(fd.Body, func(n ast.Node, stack []ast.Node) {
 			switch {
-			case muCall1538(n, stack, recv, "RLock"):
+			case muCall1538(n, stack, recv, "RLock"), muCall1538(n, stack, recv, "Lock"):
 				rlocks = append(rlocks, n.Pos())
-			case muCall1538(n, stack, recv, "RUnlock"):
+			case muCall1538(n, stack, recv, "RUnlock"), muCall1538(n, stack, recv, "Unlock"):
 				runlocks = append(runlocks, n.Pos())
 			case call1538(n, "catchingUp", "Load", ""):
 				reads = append(reads, n.Pos())
@@ -152,10 +159,24 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 				if s < r {
 					continue
 				}
-				held := slices.ContainsFunc(rlocks, func(l token.Pos) bool { return l < r })
-				between := slices.ContainsFunc(runlocks, func(u token.Pos) bool { return u > r && u < s })
+				// The span starts at the nearest lock event before the read, which
+				// must be a lock, and runs to the send with no lock event between.
+				lastLock, lastUnlock := token.NoPos, token.NoPos
+				for _, l := range rlocks {
+					if l < r && l > lastLock {
+						lastLock = l
+					}
+				}
+				for _, u := range runlocks {
+					if u < r && u > lastUnlock {
+						lastUnlock = u
+					}
+				}
+				held := lastLock.IsValid() && lastLock > lastUnlock
+				inSpan := func(p token.Pos) bool { return p > r && p < s }
+				between := slices.ContainsFunc(runlocks, inSpan) || slices.ContainsFunc(rlocks, inSpan)
 				if !held || between {
-					t.Errorf("publishPreparedStore no longer holds %s.mu.RLock from its read of catchingUp to its queue send (RLock before the read: %v, an RUnlock between them: %v): endTail's barrier (%s.mu.Lock) waits out a PublishPrepared only while it holds the read lock across both, so re-prove the barrier and %s", recv, held, between, recv, barrierRegression1538)
+					t.Errorf("publishPreparedStore no longer holds %s.mu.RLock from its read of catchingUp to its queue send (the nearest lock event before the read is a lock: %v, a lock event between the read and the send: %v): endTail's barrier (%s.mu.Lock) waits out a PublishPrepared only while it holds the read lock across both, so re-prove the barrier and %s", recv, held, between, recv, barrierRegression1538)
 				}
 			}
 		}
@@ -194,9 +215,9 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 		var clears, discards []token.Pos
 		walk1538(fd.Body, func(n ast.Node, stack []ast.Node) {
 			switch {
-			case muCall1538(n, stack, recv, "Lock") && lockAt == token.NoPos:
-				lockAt = n.Pos()
-			case muCall1538(n, stack, recv, "Unlock") && lockAt != token.NoPos && unlockAt == token.NoPos:
+			case muCall1538(n, stack, recv, "Lock") && !notBack(stack) && n.Pos() > backAt && lockAt == token.NoPos:
+				lockAt = n.Pos() // on the went-back side only
+			case muCall1538(n, stack, recv, "Unlock") && !notBack(stack) && lockAt != token.NoPos && unlockAt == token.NoPos:
 				unlockAt = n.Pos()
 			case call1538(n, "inTail", "Store", "false") && !notBack(stack):
 				clears = append(clears, n.Pos())
@@ -205,7 +226,7 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 				discards = append(discards, u.Pos())
 			}
 		})
-		ok := lockAt > backAt && unlockAt > lockAt && len(clears) > 0 && len(discards) > 0
+		ok := lockAt.IsValid() && unlockAt > lockAt && len(clears) > 0 && len(discards) > 0
 		for _, p := range append(slices.Clone(clears), discards...) {
 			if p < unlockAt {
 				ok = false
@@ -220,7 +241,7 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 				}
 				return out
 			}
-			t.Errorf("endTail no longer takes %s.mu exclusively (Lock, then Unlock) after reading that the subscriber went back (%s) and before it clears inTail and discards the queue (broker.go lines: read %v, Lock %v, Unlock %v, clears %v, discards %v): the barrier must wait out a PublishPrepared that read catchingUp before the flip while its send can still find the queue full and the tail mark set; re-prove it and %s", recv, back, lines(backAt), lines(lockAt), lines(unlockAt), lines(clears...), lines(discards...), barrierRegression1538)
+			t.Errorf("endTail no longer takes %s.mu exclusively (Lock, then Unlock), on the side where the subscriber went back (%s), after that read and before it clears inTail and discards the queue (broker.go lines: read %v, Lock %v, Unlock %v, clears %v, discards %v): the barrier must wait out a PublishPrepared that read catchingUp before the flip while its send can still find the queue full and the tail mark set; re-prove it and %s", recv, back, lines(backAt), lines(lockAt), lines(unlockAt), lines(clears...), lines(discards...), barrierRegression1538)
 		}
 	})
 
@@ -228,7 +249,7 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 		fd, _, _ := brokerFunc1538(t, "fanOut")
 		sets, inFull := 0, 0
 		walk1538(fd.Body, func(n ast.Node, stack []ast.Node) {
-			if !call1538(n, "catchingUp", "Store", "true") {
+			if !setsTrue1538(n) {
 				return
 			}
 			sets++
@@ -265,4 +286,74 @@ func TestBrokerReplayTailBarrierSource1538(t *testing.T) {
 			t.Errorf("fanOut sets catchingUp back to true %d times, %d of them in the queue-full branch of its queue send: the barrier relies on a subscriber going back only when its queue is full, so that a parked PublishPrepared's send then finds it full and is skipped; re-prove it and %s", sets, inFull, barrierRegression1538)
 		}
 	})
+	// Every write of true to catchingUp in the package's source, by function:
+	// fanOut's queue-full branch (checked above) and the registration of a
+	// replaying subscriber, before it is in the map (main has no catchingUp).
+	t.Run("catchingUp writers", func(t *testing.T) {
+		allowed := map[string]bool{"fanOut": true, "replayStart": true}
+		files, err := filepath.Glob("*.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		found := map[string]int{}
+		for _, name := range files {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			for _, d := range f.Decls {
+				fd, ok := d.(*ast.FuncDecl)
+				if !ok || fd.Body == nil {
+					continue
+				}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					if setsTrue1538(n) {
+						found[fd.Name.Name]++
+						if !allowed[fd.Name.Name] {
+							t.Errorf("%s: %s sets catchingUp to true, and only fanOut's queue-full branch and replayStart's registration may: endTail's barrier relies on a subscriber going back to catching up only there (under pubMu, with its queue full); read the endTail comment, re-prove the barrier and %s, and add the writer to this list", fset.Position(n.Pos()), fd.Name.Name, barrierRegression1538)
+						}
+					}
+					return true
+				})
+			}
+		}
+		for fn := range allowed {
+			if found[fn] == 0 {
+				t.Errorf("%s no longer sets catchingUp to true: the list of writers is stale; re-read the endTail comment and %s", fn, barrierRegression1538)
+			}
+		}
+	})
+}
+
+// setsTrue1538 reports whether n writes true to a catchingUp field:
+// Store(true), Swap(true) or CompareAndSwap(_, true).
+func setsTrue1538(n ast.Node) bool {
+	c, ok := n.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	s, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	x, ok := s.X.(*ast.SelectorExpr)
+	if !ok || x.Sel.Name != "catchingUp" {
+		return false
+	}
+	arg := -1
+	switch s.Sel.Name {
+	case "Store", "Swap":
+		arg = 0
+	case "CompareAndSwap":
+		arg = 1
+	}
+	if arg < 0 || len(c.Args) <= arg {
+		return false
+	}
+	id, ok := c.Args[arg].(*ast.Ident)
+	return !ok || id.Name != "false" // true, or anything not provably false
 }
