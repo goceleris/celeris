@@ -104,7 +104,12 @@ func TestAbandonMidBatchLateStarts1573(t *testing.T) {
 		blockStarted: make(chan struct{}), blockRelease: make(chan struct{}),
 		late: make(map[int]bool),
 	}
-	run := startHold896(t, addr, 2, 0, h)
+	// No TCP_DEFER_ACCEPT: the idle connections are accepted at their handshake
+	// and not when they send, so that at the base tier (a single-shot accept, one
+	// per ring enter) they are all registered, with their recvs armed, before the
+	// gate holds; with it left on they were taken one per enter after the gate
+	// opened and no recv stood behind the block in its batch.
+	run := startRig1573(t, addr, h, rigOpts1573{disableDeferAccept: true, waitAddr: true}, func() { h.openGate(); h.releaseBlock() })
 	defer run.reap(t)
 	defer h.openGate() // before the reap: every held handler must end for Listen to return
 	defer h.releaseBlock()

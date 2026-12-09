@@ -47,8 +47,9 @@ func (w *Worker) unregisterListenSink() {
 
 // listenRef is a worker's listener as Engine.Abandon needs it.
 type listenRef struct {
-	fd  int
-	ino uint64
+	fd   int
+	ino  uint64
+	port int // the socket's own local port, for abandon.Shutdown before Engine.Addr is published
 }
 
 // noteListenSocket records the descriptor and the inode of the listen socket
@@ -64,7 +65,15 @@ func noteListenSocket(fd int) {
 		return
 	}
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) == nil {
-		w.listenRef.Store(&listenRef{fd: fd, ino: st.Ino})
+	if unix.Fstat(fd, &st) != nil {
+		return
 	}
+	port := 0
+	switch sa := func() unix.Sockaddr { sa, _ := unix.Getsockname(fd); return sa }().(type) {
+	case *unix.SockaddrInet4:
+		port = sa.Port
+	case *unix.SockaddrInet6:
+		port = sa.Port
+	}
+	w.listenRef.Store(&listenRef{fd: fd, ino: st.Ino, port: port})
 }

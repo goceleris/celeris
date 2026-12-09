@@ -1518,6 +1518,15 @@ func (w *Worker) runLoop(ctx context.Context) {
 	}
 	w.listenFD = listenFD
 	w.deferCapable = !w.cfg.DisableDeferAccept
+	// celeris#1573: the listener is published (createListenSocket), and only
+	// now is the mark read: an Abandon that ran before it created the socket
+	// could not reach it, so the worker ends here and the socket is closed; one
+	// that runs after this finds the published listener. Start path, once.
+	if w.abandonedAtStart() {
+		w.releaseFailedInit() // closes the listener, as the failure sites below do
+		w.ready <- errAbandonedStart
+		return
+	}
 
 	// celeris#656: from here until ready, a failure must close what this
 	// worker has created. shutdown is the only other code that closes a
@@ -3310,6 +3319,9 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 	now := mono.Now()
 	for range len(w.conns) {
+		if w.abandoned.Load() {
+			return // Abandon has shut the listener down: what is queued is reset
+		}
 		// At the connection limit nothing is taken: what is queued is reset by
 		// the close, as the drain of a pause does not go past Config.MaxConns.
 		if w.limiter != nil && !w.limiter.TryAcquire() {
@@ -3335,9 +3347,44 @@ func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 			w.errs.AcceptFailed(errno)
 			return
 		}
+		if h := acceptPauseSeam.Load(); h != nil {
+			(*h)()
+		}
+		// celeris#1573, as the shutdown drain's accept pass
+		// (drainQueueAtShutdown): an Engine.Abandon that has run walked the conn
+		// table and shut the listener down, and what this pass registers after
+		// that is in no table it read. Read the mark before the registration (no
+		// OnConnect call, no table entry) and again after it, which is the read
+		// that decides; a marked pass closes what it took and ends. This pass runs
+		// once per pause close, never per request.
+		if w.abandoned.Load() {
+			closeFD(newFD)
+			if w.limiter != nil {
+				w.releaseConn()
+			}
+			return
+		}
+		n0 := len(w.liveConns)
 		w.onAcceptedFD(ctx, newFD, now, false)
+		if w.abandoned.Load() {
+			w.closeConnsFrom(n0)
+			return
+		}
 	}
 }
+
+// abandonedAtStart reads the mark once, at the worker's start, after its
+// listener is published (celeris#1573). A call and not an inlined load, so that
+// runLoop's body (its inlining report included) carries nothing for it.
+//
+//go:noinline
+func (w *Worker) abandonedAtStart() bool { return w.abandoned.Load() }
+
+// acceptPauseSeam is called by acceptQueuedOnPause after each accept4 and
+// before the connection is registered (celeris#1573): a test that blocks in it
+// makes an Abandon run between the two. One atomic load per connection of a
+// pause close's pass; nil outside tests.
+var acceptPauseSeam atomic.Pointer[func()]
 
 // acceptRetry reports whether a synchronous accept4 failure is a transient
 // one to retry in place (ECONNABORTED, counted in AcceptCancelled; EINTR, not

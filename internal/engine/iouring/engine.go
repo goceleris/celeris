@@ -4,6 +4,7 @@ package iouring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -155,6 +156,18 @@ type Engine struct {
 	// the hold itself and starts nothing. Declared last, cold, so that no
 	// other field moves.
 	portHold atomic.Pointer[os.File]
+
+	// abandonCalled goes up first thing in Abandon, before it takes any lock
+	// or reads anything, and stays up (celeris#1573). starting is the workers
+	// Listen has created, published (once) before any of them runs. Abandon
+	// stores the flag and then loads starting; Listen stores starting and then
+	// loads the flag: one of the two always sees the other, so a worker that is
+	// not yet in e.workers (Listen publishes it after every worker is ready) is
+	// either marked and walked by Abandon, or never started by Listen. Both are
+	// read on the start and shutdown paths only. Declared last, cold, so that no
+	// other field moves.
+	abandonCalled atomic.Bool
+	starting      atomic.Pointer[[]*Worker]
 }
 
 // abandonedHold is the mark Abandon leaves in portHold. It is never a socket
@@ -439,6 +452,18 @@ var portHoldHook func(addr string)
 // hook, nil outside tests.
 var portHoldStoreHook func(addr string)
 
+// listenGapSeam is called by Listen once every worker is ready and before it
+// publishes the workers and the address: the gap in which the workers serve and
+// Abandon, which reads e.workers, would find nothing (celeris#1573). A test
+// that blocks in it makes an Abandon run inside the gap. One atomic load on the
+// start path, nothing else; nil outside tests.
+var listenGapSeam atomic.Pointer[func()]
+
+// errAbandonedStart is what a worker reports as its start when Abandon had run
+// before its listener existed: Listen then returns nil, the shutdown having
+// given up on it already.
+var errAbandonedStart = errors.New("io_uring: abandoned before the worker started")
+
 // Listen starts the io_uring engine and blocks until context is canceled.
 func (e *Engine) Listen(ctx context.Context) error {
 	// If a listener was provided (StartWithListener), use its bound address
@@ -457,6 +482,14 @@ func (e *Engine) Listen(ctx context.Context) error {
 		}
 		_ = e.cfg.Listener.Close()
 		e.cfg.Listener = nil
+	}
+
+	// Abandon ran before Listen started (celeris#1573): the shutdown gave up on
+	// it and its context is cancelled. Create nothing: with a port 0 the hold
+	// below says the same (portHold), with a fixed port nothing else would, and
+	// a worker would bind the port after Start returned.
+	if e.abandonCalled.Load() {
+		return nil
 	}
 
 	// celeris#895: decide a port 0 once, before any worker binds. Every
@@ -556,6 +589,19 @@ func (e *Engine) Listen(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("worker init: %w", err)
 	}
+	// Reachable by Abandon before any worker runs, and the flag read after it
+	// (Dekker with Abandon's Store of the flag and Load of starting): an Abandon
+	// that ran first finds the flag up and no worker is started; one that runs
+	// later finds the workers, marks them and shuts their listeners and conns
+	// down, whatever state each worker has reached. e.workers stays as it was:
+	// every other reader of it expects ready workers.
+	e.starting.Store(&workers)
+	if e.abandonCalled.Load() {
+		for _, w := range workers {
+			w.shutdown()
+		}
+		return nil
+	}
 
 	// Inner context allows canceling workers if any fail during init.
 	innerCtx, innerCancel := context.WithCancel(ctx)
@@ -587,6 +633,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 			// A worker failed to create its ring. Cancel all workers.
 			innerCancel()
 			wg.Wait()
+			if initErr == errAbandonedStart {
+				return nil
+			}
 			return initErr
 		}
 	}
@@ -621,6 +670,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 		return fmt.Errorf("io_uring: no worker could report the address it bound for %s", e.cfg.Addr)
 	}
 
+	if h := listenGapSeam.Load(); h != nil {
+		(*h)()
+	}
 	e.mu.Lock()
 	e.tier = tier
 	e.workers = workers
@@ -759,10 +811,31 @@ func fallbackTier(current TierStrategy) TierStrategy {
 // refused, and its connection is closed.
 // Idempotent; never waits for a worker or a handler.
 func (e *Engine) Abandon() {
+	// Before anything is read or taken (celeris#1573): Listen reads this after
+	// it publishes the workers it created, and a worker reads its own mark after
+	// it published its listener. Each pair is a Dekker pair on atomics: either
+	// the other side sees this Store, or this side sees what the other published.
+	// What each interleaving does, for the Abandoner promise "before, during or
+	// after Listen":
+	//   before Listen: Listen finds the flag (at its start, or after it created
+	//     the workers) and starts nothing, so no listener exists;
+	//   during Listen, before the workers are created: the same, at the second
+	//     read;
+	//   during, between creating and publishing (starting): the workers are
+	//     marked here, their listeners (published by each worker as it creates the
+	//     socket) and conn tables are shut down here; a worker whose listener does
+	//     not exist yet finds the mark when it has created it, and ends;
+	//   during, after every worker is ready but before e.workers is published
+	//     (the gap): the same, workers and listeners reached through starting;
+	//   after Listen: through e.workers, as before.
+	e.abandonCalled.Store(true)
 	e.abandonPortHold()
 	e.mu.Lock()
 	workers := e.workers
 	e.mu.Unlock()
+	if s := e.starting.Load(); s != nil {
+		workers = *s // every worker Listen created, a superset of e.workers
+	}
 	// First: a worker that reaches its shutdown drain from here on ends at
 	// once and serves nothing more (Worker.abandoned, celeris#1573).
 	for _, w := range workers {
@@ -774,20 +847,24 @@ func (e *Engine) Abandon() {
 	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
 		port = tcp.Port
 	}
-	if port == 0 {
-		return // not listening (yet): Listen's own unwind needs no handler
-	}
 	var total abandon.Counts
 	// The same SHUT_RD for every worker's listener, before any table is read:
 	// the listener leaves the SO_REUSEPORT group and the address is free at
-	// once, whatever else is still open.
+	// once, whatever else is still open. The port of a worker's own listener is
+	// published with it, so this works before the address is.
 	for _, w := range workers {
 		if w == nil {
 			continue
 		}
 		if r := w.listenRef.Load(); r != nil {
-			total = total.Add(abandon.Shutdown(r.fd, r.ino, port))
+			if port == 0 {
+				port = r.port
+			}
+			total = total.Add(abandon.Shutdown(r.fd, r.ino, r.port))
 		}
+	}
+	if port == 0 {
+		return // nothing listens yet: a worker that creates its listener finds the mark
 	}
 	for _, w := range workers {
 		if w != nil {
