@@ -32,6 +32,7 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/detect"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/internal/sockopts"
 	"github.com/goceleris/celeris/internal/tcpack"
 	"github.com/goceleris/celeris/internal/wakefd"
@@ -3840,7 +3841,7 @@ func (l *Loop) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	if l.logger != nil {
 		stack = string(debug.Stack())
 		if r != nil {
-			msg = panicText(r)
+			msg = safefmt.Sprint(r)
 		}
 	}
 	if holds.detachMu && !cs.asyncDetachUnlocked {
@@ -3876,21 +3877,6 @@ func (l *Loop) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	// fd from this goroutine — races with drainRead on the
 	// worker's stale l.conns slot).
 	l.enqueueDetach(cs)
-}
-
-// panicText formats a panic value for the abort's log record. fmt recovers
-// a panic out of the value's Error or String method, but only one level deep: a
-// method that panics with a value whose own method panics is re-raised out of
-// Sprint. The abort runs that under detachMu inside a deferred function nothing
-// recovers, so the second level is recovered here, and the type name stands in
-// for the text (celeris#844).
-func panicText(r any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("%T (its Error or String method panicked)", r)
-		}
-	}()
-	return fmt.Sprint(r)
 }
 
 // serveAsync is the dispatch goroutine's loop (see runAsyncHandler). It
