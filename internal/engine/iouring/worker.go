@@ -1033,13 +1033,16 @@ type Worker struct {
 	acceptPoll        bool
 	acceptLimitCancel bool
 
-	// listenIno is the inode of the listen socket the worker last created
-	// (noteListenInode), for Engine.Abandon: it names the socket, not the
-	// descriptor number, which the worker closes and the process reissues on
-	// its own schedule, so a listener already closed is simply not found.
-	// Written on the worker thread when a listener is created, read by Abandon.
-	// Declared last, cold, so that no field moves.
-	listenIno atomic.Uint64
+	// listenRef is the listen socket the worker last created (noteListenSocket),
+	// for Engine.Abandon: its descriptor number and its inode, published
+	// together. Abandon shuts the socket down through a duplicate of the number
+	// that must name the inode (abandon.Shutdown), so a number the worker has
+	// closed and the process has reissued is left alone, and a listener already
+	// closed is simply not found. Written on the worker thread when a listener
+	// is created, read by Abandon. Declared last, cold, so that no field moves;
+	// the pointer takes the place of the inode's 8 bytes, so the struct keeps
+	// its size.
+	listenRef atomic.Pointer[listenRef]
 	// connsClosing is set, under connsMu, at the start of shutdown, before it
 	// closes any connection descriptor and for good: from then on the slots of
 	// w.conns may name numbers that are closed, and the process may have
@@ -3127,7 +3130,14 @@ func (w *Worker) cancelAccept(ctx context.Context, lfd int) {
 					}
 				}
 			default:
-				w.processCQE(ctx, c, now)
+				// A worker Engine.Abandon has marked starts nothing from here
+				// (celeris#1573): an accept completion is closed, not
+				// registered, and a recv completion is retired, not
+				// dispatched. This loop and the drain's accept pass
+				// (drainQueueAtShutdown) are the only places that read the
+				// mark between the cancel's ring enters; neither is on the
+				// serving path.
+				w.processCQEUnlessMarked(ctx, c, now)
 				// The terminal CQE of an accept of THIS descriptor number ends
 				// the wait (celeris#896). Known limit (celeris#884 item 63,
 				// decided 2026-10-12 as a comment, not a fix): a terminal CQE

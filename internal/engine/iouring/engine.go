@@ -739,11 +739,24 @@ func fallbackTier(current TierStrategy) TierStrategy {
 // closed: the descriptor numbers stay the worker's until it closes them itself,
 // after the handlers have returned, so a write a handler makes after this is
 // discarded or refused and cannot reach a socket that was given the same number.
-// The listener is found by its inode (Worker.listenIno), the connections
-// through the conn table under connsMu. Driver connections are not touched.
+// The listeners are shut down FIRST, directly, before any conn table is read
+// (a table of many connections takes time to walk, and a listener left open
+// for all of it queues connections meanwhile): each worker published its
+// listener's descriptor number and inode when it created the socket
+// (Worker.listenRef), and abandon.Shutdown shuts a duplicate down only if the
+// duplicate names that inode. The connections follow, through the conn table
+// under connsMu. Driver connections are not touched.
 // A port 0 hold is closed first, so the port is free to any bind, not only to
 // one with SO_REUSEPORT; one that Listen has not published yet is closed by
 // Listen, which then starts nothing (abandonPortHold).
+//
+// Nothing is started after the return that was not read before it: the mark
+// goes up first, and a worker that is not stuck and takes an accept completion
+// or a queued connection on its stop path (cancelAccept's loop, the drain's
+// accept pass) finds it and closes that connection instead of serving it.
+// A connection in no table Abandon walks is thus never given a recv or a
+// handler; a request a worker had already read may still run, with its writes
+// refused, and its connection is closed.
 // Idempotent; never waits for a worker or a handler.
 func (e *Engine) Abandon() {
 	e.abandonPortHold()
@@ -764,22 +777,26 @@ func (e *Engine) Abandon() {
 	if port == 0 {
 		return // not listening (yet): Listen's own unwind needs no handler
 	}
-	inodes := make(map[uint64]struct{}, len(workers))
 	var total abandon.Counts
+	// The same SHUT_RD for every worker's listener, before any table is read:
+	// the listener leaves the SO_REUSEPORT group and the address is free at
+	// once, whatever else is still open.
 	for _, w := range workers {
 		if w == nil {
 			continue
 		}
-		if ino := w.listenIno.Load(); ino != 0 {
-			inodes[ino] = struct{}{}
+		if r := w.listenRef.Load(); r != nil {
+			total = total.Add(abandon.Shutdown(r.fd, r.ino, port))
 		}
-		total = total.Add(w.abandonConns(port))
 	}
-	l, ok := abandon.ShutdownByInode(inodes, port)
-	total = total.Add(l)
+	for _, w := range workers {
+		if w != nil {
+			total = total.Add(w.abandonConns(port))
+		}
+	}
 	if e.cfg.Logger != nil && total != (abandon.Counts{}) {
 		e.cfg.Logger.Warn("io_uring: Listen had not returned at the shutdown deadline (a handler is still running, or a peer is not taking its response): the listeners are released and the connections shut down, nothing is waited for",
-			"listeners", total.Listeners, "connections", total.Conns, "procfs_readable", ok)
+			"listeners", total.Listeners, "connections", total.Conns)
 	}
 }
 

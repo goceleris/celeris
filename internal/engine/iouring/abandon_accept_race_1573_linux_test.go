@@ -46,8 +46,9 @@ func (h lateStartHandler1573) RouteAsync(_, path string) bool {
 // connection is not in, and shuts the listener down, which does nothing to a
 // socket already accepted); the worker is released.
 //
-// What then happens, read from a trace of this test at the base tier (the
-// accept is the CQ ring's first entry when the worker is released):
+// Without the stop path's check of the abandoned mark, what happened (read
+// from a trace of this test at the base tier; the accept is the CQ ring's first
+// entry when the worker is released) was:
 // cancelAccept's loop dispatches the accept through processCQE, which
 // registers the connection and places its recv; the loop ends in the same
 // pass (the cancel answered that nothing is armed), and stopAccepting returns
@@ -60,6 +61,11 @@ func (h lateStartHandler1573) RouteAsync(_, path string) bool {
 // nothing and an orderly end of stream. On an async route the handler runs on
 // its dispatch goroutine, which writes with unix.Write: if it gets there
 // before that shutdown reaches the socket, its bytes reach the client.
+//
+// Now cancelAccept's loop reads the mark before it dispatches a completion
+// (processCQEUnlessMarked): the accept's descriptor is closed and never
+// registered, so no recv is placed and no handler starts; the client's
+// connection is reset (its request was never read).
 //
 // The two cells are the two routes. Each asserts what the abandon promises:
 // no handler starts after Abandon has returned (the inline cell fails on this

@@ -9,13 +9,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A worker's listener is named, for Engine.Abandon, by its inode, and not by
-// its descriptor number: the number is the worker's, which closes it on its own
-// schedule and which the process then reissues, and the worker's own field for
-// it is written by the worker thread with no lock (the loop reads it on every
-// accept). The inode is recorded where the socket is created, by
-// createListenSocket, so neither the event loop (Worker.run) nor the accept
-// path carries a line for it.
+// A worker's listener is named, for Engine.Abandon, by its descriptor number
+// AND its inode, published together in one atomic pointer (listenRef): the
+// number alone is the worker's, which closes it on its own schedule and which
+// the process then reissues, and the worker's own field for it is written by
+// the worker thread with no lock (the loop reads it on every accept). Abandon
+// duplicates the number and shuts the duplicate down only if it names the
+// published inode (abandon.Shutdown), so a number the worker has closed and the
+// process has reissued is left alone, and one that is still the worker's
+// listener is reached whatever the worker does next. The pair is recorded where
+// the socket is created, by createListenSocket, so neither the event loop
+// (Worker.run) nor the accept path carries a line for it.
 //
 // createListenSocket does not know its worker, but it runs on the worker's own
 // locked OS thread (Worker.run locks it before anything else, and a listener
@@ -41,8 +45,15 @@ func (w *Worker) unregisterListenSink() {
 	listenSinks.CompareAndDelete(unix.Gettid(), weak.Make(w))
 }
 
-// noteListenSocket records the inode of the listen socket fd, just created on
-// the calling thread, as its worker's listener (Worker.listenIno).
+// listenRef is a worker's listener as Engine.Abandon needs it.
+type listenRef struct {
+	fd  int
+	ino uint64
+}
+
+// noteListenSocket records the descriptor and the inode of the listen socket
+// fd, just created on the calling thread, as its worker's listener
+// (Worker.listenRef). A failed fstat publishes nothing.
 func noteListenSocket(fd int) {
 	v, ok := listenSinks.Load(unix.Gettid())
 	if !ok {
@@ -54,6 +65,6 @@ func noteListenSocket(fd int) {
 	}
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) == nil {
-		w.listenIno.Store(st.Ino)
+		w.listenRef.Store(&listenRef{fd: fd, ino: st.Ino})
 	}
 }

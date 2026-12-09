@@ -60,6 +60,9 @@ func (w *Worker) drainQueueAtShutdown(ctx context.Context, lfd int) (queued, acc
 	// One accept4 per queued connection: a retried one (ECONNABORTED, a
 	// connection reset in the queue, or EINTR) uses its turn too.
 	for i := 0; i < queued && accepted < len(w.conns); i++ {
+		if w.abandoned.Load() {
+			break // what is still queued is reset: Abandon has shut the listener down
+		}
 		// At Config.MaxConns nothing more is taken: what is still queued is
 		// reset by the close, as MaxConns refuses it, and as the pause's drain
 		// does (acceptQueuedOnPause). Every connection taken here gives its
@@ -84,7 +87,26 @@ func (w *Worker) drainQueueAtShutdown(ctx context.Context, lfd int) (queued, acc
 			break
 		}
 		accepted++
+		// An Engine.Abandon that has run (celeris#1573; abandon_marked_1573.go):
+		// the connection is closed, not registered, and the pass ends. Abandon
+		// walked the conn table once and shut the listener down; what this pass
+		// registers after that walk is in no table it read. The mark is read
+		// before the registration (no OnConnect call, no table entry) and again
+		// after it, which is the read that decides (the entry is put in the table
+		// before it): a connection registered in between is closed here.
+		if w.abandoned.Load() {
+			closeFD(newFD)
+			if w.limiter != nil {
+				w.releaseConn()
+			}
+			break
+		}
+		n0 := len(w.liveConns)
 		w.onAcceptedFD(ctx, newFD, now, false)
+		if w.abandoned.Load() {
+			w.closeConnsFrom(n0)
+			break
+		}
 	}
 	return queued, accepted, portcheck.AcceptQueueLen(lfd)
 }
