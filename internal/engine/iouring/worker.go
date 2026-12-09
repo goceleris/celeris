@@ -8958,6 +8958,13 @@ func (w *Worker) shutdown() {
 	if h := shutdownEntrySeam.Load(); h != nil {
 		(*h)(w)
 	}
+	// celeris#1573: an Abandon that has run before this point could not walk
+	// the table (connsClosing is up), and the steps below can wait on user code
+	// (the driver onClose callbacks, a handler's detachMu): shut the connections
+	// down now, once, when the mark is up. Shutdown path, once per worker.
+	if w.abandoned.Load() {
+		w.shutLiveConns(len(w.liveConns) - 1)
+	}
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet — and closeAdoptQueue must run before
@@ -8995,7 +9002,7 @@ func (w *Worker) shutdown() {
 				cs.asyncCond.Broadcast()
 				cs.asyncInMu.Unlock()
 			}
-			cs.detachMu.Lock()
+			w.lockDetachAtShutdown(cs, i)
 			endDetachedWrites(cs)
 			cs.detachMu.Unlock()
 		}
@@ -9005,7 +9012,7 @@ func (w *Worker) shutdown() {
 			// down h1State so ProcessH1 in runAsyncHandler isn't still
 			// reading the fields CloseH1 writes.
 			if detached {
-				cs.detachMu.Lock()
+				w.lockDetachAtShutdown(cs, i)
 				// Re-read Detached under the lock (mirrors epoll e100873): skip
 				// CloseH1 if the conn detached while we waited, else we recycle
 				// a Context/stream the middleware goroutine still uses.
