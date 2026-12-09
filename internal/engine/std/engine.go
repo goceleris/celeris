@@ -16,8 +16,10 @@ import (
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/limit"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
+	"github.com/goceleris/celeris/internal/safefmt"
 
 	// golang.org/x/net/http2's Server, ServeConn and ConfigureServer are
 	// deprecated, and their replacement
@@ -275,7 +277,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	if e.cfg.Listener != nil {
 		ln = e.cfg.Listener
 	} else {
-		ln, err = net.Listen("tcp", e.cfg.Addr)
+		// celeris#1589: SO_REUSEPORT when Config.ReusePort is set (Linux; it
+		// is refused elsewhere), and a taken address is refused with an error
+		// that matches ErrAddrInUse as on the native engines.
+		ln, err = portcheck.StdListen(e.cfg.Addr, e.cfg.ReusePort)
 		if err != nil {
 			return fmt.Errorf("listen: %w", err)
 		}
@@ -611,7 +616,16 @@ func (e *Engine) connectCallback(fn func(string), arg string) {
 func (e *Engine) safeCallback(fn func(string), arg string) {
 	defer func() {
 		if r := recover(); r != nil {
-			e.logger.Error("callback panic", "error", r)
+			// An error reads as its Error method says, anything else as fmt
+			// prints it; a value that cannot be printed gets its type
+			// (celeris#1651).
+			var text string
+			if err, ok := r.(error); ok {
+				text = safefmt.Error(err)
+			} else {
+				text = safefmt.Sprint(r)
+			}
+			e.logger.Error("callback panic", "error", text)
 		}
 	}()
 	fn(arg)

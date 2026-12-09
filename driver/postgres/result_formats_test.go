@@ -16,13 +16,13 @@ import (
 	"github.com/goceleris/celeris/internal/driver/postgres/protocol"
 )
 
-// manyCols is n columns of int4 with an inet at every index in inetAt.
-func manyCols(n int, inetAt ...int) []fakeCol {
+// manyCols is n columns of int4 with a point at every index in pointAt.
+func manyCols(n int, pointAt ...int) []fakeCol {
 	cols := make([]fakeCol, n)
 	for i := range cols {
 		cols[i] = cellInt4()
-		if slices.Contains(inetAt, i) {
-			cols[i] = cellInet()
+		if slices.Contains(pointAt, i) {
+			cols[i] = cellPoint()
 		}
 		cols[i].name = fmt.Sprintf("c%d", i)
 	}
@@ -38,7 +38,7 @@ func TestResultFormatsFor(t *testing.T) {
 	for i := range many {
 		many[i] = col(protocol.OIDInt4)
 	}
-	many[7], many[119] = col(oidInet), col(oidInterval)
+	many[7], many[119] = col(oidPoint), col(oidMoney)
 	wantMany := slices.Repeat([]int16{protocol.FormatBinary}, 120)
 	wantMany[7], wantMany[119] = protocol.FormatText, protocol.FormatText
 
@@ -50,11 +50,11 @@ func TestResultFormatsFor(t *testing.T) {
 		{"nil columns", nil, []int16{1}},
 		{"zero columns", []protocol.ColumnDesc{}, []int16{1}},
 		{"one binary column", []protocol.ColumnDesc{col(protocol.OIDInt4)}, []int16{1}},
-		{"one text column", []protocol.ColumnDesc{col(oidInet)}, []int16{0}},
-		{"mixed", []protocol.ColumnDesc{col(protocol.OIDInt4), col(oidInet), col(protocol.OIDText), col(oidInterval)}, []int16{1, 0, 1, 0}},
-		{"all text", []protocol.ColumnDesc{col(oidInet), col(oidNumArr), col(790)}, []int16{0, 0, 0}},
+		{"one text column", []protocol.ColumnDesc{col(oidPoint)}, []int16{0}},
+		{"mixed", []protocol.ColumnDesc{col(protocol.OIDInt4), col(oidPoint), col(protocol.OIDText), col(oidMoney)}, []int16{1, 0, 1, 0}},
+		{"all text", []protocol.ColumnDesc{col(oidPoint), col(oidNumArr), col(790)}, []int16{0, 0, 0}},
 		{"types with a codec stay binary", []protocol.ColumnDesc{col(protocol.OIDNumeric), col(protocol.OIDTimestamptz), col(protocol.OIDUUID), col(protocol.OIDJSONB), col(protocol.OIDInt4Arr), col(protocol.OIDDate)}, []int16{1}},
-		{"an unlisted OID stays binary", []protocol.ColumnDesc{col(oidEnumUser), col(oidInet)}, []int16{1, 0}},
+		{"an unlisted OID stays binary", []protocol.ColumnDesc{col(oidEnumUser), col(oidPoint)}, []int16{1, 0}},
 		{"120 columns", many, wantMany},
 	} {
 		got := resultFormatsFor(tc.cols)
@@ -159,7 +159,7 @@ func wantCodes(t *testing.T, label string, got fakeBind, want []int16) {
 // listed type without a binary decoder and binary in the rest; the unnamed
 // statement asks for binary in all. The cells arrive in the format asked for.
 func TestResultFormatsInBind(t *testing.T) {
-	mixed := []fakeCol{cellInt4(), cellInet(), cellText(), cellInterval(), cellNumArr(), cellEnum()}
+	mixed := []fakeCol{cellInt4(), cellPoint(), cellText(), cellMoney(), cellNumArr(), cellEnum()}
 	many := manyCols(120, 7, 119)
 	manyWant := slices.Repeat([]int16{1}, 120)
 	manyWant[7], manyWant[119] = 0, 0
@@ -169,7 +169,7 @@ func TestResultFormatsInBind(t *testing.T) {
 		codes []int16
 	}{
 		{"one binary column", []fakeCol{cellInt4()}, []int16{1}},
-		{"one text column", []fakeCol{cellInet()}, []int16{0}},
+		{"one text column", []fakeCol{cellPoint()}, []int16{0}},
 		{"zero columns", []fakeCol{}, []int16{1}},
 		{"mixed", mixed, []int16{1, 0, 1, 0, 0, 1}},
 		{"120 columns", many, manyWant},
@@ -181,7 +181,7 @@ func TestResultFormatsInBind(t *testing.T) {
 				t.Fatalf("%s: %d cells, %d names, want %d columns", label, len(dest), len(names), len(tc.cols))
 			}
 			for i, c := range tc.cols {
-				if c.oid != oidInet && c.oid != oidInterval && c.oid != oidNumArr {
+				if c.oid != oidPoint && c.oid != oidMoney && c.oid != oidNumArr {
 					continue
 				}
 				want := c.text
@@ -282,7 +282,7 @@ func TestResultFormatsNoRowDescription(t *testing.T) {
 // The formats are computed when the statement is prepared and reused by every
 // execution: the cached statement's slice is the one every Bind sends.
 func TestResultFormatsComputedOncePerPrepare(t *testing.T) {
-	s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4(), cellInet()} })
+	s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4(), cellPoint()} })
 	c, ctx := openFormatConn(t, s, true, 16)
 	q := "SELECT * FROM t WHERE id = $1"
 	for range 3 {
@@ -312,7 +312,7 @@ func TestResultFormatsComputedOncePerPrepare(t *testing.T) {
 
 // A statement whose server-side copy is lost is prepared again, and the formats
 // follow the description the new statement has: a column that was int4 and is
-// now inet (a schema change between the two) comes back in text, for the
+// now point (a schema change between the two) comes back in text, for the
 // explicit statement and its next calls, and for the cache.
 func TestResultFormatsRecomputedOnReprepare(t *testing.T) {
 	q := "SELECT c FROM t WHERE id = $1"
@@ -327,13 +327,13 @@ func TestResultFormatsRecomputedOnReprepare(t *testing.T) {
 	drainOne(t, rows, err)
 	wantCodes(t, "before the change", s.lastBind(t), []int16{1})
 
-	s.setCols(func(string) []fakeCol { return []fakeCol{cellInet()} })
+	s.setCols(func(string) []fakeCol { return []fakeCol{cellPoint()} })
 	s.lose(ps.prep.Name)
 	rows, err = ps.QueryContext(ctx, oneArg)
 	dest, _ := drainOne(t, rows, err)
 	wantCodes(t, "after the re-prepare", s.lastBind(t), []int16{0})
-	if got, _ := dest[0].([]byte); string(got) != "192.168.1.5/24" {
-		t.Errorf("after the re-prepare: %q, want the text of the inet", dest[0])
+	if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+		t.Errorf("after the re-prepare: %q, want the text of the point", dest[0])
 	}
 	if s.parseCount() != 2 {
 		t.Errorf("parses = %d, want 2 (prepare and re-prepare)", s.parseCount())
@@ -342,14 +342,14 @@ func TestResultFormatsRecomputedOnReprepare(t *testing.T) {
 	rows, err = ps.QueryContext(ctx, oneArg)
 	dest, _ = drainOne(t, rows, err)
 	wantCodes(t, "next call of the handle", s.lastBind(t), []int16{0})
-	if got, _ := dest[0].([]byte); string(got) != "192.168.1.5/24" {
-		t.Errorf("next call of the handle: %q, want the text of the inet", dest[0])
+	if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+		t.Errorf("next call of the handle: %q, want the text of the point", dest[0])
 	}
 	rows, err = c.QueryContext(ctx, q, oneArg)
 	dest, _ = drainOne(t, rows, err)
 	wantCodes(t, "cached call", s.lastBind(t), []int16{0})
-	if got, _ := dest[0].([]byte); string(got) != "192.168.1.5/24" {
-		t.Errorf("cached call: %q, want the text of the inet", dest[0])
+	if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+		t.Errorf("cached call: %q, want the text of the point", dest[0])
 	}
 }
 
@@ -373,7 +373,7 @@ func TestResultFormatsCachedPlanChangedDropsTheStatement(t *testing.T) {
 		t.Fatalf("another error dropped the statement: cached=%v parses=%d", ok, s.parseCount())
 	}
 
-	s.setCols(func(string) []fakeCol { return []fakeCol{cellInet()} })
+	s.setCols(func(string) []fakeCol { return []fakeCol{cellPoint()} })
 	s.failNext(prep.Name, "0A000")
 	if _, err := c.QueryContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
 		t.Fatalf("got %v, want the 0A000 error", err)
@@ -384,12 +384,313 @@ func TestResultFormatsCachedPlanChangedDropsTheStatement(t *testing.T) {
 	rows, err = c.QueryContext(ctx, q, oneArg)
 	dest, _ := drainOne(t, rows, err)
 	wantCodes(t, "after 0A000", s.lastBind(t), []int16{0})
-	if got, _ := dest[0].([]byte); string(got) != "192.168.1.5/24" {
-		t.Errorf("after 0A000: %q, want the text of the inet", dest[0])
+	if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+		t.Errorf("after 0A000: %q, want the text of the point", dest[0])
 	}
 	if s.parseCount() != 2 {
 		t.Errorf("parses = %d, want 2", s.parseCount())
 	}
+}
+
+// openFormatConnDirect is openFormatConn for a connection that bypasses the
+// event loop (the direct path of a pool without WithStreaming).
+func openFormatConnDirect(t *testing.T, s *fakeFormatServer, autoCache bool, cacheSize int) (*pgConn, context.Context) {
+	t.Helper()
+	host, port := startFakeFormatPG(t, s)
+	dsn := DSN{Host: host, Port: port, User: "u", Options: Options{SSLMode: "disable", StatementCacheSize: cacheSize, AutoCacheStatements: autoCache}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	c, err := dialDirectConn(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c, ctx
+}
+
+// The cold-cache sibling of the test above: the first call on a connection
+// prepares the statement, and a schema change that commits between that Parse
+// and the call's Bind makes the server answer the Bind with SQLSTATE 0A000. The
+// call returns the error (the race is real: Parse and Bind are two requests),
+// and the statement is dropped exactly as on a cache hit: it is not cached
+// after the call, the next call prepares it again and succeeds, and the
+// connection fails once, not twice. The event loop and the direct path run the
+// same branch.
+func TestResultFormatsFreshStatementPlanChangedDropsTheStatement(t *testing.T) {
+	q := "SELECT c FROM t WHERE id = $1"
+	for _, tc := range []struct {
+		name string
+		open func(*testing.T, *fakeFormatServer, bool, int) (*pgConn, context.Context)
+	}{
+		{"loop", openFormatConn},
+		{"direct", openFormatConnDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4()} })
+			c, ctx := tc.open(t, s, true, 16)
+
+			// The description of the first Parse is int4; the Bind then meets the
+			// new type.
+			s.failNextAny("0A000")
+			rows, err := c.QueryContext(ctx, q, oneArg)
+			if !isCachedPlanChanged(err) {
+				t.Fatalf("first call: got %v, want the 0A000 error", err)
+			}
+			if rows != nil {
+				_ = rows.Close()
+			}
+			s.setCols(func(string) []fakeCol { return []fakeCol{cellPoint()} })
+			failures := 1
+			if _, ok := c.stmtCache.get(q); ok {
+				t.Error("the statement is still cached after the 0A000 of its first call")
+			}
+
+			// The calls after it: the first of them prepares the query again and
+			// every one reads the point in text.
+			for i := range 3 {
+				rows, err := c.QueryContext(ctx, q, oneArg)
+				if isCachedPlanChanged(err) {
+					failures++
+					t.Errorf("call %d after the failure: got %v, want a success", i+2, err)
+					continue
+				}
+				dest, _ := drainOne(t, rows, err)
+				wantCodes(t, "after the 0A000", s.lastBind(t), []int16{0})
+				if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+					t.Errorf("call %d after the failure: %q, want the text of the point", i+2, dest[0])
+				}
+				if i == 0 && s.parseCount() != 2 {
+					t.Errorf("parses = %d after the call that follows the failure, want 2 (prepare and prepare again)", s.parseCount())
+				}
+			}
+			if failures > 1 {
+				t.Errorf("the connection failed %d times with 0A000, want at most one", failures)
+			}
+			if s.parseCount() != 2 {
+				t.Errorf("parses = %d, want 2", s.parseCount())
+			}
+		})
+	}
+}
+
+// The same for a write: an INSERT ... RETURNING run through Exec is auto-cached
+// like a query, and the server answers its Bind with 0A000 when the plan's
+// result type changed under it. Fresh or cached, the statement is dropped by
+// the call that meets the error, so the connection fails once.
+func TestExecFreshStatementPlanChangedDropsTheStatement(t *testing.T) {
+	q := "INSERT INTO t (c) VALUES ($1) RETURNING c"
+	for _, tc := range []struct {
+		name string
+		open func(*testing.T, *fakeFormatServer, bool, int) (*pgConn, context.Context)
+	}{
+		{"loop", openFormatConn},
+		{"direct", openFormatConnDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFakeFormatServer(func(string) []fakeCol { return nil })
+			c, ctx := tc.open(t, s, true, 16)
+
+			s.failNextAny("0A000")
+			if _, err := c.ExecContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
+				t.Fatalf("first call: got %v, want the 0A000 error", err)
+			}
+			if _, ok := c.stmtCache.get(q); ok {
+				t.Error("the statement is still cached after the 0A000 of its first call")
+			}
+			for i := range 3 {
+				if _, err := c.ExecContext(ctx, q, oneArg); err != nil {
+					t.Fatalf("call %d after the failure: %v, want a success", i+2, err)
+				}
+				if i == 0 && s.parseCount() != 2 {
+					t.Errorf("parses = %d after the call that follows the failure, want 2", s.parseCount())
+				}
+			}
+			if s.parseCount() != 2 {
+				t.Errorf("parses = %d, want 2", s.parseCount())
+			}
+		})
+	}
+}
+
+// A cached write that meets 0A000 (ALTER TABLE changed the result type of its
+// RETURNING list after it was prepared) is dropped by the call that meets the
+// error: the connection fails once, not on every call.
+func TestExecCachedPlanChangedDropsTheStatement(t *testing.T) {
+	q := "INSERT INTO t (c) VALUES ($1) RETURNING c"
+	for _, tc := range []struct {
+		name string
+		open func(*testing.T, *fakeFormatServer, bool, int) (*pgConn, context.Context)
+	}{
+		{"loop", openFormatConn},
+		{"direct", openFormatConnDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFakeFormatServer(func(string) []fakeCol { return nil })
+			c, ctx := tc.open(t, s, true, 16)
+			if _, err := c.ExecContext(ctx, q, oneArg); err != nil {
+				t.Fatal(err)
+			}
+			prep, ok := c.stmtCache.get(q)
+			if !ok {
+				t.Fatal("the statement is not cached")
+			}
+			s.failAlways(prep.Name, "0A000")
+			failures := 0
+			for i := range 4 {
+				_, err := c.ExecContext(ctx, q, oneArg)
+				switch {
+				case isCachedPlanChanged(err):
+					failures++
+					if _, ok := c.stmtCache.get(q); ok {
+						t.Errorf("call %d: the statement is still cached after its 0A000", i+1)
+					}
+				case err != nil:
+					t.Fatalf("call %d: %v", i+1, err)
+				}
+			}
+			if failures != 1 {
+				t.Errorf("%d calls failed with 0A000, want 1 (the call that met it)", failures)
+			}
+			if s.parseCount() != 2 {
+				t.Errorf("parses = %d, want 2 (prepare and prepare again)", s.parseCount())
+			}
+		})
+	}
+}
+
+// A Prepare handle whose server copy is lost prepares the statement again and
+// caches it; when that fresh statement meets 0A000 (a schema change between its
+// Parse and Bind) it is dropped like any other fresh statement, and the handle
+// prepares it again on its next call.
+func TestPreparedHandleReprepareMeetsPlanChanged(t *testing.T) {
+	q := "SELECT c FROM t WHERE id = $1"
+	s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4()} })
+	c, ctx := openFormatConn(t, s, true, 16)
+	st, err := c.PrepareContext(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := st.(*pgStmt)
+	rows, err := ps.QueryContext(ctx, oneArg)
+	drainOne(t, rows, err)
+
+	s.failNext(ps.prep.Name, "26000")
+	s.failNext(ps.prep.Name, "0A000")
+	if _, err := ps.QueryContext(ctx, oneArg); !isCachedPlanChanged(err) {
+		t.Fatalf("got %v, want the 0A000 error", err)
+	}
+	if _, ok := c.stmtCache.get(q); ok {
+		t.Error("the statement prepared again is still cached after its 0A000")
+	}
+	if s.parseCount() != 2 {
+		t.Errorf("parses = %d, want 2", s.parseCount())
+	}
+}
+
+// The same for a write run through a Prepare handle.
+func TestPreparedHandleExecReprepareMeetsPlanChanged(t *testing.T) {
+	q := "INSERT INTO t (c) VALUES ($1) RETURNING c"
+	s := newFakeFormatServer(func(string) []fakeCol { return nil })
+	c, ctx := openFormatConn(t, s, true, 16)
+	st, err := c.PrepareContext(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := st.(*pgStmt)
+	if _, err := ps.ExecContext(ctx, oneArg); err != nil {
+		t.Fatal(err)
+	}
+
+	s.failNext(ps.prep.Name, "26000")
+	s.failNext(ps.prep.Name, "0A000")
+	if _, err := ps.ExecContext(ctx, oneArg); !isCachedPlanChanged(err) {
+		t.Fatalf("got %v, want the 0A000 error", err)
+	}
+	if _, ok := c.stmtCache.get(q); ok {
+		t.Error("the statement prepared again is still cached after its 0A000")
+	}
+	if s.parseCount() != 2 {
+		t.Errorf("parses = %d, want 2", s.parseCount())
+	}
+}
+
+// A Prepare handle and the cached path share one server statement. When the
+// cached path meets 0A000 and drops it (the cache entry and the server's copy),
+// the handle's next call finds the name closed (26000), prepares the query again
+// under its name and succeeds, and the cache holds that statement again: the
+// handle fails never, the connection fails once.
+func TestPreparedHandleRecoversAfterTheCachedPathDropsTheStatement(t *testing.T) {
+	t.Run("exec", func(t *testing.T) {
+		q := "INSERT INTO t (c) VALUES ($1) RETURNING c"
+		s := newFakeFormatServer(func(string) []fakeCol { return nil })
+		c, ctx := openFormatConn(t, s, true, 16)
+		st, err := c.PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := st.(*pgStmt)
+		if _, err := ps.ExecContext(ctx, oneArg); err != nil {
+			t.Fatal(err)
+		}
+		if cached, ok := c.stmtCache.get(q); !ok || cached != ps.prep {
+			t.Fatal("the handle and the cache do not share the statement")
+		}
+
+		s.failNext(ps.prep.Name, "0A000")
+		if _, err := c.ExecContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
+			t.Fatalf("cached call: got %v, want the 0A000 error", err)
+		}
+		if _, ok := c.stmtCache.get(q); ok {
+			t.Fatal("the statement is still cached after the 0A000")
+		}
+		if _, err := ps.ExecContext(ctx, oneArg); err != nil {
+			t.Fatalf("the handle after the drop: %v, want a success", err)
+		}
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d, want 2 (prepare and the handle's prepare again)", s.parseCount())
+		}
+		if cached, ok := c.stmtCache.get(q); !ok || cached.Name != ps.prep.Name {
+			t.Error("the statement the handle prepared again is not cached")
+		}
+		if _, err := c.ExecContext(ctx, q, oneArg); err != nil {
+			t.Fatalf("the cached path after the handle: %v", err)
+		}
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d, want 2", s.parseCount())
+		}
+	})
+	t.Run("query", func(t *testing.T) {
+		q := "SELECT c FROM t WHERE id = $1"
+		s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4()} })
+		c, ctx := openFormatConn(t, s, true, 16)
+		st, err := c.PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := st.(*pgStmt)
+		rows, err := ps.QueryContext(ctx, oneArg)
+		drainOne(t, rows, err)
+
+		s.setCols(func(string) []fakeCol { return []fakeCol{cellPoint()} })
+		s.failNext(ps.prep.Name, "0A000")
+		if _, err := c.QueryContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
+			t.Fatalf("cached call: got %v, want the 0A000 error", err)
+		}
+		rows, err = ps.QueryContext(ctx, oneArg)
+		dest, _ := drainOne(t, rows, err)
+		wantCodes(t, "the handle after the drop", s.lastBind(t), []int16{0})
+		if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+			t.Errorf("the handle after the drop: %q, want the text of the point", dest[0])
+		}
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d, want 2", s.parseCount())
+		}
+		rows, err = c.QueryContext(ctx, q, oneArg)
+		drainOne(t, rows, err)
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d after the cached path, want 2", s.parseCount())
+		}
+	})
 }
 
 // A statement evicted from the cache is prepared again by the next call, and
@@ -403,12 +704,12 @@ func TestResultFormatsRecomputedAfterEviction(t *testing.T) {
 	wantCodes(t, "qa before", s.lastBind(t), []int16{1})
 	rows, err = c.QueryContext(ctx, qb, oneArg) // evicts qa
 	drainOne(t, rows, err)
-	s.setCols(func(string) []fakeCol { return []fakeCol{cellInterval()} })
+	s.setCols(func(string) []fakeCol { return []fakeCol{cellMoney()} })
 	rows, err = c.QueryContext(ctx, qa, oneArg) // prepared again
 	dest, _ := drainOne(t, rows, err)
 	wantCodes(t, "qa after", s.lastBind(t), []int16{0})
-	if got, _ := dest[0].([]byte); string(got) != "1 day" {
-		t.Errorf("qa after: %q, want the text of the interval", dest[0])
+	if got, _ := dest[0].([]byte); string(got) != "$1.00" {
+		t.Errorf("qa after: %q, want the text of the money", dest[0])
 	}
 }
 
@@ -417,7 +718,7 @@ func TestResultFormatsRecomputedAfterEviction(t *testing.T) {
 // (auto_cache_statements=false) still asks for binary and keeps its error and
 // its raw bytes.
 func TestResultFormatsThroughPoolAndDatabaseSQL(t *testing.T) {
-	s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4(), cellInet()} })
+	s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4(), cellPoint()} })
 	host, port := startFakeFormatPG(t, s)
 	base := "postgres://u@" + net.JoinHostPort(host, port) + "/?sslmode=disable"
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -440,17 +741,17 @@ func TestResultFormatsThroughPoolAndDatabaseSQL(t *testing.T) {
 				var n int64
 				var str string
 				err := p.QueryRow(ctx, q, 1).Scan(&n, &str)
-				if cached && (err != nil || n != 7 || str != "192.168.1.5/24") {
+				if cached && (err != nil || n != 7 || str != "(1,2)") {
 					t.Errorf("cached: n=%d str=%q err=%v, want 7 and the text", n, str, err)
 				}
-				if !cached && (err == nil || !strings.Contains(err.Error(), "inet")) {
-					t.Errorf("unnamed: str=%q err=%v, want the error naming inet", str, err)
+				if !cached && (err == nil || !strings.Contains(err.Error(), "point")) {
+					t.Errorf("unnamed: str=%q err=%v, want the error naming point", str, err)
 				}
 				var b []byte
 				if err := p.QueryRow(ctx, q, 1).Scan(new(int64), &b); err != nil {
 					t.Fatal(err)
 				}
-				want := map[bool][]byte{true: cellInet().text, false: cellInet().bin}[cached]
+				want := map[bool][]byte{true: cellPoint().text, false: cellPoint().bin}[cached]
 				if !bytes.Equal(b, want) {
 					t.Errorf("%s *[]byte: %q, want %q", name, b, want)
 				}
@@ -472,9 +773,9 @@ func TestResultFormatsThroughPoolAndDatabaseSQL(t *testing.T) {
 				if err := db.QueryRowContext(ctx, q, 1).Scan(new(int64), &ns); err != nil {
 					t.Fatal(err)
 				}
-				want := cellInet().text
+				want := cellPoint().text
 				if !cached {
-					want = cellInet().bin
+					want = cellPoint().bin
 				}
 				if str != string(want) || ns.String != string(want) {
 					t.Errorf("%s: *string %q NullString %q, want %q", name, str, ns.String, want)
@@ -491,7 +792,7 @@ func TestResultFormatsThroughPoolAndDatabaseSQL(t *testing.T) {
 			if err := st.QueryRowContext(ctx, 1).Scan(new(int64), &str); err != nil {
 				t.Fatal(err)
 			}
-			if str != string(cellInet().text) {
+			if str != string(cellPoint().text) {
 				t.Errorf("prepared: *string %q, want the text", str)
 			}
 		})

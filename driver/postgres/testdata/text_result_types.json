@@ -14,11 +14,6 @@
       "array": false
     },
     {
-      "oid": 26,
-      "name": "oid",
-      "array": false
-    },
-    {
       "oid": 27,
       "name": "tid",
       "array": false
@@ -84,11 +79,6 @@
       "array": true
     },
     {
-      "oid": 650,
-      "name": "cidr",
-      "array": false
-    },
-    {
       "oid": 651,
       "name": "cidr[]",
       "array": true
@@ -104,11 +94,6 @@
       "array": true
     },
     {
-      "oid": 774,
-      "name": "macaddr8",
-      "array": false
-    },
-    {
       "oid": 775,
       "name": "macaddr8[]",
       "array": true
@@ -122,16 +107,6 @@
       "oid": 791,
       "name": "money[]",
       "array": true
-    },
-    {
-      "oid": 829,
-      "name": "macaddr",
-      "array": false
-    },
-    {
-      "oid": 869,
-      "name": "inet",
-      "array": false
     },
     {
       "oid": 1002,
@@ -224,11 +199,6 @@
       "array": true
     },
     {
-      "oid": 1083,
-      "name": "time",
-      "array": false
-    },
-    {
       "oid": 1115,
       "name": "timestamp[]",
       "array": true
@@ -249,11 +219,6 @@
       "array": true
     },
     {
-      "oid": 1186,
-      "name": "interval",
-      "array": false
-    },
-    {
       "oid": 1187,
       "name": "interval[]",
       "array": true
@@ -262,11 +227,6 @@
       "oid": 1231,
       "name": "numeric[]",
       "array": true
-    },
-    {
-      "oid": 1266,
-      "name": "timetz",
-      "array": false
     },
     {
       "oid": 1270,

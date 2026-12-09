@@ -261,16 +261,18 @@ func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64) {
 		return true, l.burst - 1, reset
 	}
 
-	// Refill tokens. Clamp elapsed to zero to handle clock step-backs (NTP).
-	elapsed := float64(now-b.lastFill) / float64(time.Second)
-	if elapsed < 0 {
-		elapsed = 0
+	// Refill and move lastFill only forward. now was read before the lock,
+	// so it can be older than lastFill (another request took the lock
+	// first); moving lastFill back would refill that span a second time.
+	// A stale request spends from the tokens already there.
+	if now > b.lastFill {
+		elapsed := float64(now-b.lastFill) / float64(time.Second)
+		b.tokens += elapsed * l.rps
+		if b.tokens > float64(l.burst) {
+			b.tokens = float64(l.burst)
+		}
+		b.lastFill = now
 	}
-	b.tokens += elapsed * l.rps
-	if b.tokens > float64(l.burst) {
-		b.tokens = float64(l.burst)
-	}
-	b.lastFill = now
 
 	if b.tokens < 1 {
 		remaining := 0

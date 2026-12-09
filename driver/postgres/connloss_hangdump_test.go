@@ -1,0 +1,569 @@
+package postgres
+
+// The evidence a connloss iteration leaves when it hangs.
+//
+// The Windows portable-fallback job has failed a few times with one shape: a
+// TestConnLossPartialReadyIsError cell (rst=true) whose call ends at its own 5 s
+// context ("iter N: hang: context deadline exceeded"), and nothing in the log
+// says which side still held the connection open. This file is the recorder
+// that answers it. It is test code only: the driver is not touched, and a
+// passing iteration prints nothing.
+//
+// What is recorded, per iteration:
+//
+//   - the fake server's events (an hangLog): every accepted connection with the
+//     peer address (the driver's local port), every message read, the delay
+//     before the reply, the write of the reply with the count written and its
+//     error, the SetLinger and Close calls with their errors, the end of each
+//     handler, each with its time since the iteration began;
+//   - the call's own start and return, with the error it returned;
+//   - at the watchdog (hangLead before the call's own context ends) and again
+//     when the call returns: the operating system's view of the sockets of the
+//     iteration (netstat or ss, the rows of the two ports), the pool's counters
+//     and the goroutines that belong to the driver or to the tests.
+//
+// The driver's side of the socket is not wrapped: the driver dials its own
+// connection (a *net.TCPConn it type-asserts), and there is no hook to hand it
+// another one without a product line. Its side is read from the socket table
+// (ESTABLISHED, CLOSE_WAIT or no row at all for the driver's local port), from
+// the goroutine stacks (a read, the cancel exchange) and from the error and the
+// time the call returned with.
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	// hangLead is how long before the call's own context ends the watchdog takes
+	// the first snapshot: the hung state, not the state after the cancel exchange.
+	hangLead = 500 * time.Millisecond
+	// hangLogMax bounds the events of one iteration; more are counted, not kept.
+	hangLogMax = 200
+	// hangStackBytes bounds the goroutine text of one snapshot.
+	hangStackBytes = 16 << 10
+	// hangStackLines bounds the lines kept of one goroutine.
+	hangStackLines = 24
+	// hangSockRows bounds the socket rows of one snapshot.
+	hangSockRows = 16
+)
+
+// hangEvent is one thing a server goroutine (or the test) did.
+type hangEvent struct {
+	at   time.Time
+	conn int // the accepted connection's number, 0 for the test's own events
+	what string
+	n, m int
+	err  error
+	note string
+}
+
+// hangLog is the event log of one iteration. The fake server's goroutines append
+// to it and the test goroutine and the watchdog read it, so every access holds
+// mu; start, conns and the pointer itself are set before the server serves.
+type hangLog struct {
+	start   time.Time
+	conns   atomic.Int32
+	mu      sync.Mutex
+	ev      []hangEvent
+	dropped int
+}
+
+func newHangLog() *hangLog {
+	return &hangLog{start: time.Now(), ev: make([]hangEvent, 0, 24)}
+}
+
+// nextConn numbers an accepted connection (1, 2, ...); nil gives 0.
+func (l *hangLog) nextConn() int {
+	if l == nil {
+		return 0
+	}
+	return int(l.conns.Add(1))
+}
+
+// add appends an event; it is a no-op on a nil log, so a server without one
+// pays a nil check.
+func (l *hangLog) add(conn int, what string, n, m int, err error, note string) {
+	if l == nil {
+		return
+	}
+	now := time.Now()
+	l.mu.Lock()
+	if len(l.ev) < hangLogMax {
+		l.ev = append(l.ev, hangEvent{at: now, conn: conn, what: what, n: n, m: m, err: err, note: note})
+	} else {
+		l.dropped++
+	}
+	l.mu.Unlock()
+}
+
+// snapshot copies the events and the count of those dropped.
+func (l *hangLog) snapshot() ([]hangEvent, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]hangEvent(nil), l.ev...), l.dropped
+}
+
+// ports is the set of TCP ports of the iteration: the fake server's listening
+// port, which the test sets, and the peer port of every accepted connection (the
+// driver's local port).
+func (l *hangLog) ports(listen string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(addr string) {
+		if _, p, err := net.SplitHostPort(addr); err == nil && p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	add(listen)
+	l.mu.Lock()
+	for _, e := range l.ev {
+		if e.what == "accept" {
+			add(e.note)
+		}
+	}
+	l.mu.Unlock()
+	return out
+}
+
+// hangSnap is what the watchdog (and the return) takes of the process.
+type hangSnap struct {
+	at         time.Time
+	goroutines int // runtime.NumGoroutine at that moment
+	stacks     string
+	shown      int // the goroutine blocks kept
+	total      int // the goroutine blocks of the process
+	sockets    string
+	pool       string
+}
+
+// hangWatch watches one call. It is armed right before the call, stopped when
+// the call returns, and holds no goroutine of its own beyond the timer: the
+// timer's function runs only when the call is still going hangLead before its
+// context ends.
+type hangWatch struct {
+	label  string // the subtest's name
+	iter   int
+	log    *hangLog
+	listen string
+	pool   func() string // the pool's counters, safe to call from any goroutine
+	begin  time.Time     // the call began
+	end    time.Time     // the call returned
+	gid    string        // the number of the goroutine that makes the call
+	timer  *time.Timer
+	done   chan struct{} // closed when the timer function ended
+	mid    hangSnap      // written by the timer function before done closes
+}
+
+// newHangWatch makes the log of one iteration; the server is given log().
+func newHangWatch(label string, iter int) *hangWatch {
+	return &hangWatch{label: label, iter: iter, log: newHangLog()}
+}
+
+// arm starts the watchdog for a call whose context lasts timeout from now. It
+// must be called right before the call; listen is the fake server's address and
+// pool a function that prints the pool's counters.
+func (w *hangWatch) arm(timeout time.Duration, listen string, pool func() string) {
+	w.listen, w.pool = listen, pool
+	w.done = make(chan struct{})
+	w.begin = time.Now()
+	w.gid = hangGoroutineID()
+	w.log.add(0, "call begin", 0, 0, nil, "goroutine "+w.gid)
+	w.timer = time.AfterFunc(timeout-hangLead, func() {
+		defer close(w.done)
+		w.mid = w.take()
+	})
+}
+
+// finish is called when the call returned err. It stops the watchdog (and waits
+// for its snapshot when it already started), and prints one block through t.Logf
+// when the call was still running at the watchdog or failed: a call that ended
+// as the test expects prints nothing.
+func (w *hangWatch) finish(t *testing.T, err error, failed bool) {
+	w.end = time.Now()
+	w.log.add(0, "call returned", 0, 0, err, "")
+	fired := !w.timer.Stop()
+	var ret hangSnap
+	if fired || failed {
+		ret = w.take()
+	}
+	if fired {
+		<-w.done
+	}
+	if !fired && !failed {
+		return
+	}
+	t.Logf("%s", w.render(err, fired, ret))
+}
+
+// take reads the process now.
+func (w *hangWatch) take() hangSnap {
+	s := hangSnap{at: time.Now(), goroutines: runtime.NumGoroutine()}
+	s.stacks, s.shown, s.total = hangStacks(hangStackBytes, w.gid)
+	if w.pool != nil {
+		s.pool = w.pool()
+	}
+	s.sockets = hangSockets(w.log.ports(w.listen))
+	return s
+}
+
+func (w *hangWatch) render(err error, fired bool, ret hangSnap) string {
+	var b bytes.Buffer
+	rel := func(t time.Time) string {
+		return fmt.Sprintf("+%8.3fms", float64(t.Sub(w.log.start))/float64(time.Millisecond))
+	}
+	fmt.Fprintf(&b, "HANGDUMP %s iter %d\n", w.label, w.iter)
+	fmt.Fprintf(&b, "  call: began %s, returned %s (%.3f s), the watchdog was still waiting for it: %v, err: %v (%T)\n",
+		rel(w.begin), rel(w.end), w.end.Sub(w.begin).Seconds(), fired, err, err)
+	fmt.Fprintf(&b, "  GOOS %s, GOMAXPROCS %d, fake server %s, ports of the iteration %v\n",
+		runtime.GOOS, runtime.GOMAXPROCS(0), w.listen, w.log.ports(w.listen))
+	b.WriteString("  client side: the driver dials its own socket and it is not wrapped; read its state from the sockets and goroutines below, and from the call's error and return time above\n")
+	ev, dropped := w.log.snapshot()
+	fmt.Fprintf(&b, "  server and call events (%d, %d dropped; sN is the Nth accepted connection: s1 the driver's, s2 the cancel exchange):\n", len(ev), dropped)
+	for _, e := range ev {
+		fmt.Fprintf(&b, "    %s %s", rel(e.at), hangConnName(e.conn))
+		fmt.Fprintf(&b, " %s", e.what)
+		if e.m != 0 || e.n != 0 {
+			fmt.Fprintf(&b, " %d/%d", e.n, e.m)
+		}
+		if e.note != "" {
+			fmt.Fprintf(&b, " %s", e.note)
+		}
+		if e.err != nil {
+			fmt.Fprintf(&b, " err=%v", e.err)
+		}
+		b.WriteByte('\n')
+	}
+	if fired {
+		w.renderSnap(&b, "the call was still running "+hangLead.String()+" before its context ended", w.mid, rel)
+	}
+	if ret.at != (time.Time{}) {
+		w.renderSnap(&b, "the call returned", ret, rel)
+	}
+	return b.String()
+}
+
+func (w *hangWatch) renderSnap(b *bytes.Buffer, title string, s hangSnap, rel func(time.Time) string) {
+	fmt.Fprintf(b, "  snapshot at %s: %s\n", rel(s.at), title)
+	if s.pool != "" {
+		fmt.Fprintf(b, "    pool: %s\n", s.pool)
+	}
+	fmt.Fprintf(b, "    sockets of the iteration's ports (state of the driver's local port: ESTABLISHED = no reset or close reached it; no row = closed):\n%s", s.sockets)
+	fmt.Fprintf(b, "    goroutines: %d in the process, %d blocks, %d shown (the driver's and the tests'; parked parallel tests left out; the cells that run beside this one are in it):\n%s", s.goroutines, s.total, s.shown, s.stacks)
+}
+
+// hangGoroutineID is the number of the calling goroutine, from its own stack
+// header ("goroutine 64 [running]:").
+func hangGoroutineID() string {
+	var b [32]byte
+	n := runtime.Stack(b[:], false)
+	id := bytes.TrimPrefix(b[:n], []byte("goroutine "))
+	if i := bytes.IndexByte(id, ' '); i > 0 {
+		id = id[:i]
+	}
+	return string(id)
+}
+
+// hangCompact shortens a goroutine block to one line per frame: the function
+// without its arguments and the file with one directory and the line.
+func hangCompact(blk string) string {
+	lines := strings.Split(blk, "\n")
+	var out []string
+	for i := 0; i < len(lines); i++ {
+		ln := lines[i]
+		if i == 0 || strings.HasPrefix(ln, "created by ") {
+			out = append(out, ln)
+			if strings.HasPrefix(ln, "created by ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
+				out = append(out, "\t"+hangShortFile(lines[i+1]))
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(ln, "\t") {
+			continue // a file line not taken with its function
+		}
+		fn := ln
+		if j := strings.LastIndex(fn, "("); j > 0 && strings.HasSuffix(fn, ")") {
+			fn = fn[:j]
+		}
+		if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
+			fn += "  " + hangShortFile(lines[i+1])
+			i++
+		}
+		out = append(out, "\t"+fn)
+	}
+	if len(out) > hangStackLines {
+		out = append(out[:hangStackLines], "\t...")
+	}
+	return strings.Join(out, "\n")
+}
+
+// hangShortFile is "dir/file.go:line" of a stack's file line.
+func hangShortFile(ln string) string {
+	ln = strings.TrimSpace(ln)
+	if j := strings.Index(ln, " +0x"); j > 0 {
+		ln = ln[:j]
+	}
+	if j := strings.LastIndex(ln, "/"); j > 0 {
+		if k := strings.LastIndex(ln[:j], "/"); k >= 0 {
+			return ln[k+1:]
+		}
+	}
+	return ln
+}
+
+func hangConnName(n int) string {
+	if n == 0 {
+		return "test"
+	}
+	return fmt.Sprintf("s%d", n)
+}
+
+// hangStacks returns the stacks of the goroutines that belong to the driver or to
+// the tests, at most limit bytes of them, the driver's own frames first, with the
+// number of goroutine blocks kept and the number the process has. The block of
+// goroutine gid (the one making the call) comes first and is marked. A frame is
+// one line: see hangCompact.
+func hangStacks(limit int, gid string) (string, int, int) {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		if len(buf) >= 16<<20 {
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	blocks := strings.Split(strings.TrimSpace(string(buf)), "\n\n")
+	type kept struct {
+		prio int
+		text string
+	}
+	var keep []kept
+	for _, blk := range blocks {
+		if strings.Contains(blk, "testing.(*T).Parallel") || strings.Contains(blk, "hangStacks") {
+			continue
+		}
+		prio := -1
+		for _, ln := range strings.Split(blk, "\n") {
+			if !strings.HasPrefix(ln, "\t") {
+				continue
+			}
+			switch {
+			case strings.Contains(ln, "/driver/") && !strings.Contains(ln, "_test.go"):
+				prio = 0
+			case strings.Contains(ln, "_test.go") && prio < 0:
+				prio = 1
+			}
+			if prio == 0 {
+				break
+			}
+		}
+		if prio < 0 {
+			continue
+		}
+		text := hangCompact(blk)
+		if gid != "" && strings.HasPrefix(blk, "goroutine "+gid+" [") {
+			prio, text = -1, "<<< the goroutine of the call >>>\n"+text
+		}
+		keep = append(keep, kept{prio, text})
+	}
+	sort.SliceStable(keep, func(i, j int) bool { return keep[i].prio < keep[j].prio })
+	var out strings.Builder
+	shown := 0
+	for _, k := range keep {
+		if out.Len()+len(k.text) > limit {
+			break
+		}
+		out.WriteString(k.text)
+		out.WriteString("\n\n")
+		shown++
+	}
+	if shown < len(keep) {
+		fmt.Fprintf(&out, "(%d more goroutine blocks of the driver or the tests left out for size)\n", len(keep)-shown)
+	}
+	return out.String(), shown, len(blocks)
+}
+
+// hangTCPStates are the state names netstat and ss print.
+var hangTCPStates = map[string]bool{
+	"ESTABLISHED": true, "ESTAB": true, "LISTEN": true, "LISTENING": true, "SYN_SENT": true, "SYN-SENT": true,
+	"SYN_RECV": true, "SYN_RECEIVED": true, "SYN-RECV": true, "FIN_WAIT_1": true, "FIN_WAIT_2": true,
+	"FIN-WAIT-1": true, "FIN-WAIT-2": true, "FIN_WAIT1": true, "FIN_WAIT2": true, "TIME_WAIT": true,
+	"TIME-WAIT": true, "CLOSE_WAIT": true, "CLOSE-WAIT": true, "CLOSING": true, "LAST_ACK": true,
+	"LAST-ACK": true, "CLOSED": true,
+}
+
+// hangSockets returns the rows of the operating system's TCP table that name one
+// of ports, from netstat (ss on Linux), and the number of rows per state. A
+// failure to read the table is reported in the text, never an error: this runs
+// only when an iteration hangs.
+func hangSockets(ports []string) string {
+	var name string
+	var args []string
+	switch runtime.GOOS {
+	case "windows":
+		name, args = "netstat", []string{"-ano", "-p", "TCP"}
+	case "linux":
+		name, args = "ss", []string{"-tan"}
+	default:
+		// "-p tcp" prints nothing under some macOS shells; "-f inet" lists the same rows.
+		name, args = "netstat", []string{"-an", "-f", "inet"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).Output()
+	if err != nil && len(out) == 0 {
+		return fmt.Sprintf("      (%s %s failed: %v)\n", name, strings.Join(args, " "), err)
+	}
+	return hangFilterSockets(string(out), ports)
+}
+
+// hangFilterSockets keeps the header and the rows of out (a netstat or ss
+// listing) that name one of ports on a loopback address, and counts all rows by
+// state. When out has no TCP row at all it says so with what it did read, so
+// that a listing in a format this does not know is visible in the dump.
+func hangFilterSockets(out string, ports []string) string {
+	states := map[string]int{}
+	var rows, header []string
+	for _, ln := range strings.Split(strings.ReplaceAll(out, "\r", ""), "\n") {
+		f := strings.Fields(ln)
+		if len(f) == 0 {
+			continue
+		}
+		if strings.Contains(ln, "Local Address") {
+			header = append(header, ln)
+			continue
+		}
+		for _, s := range f {
+			if hangTCPStates[strings.ToUpper(s)] {
+				states[strings.ToUpper(s)]++
+				break
+			}
+		}
+		for _, f1 := range f {
+			if !strings.Contains(f1, "127.0.0.1") && !strings.Contains(f1, "[::1]") {
+				continue
+			}
+			hit := false
+			for _, p := range ports {
+				if strings.HasSuffix(f1, ":"+p) || strings.HasSuffix(f1, "."+p) {
+					hit = true
+				}
+			}
+			if hit {
+				rows = append(rows, ln)
+				break
+			}
+		}
+	}
+	var b strings.Builder
+	for _, h := range header {
+		fmt.Fprintf(&b, "      %s\n", strings.TrimSpace(h))
+	}
+	for i, r := range rows {
+		if i == hangSockRows {
+			fmt.Fprintf(&b, "      (%d more rows left out)\n", len(rows)-i)
+			break
+		}
+		fmt.Fprintf(&b, "      %s\n", strings.TrimSpace(r))
+	}
+	if len(rows) == 0 {
+		b.WriteString("      (no row names a port of the iteration)\n")
+	}
+	if len(states) == 0 {
+		first, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+		fmt.Fprintf(&b, "      (the listing has no TCP state at all: %d bytes read, first line %q)\n", len(out), first)
+	}
+	keys := make([]string, 0, len(states))
+	for k := range states {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b.WriteString("      all rows by state:")
+	for _, k := range keys {
+		fmt.Fprintf(&b, " %s=%d", k, states[k])
+	}
+	b.WriteByte('\n')
+	return b.String()
+}
+
+// The recorder's own tests: they print nothing, they only check.
+
+func TestHangDumpSocketRows(t *testing.T) {
+	const windows = "\r\nActive Connections\r\n\r\n  Proto  Local Address          Foreign Address        State           PID\r\n" +
+		"  TCP    127.0.0.1:50110        0.0.0.0:0              LISTENING       4242\r\n" +
+		"  TCP    127.0.0.1:50123        127.0.0.1:50110        ESTABLISHED     4242\r\n" +
+		"  TCP    127.0.0.1:50999        127.0.0.1:50998        TIME_WAIT       0\r\n"
+	const darwin = "Active Internet connections (including servers)\n" +
+		"Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n" +
+		"tcp4       0      0  127.0.0.1.50123        127.0.0.1.50110        CLOSE_WAIT\n" +
+		"tcp4       0      0  127.0.0.1.50999        127.0.0.1.50998        TIME_WAIT\n"
+	const ss = "State   Recv-Q  Send-Q   Local Address:Port    Peer Address:Port\n" +
+		"ESTAB   0       0        127.0.0.1:50123       127.0.0.1:50110\n" +
+		"TIME-WAIT 0     0        127.0.0.1:50999       127.0.0.1:50998\n"
+	for _, c := range []struct {
+		name, in string
+		want     []string
+		not      []string
+	}{
+		{"windows", windows, []string{"50123", "ESTABLISHED=1", "TIME_WAIT=1", "LISTENING=1", "50110"}, []string{"50999        127.0.0.1:50998"}},
+		{"darwin", darwin, []string{"127.0.0.1.50123", "CLOSE_WAIT=1"}, []string{"50998        TIME_WAIT"}},
+		{"ss", ss, []string{"127.0.0.1:50123", "ESTAB=1"}, []string{"50999"}},
+		{"empty", "Proto/ID Flags Local Address Foreign Address (state)\n", []string{"no TCP state at all"}, nil},
+	} {
+		got := hangFilterSockets(c.in, []string{"50123", "50110"})
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q missing from\n%s", c.name, w, got)
+			}
+		}
+		for _, w := range c.not {
+			if strings.Contains(got, w) {
+				t.Errorf("%s: %q must not be in\n%s", c.name, w, got)
+			}
+		}
+	}
+}
+
+// TestHangDumpRender fires the watchdog at once, reads the block it renders for a
+// call that did not end, and checks that it holds what the dump is for and stays
+// bounded; a call that ends in time stops the timer and takes no snapshot.
+func TestHangDumpRender(t *testing.T) {
+	w := newHangWatch("unit", 0)
+	w.log.add(1, "accept", 0, 0, nil, "127.0.0.1:50123")
+	w.log.add(1, "Write reply", 10, 20, nil, "ccPartial")
+	w.arm(hangLead, "127.0.0.1:50110", func() string { return "pool-counters" })
+	<-w.done
+	if w.mid.goroutines == 0 || w.mid.pool != "pool-counters" || w.mid.stacks == "" {
+		t.Fatalf("the watchdog took no snapshot: %+v", w.mid)
+	}
+	out := w.render(context.DeadlineExceeded, true, w.take())
+	for _, want := range []string{"HANGDUMP unit iter 0", "s1 accept", "Write reply 10/20", "pool-counters", "the goroutine of the call", "was still running", "the call returned"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the block:\n%s", want, out)
+		}
+	}
+	if len(out) > 80<<10 {
+		t.Errorf("the block is %d bytes", len(out))
+	}
+	q := newHangWatch("quiet", 0)
+	q.arm(time.Hour, "127.0.0.1:1", nil)
+	if !q.timer.Stop() {
+		t.Fatal("a call that ends in time found the watchdog fired")
+	}
+}
