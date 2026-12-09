@@ -63,8 +63,9 @@ jobs:
   # PostgreSQL matrix
   #
   # Versions pinned to the latest patch of each supported major line:
-  #   14.22, 15.17, 16.13, 17.9, 18.3.
-  # Older majors are out of upstream support windows; 18.3 is the latest.
+  #   14.22, 15.17, 16.13, 17.9, 18.3, 19.0.
+  # Older majors are out of upstream support windows. 19.0 is the newest
+  # major; the steps that run on one version only stay on 18.3.
   # ------------------------------------------------------------------
   postgres-matrix:
     name: Postgres ${{ matrix.pg }} Conformance
@@ -73,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ["14.22", "15.17", "16.13", "17.9", "18.3"]
+        pg: ["14.22", "15.17", "16.13", "17.9", "18.3", "19.0"]
     services:
       postgres:
         image: postgres:${{ matrix.pg }}
@@ -103,11 +104,20 @@ jobs:
         run: >-
           go test -tags postgres -race -count=1 -timeout=300s
           ./test/conformance/postgres/...
-      # Rows streamed on the real event loop (64 rows or more): infinity and a real 9999-12-31 23:59:59 into a string.
+      # Rows streamed on the real event loop (64 rows or more): infinity and a real 9999-12-31 23:59:59 into a string;
+      # the eight binary-to-text decoders (time, timetz, interval, inet, cidr, macaddr, macaddr8, oid) against the
+      # server's own text, and a native *[]byte of them holding the wire bytes streamed as buffered. Each must RUN
+      # and PASS by name (a wrong tag or a missing DSN makes a test skip, and a skip is not coverage).
       - name: Streamed rows (event loop)
-        run: >-
-          go test -tags postgres -race -count=1 -timeout=300s
-          -run TestStreamedInfinityAgainstServer ./driver/postgres/
+        run: |
+          set -o pipefail
+          go test -tags postgres -race -count=1 -timeout=300s -v \
+            -run 'TestStreamedInfinityAgainstServer|TestStreamedDecodedTypesAgainstServer|TestStreamedNativeBytesAreWireBytesOfTheEight' \
+            ./driver/postgres/ 2>&1 | tee streamed.log
+          for t in TestStreamedInfinityAgainstServer TestStreamedDecodedTypesAgainstServer TestStreamedNativeBytesAreWireBytesOfTheEight; do
+            grep -q -- "^--- PASS: $t " streamed.log || { echo "::error::$t did not run and pass"; exit 1; }
+          done
+          if grep -qE '^[[:space:]]*--- SKIP' streamed.log; then echo "::error::a streamed-rows test skipped"; exit 1; fi
       # A database/sql Connector WithEngine on a started epoll, io_uring or adaptive server, called from inline and
       # async handlers (the server used to stop answering): every cell of the table completes its requests.
       - name: Connector on a started server

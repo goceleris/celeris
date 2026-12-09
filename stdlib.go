@@ -1,9 +1,11 @@
 package celeris
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine/std"
@@ -31,6 +33,32 @@ const maxToHandlerBodySize = maxBodySize
 // 400, anything else with 500, with the response headers the handler set before
 // returning it. There is no Server here, so no custom error handler
 // ([Server.OnError]) runs. A panic is answered 500 as before.
+//
+// A handler that calls [Context.Detach] is served as the celeris server serves
+// it: the returned handler's ServeHTTP does not return until done is called,
+// and the Context is released (its OnRelease functions run, and it goes back
+// to the pool) only then. Its goroutine writes the response through
+// [Context.StreamWriter], which ToHandler supports, while net/http still holds
+// the request. A request whose context ends while ServeHTTP waits ends the
+// wait the way it does on the router: [Context.Context] is cancelled with it,
+// and a function given to [Context.SetWSDetachClose] runs, so a goroutine that
+// watches either calls done; ServeHTTP returns once done is called. A done
+// that is never called keeps ServeHTTP from returning (celeris#1615):
+// http.Server.Close ends the wait that way (it cancels the request's context),
+// Shutdown does not (it waits for active requests). The http.Server's
+// WriteTimeout still applies to a detached response here (the std engine
+// lifts it for a detached stream; under ToHandler the server is yours).
+//
+// A StreamWriter call made once the request is over (the handler returned
+// without Detach, or done was called) returns [ErrStreamEnded] and sends
+// nothing, as on the std engine: net/http's ResponseWriter must not be used
+// after ServeHTTP returns. The calls are serialized, and one in progress when
+// the request ends is cut by a write deadline in the past. If the
+// http.ResponseWriter in front of ToHandler cannot take a deadline (a wrapper
+// that does not unwrap to the server's own), such a call is waited for: with no
+// WriteTimeout and a client that stays connected and reads nothing, ServeHTTP
+// then does not return. Streaming after the request is over is misuse; keep
+// WriteTimeout set, or let such wrappers unwrap.
 //
 // This is the reverse of [Adapt] / [AdaptFunc] which wrap net/http handlers
 // for use inside celeris.
@@ -100,18 +128,53 @@ func ToHandler(h HandlerFunc) http.Handler {
 		c.startTime = time.Now()
 		defer func() {
 			if rv := recover(); rv != nil {
-				if !rw.flushed {
-					c.statusCode = 500
-					w.WriteHeader(500)
-					_, _ = w.Write([]byte("Internal Server Error"))
+				// A detached Context's response is its goroutine's.
+				if !c.detached {
+					// The handler is over: a writer it left to a goroutine
+					// is refused before the 500 is written (toStdlibGuarded.end).
+					if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
+						g.end(true)
+					}
+					if !rw.flushed {
+						c.statusCode = 500
+						w.WriteHeader(500)
+						_, _ = w.Write([]byte("Internal Server Error"))
+					}
 				}
+			}
+			// A detached Context is its goroutine's until done is called, as
+			// on the router (recoverAndRelease): the release runs its
+			// OnRelease functions (middleware/jwt's token and claims and
+			// middleware/session's session go back to their pools) and puts
+			// the Context back into the pool, so it waits for done, and so
+			// does ServeHTTP, because the goroutine writes through w
+			// (celeris#1615).
+			if c.detached {
+				<-c.detachDone
+			}
+			// Before ServeHTTP returns, every later StreamWriter call is
+			// refused, and one in progress is cut (toStdlibGuarded.end): net/http's
+			// writer must not be used once ServeHTTP has returned.
+			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
+				g.end(true)
 			}
 			releaseContext(c)
 		}()
 
 		c.handlers = []HandlerFunc{h}
-		if err := c.Next(); err != nil {
-			if !rw.flushed {
+		err := c.Next()
+		if !c.detached {
+			// As on the std engine: once the handler has returned, a
+			// StreamWriter it left to a goroutine (no Detach) is refused,
+			// before the error answer below is written.
+			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
+				g.end(true)
+			}
+		}
+		if err != nil {
+			// A detached Context's response is its goroutine's: it may be
+			// writing it now.
+			if !c.detached && !rw.flushed {
 				// ToHandler has no Server, so no custom error handler: the
 				// error is answered as the default error handling answers it,
 				// headers set before the error included.
@@ -122,13 +185,96 @@ func ToHandler(h HandlerFunc) http.Handler {
 }
 
 // toStdlibResponseWriter adapts http.ResponseWriter to stream.ResponseWriter
-// for use in ToHandler.
+// for use in ToHandler. It is 24 bytes, as it was before it could stream, and a
+// plain request (one that never takes a StreamWriter and never detaches) runs
+// its WriteResponse with plain stores, no lock, no defer and no atomic, and its
+// end of request is one inlined type test.
 type toStdlibResponseWriter struct {
+	// w is net/http's writer, or, once the writer can escape the handler,
+	// that writer wrapped in its guard (escape).
 	w       http.ResponseWriter
-	flushed bool
+	flushed bool // the response has begun; under the guard once there is one
+}
+
+// toStdlibGuarded is the writer of a ToHandler request whose StreamWriter can
+// be held by another goroutine. It orders the calls into net/http with each
+// other and with the end of the request, as the std engine's guarded writer
+// does (internal/engine/std detachedWriter, celeris#1571): net/http's
+// ResponseWriter allows neither two calls at once nor any call once ServeHTTP
+// has returned. mu is held across each call; over refuses every later
+// StreamWriter call with stream.ErrStreamEnded (celeris#1615).
+type toStdlibGuarded struct {
+	http.ResponseWriter
+	mu   sync.Mutex
+	over bool
+}
+
+// Unwrap lets http.NewResponseController reach net/http's writer.
+func (g *toStdlibGuarded) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
+// pastWriteDeadline cuts a write a goroutine is parked in (toStdlibGuarded.end).
+var pastWriteDeadline = time.Unix(1, 0)
+
+// escape wraps the writer in its guard where it can first be handed to another
+// goroutine: when the handler takes its StreamWriter (StreamTaken) or detaches
+// (StreamDetachedOn), both on the handler's goroutine, which is ServeHTTP's.
+// Idempotent.
+func (rw *toStdlibResponseWriter) escape() {
+	if _, ok := rw.w.(*toStdlibGuarded); !ok {
+		rw.w = &toStdlibGuarded{ResponseWriter: rw.w}
+	}
+}
+
+// StreamTaken (stream.TakeNotifier) runs when the handler takes its
+// StreamWriter, on the handler's goroutine: from here a goroutine may hold the
+// writer, so it is guarded.
+func (rw *toStdlibResponseWriter) StreamTaken() { rw.escape() }
+
+// toStdlibGuarded.end refuses every later StreamWriter call. ToHandler calls
+// it when the handler has returned without Detach (as the std engine's
+// handlerReturned), or when a detached handler's done has been called, and
+// again before ServeHTTP returns, each time behind a type test of rw.w written
+// in ToHandler itself: a writer that never escaped has nothing to refuse, so a
+// plain request pays that test and makes no call. rw.flushed is read there
+// after the call, which orders a guarded writer's calls before the read.
+//
+// end sets over. A call in progress then holds mu: with cut it is cut at once,
+// as on std, by a write deadline in the past (a call inside net/http at that
+// moment is misuse by definition, and ServeHTTP must not wait for a client that
+// reads nothing); end then waits for that call to come out of net/http and
+// refuses what follows. A writer that cannot take a deadline
+// (http.ErrNotSupported) is waited for.
+func (g *toStdlibGuarded) end(cut bool) {
+	if cut && !g.mu.TryLock() {
+		_ = http.NewResponseController(g.ResponseWriter).SetWriteDeadline(pastWriteDeadline)
+		g.mu.Lock()
+	} else if !cut {
+		g.mu.Lock()
+	}
+	g.over = true
+	g.mu.Unlock()
+}
+
+// StreamDetachedOn (stream.DetachOnNotifier) runs when the handler detaches.
+// The writer is guarded, and, as on the std engine, a function given to
+// [Context.SetWSDetachClose] from then on runs when the request's context ends
+// (the client went away), so a detached goroutine that watches for it can stop
+// and call done (celeris#1615). The stream's context is bound to the request's
+// and ends with it; ServeHTTP's release ends it too, after done. Set here, not
+// for every request: the hook is a closure, an allocation only a detached
+// request pays.
+func (rw *toStdlibResponseWriter) StreamDetachedOn(s *stream.Stream) {
+	rw.escape()
+	ctx := s.Context()
+	s.OnWSDetachClose = func(fn func()) { context.AfterFunc(ctx, fn) }
 }
 
 func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, headers [][2]string, body []byte) error {
+	if g, ok := rw.w.(*toStdlibGuarded); ok {
+		// Ordered with the streaming calls of the request (not refused by
+		// over: this is the handler's answer, or ToHandler's own).
+		return rw.writeResponseGuarded(g, status, headers, body)
+	}
 	h := rw.w.Header()
 	for _, hdr := range headers {
 		h.Add(hdr[0], hdr[1])
@@ -146,3 +292,95 @@ func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, he
 	}
 	return nil
 }
+
+func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, status int, headers [][2]string, body []byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w := g.ResponseWriter
+	h := w.Header()
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
+	if len(body) > 0 && h.Get("Content-Length") == "" {
+		h.Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	w.WriteHeader(status)
+	rw.flushed = true
+	if len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
+}
+
+// WriteHeader, Write, Flush and Close make the writer a stream.Streamer, so
+// [Context.StreamWriter] works under ToHandler, a detached goroutine's
+// included (celeris#1615). Each holds the guard across its call into net/http
+// and returns stream.ErrStreamEnded once the request is over (see end): a
+// StreamWriter kept past the handler without Detach, or used after done,
+// behaves as on the std engine. Context.StreamWriter guards every writer it
+// hands out first (StreamTaken, or StreamDetachedOn for a detached Context),
+// so a call on an unguarded writer is refused. Close flushes; net/http ends
+// the response when ServeHTTP returns.
+func (rw *toStdlibResponseWriter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.over {
+		return stream.ErrStreamEnded
+	}
+	h := g.Header()
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
+	g.WriteHeader(status)
+	rw.flushed = true
+	return nil
+}
+
+func (rw *toStdlibResponseWriter) Write(_ *stream.Stream, data []byte) error {
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.over {
+		return stream.ErrStreamEnded
+	}
+	// A body written without WriteHeader has started the response (200).
+	rw.flushed = true
+	_, err := g.Write(data)
+	return err
+}
+
+func (rw *toStdlibResponseWriter) Flush(_ *stream.Stream) error {
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.over {
+		return stream.ErrStreamEnded
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+		return nil
+	}
+	// A wrapping writer that offers only Unwrap.
+	_ = http.NewResponseController(g.ResponseWriter).Flush()
+	return nil
+}
+
+func (rw *toStdlibResponseWriter) Close(s *stream.Stream) error { return rw.Flush(s) }
+
+var (
+	_ stream.TakeNotifier     = (*toStdlibResponseWriter)(nil)
+	_ stream.DetachOnNotifier = (*toStdlibResponseWriter)(nil)
+)
