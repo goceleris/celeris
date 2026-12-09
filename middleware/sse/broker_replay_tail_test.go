@@ -43,6 +43,56 @@ func (h *hookPager) sinceLimit(ctx context.Context, id string, limit int) (repla
 	return pg, err
 }
 
+// hookSince is the same over a store's Since alone: a store that has only Since
+// (an in-tree store behind a wrapper that hides its paged read).
+type hookSince struct {
+	ReplayStore
+	reads atomic.Int64
+	hook  func(n int64)
+	after func(n int64, ctx context.Context, id string, err error)
+}
+
+func (h *hookSince) Since(ctx context.Context, id string) ([]Event, error) {
+	n := h.reads.Add(1)
+	if h.hook != nil {
+		h.hook(n)
+	}
+	evs, err := h.ReplayStore.Since(ctx, id)
+	if h.after != nil {
+		h.after(n, ctx, id, err)
+	}
+	return evs, err
+}
+
+// tailArm is a store whose reads can be hooked: the ring and the KV store as
+// pagers, and the ring with Since only.
+type tailArm struct {
+	name  string
+	st    ReplayStore
+	reads func() int64
+	set   func(hook func(int64), after func(int64))
+}
+
+func tailArms(t *testing.T) []tailArm {
+	ring := newHookPager(NewRingBuffer(100))
+	kv := newHookPager(newKVStoreT(t, 1000))
+	since := &hookSince{ReplayStore: NewRingBuffer(100)}
+	pagerSet := func(h *hookPager) func(func(int64), func(int64)) {
+		return func(hook func(int64), after func(int64)) {
+			h.hook = hook
+			h.after = func(n int64, _ context.Context, _ string, _ error) { after(n) }
+		}
+	}
+	return []tailArm{
+		{"ring", ring, ring.reads.Load, pagerSet(ring)},
+		{"kv", kv, kv.reads.Load, pagerSet(kv)},
+		{"ring-since-only", since, since.reads.Load, func(hook func(int64), after func(int64)) {
+			since.hook = hook
+			since.after = func(n int64, _ context.Context, _ string, _ error) { after(n) }
+		}},
+	}
+}
+
 // storeHead is the newest id an in-tree store holds (0: none).
 func storeHead(st ReplayStore) int {
 	switch s := st.(type) {
@@ -109,48 +159,55 @@ func firstGap(g []int) int {
 // nothing is dropped and no policy runs: the subscriber goes back to catching up
 // and reads them from the store. Store 1..5, Last-Event-ID 3.
 func TestBrokerReplayTailOverflowGoesBackToCatchingUp(t *testing.T) {
-	for _, pol := range []string{"default-drop", "close"} {
-		t.Run(pol, func(t *testing.T) {
-			h := newHookPager(NewRingBuffer(100))
-			cfg := BrokerConfig{ReplayStore: h, SubscriberBuffer: 4}
-			var policyRuns atomic.Int64
-			if pol == "close" {
-				cfg.OnSlowSubscriber = func(*Client, *PreparedEvent) BrokerPolicy {
-					policyRuns.Add(1)
-					return BrokerPolicyClose
-				}
-			}
-			b := NewBroker(cfg)
-			defer b.Close()
-			for range 5 {
-				b.Publish(Event{Data: "x"})
-			}
-			h.after = func(n int64, _ context.Context, _ string, _ error) {
-				if n == 1 { // Subscribe's read (4, 5): 6, 7 are recorded, not offered
-					for range 2 {
-						b.Publish(Event{Data: "x"})
+	for _, pol := range []string{"default-drop", "close", "remove"} {
+		for _, arm := range tailArms(t) {
+			t.Run(pol+"/"+arm.name, func(t *testing.T) {
+				cfg := BrokerConfig{ReplayStore: arm.st, SubscriberBuffer: 4}
+				var policyRuns atomic.Int64
+				if pol != "default-drop" {
+					answer := BrokerPolicyClose
+					if pol == "remove" {
+						answer = BrokerPolicyRemove
+					}
+					cfg.OnSlowSubscriber = func(*Client, *PreparedEvent) BrokerPolicy {
+						policyRuns.Add(1)
+						return answer
 					}
 				}
-			}
-			h.hook = func(n int64) {
-				if n == 2 { // the fence read (fence 7): 8..17 are offered to a queue of 4
-					for range 10 {
-						b.Publish(Event{Data: "x"})
-					}
+				b := NewBroker(cfg)
+				defer b.Close()
+				for range 5 {
+					b.Publish(Event{Data: "x"})
 				}
-			}
-			j := join(t, b, "3")
-			waitIDs(j, 5*time.Second, func(g []int) bool { return len(g) >= 8 || b.SubscriberCount() == 0 })
-			b.Publish(Event{Data: "end"}) // 18
-			g, ok := waitIDs(j, 5*time.Second, lastIs(18))
-			t.Logf("%s: reads %d wire %v dropped %d closed %d policy runs %d replayErrors %d subs %d", pol, h.reads.Load(), g, b.DroppedEvents(), b.ClosedSubscribers(), policyRuns.Load(), b.ReplayErrors(), b.SubscriberCount())
-			if !ok || !slices.Equal(g, seq(4, 18)) {
-				t.Fatalf("%s: wire %v, want 4..18 once each and in order (dropped %d, closed %d)", pol, g, b.DroppedEvents(), b.ClosedSubscribers())
-			}
-			if b.DroppedEvents() != 0 || policyRuns.Load() != 0 || b.ClosedSubscribers() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
-				t.Fatalf("%s: dropped %d, policy runs %d, closed %d, replayErrors %d, subs %d: want 0, 0, 0, 0, 1", pol, b.DroppedEvents(), policyRuns.Load(), b.ClosedSubscribers(), b.ReplayErrors(), b.SubscriberCount())
-			}
-		})
+				arm.set(func(n int64) {
+					if n == 2 { // the fence read (fence 7): 8..17 are offered to a queue of 4
+						for range 10 {
+							b.Publish(Event{Data: "x"})
+						}
+					}
+				}, func(n int64) {
+					if n == 1 { // Subscribe's read (4, 5): 6, 7 are recorded, not offered
+						for range 2 {
+							b.Publish(Event{Data: "x"})
+						}
+					}
+				})
+				j := join(t, b, "3")
+				waitIDs(j, 5*time.Second, func(g []int) bool { return len(g) >= 8 || b.SubscriberCount() == 0 })
+				b.Publish(Event{Data: "end"}) // 18
+				g, ok := waitIDs(j, 5*time.Second, lastIs(18))
+				t.Logf("%s/%s: reads %d wire %v dropped %d closed %d removed %d policy runs %d replayErrors %d subs %d", pol, arm.name, arm.reads(), g, b.DroppedEvents(), b.ClosedSubscribers(), b.RemovedSubscribers(), policyRuns.Load(), b.ReplayErrors(), b.SubscriberCount())
+				if !ok || !slices.Equal(g, seq(4, 18)) {
+					t.Fatalf("%s/%s: wire %v, want 4..18 once each and in order (dropped %d, closed %d, removed %d)", pol, arm.name, g, b.DroppedEvents(), b.ClosedSubscribers(), b.RemovedSubscribers())
+				}
+				if b.DroppedEvents() != 0 || policyRuns.Load() != 0 || b.ClosedSubscribers() != 0 || b.RemovedSubscribers() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
+					t.Fatalf("%s/%s: dropped %d, policy runs %d, closed %d, removed %d, replayErrors %d, subs %d: want 0, 0, 0, 0, 0, 1", pol, arm.name, b.DroppedEvents(), policyRuns.Load(), b.ClosedSubscribers(), b.RemovedSubscribers(), b.ReplayErrors(), b.SubscriberCount())
+				}
+				if r := arm.reads(); r != 3 {
+					t.Fatalf("%s/%s: %d store reads, want 3", pol, arm.name, r)
+				}
+			})
+		}
 	}
 }
 
@@ -159,49 +216,47 @@ func TestBrokerReplayTailOverflowGoesBackToCatchingUp(t *testing.T) {
 // from the fence reads 8..12, goes live with fence 14 and that tail overflows
 // with 15..20; the third catch-up reads 15..20 and goes live. Five reads.
 func TestBrokerReplayTailSecondOverflow(t *testing.T) {
-	h := newHookPager(NewRingBuffer(100))
-	b := NewBroker(BrokerConfig{ReplayStore: h, SubscriberBuffer: 2})
-	defer b.Close()
-	for range 5 {
-		b.Publish(Event{Data: "x"})
-	}
-	h.after = func(n int64, _ context.Context, _ string, _ error) {
-		switch n {
-		case 1: // 6, 7 after Subscribe's read
-			for range 2 {
-				b.Publish(Event{Data: "x"})
-			}
-		case 3: // 13, 14 after the first catch-up's read: not complete, a second tail
-			for range 2 {
-				b.Publish(Event{Data: "x"})
-			}
-		}
-	}
-	h.hook = func(n int64) {
-		switch n {
-		case 2: // first fence read: 8..12 into a queue of 2
+	for _, arm := range tailArms(t) {
+		t.Run(arm.name, func(t *testing.T) {
+			b := NewBroker(BrokerConfig{ReplayStore: arm.st, SubscriberBuffer: 2})
+			defer b.Close()
 			for range 5 {
 				b.Publish(Event{Data: "x"})
 			}
-		case 4: // second fence read: 15..20 into a queue of 2
-			for range 6 {
-				b.Publish(Event{Data: "x"})
+			arm.set(func(n int64) {
+				switch n {
+				case 2: // first fence read: 8..12 into a queue of 2
+					for range 5 {
+						b.Publish(Event{Data: "x"})
+					}
+				case 4: // second fence read: 15..20 into a queue of 2
+					for range 6 {
+						b.Publish(Event{Data: "x"})
+					}
+				}
+			}, func(n int64) {
+				switch n {
+				case 1, 3: // 6, 7 after Subscribe's read; 13, 14 after the first catch-up's read (a second tail)
+					for range 2 {
+						b.Publish(Event{Data: "x"})
+					}
+				}
+			})
+			j := join(t, b, "3")
+			waitIDs(j, 5*time.Second, func(g []int) bool { return len(g) >= 17 || b.SubscriberCount() == 0 })
+			b.Publish(Event{Data: "end"}) // 21
+			g, ok := waitIDs(j, 5*time.Second, lastIs(21))
+			t.Logf("%s: reads %d wire %v dropped %d replayErrors %d subs %d", arm.name, arm.reads(), g, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
+			if !ok || !slices.Equal(g, seq(4, 21)) {
+				t.Fatalf("%s: wire %v, want 4..21 once each and in order (dropped %d)", arm.name, g, b.DroppedEvents())
 			}
-		}
-	}
-	j := join(t, b, "3")
-	waitIDs(j, 5*time.Second, func(g []int) bool { return len(g) >= 17 || b.SubscriberCount() == 0 })
-	b.Publish(Event{Data: "end"}) // 21
-	g, ok := waitIDs(j, 5*time.Second, lastIs(21))
-	t.Logf("reads %d wire %v dropped %d replayErrors %d subs %d", h.reads.Load(), g, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
-	if !ok || !slices.Equal(g, seq(4, 21)) {
-		t.Fatalf("wire %v, want 4..21 once each and in order (dropped %d)", g, b.DroppedEvents())
-	}
-	if r := h.reads.Load(); r < 5 {
-		t.Fatalf("%d store reads, want 5: the second tail did not overflow", r)
-	}
-	if b.DroppedEvents() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
-		t.Fatalf("dropped %d, replayErrors %d, subs %d: want 0, 0, 1", b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
+			if r := arm.reads(); r != 5 {
+				t.Fatalf("%s: %d store reads, want 5: the second tail did not overflow", arm.name, r)
+			}
+			if b.DroppedEvents() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
+				t.Fatalf("%s: dropped %d, replayErrors %d, subs %d: want 0, 0, 1", arm.name, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
+			}
+		})
 	}
 }
 
