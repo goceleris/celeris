@@ -34,6 +34,7 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/recvtheft"
 	"github.com/goceleris/celeris/internal/resource"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/internal/sockopts"
 	"github.com/goceleris/celeris/internal/tcpack"
 	"github.com/goceleris/celeris/internal/wakefd"
@@ -5504,8 +5505,26 @@ func (w *Worker) closeConn(fd int) {
 		bound := w.closingDrainBound()
 		w.dueAt(cs.lastActivity+bound+1, w.cachedNow)
 		w.dueAt(w.cachedNow+bound/4, w.cachedNow)
+		// The flush swaps writeBuf into sendBuf, so for a conn with a
+		// detachMu it runs under that lock, as every other flush site does
+		// (see completeSend): a detached stream's goroutine reads both slices
+		// under it (StreamWriter.Unsent, detachedStreamErr.Unsent), and it may
+		// still ask after detachClosed, which ends its writes but not its
+		// questions. Unlocked here, the swap raced that read when the peer
+		// left while a paced stream had bytes queued and no SEND in flight
+		// (celeris#1610). The wait is bounded as the CloseH1 one above is:
+		// asyncClosed is set, and a close that met a running handler returned
+		// at the top. Gated on detached, not trulyDetached: a conn that
+		// detached while the CloseH1 lock was awaited has a stream's reader
+		// as well. flushSend itself is unchanged.
+		if detached {
+			cs.detachMu.Lock()
+		}
 		if w.flushSend(cs) {
 			w.markDirty(cs)
+		}
+		if detached {
+			cs.detachMu.Unlock()
 		}
 		return
 	}
@@ -6340,7 +6359,7 @@ func (w *Worker) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	if w.logger != nil {
 		stack = string(debug.Stack())
 		if r != nil {
-			msg = panicText(r)
+			msg = safefmt.Sprint(r)
 		}
 	}
 	if holds.detachMu && !cs.asyncDetachUnlocked {
@@ -6369,21 +6388,6 @@ func (w *Worker) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	// Wake the worker so it observes asyncClosed and tears
 	// down the conn via the detachQueue → drain path.
 	w.enqueueDetach(cs)
-}
-
-// panicText formats a panic value for the abort's log record. fmt recovers
-// a panic out of the value's Error or String method, but only one level deep: a
-// method that panics with a value whose own method panics is re-raised out of
-// Sprint. The abort runs that under detachMu inside a deferred function nothing
-// recovers, so the second level is recovered here, and the type name stands in
-// for the text (celeris#844).
-func panicText(r any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("%T (its Error or String method panicked)", r)
-		}
-	}()
-	return fmt.Sprint(r)
 }
 
 // serveAsync is the dispatch goroutine's loop (see runAsyncHandler). It

@@ -3,8 +3,10 @@ package async
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -485,6 +487,58 @@ func TestPoolAtMaxOpenWaysOut1601(t *testing.T) {
 	})
 }
 
+// atRestWait is how long waitAllIdle waits for every open connection to be
+// back on an idle list.
+const atRestWait = 2 * time.Second
+
+// waitAllIdle returns the pool's Stats once every open connection is on an
+// idle list (Idle == Open) and the open count is at most maxOpen. It polls
+// instead of reading once, because the health sweep takes one connection off
+// its list while it pings it, so a read made at the instant the callers end
+// can see Idle == Open-1 (the list is whole again within the ping). It prints
+// how long Idle took to reach Open, counted from since. When that has not
+// happened within atRestWait it fails the test with the history of the wait,
+// so a connection that is lost from its list, not just held by the sweep,
+// still fails. A run of equal samples is printed once, with its first and last
+// time and its length.
+func waitAllIdle(t *testing.T, p *Pool[*pingConn], label string, maxOpen int, since time.Time) PoolStats {
+	t.Helper()
+	type sample struct {
+		at   time.Duration // first sample of the run, since the start of the wait
+		last time.Duration // last sample of the run
+		n    int
+		st   PoolStats
+	}
+	var hist []sample
+	count := 0
+	deadline := since.Add(atRestWait)
+	for {
+		st := p.Stats()
+		now := time.Since(since)
+		count++
+		if n := len(hist); n > 0 && hist[n-1].st.Open == st.Open && hist[n-1].st.Idle == st.Idle && fmt.Sprint(hist[n-1].st.PerWorker) == fmt.Sprint(st.PerWorker) {
+			hist[n-1].last = now
+			hist[n-1].n++
+		} else {
+			hist = append(hist, sample{at: now, last: now, n: 1, st: st})
+		}
+		if st.Idle == st.Open && st.Open <= maxOpen {
+			t.Logf("at rest [%s]: Idle reached Open (%d) after %v (ns=%d, %d samples)", label, st.Open, now, now.Nanoseconds(), count)
+			return st
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+	var b strings.Builder
+	for _, s := range hist {
+		fmt.Fprintf(&b, "\n\t%v..%v x%d: Open=%d Idle=%d PerWorker=%v", s.at, s.last, s.n, s.st.Open, s.st.Idle, s.st.PerWorker)
+	}
+	t.Fatalf("at rest [%s]: Idle did not reach Open (at most %d) within %v of the start of the wait; the health sweep (HealthCheck=1ms) takes one connection off its list for the length of a ping, so a connection missing this long is lost from the idle lists. Stats history (every sample, equal runs joined):%s", label, maxOpen, atRestWait, b.String())
+	return PoolStats{}
+}
+
 // TestPoolNegativeMaxIdlePerWorker1601: a negative MaxIdlePerWorker reaches
 // the pool unchanged from all three drivers (they default only zero). The
 // pool caps an idle list only when MaxIdlePerWorker > 0 (Release and the
@@ -519,7 +573,7 @@ func TestPoolNegativeMaxIdlePerWorker1601(t *testing.T) {
 	for _, c := range held {
 		p.Release(c)
 	}
-	st := p.Stats()
+	st := waitAllIdle(t, p, "release", maxOpen, time.Now())
 	if st.Open != maxOpen || st.PerWorker[0].Idle != maxOpen {
 		t.Fatalf("after releasing %d onto worker 0: Open=%d PerWorker=%v, want all %d idle on worker 0", maxOpen, st.Open, st.PerWorker, maxOpen)
 	}
@@ -552,8 +606,9 @@ func TestPoolNegativeMaxIdlePerWorker1601(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	rest := time.Now()
 	s.end(t)
-	st = p.Stats()
+	st = waitAllIdle(t, p, "load", maxOpen, rest)
 	t.Logf("MaxIdlePerWorker=-1: %d dials for %d acquires; at rest Open=%d Idle=%d PerWorker=%v", dials.Load(), callers*2000+maxOpen, st.Open, st.Idle, st.PerWorker)
 	if st.Open > maxOpen || st.Idle != st.Open {
 		t.Fatalf("at rest: Open=%d Idle=%d, want at most %d, all idle", st.Open, st.Idle, maxOpen)

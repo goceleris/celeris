@@ -976,6 +976,45 @@ type pgConn struct {
 
 	serverParamsMu sync.RWMutex
 	serverParams   map[string]string
+
+	// pre17 is set once, when the server reports a server_version older than
+	// PostgreSQL 17: those servers have no interval infinity, so the codecs of a
+	// result on this conn get the interval decoder that prints the maximum and
+	// minimum bit patterns as the finite values they are there (see
+	// pinPre17Codecs). It is read once per result, never per cell.
+	pre17 atomic.Bool
+}
+
+// noteServerVersion records what the reported server_version means for the
+// interval decoder. Only a version that starts with a number updates the
+// reading: a report with no leading number (a pooler's own string such as
+// "PgBouncer 1.24", an empty value) leaves the reading as it was, and a conn
+// that has not yet had a parsable report has the PostgreSQL 17 reading. It is
+// called wherever the conn stores a server_version ParameterStatus, so the flag
+// and ServerParam read one value: the connection's own report. Behind PgBouncer
+// that is the backend's version, which the pooler forwards at client login, not
+// the pooler's; a backend that changes version mid-connection keeps the old
+// reading until a new parsable ParameterStatus arrives (see
+// [protocol.IntervalPre17Codec]).
+func (c *pgConn) noteServerVersion(v string) {
+	major := 0
+	for i := 0; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ {
+		major = major*10 + int(v[i]-'0')
+	}
+	if major == 0 {
+		return
+	}
+	c.pre17.Store(major < 17)
+}
+
+// pinPre17Codecs swaps the interval codec of the columns of a result on a
+// server older than PostgreSQL 17.
+func pinPre17Codecs(codecs []*protocol.TypeCodec, cols []protocol.ColumnDesc) {
+	for i := range cols {
+		if cols[i].TypeOID == protocol.OIDInterval {
+			codecs[i] = protocol.IntervalPre17Codec
+		}
+	}
 }
 
 // closeFDOnce closes c.fd exactly once, releasing its number. Only Close
@@ -1536,6 +1575,9 @@ func (c *pgConn) doStartup(ctx context.Context) error {
 	for k, v := range st.ServerParams {
 		if _, ok := c.serverParams[k]; !ok {
 			c.serverParams[k] = v
+			if k == "server_version" {
+				c.noteServerVersion(v)
+			}
 		}
 	}
 	c.serverParamsMu.Unlock()
@@ -1799,6 +1841,9 @@ func (c *pgConn) dispatch(msgType byte, payload []byte) error {
 			}
 			c.serverParams[k] = v
 			c.serverParamsMu.Unlock()
+			if k == "server_version" {
+				c.noteServerVersion(v)
+			}
 		}
 		return nil
 	case protocol.BackendNoticeResponse, protocol.BackendNotification:
@@ -2496,7 +2541,11 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 	// re-prepare fallback, so a server-side statement loss self-heals.
 	if c.autoCache && len(args) > 0 && isCacheableWrite(query) {
 		if stmt, ok := c.stmtCache.get(query); ok {
-			return c.extendedExec(ctx, stmt.Name, query, args)
+			res, err := c.extendedExec(ctx, stmt.Name, query, args)
+			if err != nil && isCachedPlanChanged(err) {
+				c.dropChangedPlan(query, stmt)
+			}
+			return res, err
 		}
 		name := c.mintStmtName()
 		prep, err := c.prepareStatement(ctx, name, query)
@@ -2508,7 +2557,14 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.extendedExec(ctx, name, query, args)
+			res, err := c.extendedExec(ctx, name, query, args)
+			if err != nil && isCachedPlanChanged(err) {
+				// A schema change committed between the Parse above and the Bind:
+				// the statement just cached is already stale. Drop it as a cached
+				// one is dropped, so the next call does not meet the error again.
+				c.dropChangedPlan(query, prep)
+			}
+			return res, err
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2555,8 +2611,7 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 				// columns and result formats of the new description. This call
 				// returns the server's error, as before; it is not retried (inside a
 				// transaction the error has aborted it).
-				c.stmtCache.remove(query)
-				c.dropPreparedAsync(stmt)
+				c.dropChangedPlan(query, stmt)
 			}
 			return rows, err
 		}
@@ -2571,7 +2626,15 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
+			rows, err := c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
+			if err != nil && isCachedPlanChanged(err) {
+				// A schema change committed between the Parse above and the Bind
+				// (two requests): the statement just cached is already stale. Drop
+				// it as the cache hit above does; the call returns the server's
+				// error, not retried.
+				c.dropChangedPlan(query, prep)
+			}
+			return rows, err
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2751,6 +2814,15 @@ func hasPrefixFold(s, prefix string) bool {
 		}
 	}
 	return true
+}
+
+// dropChangedPlan drops a statement the server refused with SQLSTATE 0A000 (its
+// result type changed): the cache entry of query and the server's copy. The
+// next call prepares the query again and takes the columns and result formats of
+// the new description. Callers have checked isCachedPlanChanged.
+func (c *pgConn) dropChangedPlan(query string, prep *protocol.PreparedStmt) {
+	c.stmtCache.remove(query)
+	c.dropPreparedAsync(prep)
 }
 
 // dropPreparedAsync drops an evicted prepared statement on the server with a
@@ -2939,6 +3011,9 @@ func (c *pgConn) waitForQueryRows(ctx context.Context, req *pgRequest, textForma
 		sr.codecs = make([]*protocol.TypeCodec, len(req.columns))
 		for i, col := range req.columns {
 			sr.codecs[i] = protocol.LookupOID(col.TypeOID)
+		}
+		if c.pre17.Load() {
+			pinPre17Codecs(sr.codecs, req.columns)
 		}
 		return sr, nil
 	case <-req.doneCh:
@@ -3230,6 +3305,11 @@ func (c *pgConn) extendedQuery(ctx context.Context, stmtName, query string, args
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
 		rows, err = c.doExtendedQuery(ctx, stmtName, query, args, fresh.Columns, fresh.ResultFormats)
+		if err != nil && isCachedPlanChanged(err) {
+			// The statement cached just above is already stale (a schema change
+			// between its Parse and this Bind): drop it, as the cached path does.
+			c.dropChangedPlan(query, fresh)
+		}
 	}
 	return rows, err
 }
@@ -3401,6 +3481,9 @@ func (c *pgConn) extendedExec(ctx context.Context, stmtName, query string, args 
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
 		result, err = c.doExtendedExec(ctx, stmtName, query, args)
+		if err != nil && isCachedPlanChanged(err) {
+			c.dropChangedPlan(query, prep)
+		}
 	}
 	return result, err
 }
