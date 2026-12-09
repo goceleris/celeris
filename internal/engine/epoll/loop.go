@@ -5003,7 +5003,9 @@ const sweepFloor = 25 * time.Millisecond
 // sweep on the loop's own goroutine, with the loop. The cadence tests count
 // sweeps and read the conns through it (celeris#885 item 29). An atomic pointer,
 // not a plain variable: a test sets it while loops of an earlier engine of the
-// package may still be winding down. A load and a nil test per sweep.
+// package may still be winding down. A load and a nil test per sweep. It runs
+// after the walk has set nextDue to its horizon, so a lowerNextDue made in it is
+// one made during the walk (celeris#1636's test).
 var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 
 // checkTimeouts scans active connections and closes any that have exceeded
@@ -5039,9 +5041,6 @@ var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 func (l *Loop) checkTimeouts() {
 	now := mono.Now()
 	l.lastSweep = now
-	if h := testHookCheckTimeouts.Load(); h != nil {
-		(*h)(l)
-	}
 	// The earliest time at which a later walk has anything to do (celeris#1430),
 	// as far as this walk can tell: each connection lowers it by what it holds
 	// (a deadline, or rearm when the walk cannot date what a state will decide
@@ -5050,6 +5049,14 @@ func (l *Loop) checkTimeouts() {
 	due := now + l.sweepHorizon()
 	rearm := now
 	idle := l.idleBound()
+	// nextDue starts the walk at the horizon too, so that it holds, at the end,
+	// only what was lowered DURING the walk (lowerNextDue from a hook the walk
+	// reaches): what it held before is the last walk's answer, which this walk
+	// replaces. The store at the end keeps the earlier of the two (celeris#1636).
+	l.nextDue = due
+	if h := testHookCheckTimeouts.Load(); h != nil {
+		(*h)(l)
+	}
 	// The deadlines of the HTTP/2 streams and of the h2 conns' idle clock come
 	// first, before the scan of the conns' own clocks below: a request that has
 	// expired is answered 408 and reset, ONE stream, and the scan then finds the
@@ -5273,7 +5280,13 @@ func (l *Loop) checkTimeouts() {
 			due = min(due, last+idle+1)
 		}
 	}
-	l.nextDue = due
+	// The earlier of the walk's answer and a lowerNextDue made during the walk
+	// (celeris#1636): a deadline armed or moved while the walk runs survives the
+	// store by construction, not only because no hook the walk reaches arms one
+	// for a conn it can skip. One comparison: nextDue was set to the horizon at
+	// the walk's start, which due never exceeds, so with no lowering this
+	// stores due, as before.
+	l.nextDue = min(l.nextDue, due)
 }
 
 // holdsOutput reports whether the conn still has bytes to get to its peer: in

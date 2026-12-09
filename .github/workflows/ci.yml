@@ -2872,6 +2872,7 @@ jobs:
             TestLoopWithADetachedConnectionKeepsTheFloor1430
             TestBusyLoopSweepsAtMostOnceAFloorPeriod885
             TestNextDueIsTheEarliestOfWhatTheWalkSees1430
+            TestALoweringMadeDuringTheWalkSurvivesItsStore1636
             TestSweepDue1430
             TestLowerNextDue1430
             TestHooksBringTheNextWalkForward1430

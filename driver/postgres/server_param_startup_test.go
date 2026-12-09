@@ -13,8 +13,8 @@ import (
 
 // The ParameterStatus messages of the startup are in ServerParam after the
 // connect (v1.5.11 dropped them: the startup replaced the map the messages had
-// been stored in), and a later ParameterStatus (the server reports a changed
-// SET) replaces a value.
+// been stored in), the interval pin follows the same value, and a later
+// ParameterStatus (the server reports a changed SET) replaces it.
 func TestServerParamKeepsTheStartupValues(t *testing.T) {
 	addr := startFakePG(t, func(c net.Conn) {
 		defer func() { _ = c.Close() }()
@@ -49,6 +49,9 @@ func TestServerParamKeepsTheStartupValues(t *testing.T) {
 	}
 	if v := c.ServerParam("client_encoding"); v != "UTF8" {
 		t.Errorf("client_encoding after connect = %q", v)
+	}
+	if !c.pre17.Load() {
+		t.Error("the interval pin did not read the connection's server_version")
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for c.ServerParam("application_name") != "svc" && time.Now().Before(deadline) {
