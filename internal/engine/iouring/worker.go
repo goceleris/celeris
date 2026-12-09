@@ -1518,15 +1518,6 @@ func (w *Worker) runLoop(ctx context.Context) {
 	}
 	w.listenFD = listenFD
 	w.deferCapable = !w.cfg.DisableDeferAccept
-	// celeris#1573: the listener is published (createListenSocket), and only
-	// now is the mark read: an Abandon that ran before it created the socket
-	// could not reach it, so the worker ends here and the socket is closed; one
-	// that runs after this finds the published listener. Start path, once.
-	if w.abandonedAtStart() {
-		w.releaseFailedInit() // closes the listener, as the failure sites below do
-		w.ready <- errAbandonedStart
-		return
-	}
 
 	// celeris#656: from here until ready, a failure must close what this
 	// worker has created. shutdown is the only other code that closes a
@@ -3372,13 +3363,6 @@ func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 		}
 	}
 }
-
-// abandonedAtStart reads the mark once, at the worker's start, after its
-// listener is published (celeris#1573). A call and not an inlined load, so that
-// runLoop's body (its inlining report included) carries nothing for it.
-//
-//go:noinline
-func (w *Worker) abandonedAtStart() bool { return w.abandoned.Load() }
 
 // acceptPauseSeam is called by acceptQueuedOnPause after each accept4 and
 // before the connection is registered (celeris#1573): a test that blocks in it
@@ -9243,7 +9227,15 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
 	}
 
-	noteListenSocket(fd)
+	// celeris#1573: the listener is published to Engine.Abandon, and only then is
+	// the worker's mark read (noteListenSocket): an Abandon that ran before the
+	// socket existed could not reach it, so the socket is closed and the start
+	// fails with errAbandonedStart (Listen returns nil for it). This is not in
+	// runLoop, whose code the abandon leaves as it was.
+	if noteListenSocket(fd) {
+		closeFD(fd)
+		return -1, errAbandonedStart
+	}
 	return fd, nil
 }
 

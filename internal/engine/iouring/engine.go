@@ -633,7 +633,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 			// A worker failed to create its ring. Cancel all workers.
 			innerCancel()
 			wg.Wait()
-			if initErr == errAbandonedStart {
+			if errors.Is(initErr, errAbandonedStart) {
 				return nil
 			}
 			return initErr

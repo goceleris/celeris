@@ -54,19 +54,20 @@ type listenRef struct {
 
 // noteListenSocket records the descriptor and the inode of the listen socket
 // fd, just created on the calling thread, as its worker's listener
-// (Worker.listenRef). A failed fstat publishes nothing.
-func noteListenSocket(fd int) {
+// (Worker.listenRef), and reports whether Engine.Abandon has marked the worker. A
+// failed fstat publishes nothing and reports false.
+func noteListenSocket(fd int) (abandoned bool) {
 	v, ok := listenSinks.Load(unix.Gettid())
 	if !ok {
-		return
+		return false
 	}
 	w := v.(weak.Pointer[Worker]).Value()
 	if w == nil {
-		return
+		return false
 	}
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil {
-		return
+		return false
 	}
 	port := 0
 	switch sa := func() unix.Sockaddr { sa, _ := unix.Getsockname(fd); return sa }().(type) {
@@ -76,4 +77,7 @@ func noteListenSocket(fd int) {
 		port = sa.Port
 	}
 	w.listenRef.Store(&listenRef{fd: fd, ino: st.Ino, port: port})
+	// After the publication: Abandon stores its mark and then reads the
+	// published listener, so one of the two sees the other (celeris#1573).
+	return w.abandoned.Load()
 }
