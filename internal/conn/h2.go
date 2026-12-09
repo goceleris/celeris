@@ -13,6 +13,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/protocol/h2/frame"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/internal/wakefd"
 
 	"golang.org/x/net/http2"
@@ -644,7 +645,7 @@ func NewH2State(handler stream.Handler, cfg H2Config, write func([]byte), wake *
 		proc.OnHandlerPanic = func(id uint32, r any, stack []byte) {
 			lg.Error("h2 handler panicked",
 				"stream", id,
-				"panic", panicText(r),
+				"panic", safefmt.Sprint(r),
 				"stack", string(stack),
 			)
 		}
@@ -720,19 +721,6 @@ func NewH2State(handler stream.Handler, cfg H2Config, write func([]byte), wake *
 	s.parser = p
 
 	return s
-}
-
-// panicText formats a panic value for a log record. fmt recovers a panic out
-// of the value's Error or String method, but only one level deep; the second
-// level is recovered here, and the type name stands in for the text (the
-// engines' abortAsyncHandler does the same, celeris#844).
-func panicText(r any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("%T (its Error or String method panicked)", r)
-		}
-	}()
-	return fmt.Sprint(r)
 }
 
 // NewH2StateFromUpgrade constructs an H2State that has already absorbed
