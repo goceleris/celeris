@@ -268,6 +268,12 @@ func (s *kvStore) sinceLimit(ctx context.Context, lastID string, limit int) (rep
 		s.indexMu.Unlock()
 		return replayPage{}, ErrLastIDUnknown
 	}
+	// Cursor past the newest seq this instance appended: never recorded here
+	// (an id from before a restart, or another instance's), as the ring does.
+	if lastID != "" && lastSeq > s.index[len(s.index)-1] {
+		s.indexMu.Unlock()
+		return replayPage{}, ErrLastIDUnknown
+	}
 	// The index is sorted: find the first seq strictly greater than lastSeq.
 	startIdx := sort.Search(len(s.index), func(i int) bool { return s.index[i] > lastSeq })
 	end := len(s.index)

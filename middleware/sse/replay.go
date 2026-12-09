@@ -48,8 +48,9 @@ var ErrLastIDUnknown = errors.New("sse: last-event-id unknown to replay store")
 // append order in the store's own sense of "after". A Since that returns a page,
 // fewer events than the store holds, with a nil error, is read on from the last
 // event it returned, until the fence or an empty read (an empty read before the
-// fence ends the replay there: the subscriber goes on with what was recorded
-// after it); the in-tree stores do that internally (256 at a time), so that a
+// fence, after the catch-up has written events, is a store that does not hold
+// what it recorded: the stream ends, as for a failed Since); the in-tree stores
+// do that internally (256 at a time), so that a
 // client far behind does not make the server hold everything after its id at
 // once. A store of your own that returns everything holds, per reconnecting
 // client, everything after its id: bound that by the retention, or return pages.
@@ -71,7 +72,11 @@ type ReplayStore interface {
 	// append order. The Broker never calls it with an empty lastID.
 	// Returns ErrLastIDUnknown if lastID is non-empty but cannot be
 	// interpreted. On any other error the Broker discards what Since
-	// returned with it.
+	// returned with it. An id after the newest one the store has recorded is
+	// one it never recorded: Since returns ErrLastIDUnknown for it, not an empty
+	// read (the Broker would take the client for caught up, and the events
+	// recorded after that id while the catch-up runs would reach it twice or
+	// end the stream).
 	//
 	// A store may return fewer events than it holds (a page), if the events it
 	// returns are the first ones after lastID, in order: the Broker reads on from

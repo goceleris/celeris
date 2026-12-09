@@ -97,6 +97,13 @@ func (r *ringStore) sinceLimit(_ context.Context, lastID string, limit int) (rep
 	if lastID != "" && lastSeq+1 < oldestSeq {
 		return replayPage{}, ErrLastIDUnknown
 	}
+	// Cursor past the newest entry: an id this ring never recorded (one from
+	// before a restart). An empty read would tell the Broker the client is
+	// caught up, and the events recorded after it while the catch-up runs would
+	// reach the client twice (see ReplayStore.Since).
+	if lastID != "" && lastSeq > oldestSeq+uint64(r.count)-1 {
+		return replayPage{}, ErrLastIDUnknown
+	}
 
 	// The retained entries have consecutive sequence numbers from oldestSeq.
 	skip := 0
