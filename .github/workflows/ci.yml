@@ -707,8 +707,9 @@ jobs:
       # raised and CELERIS_REQUIRE_IOURING_WORKERS=1 turns that skip into a
       # failure: the test must RUN and PASS once with every one of its six
       # cells PASS by name and no SKIP line. The forced-order and batch-residue
-      # tests of the abandon at ShutdownTimeout (one worker each, so the root
-      # step runs them too) run beside it, by name, under the same rule.
+      # tests of the abandon at ShutdownTimeout (two workers each, one where
+      # memlock funds one ring, and valid either way, so the root step runs them
+      # too) run beside it, by name, under the same rule.
       - name: celeris#1573 late writes with io_uring's workers (memlock raised, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash

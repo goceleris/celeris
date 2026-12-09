@@ -5,7 +5,6 @@ package celeris_test
 import (
 	"bufio"
 	"context"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -206,9 +205,8 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 			if bytesToWaiting != 0 {
 				t.Errorf("%d bytes reached the clients of connections that had not been answered when the Start call returned: %q", bytesToWaiting, trimForLog(sample))
 			}
-			var ne net.Error
-			if errors.As(rerr, &ne) && ne.Timeout() {
-				t.Errorf("the connection made while the worker was stuck was left open (no EOF or reset after the engine unwound): its descriptor was not closed")
+			if openWaiting != 0 {
+				t.Errorf("%d connections made while a worker was stuck were left open (no EOF or reset after the engine unwound): their descriptors were not closed", openWaiting)
 			}
 			if strings.Contains(string(gotA), "late-") {
 				t.Errorf("the late response of the stuck handler reached its client: %q", trimForLog(gotA))
