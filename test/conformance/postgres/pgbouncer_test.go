@@ -126,3 +126,45 @@ func TestPgBouncerRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// Behind PgBouncer the server_version a connection reports (and the interval
+// decoder's pin reads) is the one PgBouncer forwards in its ParameterStatus: the
+// backend's, as PgBouncer received it from the server connection it handed the
+// client at login. The test compares ServerParam with SHOW server_version through
+// the same pooled connection, and reads the interval with all three fields at their
+// largest value (a finite interval before PostgreSQL 17, infinity after) as the
+// server prints it.
+func TestPgBouncerServerVersionAndInterval(t *testing.T) {
+	for pool, dsn := range pgbouncerDSNs(t) {
+		t.Run(pool, func(t *testing.T) {
+			db, err := sql.Open(postgres.DriverName, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			c, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			var show string
+			if err := c.QueryRowContext(ctx, "SHOW server_version").Scan(&show); err != nil {
+				t.Fatal(err)
+			}
+			if v := serverParam(t, c, "server_version"); v == "" || v != show {
+				t.Errorf("ServerParam(server_version) = %q through PgBouncer, SHOW server_version = %q", v, show)
+			}
+			t.Logf("PgBouncer %s pool: server_version %q", pool, show)
+			const lit = "'2147483647 months 2147483647 days 2562047788:00:54.775807'::interval"
+			var simple, ext string
+			if err := c.QueryRowContext(ctx, "SELECT "+lit).Scan(&simple); err != nil {
+				return // the server rejects the literal (14, 18): nothing to compare
+			}
+			if err := c.QueryRowContext(ctx, "SELECT "+lit+" WHERE $1::int = 1", 1).Scan(&ext); err != nil || ext != simple {
+				t.Errorf("all-maximum interval through PgBouncer: extended %q err %v, the server prints %q", ext, err, simple)
+			}
+		})
+	}
+}

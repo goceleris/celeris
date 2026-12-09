@@ -271,7 +271,8 @@ func startFakeFormatPG(tb testing.TB, s *fakeFormatServer) (host, port string) {
 
 const (
 	oidInet     uint32 = 869
-	oidInterval uint32 = 1186
+	oidPoint    uint32 = 600
+	oidMoney    uint32 = 790
 	oidNumArr   uint32 = 1231
 	oidEnumUser uint32 = 90001 // an OID outside the registry and the list: a user-defined type
 )
@@ -284,12 +285,17 @@ func cellText() fakeCol {
 	return fakeCol{name: "t", oid: protocol.OIDText, text: []byte("x"), bin: []byte("x")}
 }
 
-func cellInet() fakeCol {
-	return fakeCol{name: "i", oid: oidInet, text: []byte("192.168.1.5/24"), bin: []byte{2, 24, 0, 4, 192, 168, 1, 5}}
+func cellPoint() fakeCol {
+	return fakeCol{name: "i", oid: oidPoint, text: []byte("(1,2)"), bin: []byte{0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0}}
 }
 
-func cellInterval() fakeCol {
-	return fakeCol{name: "d", oid: oidInterval, text: []byte("1 day"), bin: make([]byte, 16)}
+// cellInet is a column of a type with a binary-to-text decoder in the driver.
+func cellInet() fakeCol {
+	return fakeCol{name: "n", oid: oidInet, text: []byte("192.168.1.5/24"), bin: []byte{2, 24, 0, 4, 192, 168, 1, 5}}
+}
+
+func cellMoney() fakeCol {
+	return fakeCol{name: "d", oid: oidMoney, text: []byte("$1.00"), bin: []byte{0, 0, 0, 0, 0, 0, 0, 100}}
 }
 
 func cellNumArr() fakeCol {
