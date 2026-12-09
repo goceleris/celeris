@@ -465,6 +465,22 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			t.Cleanup(sr.let)
 			s, done := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 400*time.Millisecond, sr, file, false) }, addr)
 			workers := workersOf(s)
+			// An inline cell holds one worker per route and leaves two free, so
+			// it needs at least three. io_uring gets fewer where RLIMIT_MEMLOCK
+			// funds fewer rings (one at a runner's 8 MiB): there the cell skips,
+			// with the skip on the step's allow-list, and the step "celeris#1573
+			// late writes with io_uring's workers" runs it with memlock raised
+			// and CELERIS_REQUIRE_IOURING_WORKERS=1, where it may not skip.
+			if !cell.async && workers < 3 {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = s.Shutdown(ctx)
+				cancel()
+				<-done
+				if (cell.eng == celeris.IOUring || cell.eng == celeris.Adaptive) && os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") != "1" {
+					t.Skipf("%s runs %d worker(s) here (RLIMIT_MEMLOCK); the inline cell needs 3: the step \"celeris#1573 late writes with io_uring's workers\" runs it with memlock raised", cell.name, workers)
+				}
+				t.Fatalf("not exercised: %d workers, the inline cell needs 3", workers)
+			}
 			var stuck []net.Conn
 			wantPer := map[string]int{}
 			used := 0

@@ -659,6 +659,13 @@ type Config struct {
 	//     A WebSocket write returns "websocket: write on closed connection" and
 	//     an SSE write "context canceled". No errno such as EPIPE reaches the
 	//     handler.
+	//   - no connection is accepted and served after the return, and nothing
+	//     a handler writes after it reaches a client. A request the engine had
+	//     already read from its connection when the deadline passed (taken in
+	//     the same batch as a stuck handler's, or by a worker still inside the
+	//     first 250 ms of its drain) may still run its handler after the
+	//     return: like the handlers that were running, it runs to its end, its
+	//     writes are discarded and its connection is closed.
 	//   - the listener is released at the return: the address can be bound
 	//     again at once, by a bind with SO_REUSEADDR (as Go's net.Listen sets)
 	//     or SO_REUSEPORT, or by a second Server. On io_uring the second
