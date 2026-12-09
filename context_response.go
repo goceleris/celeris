@@ -1900,6 +1900,9 @@ func (c *Context) Detach() (done func()) {
 		// OnDetach, which std leaves nil: EngineSupportsAsyncDetach reads it.
 		if dn, ok := c.stream.ResponseWriter.(stream.DetachNotifier); ok {
 			dn.StreamDetached()
+		} else if dn, ok := c.stream.ResponseWriter.(stream.DetachOnNotifier); ok {
+			// ToHandler's writer (celeris#1615).
+			dn.StreamDetachedOn(c.stream)
 		}
 	}
 	ch := make(chan struct{})
