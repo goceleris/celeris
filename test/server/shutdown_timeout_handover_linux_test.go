@@ -448,10 +448,14 @@ func TestShutdownTimeoutBlueGreenStress(t *testing.T) {
 // them after the Start call has returned, and reports what each late write
 // returned. A buffered response returns nil (the engine finds the connection
 // shut down when the handler returns); no late byte reaches the caller of a
-// stuck request.
+// stuck request. The handlers are counted as they entered before the
+// deadline (sr.entered), not as the test asked for them: a request served
+// after the return is one late write too many. The file's body starts with a
+// late- marker, so a file response that reaches its caller is seen. A cell
+// with no handler inside did not exercise the case and fails.
 func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "big")
-	if err := os.WriteFile(file, make([]byte, 300<<10), 0o600); err != nil {
+	if err := os.WriteFile(file, append([]byte("late-file\n"), make([]byte, 300<<10)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, cell := range handoverCells {
@@ -471,10 +475,18 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 					stuck = append(stuck, fillHandlers(t, addr, route, sr, 1)...)
 				}
 			}
+			inside := map[string]int{}
+			total := 0
 			for route, w := range wantPer {
-				if got := sr.entered[route].Load(); got < int64(w) {
+				got := int(sr.entered[route].Load())
+				if got < w {
 					t.Fatalf("route %s: %d handlers inside, wanted %d (%d workers)", route, got, w, workers)
 				}
+				inside[route] = got
+				total += got
+			}
+			if total == 0 {
+				t.Fatalf("not exercised: 0 handlers inside before the deadline (%d workers)", workers)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 			defer cancel()
@@ -499,8 +511,8 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			for time.Now().Before(until) {
 				sr.mu.Lock()
 				all := true
-				for route, w := range wantPer {
-					if len(sr.late[route]) < w {
+				for route, n := range inside {
+					if len(sr.late[route]) < n {
 						all = false
 					}
 				}
@@ -513,12 +525,12 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			sr.mu.Lock()
 			defer sr.mu.Unlock()
 			for _, route := range stuckRouteNames {
-				t.Logf("%s: route %s: %d handlers inside, late write results %v", cell.name, route, wantPer[route], sr.late[route])
+				t.Logf("%s: route %s: %d handlers inside before the deadline, %d entered in all, late write results %v", cell.name, route, inside[route], sr.entered[route].Load(), sr.late[route])
 			}
-			for route, w := range wantPer {
+			for route, n := range inside {
 				got := sr.late[route]
-				if len(got) != w {
-					t.Errorf("route %s: %d late write results, want %d", route, len(got), w)
+				if len(got) != n {
+					t.Errorf("route %s: %d late write results, want %d (the handlers inside before the deadline)", route, len(got), n)
 					continue
 				}
 				// Fixed results: nil for a buffered response, c.File (sendfile
