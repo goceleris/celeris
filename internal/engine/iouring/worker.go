@@ -1047,6 +1047,14 @@ type Worker struct {
 	// abandonConns must not look at them. Declared last, cold, so that no
 	// field moves.
 	connsClosing bool
+	// abandoned is set by Engine.Abandon, before it shuts anything down: the
+	// shutdown ran out of time and the Start call returns without this worker.
+	// Read once per iteration of the shutdown drain only (the branch a
+	// cancelled context takes), never on the serving path: the worker then
+	// ends at once (shutdown), and serves nothing more (celeris#1573).
+	// Declared last, cold; it fits in the padding after connsClosing, so the
+	// struct keeps its size.
+	abandoned atomic.Bool
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1650,6 +1658,20 @@ func (w *Worker) runLoop(ctx context.Context) {
 			// own cancel): the shutdown has begun all the same.
 			if sb := w.shutdownBegun; sb != nil && !sb.Load() {
 				sb.Store(true)
+			}
+			// celeris#1573: after an abandon no handler starts. The worker
+			// was stuck in a handler (or waiting) past the deadline, and
+			// Engine.Abandon has shut its listener and connections down; a
+			// connection whose accept the kernel completed meanwhile (at the
+			// base tier, with no DEFER_TASKRUN, it does while the worker is
+			// in a handler) is in no table Abandon walked, and the drain
+			// below would accept, read and serve it. So the drain is not
+			// run: shutdown cancels the armed accept and reaps the CQ ring,
+			// closing every descriptor an accept completion carries
+			// (endOwedOpsAtShutdown), arms no accept, and starts no handler.
+			if w.abandoned.Load() {
+				w.shutdown()
+				return
 			}
 			// celeris#595: a response produced by a handler that was
 			// still running when the context was cancelled has only been

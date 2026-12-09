@@ -747,6 +747,16 @@ func fallbackTier(current TierStrategy) TierStrategy {
 // Idempotent; never waits for a worker or a handler.
 func (e *Engine) Abandon() {
 	e.abandonPortHold()
+	e.mu.Lock()
+	workers := e.workers
+	e.mu.Unlock()
+	// First: a worker that reaches its shutdown drain from here on ends at
+	// once and serves nothing more (Worker.abandoned, celeris#1573).
+	for _, w := range workers {
+		if w != nil {
+			w.abandoned.Store(true)
+		}
+	}
 	var port int
 	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
 		port = tcp.Port
@@ -754,9 +764,6 @@ func (e *Engine) Abandon() {
 	if port == 0 {
 		return // not listening (yet): Listen's own unwind needs no handler
 	}
-	e.mu.Lock()
-	workers := e.workers
-	e.mu.Unlock()
 	inodes := make(map[uint64]struct{}, len(workers))
 	var total abandon.Counts
 	for _, w := range workers {
