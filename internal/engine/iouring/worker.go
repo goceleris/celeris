@@ -8955,6 +8955,9 @@ func (w *Worker) shutdown() {
 	// Before any descriptor is closed below: after this, Engine.Abandon leaves
 	// the conn table alone (abandonConns).
 	w.markConnsClosing()
+	if h := shutdownEntrySeam.Load(); h != nil {
+		(*h)(w)
+	}
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet — and closeAdoptQueue must run before
