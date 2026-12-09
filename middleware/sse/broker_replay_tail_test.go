@@ -504,7 +504,9 @@ func TestBrokerReplayEmptyTailReadAfterWritesEndsTheStream(t *testing.T) {
 // the test so that it can stop between the catchingUp read and the send, where
 // a PublishPrepared can be preempted, with no hook on the publish path: it holds
 // b.mu shared across both, as publishPreparedStore does, and its queue-full
-// branch is that function's.
+// branch is that function's. It is a copy of that step:
+// TestBrokerReplayTailBarrierSource1538 is what ties it to the real function
+// (and endTail's barrier and fanOut's flip to what this test assumes).
 func parkedPrepared(b *Broker, pe *PreparedEvent, checked chan<- struct{}, release <-chan struct{}) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
