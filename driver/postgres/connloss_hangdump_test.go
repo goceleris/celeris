@@ -32,6 +32,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os/exec"
@@ -146,6 +147,18 @@ type hangSnap struct {
 	total      int // the goroutine blocks of the process
 	sockets    string
 	pool       string
+
+	// What the repair decides on (connloss_hangrepair_test.go): the server's
+	// events as they stood just before the socket table was read, and the
+	// table's rows.
+	facts      hangFacts
+	rows       []hangSockRow
+	sockErr    error // the table could not be read
+	driverPort string
+	driverRows int // the rows connected to the fake server: the driver's socket is the one
+	driverSt   string
+	serverSt   string // the state of the fake server's side of that connection, "" = no row
+	sameConn   string // "yes", "no" or "unknown (why)"
 }
 
 // hangWatch watches one call. It is armed right before the call, stopped when
@@ -164,6 +177,13 @@ type hangWatch struct {
 	timer  *time.Timer
 	done   chan struct{} // closed when the timer function ended
 	mid    hangSnap      // written by the timer function before done closes
+
+	rst         bool                   // the cell closes with a reset: the only cells the repair covers
+	fired       bool                   // the watchdog was still waiting for the call when it returned
+	readSockets func() (string, error) // the socket table; the operating system's unless a test sets it
+	shadow      *arShadowResult        // the plain client's result, when the cell has one
+	shadowLog   *hangLog               // the fake server's events of the plain client
+	why         string                 // why the repair was not applied, when it was asked
 }
 
 // newHangWatch makes the log of one iteration; the server is given log().
@@ -176,6 +196,9 @@ func newHangWatch(label string, iter int) *hangWatch {
 // pool a function that prints the pool's counters.
 func (w *hangWatch) arm(timeout time.Duration, listen string, pool func() string) {
 	w.listen, w.pool = listen, pool
+	if w.readSockets == nil {
+		w.readSockets = hangReadSockets
+	}
 	w.done = make(chan struct{})
 	w.begin = time.Now()
 	w.gid = hangGoroutineID()
@@ -186,35 +209,82 @@ func (w *hangWatch) arm(timeout time.Duration, listen string, pool func() string
 	})
 }
 
-// finish is called when the call returned err. It stops the watchdog (and waits
-// for its snapshot when it already started), and prints one block through t.Logf
-// when the call was still running at the watchdog or failed: a call that ended
-// as the test expects prints nothing.
-func (w *hangWatch) finish(t *testing.T, err error, failed bool) {
+// returned is called the moment the call returned err: it stops the watchdog,
+// which has fired when it was still waiting for the call. It is separate from
+// finish so that nothing that follows (the plain client's join) can make a call
+// that ended in time look like a hang.
+func (w *hangWatch) returned(err error) {
 	w.end = time.Now()
 	w.log.add(0, "call returned", 0, 0, err, "")
-	fired := !w.timer.Stop()
-	var ret hangSnap
-	if fired || failed {
-		ret = w.take()
-	}
-	if fired {
-		<-w.done
-	}
-	if !fired && !failed {
-		return
-	}
-	t.Logf("%s", w.render(err, fired, ret))
+	w.fired = !w.timer.Stop()
 }
 
-// take reads the process now.
+// hangOutcome is what settle found.
+type hangOutcome struct {
+	fired    bool
+	ret      hangSnap // the snapshot at the return, taken only for a hang or a failure
+	repaired bool     // the repair applies: see hangDecide
+}
+
+// settle is the part of finish that reads the process and decides; it prints
+// nothing. It waits for the watchdog's snapshot when it started, takes a second
+// snapshot when the call was still running at the watchdog or failed, and asks
+// hangDecide whether the call that ended by its context is the reset the
+// operating system did not deliver.
+func (w *hangWatch) settle(err error, failed bool) hangOutcome {
+	o := hangOutcome{fired: w.fired}
+	if w.fired || failed {
+		o.ret = w.take()
+	}
+	if w.fired {
+		<-w.done
+	}
+	if w.rst && w.fired && errors.Is(err, context.DeadlineExceeded) {
+		o.repaired, w.why = hangDecide(w.mid, w.listen)
+	}
+	return o
+}
+
+// finish is called when the call returned err (after returned). It prints one
+// block through t.Logf when the call was still running at the watchdog or
+// failed: a call that ended as the test expects prints nothing. When the call
+// ended by its context and hangDecide finds the reset the operating system did
+// not deliver, it prints one line instead and reports true: the cell passes that
+// iteration (celeris#1673). Every other hang prints its block and reports false.
+func (w *hangWatch) finish(t *testing.T, err error, failed bool) bool {
+	o := w.settle(err, failed)
+	if o.repaired {
+		t.Logf("%s iter %d: reset not delivered by the OS, call ended by its context (driver socket local port %s %s, the fake server had set linger 0 and closed it: same connection: %s)",
+			w.label, w.iter, w.mid.driverPort, w.mid.driverSt, w.mid.sameConn)
+		return true
+	}
+	if !o.fired && !failed {
+		return false
+	}
+	t.Logf("%s", w.render(err, o.fired, o.ret))
+	return false
+}
+
+// take reads the process now. The server's events and the socket table come
+// first and in that order, so that a Close in the facts is older than the table.
 func (w *hangWatch) take() hangSnap {
-	s := hangSnap{at: time.Now(), goroutines: runtime.NumGoroutine()}
+	s := hangSnap{at: time.Now()}
+	s.facts = w.log.facts()
+	raw, err := w.readSockets()
+	ports := w.log.ports(w.listen)
+	if err != nil {
+		s.sockErr = err
+		s.sockets = fmt.Sprintf("      (the socket table could not be read: %v)\n", err)
+	} else {
+		s.sockets = hangFilterSockets(raw, ports)
+		s.rows = hangParseSockets(raw)
+	}
+	s.derive(w.listen)
+	s.goroutines = runtime.NumGoroutine()
 	s.stacks, s.shown, s.total = hangStacks(hangStackBytes, w.gid)
 	if w.pool != nil {
 		s.pool = w.pool()
 	}
-	s.sockets = hangSockets(w.log.ports(w.listen))
 	return s
 }
 
@@ -245,6 +315,25 @@ func (w *hangWatch) render(err error, fired bool, ret hangSnap) string {
 		}
 		b.WriteByte('\n')
 	}
+	if w.shadow != nil {
+		fmt.Fprintf(&b, "  shadow plain client (same fake server code, own listener, no driver): %s\n", w.shadow.String())
+		if w.shadowLog != nil {
+			sev, _ := w.shadowLog.snapshot()
+			for _, e := range sev {
+				fmt.Fprintf(&b, "    shadow server %s %s", hangConnName(e.conn), e.what)
+				if e.m != 0 || e.n != 0 {
+					fmt.Fprintf(&b, " %d/%d", e.n, e.m)
+				}
+				if e.err != nil {
+					fmt.Fprintf(&b, " err=%v", e.err)
+				}
+				b.WriteByte('\n')
+			}
+		}
+	}
+	if w.why != "" {
+		fmt.Fprintf(&b, "  repair not applied (a call that ended by its context passes only when its socket was still ESTABLISHED at the watchdog and is the connection the server closed): %s\n", w.why)
+	}
 	if fired {
 		w.renderSnap(&b, "the call was still running "+hangLead.String()+" before its context ended", w.mid, rel)
 	}
@@ -259,6 +348,8 @@ func (w *hangWatch) renderSnap(b *bytes.Buffer, title string, s hangSnap, rel fu
 	if s.pool != "" {
 		fmt.Fprintf(b, "    pool: %s\n", s.pool)
 	}
+	fmt.Fprintf(b, "    driver socket: local port %s (the one row connected to the fake server; %d such rows), state %s, the fake server's side %s; the fake server accepted s1 from port %s; same connection: %s\n",
+		hangOr(s.driverPort, "unknown"), s.driverRows, hangOr(s.driverSt, "none"), hangOr(s.serverSt, "no row"), hangOr(s.facts.s1Port, "none"), s.sameConn)
 	fmt.Fprintf(b, "    sockets of the iteration's ports (state of the driver's local port: ESTABLISHED = no reset or close reached it; no row = closed):\n%s", s.sockets)
 	fmt.Fprintf(b, "    goroutines: %d in the process, %d blocks, %d shown (the driver's and the tests'; parked parallel tests left out; the cells that run beside this one are in it):\n%s", s.goroutines, s.total, s.shown, s.stacks)
 }
@@ -408,11 +499,10 @@ var hangTCPStates = map[string]bool{
 	"LAST-ACK": true, "CLOSED": true,
 }
 
-// hangSockets returns the rows of the operating system's TCP table that name one
-// of ports, from netstat (ss on Linux), and the number of rows per state. A
-// failure to read the table is reported in the text, never an error: this runs
-// only when an iteration hangs.
-func hangSockets(ports []string) string {
+// hangReadSockets returns the operating system's TCP table as text, from
+// netstat (ss on Linux). A failure is returned, never fatal: this runs only when
+// an iteration hangs or fails.
+func hangReadSockets() (string, error) {
 	var name string
 	var args []string
 	switch runtime.GOOS {
@@ -428,9 +518,9 @@ func hangSockets(ports []string) string {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, name, args...).Output()
 	if err != nil && len(out) == 0 {
-		return fmt.Sprintf("      (%s %s failed: %v)\n", name, strings.Join(args, " "), err)
+		return "", fmt.Errorf("%s %s failed: %w", name, strings.Join(args, " "), err)
 	}
-	return hangFilterSockets(string(out), ports)
+	return string(out), nil
 }
 
 // hangFilterSockets keeps the header and the rows of out (a netstat or ss
