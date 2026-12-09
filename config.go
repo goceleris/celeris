@@ -639,13 +639,15 @@ type Config struct {
 	//
 	// A handler that outlives the timeout keeps its [Context], request and
 	// response. What it writes after its connection was shut down is discarded.
-	// A loop or worker that was busy at that moment may still start handlers for
-	// requests that had already arrived, and such a request may still be
-	// answered. What the OnShutdown hooks released is gone, so a program that
-	// gets the timeout error should exit, not keep serving. A loop or worker
-	// stuck in a handler keeps its own descriptors until that handler returns;
-	// the remaining cases are in docs/shutdown-timeout.md. std leaves the
-	// connections of running handlers open, as net/http does.
+	// A worker that was busy at that moment may still start handlers for
+	// requests that had already arrived; their connections are shut down too.
+	// What the OnShutdown hooks released is gone, so a program that gets the
+	// timeout error should exit, not keep serving.
+	//
+	// A worker stuck in a handler releases its sockets and goroutines only
+	// when that handler returns. The remaining cases are in
+	// docs/shutdown-timeout.md. std leaves the connections of running handlers
+	// open, as net/http does.
 	//
 	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
 	// cancel); a ctx that is never done waits for the handler. Set the timeout
