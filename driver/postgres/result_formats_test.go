@@ -508,21 +508,51 @@ func TestExecFreshStatementPlanChangedDropsTheStatement(t *testing.T) {
 			if s.parseCount() != 2 {
 				t.Errorf("parses = %d, want 2", s.parseCount())
 			}
+		})
+	}
+}
 
-			// A cached statement that meets the error is dropped too.
-			prep, _ := c.stmtCache.get(q)
-			s.failNext(prep.Name, "0A000")
-			if _, err := c.ExecContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
-				t.Fatalf("cached call: got %v, want the 0A000 error", err)
-			}
-			if _, ok := c.stmtCache.get(q); ok {
-				t.Error("the cached statement is still cached after 0A000")
-			}
+// A cached write that meets 0A000 (ALTER TABLE changed the result type of its
+// RETURNING list after it was prepared) is dropped by the call that meets the
+// error: the connection fails once, not on every call.
+func TestExecCachedPlanChangedDropsTheStatement(t *testing.T) {
+	q := "INSERT INTO t (c) VALUES ($1) RETURNING c"
+	for _, tc := range []struct {
+		name string
+		open func(*testing.T, *fakeFormatServer, bool, int) (*pgConn, context.Context)
+	}{
+		{"loop", openFormatConn},
+		{"direct", openFormatConnDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFakeFormatServer(func(string) []fakeCol { return nil })
+			c, ctx := tc.open(t, s, true, 16)
 			if _, err := c.ExecContext(ctx, q, oneArg); err != nil {
-				t.Fatalf("call after the cached failure: %v", err)
+				t.Fatal(err)
 			}
-			if s.parseCount() != 3 {
-				t.Errorf("parses = %d, want 3", s.parseCount())
+			prep, ok := c.stmtCache.get(q)
+			if !ok {
+				t.Fatal("the statement is not cached")
+			}
+			s.failAlways(prep.Name, "0A000")
+			failures := 0
+			for i := range 4 {
+				_, err := c.ExecContext(ctx, q, oneArg)
+				switch {
+				case isCachedPlanChanged(err):
+					failures++
+					if _, ok := c.stmtCache.get(q); ok {
+						t.Errorf("call %d: the statement is still cached after its 0A000", i+1)
+					}
+				case err != nil:
+					t.Fatalf("call %d: %v", i+1, err)
+				}
+			}
+			if failures != 1 {
+				t.Errorf("%d calls failed with 0A000, want 1 (the call that met it)", failures)
+			}
+			if s.parseCount() != 2 {
+				t.Errorf("parses = %d, want 2 (prepare and prepare again)", s.parseCount())
 			}
 		})
 	}
@@ -582,6 +612,85 @@ func TestPreparedHandleExecReprepareMeetsPlanChanged(t *testing.T) {
 	if s.parseCount() != 2 {
 		t.Errorf("parses = %d, want 2", s.parseCount())
 	}
+}
+
+// A Prepare handle and the cached path share one server statement. When the
+// cached path meets 0A000 and drops it (the cache entry and the server's copy),
+// the handle's next call finds the name closed (26000), prepares the query again
+// under its name and succeeds, and the cache holds that statement again: the
+// handle fails never, the connection fails once.
+func TestPreparedHandleRecoversAfterTheCachedPathDropsTheStatement(t *testing.T) {
+	t.Run("exec", func(t *testing.T) {
+		q := "INSERT INTO t (c) VALUES ($1) RETURNING c"
+		s := newFakeFormatServer(func(string) []fakeCol { return nil })
+		c, ctx := openFormatConn(t, s, true, 16)
+		st, err := c.PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := st.(*pgStmt)
+		if _, err := ps.ExecContext(ctx, oneArg); err != nil {
+			t.Fatal(err)
+		}
+		if cached, ok := c.stmtCache.get(q); !ok || cached != ps.prep {
+			t.Fatal("the handle and the cache do not share the statement")
+		}
+
+		s.failNext(ps.prep.Name, "0A000")
+		if _, err := c.ExecContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
+			t.Fatalf("cached call: got %v, want the 0A000 error", err)
+		}
+		if _, ok := c.stmtCache.get(q); ok {
+			t.Fatal("the statement is still cached after the 0A000")
+		}
+		if _, err := ps.ExecContext(ctx, oneArg); err != nil {
+			t.Fatalf("the handle after the drop: %v, want a success", err)
+		}
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d, want 2 (prepare and the handle's prepare again)", s.parseCount())
+		}
+		if cached, ok := c.stmtCache.get(q); !ok || cached.Name != ps.prep.Name {
+			t.Error("the statement the handle prepared again is not cached")
+		}
+		if _, err := c.ExecContext(ctx, q, oneArg); err != nil {
+			t.Fatalf("the cached path after the handle: %v", err)
+		}
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d, want 2", s.parseCount())
+		}
+	})
+	t.Run("query", func(t *testing.T) {
+		q := "SELECT c FROM t WHERE id = $1"
+		s := newFakeFormatServer(func(string) []fakeCol { return []fakeCol{cellInt4()} })
+		c, ctx := openFormatConn(t, s, true, 16)
+		st, err := c.PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := st.(*pgStmt)
+		rows, err := ps.QueryContext(ctx, oneArg)
+		drainOne(t, rows, err)
+
+		s.setCols(func(string) []fakeCol { return []fakeCol{cellPoint()} })
+		s.failNext(ps.prep.Name, "0A000")
+		if _, err := c.QueryContext(ctx, q, oneArg); !isCachedPlanChanged(err) {
+			t.Fatalf("cached call: got %v, want the 0A000 error", err)
+		}
+		rows, err = ps.QueryContext(ctx, oneArg)
+		dest, _ := drainOne(t, rows, err)
+		wantCodes(t, "the handle after the drop", s.lastBind(t), []int16{0})
+		if got, _ := dest[0].([]byte); string(got) != "(1,2)" {
+			t.Errorf("the handle after the drop: %q, want the text of the point", dest[0])
+		}
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d, want 2", s.parseCount())
+		}
+		rows, err = c.QueryContext(ctx, q, oneArg)
+		drainOne(t, rows, err)
+		if s.parseCount() != 2 {
+			t.Errorf("parses = %d after the cached path, want 2", s.parseCount())
+		}
+	})
 }
 
 // A statement evicted from the cache is prepared again by the next call, and

@@ -78,6 +78,17 @@ func (s *fakeFormatServer) failNextAny(code string) {
 	s.mu.Unlock()
 }
 
+// failAlways makes every Bind of stmt fail with the SQLSTATE code, as a server
+// does for a statement whose plan changed.
+func (s *fakeFormatServer) failAlways(stmt, code string) {
+	s.mu.Lock()
+	if s.stuck == nil {
+		s.stuck = map[string]string{}
+	}
+	s.stuck[stmt] = code
+	s.mu.Unlock()
+}
+
 func (s *fakeFormatServer) bindLog() []fakeBind {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -239,6 +250,10 @@ func (s *fakeFormatServer) serve(c net.Conn) {
 			if c, ok := s.stuck[stmt]; ok && !lost {
 				code, lost = c, true
 			}
+			if _, known := stmts[stmt]; !lost && stmt != "" && !known {
+				// A statement the connection never prepared or has closed.
+				code, lost = "26000", true
+			}
 			if !lost && s.loseAny != "" {
 				code, lost, s.loseAny = s.loseAny, true, ""
 				if s.stuck == nil {
@@ -283,6 +298,9 @@ func (s *fakeFormatServer) serve(c net.Conn) {
 			_, _ = c.Write(buf)
 			buf = buf[:0]
 		case protocol.MsgClose:
+			if p[0] == 'S' {
+				delete(stmts, string(p[1:len(p)-1]))
+			}
 			buf = fakeFormatMsg(buf, protocol.BackendCloseComplete, nil)
 		}
 	}
