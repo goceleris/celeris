@@ -131,6 +131,12 @@ func (e *Engine) releasePortHold() {
 // test hook (celeris#895), nil outside tests.
 var portHoldHook func(addr string)
 
+// portHoldStoreHook is called by Listen after a port 0 hold was taken and
+// before it is published to Abandon (portHold), with the address it holds. A
+// test that blocks in it makes an Abandon run first (celeris#1573). A test
+// hook, nil outside tests.
+var portHoldStoreHook func(addr string)
+
 // New creates a new epoll engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 	return NewWithLimiter(cfg, handler, cfg.ConnLimit())
@@ -188,6 +194,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 	concrete, hold, err := bindiag.ResolvePort0(e.cfg.Addr, parseAddr)
 	if err != nil {
 		return fmt.Errorf("epoll: %w", err)
+	}
+	if hold != nil && portHoldStoreHook != nil {
+		portHoldStoreHook(concrete)
 	}
 	e.portHold.Store(hold)
 	defer e.releasePortHold()
