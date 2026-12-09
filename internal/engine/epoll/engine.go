@@ -442,15 +442,22 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // published yet is closed by Listen, which then starts nothing
 // (abandonPortHold).
 //
-// Nothing is served after the return that was not read before it, and nothing a
-// handler writes reaches a client: the mark (abandoned) goes up before any set
-// is read, so a loop that is not stuck and accepts a connection in its shutdown
-// drain after the read finds the mark and shuts that connection down instead of
-// answering it (celeris#1573). A request a loop had already read may still run;
-// its writes are refused, and its connection is closed. A loop that sees the
-// mark on its cancelled-context pass shuts every connection of its table down
-// (Loop.shutdownConnsMarked). The listeners are shut first, directly and before
-// any set is read, for every loop that published one (Loop.listenRef).
+// The mark (abandoned) goes up before any set is read, so a loop that is not
+// stuck and accepts a connection in its shutdown drain after the read finds the
+// mark and shuts that connection down instead of answering it (celeris#1573).
+// The pause pass, the drain pass and an adoption read the mark after they
+// register a connection and close it or shut it down. A loop that sees the mark
+// on its cancelled-context pass shuts every connection of its table down
+// (Loop.shutdownConnsMarked) and goes straight to its shutdown. The listeners
+// are shut first, directly and before any set is read, for every loop that
+// published one (Loop.listenRef); where /proc/self/fdinfo cannot be read the
+// walk shuts no connection, and the listeners are still shut.
+//
+// What is not prevented: a loop that was inside an iteration when Abandon ran
+// may still start handlers, when it moves again, for requests that had already
+// arrived. Their writes are refused once their connection is shut down, which
+// the walk or the loop's own sweep does; an answer written before the walk
+// reaches the connection can reach the client.
 // Idempotent; never waits for a loop or a handler.
 func (e *Engine) Abandon() {
 	// Before anything is read or shut down: a loop's drain that registers a

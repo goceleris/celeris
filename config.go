@@ -632,21 +632,21 @@ type Config struct {
 	//
 	// On epoll, io_uring and adaptive, from that return on:
 	//   - the server has no listener and creates none: the address can be
-	//     bound again at once, by net.Listen or by a second Server;
+	//     bound again at once;
 	//   - no connection is accepted;
 	//   - the connections the engine holds are shut down, and their clients see
-	//     the end of the stream. A hijacked connection stays the application's.
+	//     the end of the stream; the exceptions are in docs/shutdown-timeout.md.
+	//     A hijacked connection stays the application's.
 	//
 	// A handler that outlives the timeout keeps its [Context], request and
 	// response. What it writes after its connection was shut down is discarded.
 	// A worker that was busy at that moment may still start handlers for
-	// requests that had already arrived; their connections are shut down too.
-	// What the OnShutdown hooks released is gone, so a program that gets the
-	// timeout error should exit, not keep serving.
+	// requests that had already arrived. What the OnShutdown hooks released is
+	// gone, so a program that gets the timeout error should exit, not keep
+	// serving.
 	//
 	// A worker stuck in a handler releases its sockets and goroutines only
-	// when that handler returns. The remaining cases are in
-	// docs/shutdown-timeout.md. std leaves the connections of running handlers
+	// when that handler returns. std leaves the connections of running handlers
 	// open, as net/http does.
 	//
 	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a

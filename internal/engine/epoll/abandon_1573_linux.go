@@ -14,20 +14,23 @@ import (
 // loop's epoll set (celeris#1573). Loop.listenFD is the loop thread's own: it is
 // written and closed there with no lock, and PauseAccept/ResumeAccept replace
 // it, so another goroutine cannot read it. The loop publishes, when it creates
-// its listener, the descriptor number AND the socket's inode in one atomic
-// pointer. Abandon uses the pair as the abandon package uses a listing of an
+// its listener, the descriptor number, the socket's inode and its port in one
+// atomic pointer. Abandon uses the pair as the abandon package uses a listing of an
 // epoll set: it duplicates the number and shuts the duplicate down only if the
 // duplicate names the published inode (abandon.Shutdown), so a number the loop
 // has closed (and the process has reissued to another file, or to a socket with
 // another inode) is left alone, and a number that is still the loop's listener
 // is reached whatever the loop does next. A listener the loop re-creates after
-// a pause is not published again (that is runLoop's accept-resume step, which
-// this does not touch): it is reached by Abandon's walk of the epoll set.
+// a pause is published again, by recreateListenSocket, before it is registered;
+// one whose publication failed (fstat) is reached by Abandon's walk of the epoll
+// set.
+
 // errAbandonedStart1573 is what a loop reports as its ready when an Abandon
 // ran before it bound: Listen then returns nil, as it does for an Abandon that
 // ran before its port hold.
 var errAbandonedStart1573 = errors.New("epoll: abandoned before the listener was bound")
 
+// listenRef is a loop's published listener, as described above.
 type listenRef struct {
 	fd   int
 	ino  uint64
@@ -35,8 +38,8 @@ type listenRef struct {
 }
 
 // publishListenRef records fd, the loop's new listener, for Abandon. Loop
-// thread, once per loop, at its start. A failed fstat publishes nothing: the
-// walk of the epoll set reaches the listener instead.
+// thread, at its start and after each re-creation of its listener. A failed
+// fstat publishes nothing: the walk of the epoll set reaches the listener instead.
 func (l *Loop) publishListenRef(fd int) {
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil {
