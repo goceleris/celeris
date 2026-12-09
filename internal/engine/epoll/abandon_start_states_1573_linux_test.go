@@ -19,6 +19,7 @@ import (
 	"github.com/goceleris/celeris/internal/ctxkit"
 	celerisengine "github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/abandon"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 )
@@ -324,8 +325,26 @@ func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
 
 	g := startEngine1573(t, 2, true, true)
 	holdEveryLoop1573(t, g, 2)
+	// The listeners' accept queues, read while both loops are held: a loop's
+	// listenFD is written only by that loop, and neither runs (the write at its
+	// start is ordered before this read by Listen's ready handshake). X is queued
+	// when the total has gone up by one; the connections of holdEveryLoop1573 that
+	// landed on a held loop are in the baseline.
+	queuedNow := func() int {
+		n := 0
+		for _, l := range g.e.loopSnapshot() {
+			n += portcheck.AcceptQueueLen(l.listenFD)
+		}
+		return n
+	}
+	queued0 := queuedNow()
 	x := dialSend1573(t, g.addr, reqPlain1573)
-	time.Sleep(150 * time.Millisecond)
+	for dl := time.Now().Add(10 * time.Second); queuedNow() < queued0+1; {
+		if time.Now().After(dl) {
+			t.Fatalf("not exercised: X never reached a listener's accept queue (%d queued, %d before)", queuedNow(), queued0)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	g.e.BeginPauseAccept()
 
 	abandoned := make(chan struct{})
@@ -339,8 +358,27 @@ func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
 		t.Fatal("not exercised: Abandon never raised the mark")
 	}
 
+	// Release the loops, and hold the abandon until EVERY loop has run its pause
+	// close: it is the close, with X queued and the mark up, that the cell
+	// forces. A fixed wait here let a slow host (a race and coverage build)
+	// release the abandon first, whose listener shut-down resets X before the
+	// pass can take it.
 	g.h.unblock()
-	time.Sleep(400 * time.Millisecond)
+	for dl := time.Now().Add(30 * time.Second); ; {
+		closed := 0
+		for _, l := range g.e.loopSnapshot() {
+			if l.listenFDClosed.Load() {
+				closed++
+			}
+		}
+		if closed == len(g.e.loopSnapshot()) {
+			break
+		}
+		if time.Now().After(dl) {
+			t.Fatalf("not exercised: %d of %d loops ran their pause close", closed, len(g.e.loopSnapshot()))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(releaseAbandon)
 	select {
 	case <-abandoned:
