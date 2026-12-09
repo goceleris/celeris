@@ -3,6 +3,9 @@ package async
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,41 +28,154 @@ func closeResults(t *testing.T, errs []error) {
 	}
 }
 
+// gateServer is a server that refuses every login, with a gate per dial: the
+// n-th dial (from 1) blocks, from the moment it is counted in dials, until
+// gate n is released (or its context ends); a dial past the last gate is
+// refused at once. The test decides when each answer is given, so the order of
+// the pool's events does not depend on how fast goroutines start.
+type gateServer struct {
+	dials atomic.Int64
+	mu    sync.Mutex
+	gates []chan struct{}
+}
+
+// newBarrierServer holds the first k dials on one gate: release(0) answers
+// them all.
+func newBarrierServer(k int) *gateServer {
+	g := make(chan struct{})
+	s := &gateServer{}
+	for range k {
+		s.gates = append(s.gates, g)
+	}
+	return s
+}
+
+// newGateServer holds the first k dials, each on its own gate.
+func newGateServer(k int) *gateServer {
+	s := &gateServer{}
+	for range k {
+		s.gates = append(s.gates, make(chan struct{}))
+	}
+	return s
+}
+
+// release lets the i-th held dial (from 0) be answered with a refusal.
+func (s *gateServer) release(i int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.gates[i]:
+	default:
+		close(s.gates[i])
+	}
+}
+
+func (s *gateServer) releaseAll() {
+	for i := range s.gates {
+		s.release(i)
+	}
+}
+
+func (s *gateServer) dial(ctx context.Context, w int) (*fakeConn, error) {
+	n := s.dials.Add(1)
+	if int(n) <= len(s.gates) {
+		select {
+		case <-s.gates[n-1]:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, errLimit
+}
+
+// newGatePool is a pool at MaxOpen 4 with the health check off (no goroutine
+// marks the ceiling closed at the close), on srv.
+func newGatePool(t *testing.T, srv *gateServer) (*Pool[*fakeConn], *ceiling[*fakeConn]) {
+	t.Helper()
+	p := NewPool[*fakeConn](PoolConfig{NumWorkers: 2, MaxOpen: 4}, srv.dial)
+	c := waitAtRefusal(p, isErrLimit, nil)
+	ceilings.Store(p, c)
+	if p.hcStop != nil {
+		t.Fatal("the pool runs a health check; the test needs it off")
+	}
+	t.Cleanup(func() {
+		srv.releaseAll()
+		_ = p.Close()
+	})
+	return p, c
+}
+
+// ceilingState reads the ceiling's state for a failure message.
+func ceilingState[C Conn](c *ceiling[C], srv *gateServer) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return fmt.Sprintf("dials %d, in flight %d, waiting %d, held %d, retrying %v, retries %d, closed %v",
+		srv.dials.Load(), c.inflight.Load(), c.waiting, c.held, c.retrying, c.retries, c.closed)
+}
+
+// pollFor polls cond (100 us apart) for at most 5 s. The bound only ends a
+// test that would otherwise hang: it is not a wait the pool needs. On a miss
+// it fails the test with what and the state it saw, so the missing
+// precondition names itself, after a dump of every goroutine (only when the
+// test is about to fail: a passing test pays nothing).
+func pollFor(t *testing.T, what string, cond func() bool, state func() string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			st := state()
+			buf := make([]byte, 1<<20)
+			buf = buf[:runtime.Stack(buf, true)]
+			t.Logf("goroutines at the failure:\n%s", buf)
+			t.Fatalf("%s within 5 s: %s", what, st)
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+func startAcquirers(p *Pool[*fakeConn], n int) (*sync.WaitGroup, []error) {
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, errs[i] = p.Acquire(ctx, i)
+		})
+	}
+	return &wg, errs
+}
+
 // TestCeilingCloseDuringDialAgain1637: a server that refuses every login,
 // three first calls; Close runs while the last refused caller waits to dial
-// again (retrying), with the other two waiting on it.
+// again (retrying), with the other two waiting on it. The server answers none
+// of the three first dials until all three are in flight (a barrier), so the
+// state the test waits for (two waiters and a dial again) is forced, not left
+// to goroutines that start within a millisecond of each other: a goroutine
+// that starts late on a loaded runner would otherwise make the first refusal
+// the only one in flight, and nothing would wait.
 func TestCeilingCloseDuringDialAgain1637(t *testing.T) {
 	for round := range 20 {
-		srv := &startServer{limit: 0, startup: time.Millisecond, exit: time.Millisecond}
-		p, c := newStartPool(t, srv, 4) // HealthCheck 0: no health check
-		if p.hcStop != nil {
-			t.Fatal("the pool runs a health check; the test needs it off")
-		}
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		errs := make([]error, 3)
-		for i := range 3 {
-			wg.Go(func() {
-				<-start
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_, errs[i] = p.Acquire(ctx, i)
-			})
-		}
-		close(start)
-		// Wait for the dial again's wait, with the others waiting on it.
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			c.mu.Lock()
-			ready := c.retrying && c.waiting == 2
-			c.mu.Unlock()
-			if ready {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("round %d: no dial again with two waiters within 5 s", round)
-			}
-			time.Sleep(100 * time.Microsecond)
+		srv := newBarrierServer(3)
+		p, c := newGatePool(t, srv)
+		wg, errs := startAcquirers(p, 3)
+		state := func() string { return fmt.Sprintf("round %d: %s", round, ceilingState(c, srv)) }
+		// Precondition 1: all three first dials in flight, none answered.
+		pollFor(t, "round "+strconv.Itoa(round)+": the three first dials are not all in flight",
+			func() bool { return c.inflight.Load() == 3 }, state)
+		srv.release(0)
+		// Precondition 2: two refused callers wait on the third, which dials
+		// again after its wait (the first dials were all in flight, so the
+		// first two refusals have a dial in flight and wait; the last one
+		// has none).
+		pollFor(t, "round "+strconv.Itoa(round)+": no dial again with two waiters",
+			func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return c.retrying && c.waiting == 2
+			}, state)
+		if round == 0 {
+			t.Logf("state formed before Close: %s", state())
 		}
 		closed := time.Now()
 		if err := p.Close(); err != nil {
@@ -70,6 +186,55 @@ func TestCeilingCloseDuringDialAgain1637(t *testing.T) {
 			t.Errorf("round %d: the callers returned %v after Close", round, el)
 		}
 		closeResults(t, errs)
+		if t.Failed() {
+			t.Fatalf("round %d: %v", round, errs)
+		}
+	}
+}
+
+// TestCeilingCloseDuringDialAgainInFlight1637: as above, but Close lands while
+// the dial again itself is in flight, and the server then refuses it. The
+// caller that made it gets ErrPoolClosed, not the server's refusal, like the
+// two waiting on it. The dial again is held by the server until Close has
+// run, so the order is fixed.
+func TestCeilingCloseDuringDialAgainInFlight1637(t *testing.T) {
+	for round := range 20 {
+		srv := newGateServer(4) // dials 1 to 3: the first calls; dial 4: the dial again
+		p, c := newGatePool(t, srv)
+		wg, errs := startAcquirers(p, 3)
+		state := func() string { return fmt.Sprintf("round %d: %s", round, ceilingState(c, srv)) }
+		pollFor(t, "round "+strconv.Itoa(round)+": the three first dials are not all in flight",
+			func() bool { return c.inflight.Load() == 3 }, state)
+		// Two refusals with a dial still in flight each: they wait.
+		for i := range 2 {
+			srv.release(i)
+			pollFor(t, "round "+strconv.Itoa(round)+": a refused caller does not wait",
+				func() bool {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					return c.waiting == i+1
+				}, state)
+		}
+		// The third refusal has nothing in flight and two waiting on it: it
+		// dials again (dial 4) after its wait, and the server holds that dial.
+		srv.release(2)
+		pollFor(t, "round "+strconv.Itoa(round)+": the dial again is not in flight",
+			func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return c.retrying && c.waiting == 2 && srv.dials.Load() == 4 && c.inflight.Load() == 1
+			}, state)
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		srv.release(3) // the server refuses the dial again, after the close
+		wg.Wait()
+		closeResults(t, errs)
+		for i, err := range errs {
+			if errors.Is(err, errLimit) {
+				t.Errorf("round %d: caller %d: err = %v carries the server's refusal", round, i, err)
+			}
+		}
 		if t.Failed() {
 			t.Fatalf("round %d: %v", round, errs)
 		}
