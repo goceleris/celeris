@@ -78,15 +78,23 @@ type Engine struct {
 	mu        sync.Mutex
 	switchMu  sync.Mutex // protects evaluate + performSwitch coordination
 	slotsMu   sync.Mutex // leaf: guards the primary/secondary slots against Metrics; see the field comment on primary
-	// abandoned and standbys are guarded by slotsMu (celeris#1573). standbys
-	// holds every lazy standby buildAndStartStandby has built, recorded BEFORE
-	// its Listen goroutine starts, so that Abandon reaches a standby a switch is
-	// still starting (not yet in a slot: the switch publishes it only after it
-	// has bound). abandoned goes up in Abandon, under slotsMu: a standby that is
-	// being built after that is never started, and one that bound after it is
-	// reported as stopped. Cold: read and written by Abandon and by a standby's
-	// build only.
-	abandoned bool
+	// abandoned, standbyMu and standbys (celeris#1573). standbys holds every
+	// lazy standby buildAndStartStandby has built, recorded BEFORE its Listen
+	// goroutine starts, so that Abandon reaches a standby a switch is still
+	// starting (not yet in a slot: the switch publishes it only after it has
+	// bound). standbyMu is a leaf of its own, NOT slotsMu: a switch that waits
+	// behind slotsMu to publish (a Metrics poll, a test) must not hold up the
+	// record that precedes its Listen. abandoned goes up FIRST in Abandon, before
+	// any lock; buildAndStartStandby reads it without a lock before it builds
+	// (a cheap early exit) and again under standbyMu where it records, and that
+	// second read decides: Abandon stores the flag and then takes standbyMu to
+	// read the list, the record takes standbyMu and then reads the flag, so a
+	// record that read the flag down finished before Abandon took the lock, and
+	// Abandon's list holds the standby; one that read it up starts nothing. A
+	// standby that bound after the flag is reported as stopped, not published.
+	// Cold: read and written by Abandon and by a standby's build only.
+	abandoned atomic.Bool
+	standbyMu sync.Mutex
 	standbys  []engine.Engine
 	frozen    atomic.Bool
 	logger    *slog.Logger
@@ -860,12 +868,10 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		return nil, fmt.Errorf("cannot build standby before Listen has started")
 	}
 
-	// celeris#1573: after an Abandon nothing is built (the check that decides is
-	// the one under slotsMu below, before the standby's Listen starts).
-	e.slotsMu.Lock()
-	gone := e.abandoned
-	e.slotsMu.Unlock()
-	if gone {
+	// celeris#1573: after an Abandon nothing is built (the early exit, without a
+	// lock; the check that decides is the one under standbyMu below, before the
+	// standby's Listen starts).
+	if e.abandoned.Load() {
 		return nil, fmt.Errorf("%s standby not built: the engine was abandoned", wantType.String())
 	}
 
@@ -890,15 +896,15 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 	}()
 	wg := e.listenWG
 	// celeris#1573: record the standby for Abandon BEFORE its Listen starts, and
-	// start nothing once Abandon has run (the same lock orders the two: either
+	// start nothing once Abandon has run (standbyMu orders the two: either
 	// Abandon sees this standby and abandons it, or this sees the flag).
-	e.slotsMu.Lock()
-	if e.abandoned {
-		e.slotsMu.Unlock()
+	e.standbyMu.Lock()
+	if e.abandoned.Load() {
+		e.standbyMu.Unlock()
 		return nil, fmt.Errorf("%s standby not started: the engine was abandoned", wantType.String())
 	}
 	e.standbys = append(e.standbys, built)
-	e.slotsMu.Unlock()
+	e.standbyMu.Unlock()
 	listenErr := make(chan error, 1)
 	wg.Go(func() {
 		lerr := built.Listen(ctx)
@@ -937,10 +943,7 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 	// After the bind (celeris#1573): an Abandon that ran meanwhile has abandoned
 	// this standby (it was recorded before its Listen started), so it is not
 	// published and no switch goes on to it.
-	e.slotsMu.Lock()
-	gone = e.abandoned
-	e.slotsMu.Unlock()
-	if gone {
+	if e.abandoned.Load() {
 		return nil, fmt.Errorf("%s standby stopped after it bound: the engine was abandoned", wantType.String())
 	}
 	started = true
@@ -1278,17 +1281,21 @@ func (e *Engine) maybeThawLocked() {
 // Abandon implements engine.Abandoner: the shutdown has run out of time with
 // handlers still running. It abandons both sub-engines, reading the two slots
 // under slotsMu, the leaf that never waits behind a switch, and every standby a
-// switch has started (recorded under slotsMu before its Listen starts, so one
+// switch has started (recorded under standbyMu before its Listen starts, so one
 // that is still binding and not yet in a slot is reached too, celeris#1573), and
 // releases the port hold, so that the address can be bound at once. From then on
 // a switch builds and starts no standby. It never waits for Listen or a
 // handler. Idempotent.
 func (e *Engine) Abandon() {
+	// First, before any lock (see the field comment on abandoned).
+	e.abandoned.Store(true)
 	e.releasePortHold()
 	e.slotsMu.Lock()
-	e.abandoned = true
-	subs := append([]engine.Engine{e.primary, e.secondary}, e.standbys...)
+	subs := []engine.Engine{e.primary, e.secondary}
 	e.slotsMu.Unlock()
+	e.standbyMu.Lock()
+	subs = append(subs, e.standbys...)
+	e.standbyMu.Unlock()
 	for _, sub := range subs {
 		if a, ok := sub.(engine.Abandoner); ok {
 			a.Abandon()
