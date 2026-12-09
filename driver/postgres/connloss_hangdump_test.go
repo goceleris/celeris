@@ -331,11 +331,11 @@ func hangConnName(n int) string {
 }
 
 // hangStacks returns the stacks of the goroutines that belong to the driver or to
-// the tests, at most max bytes of them, the driver's own frames first, with the
+// the tests, at most limit bytes of them, the driver's own frames first, with the
 // number of goroutine blocks kept and the number the process has. The block of
 // goroutine gid (the one making the call) comes first and is marked. A frame is
 // one line: see hangCompact.
-func hangStacks(max int, gid string) (string, int, int) {
+func hangStacks(limit int, gid string) (string, int, int) {
 	buf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(buf, true)
@@ -386,7 +386,7 @@ func hangStacks(max int, gid string) (string, int, int) {
 	var out strings.Builder
 	shown := 0
 	for _, k := range keep {
-		if out.Len()+len(k.text) > max {
+		if out.Len()+len(k.text) > limit {
 			break
 		}
 		out.WriteString(k.text)
