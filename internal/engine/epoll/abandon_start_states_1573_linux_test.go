@@ -3,9 +3,12 @@
 package epoll
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	celerisengine "github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/abandon"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
@@ -25,6 +29,7 @@ type stateHandler1573 struct {
 	started chan struct{}
 	release chan struct{}
 	plain   atomic.Int64
+	busy    atomic.Int64 // handler starts of /busy
 	once    sync.Once
 }
 
@@ -34,12 +39,20 @@ func newStateHandler1573() *stateHandler1573 {
 
 func (h *stateHandler1573) unblock() { h.once.Do(func() { close(h.release) }) }
 
-func (h *stateHandler1573) HandleStream(_ context.Context, s *stream.Stream) error {
+func (h *stateHandler1573) HandleStream(ctx context.Context, s *stream.Stream) error {
 	if s.ResponseWriter == nil {
 		return nil
 	}
+	body := []byte("ok")
 	switch s.Path {
+	case "/who":
+		id := int(s.WorkerID)
+		if !s.WorkerIDSet {
+			id, _ = ctxkit.WorkerIDFrom(ctx)
+		}
+		body = []byte(fmt.Sprintf("w%d", id%10))
 	case "/busy":
+		h.busy.Add(1)
 		select {
 		case h.started <- struct{}{}:
 		default:
@@ -49,7 +62,7 @@ func (h *stateHandler1573) HandleStream(_ context.Context, s *stream.Stream) err
 		h.plain.Add(1)
 	}
 	return s.ResponseWriter.WriteResponse(s, 200,
-		[][2]string{{"content-type", "text/plain"}, {"content-length", "2"}}, []byte("ok"))
+		[][2]string{{"content-type", "text/plain"}, {"content-length", fmt.Sprint(len(body))}}, body)
 }
 
 // engine1573 is a started epoll engine on a fixed port.
@@ -113,6 +126,53 @@ func dialSend1573(t *testing.T, addr, req string) net.Conn {
 		t.Fatalf("not exercised: write: %v", err)
 	}
 	return c
+}
+
+// holdEveryLoop1573 holds EVERY loop of g in /busy: Config accepts no fewer than
+// two loops, so a cell that needs one loop in its handler and nothing else
+// running holds both. It dials connections, asks each /who (the handler answers
+// with its worker id), and sends /busy on the first connection of each worker; it
+// returns once every loop is inside its handler. The connections stay open for
+// the test's life. Not exercised = FAIL: a loop never got a connection, or a
+// handler never started.
+func holdEveryLoop1573(t *testing.T, g *engine1573, loops int) {
+	t.Helper()
+	held := map[string]bool{}
+	for i := 0; i < 64 && len(held) < loops; i++ {
+		c, err := net.Dial("tcp", g.addr)
+		if err != nil {
+			t.Fatalf("not exercised: dial: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		if _, err := c.Write([]byte("GET /who HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+			t.Fatalf("not exercised: write: %v", err)
+		}
+		// A connection that lands on a loop already held in /busy is not
+		// answered: a short wait, then the next connection.
+		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			continue
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = c.SetReadDeadline(time.Time{})
+		if held[string(b)] {
+			continue
+		}
+		held[string(b)] = true
+		if _, err := c.Write([]byte(reqBusy1573)); err != nil {
+			t.Fatalf("not exercised: write /busy: %v", err)
+		}
+	}
+	if len(held) < loops {
+		t.Fatalf("not exercised: connections reached %d of %d loops", len(held), loops)
+	}
+	for dl := time.Now().Add(10 * time.Second); g.h.busy.Load() < int64(loops); {
+		if time.Now().After(dl) {
+			t.Fatalf("not exercised: %d of %d loops are inside /busy", g.h.busy.Load(), loops)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 const (
@@ -220,8 +280,10 @@ func TestAbandonDuringListenStart1573(t *testing.T) {
 // after Abandon has raised the mark, and the same iteration's epoll_wait used to
 // read it and answer it synchronously. Now the pass closes what it registered.
 //
-// Order: one loop, no TCP_DEFER_ACCEPT; B holds it in /busy; X connects and sends
-// a complete /plain (it queues on the listener); BeginPauseAccept; Abandon runs
+// Order: two loops (Config accepts no fewer), no TCP_DEFER_ACCEPT; both loops are
+// held in /busy, so that whichever loop X lands on is the one that cannot take it
+// before the abandon and the other has nothing to take; X connects and sends a
+// complete /plain (it queues on a listener); BeginPauseAccept; Abandon runs
 // on a goroutine and is held right after the mark, before it shuts anything;
 // /busy is released, so the loop's next top runs the pause close, whose pass
 // accepts X. Asserted: the marked pause pass closed at least one connection (not
@@ -260,13 +322,8 @@ func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
 		}
 	})
 
-	g := startEngine1573(t, 1, true, true)
-	b := dialSend1573(t, g.addr, reqBusy1573)
-	select {
-	case <-g.h.started:
-	case <-time.After(10 * time.Second):
-		t.Fatal("not exercised: /busy never started")
-	}
+	g := startEngine1573(t, 2, true, true)
+	holdEveryLoop1573(t, g, 2)
 	x := dialSend1573(t, g.addr, reqPlain1573)
 	time.Sleep(150 * time.Millisecond)
 	g.e.BeginPauseAccept()
@@ -284,7 +341,6 @@ func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
 
 	g.h.unblock()
 	time.Sleep(400 * time.Millisecond)
-	_ = b
 	close(releaseAbandon)
 	select {
 	case <-abandoned:
@@ -388,7 +444,7 @@ func TestAbandonAdoptedConnWithCarry1573(t *testing.T) {
 	testHookMarked.Store(&counter)
 	t.Cleanup(func() { testHookMarked.Store(nil) })
 
-	g := startEngine1573(t, 1, true, true)
+	g := startEngine1573(t, 2, true, true)
 	g.e.Abandon() // the walk has run: nothing of this engine is left to reach
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -422,6 +478,11 @@ func TestAbandonAdoptedConnWithCarry1573(t *testing.T) {
 		t.Fatalf("AdoptConn: %v", err)
 	}
 	expectEndNoBytes1573(t, client, "the adopted connection")
+	// The client sees the end of the stream when the loop shuts the socket, a
+	// few instructions before it calls the hook: wait for the count.
+	for dl := time.Now().Add(2 * time.Second); adopted.Load() < 1 && time.Now().Before(dl); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if adopted.Load() < 1 {
 		t.Errorf("not exercised: the adoption never saw the mark")
 	}
