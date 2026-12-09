@@ -68,6 +68,17 @@ func mcSupportRows() []supporttable.Row {
 		r.Covers = []string{"TestRoundTripValues"}
 		return r
 	}
+	add := func() supporttable.Row {
+		col := supporttable.NewCollector("add", "Add of a key that is not there, and of a key that is already stored",
+			"a key that is not there is stored; a stored key is `ErrNotStored` and keeps its value")
+		for _, p := range []celmc.Protocol{celmc.ProtocolText, celmc.ProtocolBinary} {
+			col.Cell("Add", p.String(), "")
+			col.Cell("AddBytes", p.String(), "")
+		}
+		r := col.Row()
+		r.Covers = []string{"TestRoundTripAdd"}
+		return r
+	}
 	rows := []supporttable.Row{
 		{ID: "values", Label: "Values of any bytes, from empty up to the server's 1 MiB item limit, including bytes that look like protocol (CRLF, END, VALUE)",
 			Returns: "the same bytes, with `Get` as a string or `GetBytes` as a `[]byte`", Works: []string{"Set", "SetBytes", "Get", "GetBytes", "GetMulti", "GetMultiBytes"},
@@ -85,7 +96,8 @@ func mcSupportRows() []supporttable.Row {
 			Works:   []string{"Incr", "Decr"}, Covers: []string{"TestRoundTripCounters"}},
 		{ID: "missing-key", Label: "A key that is not there",
 			Returns: "`ErrCacheMiss` from `Get`, `GetBytes`, `Gets`, `Touch`, `Delete` and `CAS`; `ErrNotStored` from `Replace`, `ReplaceBytes`, `Append` and `Prepend`; `GetMulti` gives an empty map and no error",
-			Works:   []string{"Get", "GetBytes", "Gets", "Touch", "Delete", "Replace", "ReplaceBytes", "Append", "Prepend", "CAS", "GetMulti"}, Covers: []string{"TestRoundTripMissingKey"}},
+			Works:   []string{"Get", "GetBytes", "Gets", "Touch", "Delete", "Replace", "ReplaceBytes", "Append", "Prepend", "CAS", "GetMulti"}, Covers: []string{"TestRoundTripMissingKey", "TestRoundTripFlagsAndCAS"}},
+		add(),
 		{ID: "flags-cas", Label: "Item flags (0 to 4294967295) and CAS tokens",
 			Returns: "`Item.Flags` and `Item.CAS`; every store gives a new token; `CAS` with an old token is `ErrCASConflict`. The client cannot set flags itself; it reads what another client stored",
 			Works:   []string{"Gets", "Get", "GetMulti", "CAS"}, Covers: []string{"TestRoundTripFlagsAndCAS"}},

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/limit"
 )
 
 // defaultEngine returns Adaptive on Linux and Std on other platforms.
@@ -169,6 +170,44 @@ type Config struct {
 	// a caller builds as a literal always starts un-normalised and gets
 	// the full default pass; it travels with the value on copy.
 	defaulted bool
+
+	// ReusePort lets several servers or processes listen on Addr: the kernel
+	// shares new connections among them, and each server counts and drains
+	// only its own. False (the default): the epoll and io_uring engines refuse
+	// to start on an address another socket already listens on, and so does
+	// the adaptive engine (internal/portcheck, celeris#1589). The check runs
+	// once, before the first loop binds; with ReusePort set there is none.
+	// See celeris.Config.ReusePort.
+	//
+	// The adaptive engine checks the address itself and sets ReusePort on the
+	// configs of its sub-engines, whose listeners share the port with each
+	// other's at a switch; with a pre-bound Listener its start sub-engine
+	// keeps the caller's value and checks after it has closed that listener.
+	//
+	// Appended at the end of the struct (the layout rule of the hot fields
+	// above).
+	ReusePort bool
+}
+
+// ConnLimit returns a new connection limiter for Resources.MaxConns, or nil
+// when that is 0 (no limit).
+//
+// The limiter is not a field of Config. Config is embedded by value in the hot
+// per-loop structs (epoll.Loop, iouring.Worker), and a field here moves every
+// field after it in them. Each engine holds the limiter it built (or, on the
+// adaptive engine, the one both sub-engines share) and hands it to its loops
+// and workers as an argument.
+//
+// It reads Resources.MaxConns, which holds the value the user set and nothing
+// else. It must never read Resources.Resolve().MaxConns: Resolve fills in a
+// default of 65536, and an engine that took it would limit every server.
+//
+// A value that is not positive is no limit, whatever reaches here: Start refuses
+// a negative MaxConns (celeris#1530), and a caller that builds a Config without
+// going through Start still gets no limiter, never a limit of -1 that would
+// refuse every connection.
+func (c Config) ConnLimit() *limit.Limiter {
+	return limit.New(c.Resources.MaxConns)
 }
 
 // maxSocketBusyPoll is the largest SO_BUSY_POLL budget the kernel takes: its
@@ -178,6 +217,13 @@ const maxSocketBusyPoll = math.MaxInt32 * time.Microsecond
 // Validate checks all config fields and returns any validation errors.
 func (c Config) Validate() []error {
 	var errs []error
+
+	// celeris#1589: ReusePort is never ignored silently. Outside Linux the
+	// kernel does not split new connections among listeners of one port, so
+	// the option is refused here, for a supplied Listener too.
+	if c.ReusePort && runtime.GOOS != "linux" {
+		errs = append(errs, fmt.Errorf("celeris: Config.ReusePort is supported on Linux only: on %s the kernel does not split new connections among listeners that share a port the way Linux's SO_REUSEPORT does", runtime.GOOS))
+	}
 
 	if c.Addr != "" {
 		_, port, err := net.SplitHostPort(c.Addr)
@@ -215,6 +261,18 @@ func (c Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("bufferSize must be >= %d if set, got %d", MinBufferSize, c.Resources.BufferSize))
 	}
 
+	// 0 leaves the OS or engine default (and, for MaxConns, no limit); a
+	// negative value has no meaning and is refused, not read as 0.
+	if c.Resources.SocketRecv < 0 {
+		errs = append(errs, fmt.Errorf("socketRecvBuf must be >= 0 (0 = OS default), got %d", c.Resources.SocketRecv))
+	}
+	if c.Resources.SocketSend < 0 {
+		errs = append(errs, fmt.Errorf("socketSendBuf must be >= 0 (0 = OS default), got %d", c.Resources.SocketSend))
+	}
+	if c.Resources.MaxConns < 0 {
+		errs = append(errs, fmt.Errorf("maxConns must be >= 0 (0 = unlimited), got %d", c.Resources.MaxConns))
+	}
+
 	// SO_BUSY_POLL takes whole microseconds in a C int. A negative budget is
 	// no budget, and one under a microsecond would truncate to 0 and leave
 	// busy polling off with no word: both are refused, not rounded.
@@ -232,14 +290,26 @@ func (c Config) Validate() []error {
 		errs = append(errs, fmt.Errorf("gcPercent must be >= 0 (0 = unset), got %d", c.Resources.GCPercent))
 	}
 
+	// -1 is the "no timeout" sentinel and 0 the default; anything below -1 is
+	// a mistake (-1 * time.Second, say, is a duration of its own) and is
+	// refused. WithDefaults leaves such a value alone so that it reaches this
+	// check; it used to turn every negative into "no timeout".
 	if c.ReadTimeout < -1 {
 		errs = append(errs, fmt.Errorf("readTimeout must be >= -1, got %v", c.ReadTimeout))
+	}
+	if c.ReadHeaderTimeout < -1 {
+		errs = append(errs, fmt.Errorf("readHeaderTimeout must be >= -1, got %v", c.ReadHeaderTimeout))
 	}
 	if c.WriteTimeout < -1 {
 		errs = append(errs, fmt.Errorf("writeTimeout must be >= -1, got %v", c.WriteTimeout))
 	}
 	if c.IdleTimeout < -1 {
 		errs = append(errs, fmt.Errorf("idleTimeout must be >= -1, got %v", c.IdleTimeout))
+	}
+
+	// -1 is "unlimited" and 0 the default, as for the timeouts.
+	if c.MaxRequestBodySize < -1 {
+		errs = append(errs, fmt.Errorf("maxRequestBodySize must be >= -1, got %d", c.MaxRequestBodySize))
 	}
 
 	if runtime.GOOS != "linux" {
@@ -352,6 +422,8 @@ func (c Config) WithDefaults() Config {
 		c.MaxHeaderBytes = 16 << 20
 	}
 	switch {
+	case c.MaxRequestBodySize < -1:
+		// Left as it is, for Validate to refuse.
 	case c.MaxRequestBodySize < 0:
 		c.MaxRequestBodySize = 0 // -1 → unlimited; 0 internally means unlimited
 	case c.MaxRequestBodySize == 0 && !c.defaulted:
@@ -388,8 +460,10 @@ func (c Config) WithDefaults() Config {
 
 // resolveTimeout applies one timeout field's sentinel rules exactly once.
 //
-// A negative value is the documented "no timeout" sentinel and becomes 0,
-// the internal "disabled" encoding every consumer already tests with `> 0`.
+// The value -1 is the documented "no timeout" sentinel and becomes 0, the
+// internal "disabled" encoding every consumer already tests with `> 0`. A value
+// below -1 is not a sentinel: it is returned unchanged, so that Validate sees
+// it and refuses it.
 // A zero means "unset" only on the first pass: once normalised is true, 0 is
 // a disabled timeout this function must leave alone, otherwise the second
 // WithDefaults (in the engine constructor) reinstates the default over an
@@ -399,6 +473,8 @@ func (c Config) WithDefaults() Config {
 // clamped to it, so N stays N for every N below that.
 func resolveTimeout(v, def time.Duration, normalised bool) time.Duration {
 	switch {
+	case v < -1:
+		return v // not a sentinel: left for Validate to refuse
 	case v < 0:
 		return 0 // -1 → no timeout
 	case v == 0 && !normalised:

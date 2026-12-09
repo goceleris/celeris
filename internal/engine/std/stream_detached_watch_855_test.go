@@ -304,7 +304,7 @@ func TestDetachedPokeIsOnce855(t *testing.T) {
 		defer w.mu.Unlock()
 		return kind855(w.writeDL) == "past"
 	})
-	d := rw.w.(*detachedWriter).d
+	d := rw.w.(*detachedWriter).d.Load()
 	d.poke()
 	d.poke()
 	if err := rw.Write(nil, []byte("x")); err == nil {

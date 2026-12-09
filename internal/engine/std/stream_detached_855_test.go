@@ -383,7 +383,7 @@ func BenchmarkDetachedBookkeeping855(b *testing.B) {
 			rw := &stdResponseWriter{w: &discardResponseWriter{h: http.Header{}}, eng: e}
 			rw.StreamDetached()
 			defer rw.streamEnded()
-			d := rw.w.(*detachedWriter).d
+			d := rw.w.(*detachedWriter).d.Load()
 			d.begin() // schedules the watchdog
 			d.done()
 			b.ReportAllocs()

@@ -55,12 +55,19 @@ type Config struct {
 	// struct types, reflect.New is used to create a fresh zero-value
 	// instance -- the template's field values are NOT copied. For
 	// maximum control and to avoid reflect overhead, use ClaimsFactory
-	// instead. Default: jwt.MapClaims{}.
+	// instead. Default: jwt.MapClaims{}. The WithIssuer, WithAudience and
+	// WithSubject parse options need a claims type that embeds
+	// jwt.RegisteredClaims (or MapClaims); New panics when one is set with a
+	// type that does not.
 	Claims jwtparse.Claims
 
 	// ClaimsFactory creates a fresh Claims instance per request. When set,
 	// this takes precedence over the Claims template field. Use this for
-	// custom struct claims types to avoid data races.
+	// custom struct claims types to avoid data races. The WithIssuer,
+	// WithAudience and WithSubject parse options need a claims type that
+	// embeds jwt.RegisteredClaims (or MapClaims); when one of them is set, New
+	// calls the factory once to check the type and panics if it does not
+	// qualify, so the factory must return the same type on every call.
 	ClaimsFactory func() jwtparse.Claims
 
 	// KeyFunc is a custom key function that overrides SigningKey/SigningKeys.
@@ -119,7 +126,8 @@ type Config struct {
 	// ParseOptions provides additional parser options (e.g., WithLeeway,
 	// WithIssuer, WithAudience) appended after the default ValidMethods
 	// option. This allows fine-grained control over the JWT parser without
-	// needing a custom KeyFunc.
+	// needing a custom KeyFunc. WithIssuer, WithAudience and WithSubject
+	// need a claims type that embeds jwt.RegisteredClaims (or MapClaims).
 	ParseOptions []jwtparse.ParserOption
 
 	// ErrorHandler handles authentication failures. Receives the error

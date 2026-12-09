@@ -28,10 +28,12 @@ import (
 //	          Pool.Rows.Scan has a raw-bytes fast path database/sql never takes)
 //	protocol  simple  (no arguments, text-format result columns)
 //	          ext     (arguments, auto-cached prepared statement, binary
-//	                   result columns)
+//	                   result columns, except text for a built-in type the
+//	                   driver has no binary decoder for)
 //	          nocache (arguments, auto_cache_statements=false: the unnamed
-//	                   statement path)
-//	          prep    (database/sql only: db.Prepare, the explicit statement)
+//	                   statement path, binary result columns for every type)
+//	          prep    (database/sql only: db.Prepare, the explicit statement;
+//	                   result columns as on ext)
 //	dest      any (the driver's own value), the natural Go type, string,
 //	          []byte, and a sql.Null* scanner for the NULL rows.
 //
@@ -113,6 +115,19 @@ func rtWantText(want string) rtWant {
 			return nil
 		}
 		return fmt.Errorf("got %T(%v), want text %q", got, got, want)
+	}
+}
+
+// rtWantString accepts only a string equal to want: the value a decoded type
+// (kind decoded) is read back as on every path, with arguments or without (its
+// binary and its text decoder both give a string). The text as []byte, what the
+// same column gave before it had a decoder, fails.
+func rtWantString(want string) rtWant {
+	return func(got any) error {
+		if v, ok := got.(string); !ok || v != want {
+			return fmt.Errorf("got %T(%q), want string %q", got, got, want)
+		}
+		return nil
 	}
 }
 
@@ -285,8 +300,8 @@ func rtCases() []rtCase {
 		{name: "date_epoch", typ: "date", kind: "ts", lit: "'1970-01-01'", arg: time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), want: rtWantTime(time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
 		{name: "date_y2k_leap", typ: "date", kind: "ts", lit: "'2000-02-29'", arg: time.Date(2000, 2, 29, 0, 0, 0, 0, time.UTC), want: rtWantTime(time.Date(2000, 2, 29, 0, 0, 0, 0, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
 		{name: "date_bc", typ: "date", kind: "datebc", lit: "'0044-03-15 BC'", want: rtWantTime(time.Date(-43, 3, 15, 0, 0, 0, 0, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
-		{name: "time", typ: "time", kind: "nocodec", lit: "'12:34:56.789'", arg: "12:34:56.789", want: rtWantText("12:34:56.789"), text: "12:34:56.789", null: rtNullString},
-		{name: "timetz", typ: "timetz", kind: "nocodec", lit: "'12:34:56.789+05:30'", arg: "12:34:56.789+05:30", want: rtWantText("12:34:56.789+05:30"), text: "12:34:56.789+05:30", null: rtNullString},
+		{name: "time", typ: "time", kind: "decoded", lit: "'12:34:56.789'", arg: "12:34:56.789", want: rtWantString("12:34:56.789"), text: "12:34:56.789", null: rtNullString},
+		{name: "timetz", typ: "timetz", kind: "decoded", lit: "'12:34:56.789+05:30'", arg: "12:34:56.789+05:30", want: rtWantString("12:34:56.789+05:30"), text: "12:34:56.789+05:30", null: rtNullString},
 		{name: "timestamp", typ: "timestamp", kind: "ts", lit: "'2025-01-15 12:34:56.789123'", arg: rtTS, want: rtWantTime(rtTS), nat: []rtNative{rtNatTime}, null: rtNullTime},
 		{name: "timestamp_pre1970", typ: "timestamp", kind: "ts", lit: "'1969-12-31 23:59:59.999999'", arg: time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC), want: rtWantTime(time.Date(1969, 12, 31, 23, 59, 59, 999999000, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
 		{name: "timestamptz", typ: "timestamptz", kind: "ts", lit: "'2025-01-15 12:34:56.789123+00'", arg: rtTS, want: rtWantTime(rtTS), nat: []rtNative{rtNatTime}, null: rtNullTime},
@@ -294,8 +309,8 @@ func rtCases() []rtCase {
 		{name: "timestamptz_far", typ: "timestamptz", kind: "ts", lit: "'2262-04-12 00:00:00+00'", arg: time.Date(2262, 4, 12, 0, 0, 0, 0, time.UTC), want: rtWantTime(time.Date(2262, 4, 12, 0, 0, 0, 0, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
 		{name: "timestamp_year1500", typ: "timestamp", kind: "tsfar", lit: "'1500-01-01 00:00:00'", arg: time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC), want: rtWantTime(time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
 		{name: "timestamptz_year3000", typ: "timestamptz", kind: "tsfar", lit: "'3000-01-01 00:00:00+00'", arg: time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC), want: rtWantTime(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)), nat: []rtNative{rtNatTime}, null: rtNullTime},
-		{name: "interval", typ: "interval", kind: "nocodec", lit: "'1 year 2 mons 3 days 04:05:06.789'", arg: "1 year 2 mons 3 days 04:05:06.789", want: rtWantText("1 year 2 mons 3 days 04:05:06.789"), text: "1 year 2 mons 3 days 04:05:06.789", null: rtNullString},
-		{name: "interval_negative", typ: "interval", kind: "nocodec", lit: "'-1 day'", arg: "-1 days", want: rtWantText("-1 days"), text: "-1 days", null: rtNullString},
+		{name: "interval", typ: "interval", kind: "decoded", lit: "'1 year 2 mons 3 days 04:05:06.789'", arg: "1 year 2 mons 3 days 04:05:06.789", want: rtWantString("1 year 2 mons 3 days 04:05:06.789"), text: "1 year 2 mons 3 days 04:05:06.789", null: rtNullString},
+		{name: "interval_negative", typ: "interval", kind: "decoded", lit: "'-1 day'", arg: "-1 days", want: rtWantString("-1 days"), text: "-1 days", null: rtNullString},
 		// arrays
 		{name: "int2_array", typ: "int2[]", kind: "array", lit: "'{-32768,32767}'", arg: "{-32768,32767}", want: rtWantArr([]driver.Value{int64(-32768), int64(32767)}, "{-32768,32767}"), text: "{-32768,32767}", null: rtNullString},
 		{name: "int4_array", typ: "int4[]", kind: "array", lit: "'{1,2,3}'", arg: "{1,2,3}", want: rtWantArr([]driver.Value{int64(1), int64(2), int64(3)}, "{1,2,3}"), text: "{1,2,3}", null: rtNullString},
@@ -313,13 +328,14 @@ func rtCases() []rtCase {
 		{name: "date_array", typ: "date[]", kind: "nocodec", lit: "'{2025-01-15}'", arg: "{2025-01-15}", want: rtWantText("{2025-01-15}"), text: "{2025-01-15}", null: rtNullString},
 		{name: "timestamptz_array", typ: "timestamptz[]", kind: "nocodec", lit: "'{\"2025-01-15 12:00:00+00\"}'", arg: `{"2025-01-15 12:00:00+00"}`, want: rtWantText(`{"2025-01-15 12:00:00+00"}`), text: `{"2025-01-15 12:00:00+00"}`, null: rtNullString},
 		// network, enum and other text-on-the-wire types
-		{name: "inet_v4_mask", typ: "inet", kind: "nocodec", lit: "'192.168.1.5/24'", arg: "192.168.1.5/24", want: rtWantText("192.168.1.5/24"), text: "192.168.1.5/24", null: rtNullString},
-		{name: "inet_v4", typ: "inet", kind: "nocodec", lit: "'192.168.1.5'", arg: "192.168.1.5", want: rtWantText("192.168.1.5"), text: "192.168.1.5", null: rtNullString},
-		{name: "inet_v6", typ: "inet", kind: "nocodec", lit: "'::1'", arg: "::1", want: rtWantText("::1"), text: "::1", null: rtNullString},
-		{name: "cidr_v4", typ: "cidr", kind: "nocodec", lit: "'10.0.0.0/8'", arg: "10.0.0.0/8", want: rtWantText("10.0.0.0/8"), text: "10.0.0.0/8", null: rtNullString},
-		{name: "cidr_v6", typ: "cidr", kind: "nocodec", lit: "'2001:db8::/32'", arg: "2001:db8::/32", want: rtWantText("2001:db8::/32"), text: "2001:db8::/32", null: rtNullString},
-		{name: "macaddr", typ: "macaddr", kind: "nocodec", lit: "'08:00:2b:01:02:03'", arg: "08:00:2b:01:02:03", want: rtWantText("08:00:2b:01:02:03"), text: "08:00:2b:01:02:03", null: rtNullString},
-		{name: "oid", typ: "oid", kind: "nocodec", lit: "4294967295", arg: "4294967295", want: rtWantText("4294967295"), text: "4294967295", null: rtNullString},
+		{name: "inet_v4_mask", typ: "inet", kind: "decoded", lit: "'192.168.1.5/24'", arg: "192.168.1.5/24", want: rtWantString("192.168.1.5/24"), text: "192.168.1.5/24", null: rtNullString},
+		{name: "inet_v4", typ: "inet", kind: "decoded", lit: "'192.168.1.5'", arg: "192.168.1.5", want: rtWantString("192.168.1.5"), text: "192.168.1.5", null: rtNullString},
+		{name: "inet_v6", typ: "inet", kind: "decoded", lit: "'::1'", arg: "::1", want: rtWantString("::1"), text: "::1", null: rtNullString},
+		{name: "cidr_v4", typ: "cidr", kind: "decoded", lit: "'10.0.0.0/8'", arg: "10.0.0.0/8", want: rtWantString("10.0.0.0/8"), text: "10.0.0.0/8", null: rtNullString},
+		{name: "cidr_v6", typ: "cidr", kind: "decoded", lit: "'2001:db8::/32'", arg: "2001:db8::/32", want: rtWantString("2001:db8::/32"), text: "2001:db8::/32", null: rtNullString},
+		{name: "macaddr", typ: "macaddr", kind: "decoded", lit: "'08:00:2b:01:02:03'", arg: "08:00:2b:01:02:03", want: rtWantString("08:00:2b:01:02:03"), text: "08:00:2b:01:02:03", null: rtNullString},
+		{name: "macaddr8", typ: "macaddr8", kind: "decoded", lit: "'08:00:2b:01:02:03:04:05'", arg: "08:00:2b:01:02:03:04:05", want: rtWantString("08:00:2b:01:02:03:04:05"), text: "08:00:2b:01:02:03:04:05", null: rtNullString},
+		{name: "oid", typ: "oid", kind: "decoded", lit: "4294967295", arg: "4294967295", want: rtWantInt(4294967295), text: "4294967295", null: rtNullString},
 		{name: "enum", typ: "%ENUM%", kind: "text", lit: "'happy'", arg: "happy", want: rtWantText("happy"), text: "happy", null: rtNullString},
 		{name: "enum_array", typ: "%ENUM%[]", kind: "nocodec", lit: "'{happy,sad}'", arg: "{happy,sad}", want: rtWantText("{happy,sad}"), text: "{happy,sad}", null: rtNullString},
 	}
@@ -336,8 +352,13 @@ func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	switch c.kind {
 	case "nocodec":
 		// No codec is registered for the type, and the driver asks for binary
-		// result columns on every extended query, so the wire bytes come back.
-		if !bin || dest == "null" {
+		// result columns on the unnamed statement (nocache), so the wire bytes
+		// come back there. A named statement (the auto-cached query, ext, and
+		// db.Prepare, prep) asks for a built-in type of this kind in text
+		// (rtCachedText), so those cells read the text and are not classified.
+		// An array of a user-created enum is not built in: it stays binary on
+		// every path with arguments.
+		if !bin || dest == "null" || rtCachedText(c, proto) {
 			break
 		}
 		switch {
@@ -363,19 +384,36 @@ func rtKnownBug(c *rtCase, api, proto, dest string) string {
 	return ""
 }
 
+// rtCachedText reports whether a cell reads a column the driver asks for in
+// text on a query with arguments: a built-in type it has no binary decoder for
+// (kind nocodec; the user-created enum[] is not built in and stays binary),
+// read through a named statement, the auto-cached query (ext) or db.Prepare
+// (prep). The server sends that column's text form, so the cell expects the
+// text like any other. The unnamed statement (nocache) asks for every column
+// in binary.
+func rtCachedText(c *rtCase, proto string) bool {
+	return c.kind == "nocodec" && c.typ != "%ENUM%[]" && (proto == "ext" || proto == "prep")
+}
+
 // rtDesign classifies a cell whose behaviour is a decision, not a defect (B1):
 // on the native Pool, a *[]byte keeps the bytes as the server sent them, which
 // is the binary wire form for a column the driver asked for in binary (every
-// column of a query with arguments), as in v1.5.11; the text comes from a
-// *string or a typed destination. The same holds for a *any of a type the
-// driver has no decoder for. The cell does not expect the text: it asserts the
-// decision (rtWireBytes), on every server version.
+// column of a query with arguments, except the text columns of rtCachedText),
+// as in v1.5.11; the text comes from a *string or a typed destination. The same
+// holds for a *any of a type the driver has no decoder for, when the column
+// came in binary. The cell does not expect the text: it asserts the decision
+// (rtWireBytes), on every server version. A cell of rtCachedText holds the
+// text the server sent, so it is an ordinary cell. A type with a binary-to-text
+// decoder (kind decoded: time, timetz, interval, inet, cidr, macaddr, macaddr8,
+// oid) is asked for in binary on every path, so its *[]byte is the wire form on
+// the cached and the unnamed path alike, and its *any is the decoded value (an
+// ordinary cell, the same value on the simple protocol).
 func rtDesign(c *rtCase, api, proto, dest string) string {
-	if api != "pool" || proto == "simple" {
+	if api != "pool" || proto == "simple" || rtCachedText(c, proto) {
 		return ""
 	}
 	switch {
-	case dest == "bytes" && (c.kind == "int" || c.kind == "numeric" || c.kind == "uuid" || c.kind == "array" || c.kind == "arr2d" || c.kind == "nocodec"):
+	case dest == "bytes" && (c.kind == "int" || c.kind == "numeric" || c.kind == "uuid" || c.kind == "array" || c.kind == "arr2d" || c.kind == "nocodec" || c.kind == "decoded"):
 		return "B1 native Pool: *[]byte keeps the bytes as the server sent them (the binary wire form) for " + c.typ + ", as v1.5.11"
 	case dest == "any" && c.kind == "nocodec":
 		return "B1 native Pool: *any of a type with no decoder is the bytes as the server sent them (the binary wire form), for " + c.typ
@@ -413,6 +451,8 @@ func rtWireSend(typ string) string {
 		return "cidr_send"
 	case "macaddr":
 		return "macaddr_send"
+	case "macaddr8":
+		return "macaddr8_send"
 	case "oid":
 		return "oidsend"
 	}

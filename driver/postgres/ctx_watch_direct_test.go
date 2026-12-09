@@ -49,6 +49,9 @@ type markerPG struct {
 	// statement that waits for a cancel: when it is waiting).
 	onQuery    atomic.Pointer[func(q string)]
 	afterReply atomic.Pointer[func(q string)]
+	// onCancel runs on the goroutine of a cancel request once the request has been
+	// delivered to its session, before its socket is closed.
+	onCancel atomic.Pointer[func()]
 
 	mu       sync.Mutex
 	log      []string
@@ -140,6 +143,9 @@ func (f *markerPG) serve(conn net.Conn) {
 		f.mu.Unlock()
 		f.record("cancel-request")
 		f.keys.deliver(cancelKey(body))
+		if h := f.onCancel.Load(); h != nil {
+			(*h)()
+		}
 		if f.cancelHold > 0 {
 			select {
 			case <-time.After(f.cancelHold):
@@ -543,11 +549,19 @@ func TestDirectCancelAtEachPointOfAStatement(t *testing.T) {
 // held (testHookCtxWatch) from the moment it signals that it has started until the
 // test releases it. In the first case the backend ends the context itself when the
 // watch has been armed and answers when the callback has started, so that the
-// callback is in flight when the reply is written, on any machine. In the second the
-// context ends as the reply is written, and whether the callback has started before
-// the statement's end stops the watch is a race of the two: such an attempt is told
-// by what happened (the call returned with no callback started: the watch was
-// stopped, nothing to wait for) and made again, up to 200 times. When the callback
+// callback is in flight when the reply is written. Even then the callback is not
+// certain to start: the context's Err is set (and Done closed) before the context
+// reaches the callback's registration, and a statement that sees Err at the top of
+// driveDirect's loop in between stops the watch (stop() returns true), settles
+// nothing and goes to the cancel drain. The backend therefore also answers when the
+// cancel request reaches it (that request is sent only after the watch is settled,
+// and a callback that started is held until the test releases it, so a cancel
+// request before "started" means the watch was stopped), and the attempt, which
+// must return the context's error on a clean conn, is made again (#1592). In the
+// second the context ends as the reply is written, and whether the callback has
+// started before the statement's end stops the watch is a race of the two: such an
+// attempt is told by what happened (the call returned with no callback started: the
+// watch was stopped, nothing to wait for) and made again, up to 200 times. When the callback
 // is in flight the call must still be waiting for it when the reply is written (it is
 // waited for a short while to see that it does not return, a window that can only
 // make the check pass without checking, never fail), and returns once the callback
@@ -579,6 +593,7 @@ func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 				testHookCtxWatch.Store(nil)
 				f.onQuery.Store(nil)
 				f.afterReply.Store(nil)
+				f.onCancel.Store(nil)
 			})
 			for attempt := 0; ; attempt++ {
 				if attempt == 200 {
@@ -594,6 +609,9 @@ func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 				t.Cleanup(rel)
 				hold := func() { close(started); <-release }
 				testHookCtxWatch.Store(&hold)
+				cancelSeen := make(chan struct{})
+				onCancel := sync.OnceFunc(func() { close(cancelSeen) })
+				f.onCancel.Store(&onCancel)
 				onQuery := func(q string) {
 					if q != "SELECT held" {
 						return
@@ -607,6 +625,7 @@ func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 						cancel()
 						select {
 						case <-started:
+						case <-cancelSeen: // the statement saw the end first and stopped the watch
 						case <-time.After(5 * time.Second): // a failure only
 						}
 					}
@@ -629,11 +648,21 @@ func TestDirectCancelWatchCallbackInFlightAcrossTheStatementsEnd(t *testing.T) {
 					if err != nil && !errors.Is(err, context.Canceled) {
 						t.Fatalf("err = %v", err)
 					}
-					requireCleanOrReplaced(t, f, p, 1, false)
 					if tc.beforeReply {
-						t.Fatal("the context ended with the watch armed, and no callback started")
+						// The watch was stopped after the context ended and before the
+						// end reached the callback: the call must have taken the cancel
+						// drain and returned the context's error.
+						select {
+						case <-cancelSeen:
+						default:
+							t.Fatal("the context ended with the watch armed, no callback started, and no cancel was sent")
+						}
+						if !errors.Is(err, context.Canceled) {
+							t.Fatalf("the watch was stopped and the cancel sent, but err = %v", err)
+						}
 					}
-					continue // the watch was stopped before the context ended: another attempt
+					requireCleanOrReplaced(t, f, p, 1, false)
+					continue // the watch was stopped: another attempt
 				case <-started:
 				case <-time.After(5 * time.Second): // a failure only
 					t.Fatalf("the statement neither returned nor had its callback start\n%s", allStacks())

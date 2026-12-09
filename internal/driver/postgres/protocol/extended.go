@@ -12,6 +12,10 @@ type PreparedStmt struct {
 	Query     string
 	ParamOIDs []uint32
 	Columns   []ColumnDesc
+	// ResultFormats is the Bind result-format vector for the statement: one
+	// code for all columns, or one per column. Nil means binary for every
+	// column.
+	ResultFormats []int16
 }
 
 // WriteParse encodes a Parse ('P') message and returns a copy of the bytes.

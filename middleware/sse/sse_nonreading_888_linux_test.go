@@ -153,6 +153,9 @@ type producer888 struct {
 	dropEarly bool
 	// dropAlways makes a full queue drop the event for the whole run (the
 	// control for a reading client: the stall bound is what it measures).
+	// With OnSlowClient set the drain also waits for a client that reads
+	// slowly once more than 4 MiB are unsent, which fills the 4-slot queue
+	// as well.
 	dropAlways bool
 }
 

@@ -1,6 +1,7 @@
 package celeris
 
 import (
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -29,6 +30,14 @@ type EngineType engine.EngineType
 
 const (
 	// Adaptive dynamically switches between Epoll and IOUring based on load (default on Linux).
+	// With [Config.MaxConns] set, a switch driven by load waits while the limit
+	// is reached (including when idle connections have reached it and no client
+	// is waiting) and happens once a slot is free: the engine it leaves cannot
+	// take the clients waiting in its accept queue past the limit, and would
+	// reset them. A switch driven by a fault (the fall back from io_uring to
+	// epoll when io_uring is erroring) does not wait and can reset clients queued
+	// for a slot, and a switch that begins below the limit can still reset them
+	// if the limit is reached while the engine it leaves lingers in its pause.
 	Adaptive EngineType = EngineType(engine.Adaptive)
 	// Epoll uses Linux edge-triggered epoll for I/O (Linux only).
 	Epoll EngineType = EngineType(engine.Epoll)
@@ -114,6 +123,15 @@ type Config struct {
 	// on the port have no SO_REUSEPORT (a net/http server's TIME_WAIT ends,
 	// say), the hold it can take is the weaker one: it keeps out the sockets
 	// that do not set SO_REUSEADDR, not those that do (net.Listen's do).
+	//
+	// On the epoll, io_uring and adaptive engines a server refuses to start on
+	// an address another socket already listens on, as the std engine
+	// (net.Listen) does: Start returns an error that names the address and
+	// matches [ErrAddrInUse]. An address that only overlaps (0.0.0.0:8080
+	// beside a listener on 127.0.0.1:8080, or a dual-stack [::]:8080) counts,
+	// as it does for net.Listen. The connections a stopped server left in
+	// TIME_WAIT do not: a server restarted at once on its port starts. Set
+	// [Config.ReusePort] to share the address on purpose.
 	Addr string
 	// Protocol is the HTTP protocol version (default Auto — auto-detect H1/H2).
 	Protocol Protocol
@@ -130,7 +148,7 @@ type Config struct {
 	// returns a config validation error, "workers must be >= 2 if set, got 1",
 	// on every engine), while Workers unset starts 2 loops on a host with one
 	// CPU. What follows the loop count follows the loops started:
-	// Metrics.Workers, the server-wide limit of MaxConns, and a driver pool
+	// Metrics.Workers and a driver pool
 	// sized from the engine's NumWorkers (a PostgreSQL pool opened with
 	// WithEngine, whose default is 4*NumWorkers). A pool sized from
 	// GOMAXPROCS or the standalone driver loop (Redis commands, Memcached with
@@ -150,8 +168,8 @@ type Config struct {
 	// RLIMIT_MEMLOCK. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and
-	// why. [Config.MaxConns] is per loop, so the server-wide limit follows the
-	// count. Measured on one big.LITTLE host (arm64, 8 big and 4 little CPUs,
+	// why. [Config.MaxConns] is server-wide and does not follow the count.
+	// Measured on one big.LITTLE host (arm64, 8 big and 4 little CPUs,
 	// the NIC interrupt pinned to a big CPU; two dispatches, 35 s windows with
 	// 5 repetitions per cell, 90 s windows with 4 at io_uring with 512
 	// connections), against celeris v1.5.11 (all 12 loops pinned, 4 of them on
@@ -250,7 +268,8 @@ type Config struct {
 	WorkloadHint WorkloadHint
 
 	// ReadTimeout is the max duration for reading the entire request.
-	// Zero uses the default (60s). Set to -1 for no timeout.
+	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
+	// is refused when the server starts.
 	//
 	// On the native engines (epoll, io_uring, adaptive) it is measured from the
 	// connection's last read (on io_uring also from the start and the completion
@@ -321,7 +340,8 @@ type Config struct {
 	// is the canonical slow-loris defence: clients that drip headers one
 	// byte at a time get killed in seconds instead of holding a worker
 	// + listener-backlog slot for the full ReadTimeout window. Zero uses
-	// the default (10s); -1 disables.
+	// the default (10s); -1 disables. A value below -1 is refused when the
+	// server starts.
 	//
 	// The std engine wires this to http.Server.ReadHeaderTimeout; the
 	// iouring/epoll engines enforce the same budget inside their H1
@@ -352,7 +372,8 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	// WriteTimeout is the max duration for writing the response; what it
 	// bounds differs by engine, as the paragraphs below set out.
-	// Zero uses the default (60s). Set to -1 for no timeout.
+	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
+	// is refused when the server starts.
 	//
 	// A detached stream (see [Context.Detach]; the SSE middleware detaches)
 	// is not cut at ReadTimeout or WriteTimeout as a whole on any engine, so
@@ -577,7 +598,8 @@ type Config struct {
 	// WriteTimeout finite when handlers share locks across response writes.
 	WriteTimeout time.Duration
 	// IdleTimeout is the max duration a keep-alive connection may be idle.
-	// Zero uses the default (600s). Set to -1 for no timeout. On an HTTP/2
+	// Zero uses the default (600s). Set to -1 for no timeout. A value below -1
+	// is refused when the server starts. On an HTTP/2
 	// connection it runs from the last stream activity while no stream is open
 	// (PING, SETTINGS and WINDOW_UPDATE frames do not move it) and is not
 	// applied while a stream the server owes an answer for is open; see
@@ -604,7 +626,8 @@ type Config struct {
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing
-	// (default 32 MB). Set to -1 to disable the limit. It applies to a body
+	// (default 32 MB). Set to -1 to disable the limit; a value below -1 is
+	// refused when the server starts. It applies to a body
 	// the engine has already accepted, so it is also bounded by
 	// [Config.MaxRequestBodySize] (default 4 MiB): a multipart body over that
 	// is refused before the handler runs.
@@ -612,7 +635,8 @@ type Config struct {
 
 	// MaxRequestBodySize is the maximum allowed request body size in bytes
 	// across all protocols (H1, H2, bridge). 0 uses the default (4 MiB; it
-	// was 100 MB before v1.6.0). Set to -1 to disable the limit (unlimited).
+	// was 100 MB before v1.6.0). Set to -1 to disable the limit (unlimited); a
+	// value below -1 is refused when the server starts.
 	//
 	// The engine buffers the whole body in memory before the handler runs, so
 	// the limit times the number of requests in flight is what clients can
@@ -631,9 +655,22 @@ type Config struct {
 
 	// MaxConcurrentStreams limits simultaneous H2 streams per connection (default 100).
 	MaxConcurrentStreams uint32
-	// MaxFrameSize is the max H2 frame payload size (default 16384, range 16384-16777215).
+	// MaxFrameSize is the max H2 frame payload size, advertised as
+	// SETTINGS_MAX_FRAME_SIZE (default 1 MiB, range 16384-16777215). The
+	// HTTP/2 protocol default of 16384 is what a peer that sends no SETTINGS
+	// is assumed to use.
 	MaxFrameSize uint32
-	// InitialWindowSize is the H2 initial stream window size (default 65535).
+	// InitialWindowSize is the H2 initial stream window size, advertised as
+	// SETTINGS_INITIAL_WINDOW_SIZE (default 1 MiB, range 1-2147483647). The
+	// HTTP/2 protocol default of 65535 is what a peer that sends no SETTINGS
+	// is assumed to use. The native engines (epoll, io_uring, adaptive)
+	// advertise the configured value and do not enforce it against clients.
+	// The std engine applies the field only from 65535 up: a smaller value is
+	// raised to 65535, because std enforces the window it advertises while a
+	// client sends its first flight assuming 65535 before it has read
+	// SETTINGS, and would reset a larger upload with FLOW_CONTROL_ERROR. On
+	// std the connection-level window has no field and stays net/http's
+	// default.
 	InitialWindowSize uint32
 	// MaxHeaderBytes is the max header block size (default 16 MB, min 4096).
 	// Only the std engine applies it (net/http's Server.MaxHeaderBytes).
@@ -666,13 +703,16 @@ type Config struct {
 	// churn only; keep-alive traffic, where one accept is amortised over
 	// many requests, does not see it.
 	DisableDeferAccept bool
-	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default).
+	// BufferSize is the per-connection I/O buffer size in bytes (0 = engine default;
+	// a negative value is refused when the server starts).
 	BufferSize int
-	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default).
+	// SocketRecvBuf sets SO_RCVBUF for accepted connections (0 = OS default; a
+	// negative value is refused when the server starts).
 	// The std engine ignores it, and so do the native engines in the
 	// unsupported io_uring fixed-files mode.
 	SocketRecvBuf int
-	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default).
+	// SocketSendBuf sets SO_SNDBUF for accepted connections (0 = OS default; a
+	// negative value is refused when the server starts).
 	// With a value set, the kernel stops growing the send buffer of the
 	// connection on its own (on Linux it doubles the value, and net.core.wmem_max
 	// caps it); with 0 the buffer grows on its own up to the maximum of
@@ -758,8 +798,75 @@ type Config struct {
 	// for your own traffic and NIC, and keep the NIC's interrupt vectors off the
 	// CPUs that run loops when you do.
 	SocketBusyPoll time.Duration
-	// MaxConns is the max simultaneous connections per worker (0 = unlimited);
-	// the server-wide limit is MaxConns times the loops started, see [Config.Workers].
+	// MaxConns is the largest number of connections the server keeps open at
+	// once, across all of its loops and, on the adaptive engine, across both of
+	// its engines. 0, the default, is no limit; a negative value is a
+	// configuration error refused when the server starts (celeris#1530).
+	// Config.MaxConns now limits open connections server-wide; in v1.5.x it was
+	// accepted and ignored. On epoll, io_uring and the adaptive engine a
+	// limit needs the engine's wake eventfd; if it cannot be created Start
+	// returns an error (std has none).
+	//
+	// What a client sees at the limit: the connection waits in the kernel's
+	// accept queue until a slot frees, and when that queue is full the kernel
+	// drops the handshake and the client retries its SYN. Nothing is accepted
+	// and closed, and no error response is sent, with the exceptions listed below
+	// (a connection reset by a pause or by an engine switch, and the io_uring
+	// residue).
+	//
+	// An HTTP/1 or HTTP/2 connection counts once, however many requests or
+	// streams it carries. A WebSocket or SSE connection counts for its whole
+	// life, a detached connection until it closes, and a hijacked connection
+	// until the net.Conn that [Context.Hijack] returned is closed (or, if the
+	// handler drops it without closing it, until the garbage collector closes
+	// it). Connections made by the driver packages (PostgreSQL, Redis,
+	// Memcached) are outgoing and are not counted. A connection the adaptive
+	// engine hands from one of its engines to the other keeps its slot.
+	//
+	// With a limit set the net.Conn that Hijack returns is a wrapper around the
+	// connection the engine accepted (a *net.TCPConn; on the std engine behind a
+	// TLS listener, a *tls.Conn). It forwards io.ReaderFrom, io.WriterTo,
+	// SyscallConn, File, CloseRead, CloseWrite, SetKeepAlive,
+	// SetKeepAlivePeriod, SetKeepAliveConfig, SetLinger, SetNoDelay,
+	// SetReadBuffer, SetWriteBuffer and MultipathTCP, but a type assertion to
+	// *net.TCPConn (or *tls.Conn) on it fails. Its NetConn method returns the
+	// wrapped connection (reach it with an assertion to interface{ NetConn()
+	// net.Conn }); closing that connection does not give the slot back, closing
+	// the wrapper does. With no limit the hijacked connection is the engine's
+	// own *net.TCPConn, as before. On the std engine only hijacked connections
+	// are wrapped: a TLS listener's connections stay *tls.Conn for net/http.
+	//
+	// [Server.PauseAccept] at the limit closes the listeners as it does below
+	// it: connections still waiting in the accept queue are reset, as the pause
+	// cannot take them past the limit. On the adaptive engine a switch between
+	// epoll and io_uring pauses the engine it leaves in the same way. A switch
+	// driven by load waits while the limit is reached, including when the limit
+	// is reached by idle connections and no client is waiting, and happens once
+	// a slot is free; a switch driven by a fault (the fall back from io_uring to epoll when
+	// io_uring is erroring) does not wait, and can reset the clients queued for a
+	// slot. A switch that begins below the limit can still reset them if the
+	// limit is reached while the engine it leaves lingers in its pause.
+	//
+	// On io_uring a connection is accepted one of two ways, by the headroom: the
+	// limit minus the connections open. While the headroom is more than the
+	// engine's loops times 4096 the multishot accept stays armed and each accept
+	// takes its slot after the accept (one compare and swap). At or below that
+	// headroom, which is every time when MaxConns is at most the loops times
+	// 4096, the engine takes a slot before each accept4 and gives it back when
+	// no connection is waiting; it learns that a connection is waiting from a
+	// readiness poll on its listener, so each batch of arrivals costs a poll and
+	// an accept4 per connection where the multishot accept costs one completion.
+	// Only the multishot path can accept a connection that the limit then
+	// refuses: a loop that has seen no completion yet does not know the other
+	// loops have filled the limit, and a burst larger than the headroom margin
+	// can complete accepts before the loop reacts; those connections are closed
+	// at once and counted in [observe.EngineMetrics].ConnLimitRejected, which
+	// stays 0 on the other path.
+	//
+	// With MaxConns set close to the number of open connections and connections
+	// opening and closing all the time, new-connection throughput on io_uring is
+	// about 5 % lower (measured on amd64: 0.951 and 0.950 of the same server with
+	// no limit).
 	MaxConns int
 
 	// MemoryLimitBytes is an OPTIONAL soft heap ceiling applied via
@@ -1042,6 +1149,45 @@ type Config struct {
 	// not name a path's methods to a client that has not authenticated sets
 	// DisableAutoOPTIONS and answers OPTIONS in its own middleware or routes.
 	DisableAutoOPTIONS bool
+
+	// ReusePort lets several servers or processes listen on [Config.Addr]:
+	// the kernel shares new connections among them, and each server counts
+	// and drains only its own (its metrics, MaxConns and Shutdown see only
+	// the connections it accepted). The default, false, makes a server refuse
+	// to start on an address another socket already listens on
+	// ([ErrAddrInUse], on every engine); with ReusePort set the epoll,
+	// io_uring and adaptive engines do not check and bind beside the other
+	// listeners as they did before v1.6.0, and the std engine listens with
+	// SO_REUSEPORT.
+	//
+	// Set it on a process that joins a deliberate group: several processes
+	// that serve one port side by side, one per core or one per container
+	// sharing a network namespace, and the restart of a native server without
+	// refusing connections: start the new process on the same address with
+	// ReusePort while the old one serves, then stop the old one. New
+	// connections are not refused across that restart; a request already on
+	// its way on a kept-alive connection when the old process closes it gets
+	// no answer and must be sent again, as with any HTTP/1.1 server
+	// (celeris#1591; see [Server.Shutdown]). On the native engines only the
+	// process that joins needs the option: their listeners always have
+	// SO_REUSEPORT. On the standard engine every process on the address must
+	// set it: its listener has SO_REUSEPORT only with the option. A restart
+	// that hands the socket over through [InheritListener] and
+	// [Server.StartWithListener] (the standard engine's recipe) needs no
+	// ReusePort for its first start. The group is a SO_REUSEPORT group, so it
+	// forms only among listeners of one user that set SO_REUSEPORT; when the
+	// listener on the address does not (net.Listen's, std without the
+	// option) the start fails and the error says the option cannot help.
+	//
+	// The check is made at start: two servers started within milliseconds of
+	// each other in different processes can both pass it (within one process
+	// the second waits for the first and is refused).
+	//
+	// Linux only. On macOS, Windows and FreeBSD a server with ReusePort set
+	// fails to start with an error that says so: their kernels do not split
+	// new connections among the listeners of one port the way Linux does
+	// (FreeBSD's SO_REUSEPORT_LB would, and is not used today).
+	ReusePort bool
 }
 
 // EngineMetrics is a point-in-time snapshot of engine-level performance counters.
@@ -1053,6 +1199,18 @@ type EngineInfo struct {
 	Type EngineType
 	// Metrics is a point-in-time snapshot of engine-level performance counters.
 	Metrics EngineMetrics
+}
+
+// validateOwnFields checks the fields the engines never see, because
+// toResourceConfig does not carry them. MaxFormSize is read by the request
+// context: -1 is unlimited and 0 the default, and a value below -1 is refused,
+// as the timeouts below -1 are by [resource.Config.Validate].
+func (c Config) validateOwnFields() []error {
+	var errs []error
+	if c.MaxFormSize < -1 {
+		errs = append(errs, fmt.Errorf("maxFormSize must be >= -1, got %d", c.MaxFormSize))
+	}
+	return errs
 }
 
 func (c Config) toResourceConfig() resource.Config {
@@ -1071,25 +1229,17 @@ func (c Config) toResourceConfig() resource.Config {
 		DisableKeepAlive:     c.DisableKeepAlive,
 		DisableDeferAccept:   c.DisableDeferAccept,
 		Logger:               c.Logger,
+		ReusePort:            c.ReusePort,
 	}
 
-	if c.Workers > 0 {
-		rc.Resources.Workers = c.Workers
-	}
-	if c.BufferSize > 0 {
-		rc.Resources.BufferSize = c.BufferSize
-	}
-	if c.SocketRecvBuf > 0 {
-		rc.Resources.SocketRecv = c.SocketRecvBuf
-	}
-	if c.SocketSendBuf > 0 {
-		rc.Resources.SocketSend = c.SocketSendBuf
-	}
-	// Not behind a "> 0" guard, so that Validate sees a negative budget.
+	// Not behind a "> 0" guard, so that Validate sees a negative value: a
+	// guard dropped it here and the field read as unset (the default).
+	rc.Resources.Workers = c.Workers
+	rc.Resources.BufferSize = c.BufferSize
+	rc.Resources.SocketRecv = c.SocketRecvBuf
+	rc.Resources.SocketSend = c.SocketSendBuf
 	rc.Resources.SocketBusyPoll = c.SocketBusyPoll
-	if c.MaxConns > 0 {
-		rc.Resources.MaxConns = c.MaxConns
-	}
+	rc.Resources.MaxConns = c.MaxConns
 	rc.Resources.MemoryLimitBytes = c.MemoryLimitBytes
 	// Not behind a "> 0" guard, so that Validate sees a negative target.
 	rc.Resources.GCPercent = c.GCPercent

@@ -8,15 +8,23 @@ import (
 )
 
 // binaryOnlyTypes names the PostgreSQL built-in types the driver has no codec
-// for and whose BINARY wire form is not their text: the extended protocol
-// returns them in binary, so a string destination would receive raw
-// wire bytes (an interval is 16 bytes, an inet a family and mask byte plus the
-// address, an array a header and length-prefixed elements). Scanning one into
-// *string is an error that names the type and says to cast it to text
-// in the query, rather than a value that only looks like data. The same holds
-// for **string, sql.NullString and sql.Null[string], which are a string when the
-// value is not NULL. A *[]byte, *any and a custom sql.Scanner receive the raw bytes, as in
-// v1.5.11.
+// for and whose BINARY wire form is not their text. The unnamed statement
+// (auto_cache_statements=false, and a query with arguments the driver does not
+// cache) returns them in binary, so a string destination there would receive
+// raw wire bytes (a point is 16 bytes, a bit string a length and packed bits,
+// an array a header and length-prefixed elements). With the
+// native Pool, scanning one into *string on that path is an error that names
+// the type and says to cast it to text in the query, rather than a value that
+// only looks like data; the same holds for **string, sql.NullString and
+// sql.Null[string], which are a string when the value is not NULL. Through
+// database/sql the raw bytes reach the string. A *[]byte, *any and a custom
+// sql.Scanner receive the raw bytes there, as in v1.5.11. A cached or prepared
+// statement asks for these columns in text (see the last paragraph).
+//
+// The types that have a binary-to-text codec (time, timetz, interval, inet,
+// cidr, macaddr, macaddr8, oid) are not listed: the driver asks for them in
+// binary on every path, a *string and an *any get the text its codec decodes,
+// and a *[]byte the wire bytes. Their arrays have no codec and stay listed.
 //
 // The list is every built-in base, range and multirange type whose send
 // function is not a text one (textsend, varcharsend, bpcharsend, namesend,
@@ -30,21 +38,25 @@ import (
 // of: OIDs from 16384 up) is left as it was: for text, varchar, bpchar, name,
 // xml and enum the binary form IS the text, and the driver cannot tell an enum
 // from an unknown type by its OID.
+//
+// This is also the list of the columns a cached or prepared statement asks the
+// server for in text (see resultFormatsFor): the binary form above is what the
+// unnamed path still returns, where the columns are not known at Bind.
 var binaryOnlyTypes = map[uint32]string{
-	22: "int2vector", 24: "regproc", 26: "oid", 27: "tid",
+	22: "int2vector", 24: "regproc", 27: "tid",
 	28: "xid", 29: "cid", 30: "oidvector", 143: "xml[]",
 	271: "xid8[]", 600: "point", 601: "lseg", 602: "path",
 	603: "box", 604: "polygon", 628: "line", 629: "line[]",
-	650: "cidr", 651: "cidr[]", 718: "circle", 719: "circle[]",
-	774: "macaddr8", 775: "macaddr8[]", 790: "money", 791: "money[]",
-	829: "macaddr", 869: "inet", 1002: "char[]", 1003: "name[]",
+	651: "cidr[]", 718: "circle", 719: "circle[]",
+	775: "macaddr8[]", 790: "money", 791: "money[]",
+	1002: "char[]", 1003: "name[]",
 	1006: "int2vector[]", 1008: "regproc[]", 1010: "tid[]", 1011: "xid[]",
 	1012: "cid[]", 1013: "oidvector[]", 1014: "bpchar[]", 1017: "point[]",
 	1018: "lseg[]", 1019: "path[]", 1020: "box[]", 1027: "polygon[]",
 	1028: "oid[]", 1034: "aclitem[]", 1040: "macaddr[]", 1041: "inet[]",
-	1083: "time", 1115: "timestamp[]", 1182: "date[]", 1183: "time[]",
-	1185: "timestamptz[]", 1186: "interval", 1187: "interval[]", 1231: "numeric[]",
-	1266: "timetz", 1270: "timetz[]", 1560: "bit", 1561: "bit[]",
+	1115: "timestamp[]", 1182: "date[]", 1183: "time[]",
+	1185: "timestamptz[]", 1187: "interval[]", 1231: "numeric[]",
+	1270: "timetz[]", 1560: "bit", 1561: "bit[]",
 	1562: "varbit", 1563: "varbit[]", 2201: "refcursor[]", 2202: "regprocedure",
 	2203: "regoper", 2204: "regoperator", 2205: "regclass", 2206: "regtype",
 	2207: "regprocedure[]", 2208: "regoper[]", 2209: "regoperator[]", 2210: "regclass[]",
@@ -99,4 +111,16 @@ func binaryOnlyGuard(dest any, codec *protocol.TypeCodec, col protocol.ColumnDes
 		return errBinaryOnly(col.TypeOID, name)
 	}
 	return nil
+}
+
+// isBinaryTextOID reports whether oid is one of the types that have a
+// binary-to-text decoder (time, timetz, interval, inet, cidr, macaddr, macaddr8,
+// oid): a native *[]byte holds their wire bytes on every path.
+func isBinaryTextOID(oid uint32) bool {
+	switch oid {
+	case protocol.OIDTime, protocol.OIDTimetz, protocol.OIDInterval, protocol.OIDInet,
+		protocol.OIDCidr, protocol.OIDMacaddr, protocol.OIDMacaddr8, protocol.OIDOid:
+		return true
+	}
+	return false
 }
