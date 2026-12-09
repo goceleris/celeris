@@ -502,6 +502,9 @@ func TestBrokerReplayEmptyTailReadAfterWritesEndsTheStream(t *testing.T) {
 	if len(g) < 2 || g[0] != 9 || firstGap(g) >= 0 || g[len(g)-1] > newest || b.ReplayErrors() != 1 || b.SubscriberCount() != 0 {
 		t.Fatalf("wire %v, replayErrors %d, subs %d: want a consecutive run from 9 (9 10, or 9 10 11), none past the newest recorded (%d), the stream ended and counted once", g, b.ReplayErrors(), b.SubscriberCount(), newest)
 	}
+	if j.ctx.Err() == nil {
+		t.Fatalf("the replay error was counted and the subscriber removed, but the client's stream is still open (its context is not done): the client must reconnect from 10 or 11")
+	}
 }
 
 // parkedPrepared is publishPreparedStore's step for the one subscriber, run by
