@@ -162,6 +162,10 @@ jobs:
           # of its timeout) and without -race, with the clock skewed by +1 h, in the canary
           # step of the unit job.
           skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
+          # celeris#1589: the address-check tests run two io_uring servers at once and
+          # child processes for minutes; ci.yml's "celeris#1589 address check" step runs
+          # them, memlock raised, skipping forbidden.
+          skip="$skip|1589$"
           # -timeout=600s for the other packages: the tests that stay in the root package
           # took 176.4 s under coverage on the runner (run 38348908034; 620.8 s for the
           # whole package before the shards, run 38327908174), but the longest binary of

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/goceleris/celeris/internal/safefmt"
 )
 
 // RxFree is what the rx-port rule decided for a plan (celeris#1036 item 1).
@@ -168,7 +170,7 @@ const (
 func rxFreeCPUs(addr string, big []int, src nicSource) (rf RxFree) {
 	defer func() {
 		if r := recover(); r != nil {
-			rf = RxFree{Why: []string{fmt.Sprintf("internal error: %v", r)}}
+			rf = RxFree{Why: []string{"internal error: " + safefmt.Sprint(r)}}
 		}
 		if len(rf.Why) > rxMaxWhy {
 			rf.Why = rf.Why[:rxMaxWhy]

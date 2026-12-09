@@ -101,7 +101,9 @@ func (c *Context) Header(key string) string {
 	return ""
 }
 
-// Param returns the value of a URL parameter by name.
+// Param returns the value of a URL parameter by name. The value of a catch-all
+// (*name) is the rest of the path with its leading slash: for /files/*rest,
+// "/a/b" at /files/a/b and "/" at /files/.
 func (c *Context) Param(key string) string {
 	v, _ := c.params.Get(key)
 	return v
