@@ -32,6 +32,7 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/detect"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/internal/sockopts"
 	"github.com/goceleris/celeris/internal/tcpack"
 	"github.com/goceleris/celeris/internal/wakefd"
@@ -3840,7 +3841,7 @@ func (l *Loop) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	if l.logger != nil {
 		stack = string(debug.Stack())
 		if r != nil {
-			msg = panicText(r)
+			msg = safefmt.Sprint(r)
 		}
 	}
 	if holds.detachMu && !cs.asyncDetachUnlocked {
@@ -3876,21 +3877,6 @@ func (l *Loop) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	// fd from this goroutine — races with drainRead on the
 	// worker's stale l.conns slot).
 	l.enqueueDetach(cs)
-}
-
-// panicText formats a panic value for the abort's log record. fmt recovers
-// a panic out of the value's Error or String method, but only one level deep: a
-// method that panics with a value whose own method panics is re-raised out of
-// Sprint. The abort runs that under detachMu inside a deferred function nothing
-// recovers, so the second level is recovered here, and the type name stands in
-// for the text (celeris#844).
-func panicText(r any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("%T (its Error or String method panicked)", r)
-		}
-	}()
-	return fmt.Sprint(r)
 }
 
 // serveAsync is the dispatch goroutine's loop (see runAsyncHandler). It
@@ -5017,7 +5003,9 @@ const sweepFloor = 25 * time.Millisecond
 // sweep on the loop's own goroutine, with the loop. The cadence tests count
 // sweeps and read the conns through it (celeris#885 item 29). An atomic pointer,
 // not a plain variable: a test sets it while loops of an earlier engine of the
-// package may still be winding down. A load and a nil test per sweep.
+// package may still be winding down. A load and a nil test per sweep. It runs
+// after the walk has set nextDue to its horizon, so a lowerNextDue made in it is
+// one made during the walk (celeris#1636's test).
 var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 
 // checkTimeouts scans active connections and closes any that have exceeded
@@ -5053,9 +5041,6 @@ var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 func (l *Loop) checkTimeouts() {
 	now := mono.Now()
 	l.lastSweep = now
-	if h := testHookCheckTimeouts.Load(); h != nil {
-		(*h)(l)
-	}
 	// The earliest time at which a later walk has anything to do (celeris#1430),
 	// as far as this walk can tell: each connection lowers it by what it holds
 	// (a deadline, or rearm when the walk cannot date what a state will decide
@@ -5064,6 +5049,14 @@ func (l *Loop) checkTimeouts() {
 	due := now + l.sweepHorizon()
 	rearm := now
 	idle := l.idleBound()
+	// nextDue starts the walk at the horizon too, so that it holds, at the end,
+	// only what was lowered DURING the walk (lowerNextDue from a hook the walk
+	// reaches): what it held before is the last walk's answer, which this walk
+	// replaces. The store at the end keeps the earlier of the two (celeris#1636).
+	l.nextDue = due
+	if h := testHookCheckTimeouts.Load(); h != nil {
+		(*h)(l)
+	}
 	// The deadlines of the HTTP/2 streams and of the h2 conns' idle clock come
 	// first, before the scan of the conns' own clocks below: a request that has
 	// expired is answered 408 and reset, ONE stream, and the scan then finds the
@@ -5287,7 +5280,13 @@ func (l *Loop) checkTimeouts() {
 			due = min(due, last+idle+1)
 		}
 	}
-	l.nextDue = due
+	// The earlier of the walk's answer and a lowerNextDue made during the walk
+	// (celeris#1636): a deadline armed or moved while the walk runs survives the
+	// store by construction, not only because no hook the walk reaches arms one
+	// for a conn it can skip. One comparison: nextDue was set to the horizon at
+	// the walk's start, which due never exceeds, so with no lowering this
+	// stores due, as before.
+	l.nextDue = min(l.nextDue, due)
 }
 
 // holdsOutput reports whether the conn still has bytes to get to its peer: in
@@ -6149,10 +6148,32 @@ func (l *Loop) h2PoolSettled() bool {
 // the loop's context is cancelled (celeris#759). The loop may go on turning
 // after that, for as long as its HTTP/2 conns keep it (h2PoolSettled), and it
 // used to accept and serve new connections meanwhile, which were then cut at
-// the budget; net/http's Shutdown closes its listeners first. What is still
-// in the kernel's accept queue is reset, as the close in shutdown did.
-// Idempotent. Loop thread.
+// the budget; net/http's Shutdown closes its listeners first.
+//
+// After an Engine.Shutdown (a Server.Shutdown, or a cancel of
+// StartWithContext's context, which goes through it) the listener first
+// empties its accept queue once (drainQueueAtShutdown, celeris#1589): those
+// connections are accepted, their requests read and answered, instead of
+// being reset by the close. A cancel of Listen's context with no Shutdown
+// closes at once, and what is still in the kernel's accept queue is reset, as
+// the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
+	if l.listenFD < 0 {
+		return
+	}
+	if l.drainBudget != nil && l.drainBudget.Load() != nil {
+		l.drainQueueAtShutdown() // closes the listener after its accept pass
+		return
+	}
+	l.closeListenerNow()
+}
+
+// closeListenerNow takes the listener out of the epoll set and closes it, with
+// no drain: what is in its accept queue is reset. stopAccepting's close, and
+// the one of a loop whose goroutine ended without returning (reportLoopExit),
+// which must not accept on a loop that will not serve. Idempotent. Loop
+// thread.
+func (l *Loop) closeListenerNow() {
 	if l.listenFD < 0 {
 		return
 	}

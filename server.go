@@ -222,7 +222,10 @@ func (s *Server) Pre(middleware ...HandlerFunc) *Server {
 
 // Handle registers a handler for the given HTTP method and path pattern.
 // Use this for non-standard methods (e.g., WebDAV PROPFIND) or when the
-// method is determined at runtime.
+// method is determined at runtime. It panics when the pattern has a repeated
+// slash or a catch-all that is not a whole last segment, or a parameter at a
+// position where a route of the same method has one under another name; see the
+// Routing section of the package documentation.
 func (s *Server) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return s.handle(method, path, handlers...)
 }
@@ -279,8 +282,13 @@ func (s *Server) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods (see
+// [Server.Handle]) panics before any method is registered.
 func (s *Server) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		s.router.checkRoute(method, path)
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = s.handle(method, path, handlers...)
@@ -352,6 +360,9 @@ func (s *Server) OnShutdown(fn func(ctx context.Context)) *Server {
 // not served, and a path to one, or to a symlink that leads to one, is a 404
 // whether or not it exists; the exact segment ".well-known" is served. There is
 // no opt-out here: use middleware/static with Dotfiles: static.DotfilesAllow.
+// A request for a directory (the prefix itself, "/assets/", included) is a 404,
+// whether or not it holds an index.html: Static serves no index file and no
+// listing, which middleware/static does (Config.Index, Config.Browse).
 //
 //	s.Static("/assets", "./public")
 func (s *Server) Static(prefix, root string) *Route {
@@ -581,6 +592,25 @@ func (s *Server) cancelListen() {
 // registration order with the provided context. The CPUMonitor owned by the
 // Server is closed as part of shutdown.
 //
+// On epoll, io_uring and adaptive, each listener empties its accept queue once
+// before the shutdown closes it (celeris#1589): the connections the kernel had
+// queued on it are accepted and served (their responses say Connection:
+// close) instead of being reset by the close. The drain does not wait for
+// arrivals to stop: it takes at most as many connections as the queue held
+// when it began, and none past [Config.MaxConns] (what is still queued at the
+// limit is reset by the close, as the limit refuses it), then the listener
+// closes at once and leaves the port's
+// SO_REUSEPORT group, so from then on a new connection goes to another server
+// that shares the address ([Config.ReusePort]) or, with none, is refused. So
+// when a new process shares the address, new connections are not refused
+// across the restart; but a request already on its way on a kept-alive
+// connection when the server closes that connection gets no answer and must be
+// sent again, as with any HTTP/1.1 server (celeris#1591), and a handshake
+// still in progress when a listener closes is reset. The Linux kernel setting
+// net.ipv4.tcp_migrate_req (Linux 5.14 and later; a system setting of the
+// host, not a celeris option) hands such a handshake to another listener of
+// the group instead.
+//
 // On every engine Shutdown waits for that drain, bounded by ctx: it runs the
 // hooks, and returns, only once the Listen call of the Start* entry point has
 // returned. If ctx is done first, the hooks still run, with ctx, and Shutdown
@@ -630,8 +660,14 @@ func (s *Server) cancelListen() {
 //
 // The listen context published by the Start* entry points is cancelled AFTER
 // the engine's graceful phase, never before: on std, Engine.Shutdown IS the
-// drain. Listen's own ctx.Done branch drains too, and a cancel of
-// StartWithContext's context reaches it first; since celeris#753 the drain
+// drain. Listen's own ctx.Done branch drains too (an engine whose Listen is
+// cancelled without Shutdown, a Listen caller's own cancel; the native
+// engines' listeners then close at once, with no drain of their accept
+// queues); a cancel of
+// StartWithContext's context goes through Server.Shutdown like a direct call,
+// which cancels Listen's context after the graceful phase (celeris#1589:
+// before, the cancel reached Listen first, and the native engines closed
+// their listeners on what the kernel had queued); since celeris#753 the drain
 // keeps the deadline of every Engine.Shutdown call whichever call started it,
 // where Listen's used to win the drain's sync.Once with no budget at all. On
 // std the shortest budget governs: a call whose own ctx is still live when
@@ -1122,6 +1158,12 @@ func (s *Server) logger() *slog.Logger {
 func (s *Server) prepareWithListener(ln net.Listener) (engine.Engine, error) {
 	eng, err := s.doPrepare(func(cfg *resource.Config) {
 		cfg.Listener = ln
+		// celeris#1589: a listener InheritListener returned, still listening on
+		// its own address, is a hand-off from a process that still listens
+		// there: its address is shared on purpose for this start.
+		if sharedByHandOff(ln) {
+			cfg.ReusePort = true
+		}
 	})
 	// celeris#737: the caller handed ln over and may not close it, so a start
 	// that fails before any engine runs closes it here. Otherwise it stays
@@ -1302,6 +1344,17 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // serving on ln's port across the switch. [Config.Addr] is ignored in favour
 // of ln's address.
 //
+// On the native engines the address is checked after ln is closed, as for
+// [Server.Start]: when another socket still listens on it, the start fails
+// with [ErrAddrInUse] unless [Config.ReusePort] is set. A listener from
+// [InheritListener] is the exception: it is a hand-off, and its address is
+// shared on purpose for the first start on it, while it is a listening socket
+// on that address. Any other listener does not share the address by itself.
+// A listener whose socket is still open elsewhere (a copy the handing process
+// kept, or one [net.TCPListener.File] made) cannot be served by the native
+// engines: the start fails with [ErrAddrInUse] and an error that says so; the
+// descriptor hand-off of [InheritListener] works on the std engine only.
+//
 // As with [Server.Start], when [Server.Shutdown] stops it, StartWithListener
 // returns only after that Shutdown call has returned, hooks included.
 //
@@ -1340,8 +1393,8 @@ func (s *Server) StartWithListenerAndContext(ctx context.Context, ln net.Listene
 //
 // celeris#673: the watcher used to choose between ctx.Done() and listenDone
 // in a single select and to return without shutting down when it got
-// listenDone. The context handed to Listen is derived from ctx, so a cancel
-// also makes Listen return and close listenDone. When the watcher had not yet
+// listenDone. The context handed to Listen was derived from ctx, so a cancel
+// also made Listen return and close listenDone. When the watcher had not yet
 // reached its select by then, both cases were ready and select picked one at
 // random: half the time Shutdown never ran, so the OnShutdown hooks were
 // skipped, the CPU monitor's descriptor stayed open and the settle re-opener
@@ -1386,10 +1439,15 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 		close(claimed)
 	}()
 
-	// The listen context is derived from the caller's ctx: cancelling ctx
-	// still stops Listen, and a direct Server.Shutdown (without cancelling
-	// ctx) can stop it too. listen closes listenDone when Listen returns.
-	err := s.listen(ctx, eng)
+	// The listen context keeps ctx's values but not its cancel (celeris#1589):
+	// a cancel of ctx stops Listen through the watcher's Server.Shutdown,
+	// which cancels Listen's context only after the engine's graceful phase
+	// has begun, as a direct Server.Shutdown does. On the native engines a
+	// listener empties its accept queue before it closes only after an
+	// Engine.Shutdown; a cancel that reached the loops first closed it on
+	// whatever the kernel had queued, which StartWithContext's graceful stop
+	// must not do. listen closes listenDone when Listen returns.
+	err := s.listen(context.WithoutCancel(ctx), eng)
 	<-watcherDone
 	return err
 }
@@ -1397,6 +1455,17 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 // InheritListener returns a [net.Listener] from the file descriptor in the
 // named environment variable. Returns nil, nil if the variable is not set.
 // Used for zero-downtime restart patterns.
+//
+// The descriptor hand-off works on the std engine, which serves the inherited
+// socket itself. The epoll, io_uring and adaptive engines close the listener
+// they are given and bind sockets of their own, which cannot share a port with
+// a socket that stays open in the process that handed it over; on them
+// [Server.StartWithListener] refuses such a listener with an error that says
+// so, and a restart starts the new process with [Config.ReusePort] while the
+// old one serves, then stops the old one. A server started on the returned
+// listener through [Server.StartWithListener] treats its address as shared on
+// purpose for that one start, without [Config.ReusePort], while the
+// descriptor is a listening socket on exactly that address.
 func InheritListener(envVar string) (net.Listener, error) {
 	fdStr := os.Getenv(envVar)
 	if fdStr == "" {
@@ -1411,7 +1480,12 @@ func InheritListener(envVar string) (net.Listener, error) {
 		return nil, fmt.Errorf("celeris: invalid fd %d", fd)
 	}
 	defer func() { _ = f.Close() }()
-	return net.FileListener(f)
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return nil, err
+	}
+	recordInherited(ln)
+	return ln, nil
 }
 
 // StartWithContext starts the server with the given context for lifecycle management.

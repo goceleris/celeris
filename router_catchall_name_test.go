@@ -46,8 +46,8 @@ func TestSecondCatchAllTakesTheNewName(t *testing.T) {
 	}
 	// The exact /f/ request reads the new name too.
 	params = params[:0]
-	if handlers, _, _ = r.find("GET", "/f/", &params); handlers == nil || len(params) != 1 || params[0] != (Param{Key: "b", Value: ""}) {
-		t.Errorf("GET /f/ params = %v, want b empty", params)
+	if handlers, _, _ = r.find("GET", "/f/", &params); handlers == nil || len(params) != 1 || params[0] != (Param{Key: "b", Value: "/"}) {
+		t.Errorf("GET /f/ params = %v, want b=/", params)
 	}
 	if routes := r.walk(); len(routes) != 1 || routes[0].Path != "/f/*b" {
 		t.Errorf("walk() = %v, want the one route /f/*b", routes)
@@ -78,29 +78,5 @@ func TestSecondCatchAllNameThroughServer(t *testing.T) {
 	routes := s.Routes()
 	if len(routes) != 1 || routes[0].Path != "/f/*b" {
 		t.Fatalf("Routes() = %v, want /f/*b only", routes)
-	}
-}
-
-// Two parameters at one position with different names are two routes today:
-// they are tried in registration order and the first that can answer wins, so
-// the second name is reached only by a request the first cannot answer. This
-// test records that behaviour; it does not assert it is right.
-func TestParamSiblingsWithDifferentNamesAreTriedInOrder(t *testing.T) {
-	warnings := captureWarnings(t)
-	r := newRouter()
-	r.addRoute("GET", "/u/:id", []HandlerFunc{noopHandler})
-	r.addRoute("GET", "/u/:name", []HandlerFunc{noopHandler})
-	r.addRoute("GET", "/u/:id/a", []HandlerFunc{noopHandler})
-	r.addRoute("GET", "/u/:name/b", []HandlerFunc{noopHandler})
-	checkLookups(t, r, []lookupCase{
-		{"/u/1", "/u/:id", map[string]string{"id": "1"}},
-		{"/u/1/a", "/u/:id/a", map[string]string{"id": "1"}},
-		{"/u/1/b", "/u/:name/b", map[string]string{"name": "1"}},
-	})
-	if strings.Contains(warnings.String(), "duplicate") {
-		t.Errorf("a duplicate warning was logged for differently named parameters: %q", warnings.String())
-	}
-	if routes := r.walk(); len(routes) != 4 {
-		t.Errorf("walk() lists %d routes, want 4", len(routes))
 	}
 }
