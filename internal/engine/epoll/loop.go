@@ -2686,7 +2686,9 @@ func (l *Loop) noteClosingAcked(cs *connState, now int64) {
 // never the stalled peer this bounds. WriteTimeout 0 is "no bound" for a live
 // conn, but a closing conn has no handler and no request to wait for, so one
 // whose peer reads nothing would hold its descriptor for ever; it gets
-// closingDrainFloor, as io_uring's drain does.
+// closingDrainFloor. io_uring's bound is not the same: it is the larger of its
+// 5 s floor and WriteTimeout (iouring's closingDrainBound), so with a
+// WriteTimeout under 5 s this engine cuts a stalled closing drain sooner.
 func (l *Loop) closingDrainBound() time.Duration {
 	if wt := l.cfg.WriteTimeout; wt > 0 {
 		return wt
