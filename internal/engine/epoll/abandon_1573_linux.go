@@ -54,14 +54,16 @@ var testHookAbandonMarked atomic.Pointer[func()]
 // took. A connection registered after Abandon read the epoll set is in no set
 // Abandon will shut down, and the loop would read it and answer it.
 //
-// The sockets are shut down (SHUT_RDWR), not closed, as Abandon's walk does: the
-// loop closes them as it closes any conn, once their end of stream or error is
-// read, and a write a handler makes meanwhile is refused (EPIPE) and cannot
-// reach a socket that was given the same number. A request already read may
-// still run; a request still in the kernel's receive queue is read and may run
-// too (a shutdown for reading keeps what is queued); either way its response
-// goes nowhere and its connection ends. Hijacked conns are skipped: the
-// descriptor is the caller's, and may be closed.
+// The sockets are shut down (SHUT_RDWR), not closed, as Abandon's walk does: a
+// write a handler makes meanwhile is refused (EPIPE) and cannot reach a socket
+// that was given the same number. The loop does not go back to epoll_wait for
+// them: poolWaitSettled answers true for a swept loop, so the same pass runs
+// shutdown, which closes them (its phase 0 and phase 3), and nothing reads a
+// socket or dispatches a handler after the sweep. A request already read, whose
+// handler is running or queued behind one, may finish: its writes are refused
+// and its connection ends. A request still in the kernel's receive queue is not
+// read at all. Hijacked conns are skipped: the descriptor is the caller's, and
+// may be closed.
 //
 // driverMu is held (shared) across the walk. hijackConn clears a conn's slot
 // under it before it closes the descriptor, so a conn whose slot is still its
