@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/goceleris/celeris/internal/safefmt"
 )
 
 // maxTokenSize is the maximum allowed length of a raw JWT token string (16KB).
@@ -464,7 +466,7 @@ func validNilEmbedded(claims Claims) (err error) {
 		// A Valid that panics with http.ErrAbortHandler here also becomes
 		// this refusal (a 401) rather than an aborted response.
 		if r := recover(); r != nil {
-			err = fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims) and Valid panicked: %v", claims, r)
+			err = fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims) and Valid panicked: %s", claims, safefmt.Sprint(r))
 		}
 	}()
 	return claims.Valid()
