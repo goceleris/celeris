@@ -146,14 +146,22 @@ func TestCtxEndsACommandWaitingOnTheServer(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _ = cl.Close() }()
+				// The start is read before the context's own timer starts, so a
+				// pause of the runner between the two cannot shorten el (#1659).
+				start := time.Now()
 				ctx, cancel := ctxEndsAfter(kind, after)
 				defer cancel()
+				dl, hasDl := ctx.Deadline()
 				done := make(chan error, 1)
-				start := time.Now()
 				go func() { done <- op.run(ctx, cl) }()
 				select {
 				case err := <-done:
 					el := time.Since(start)
+					if hasDl {
+						if early := time.Until(dl); early > 0 {
+							t.Fatalf("returned %v before the ctx deadline (err = %v)", early, err)
+						}
+					}
 					if !errors.Is(err, wantCtxErr(kind)) {
 						t.Fatalf("err = %v, want one that matches %v", err, wantCtxErr(kind))
 					}
