@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,6 +106,45 @@ func readServed1573(c net.Conn, within time.Duration) error {
 // gate never held a handler, the shutdown seam was never reached, or no
 // connection of the worker owed no op at that point. Both tiers reach it.
 func TestAbandonWhileShutdownWaitsOnAStuckAsyncHandler1573(t *testing.T) {
+	abandonDuringStuckAsyncShutdown1573(t, false)
+}
+
+// TestAbandonAfterTheWorkerBlockedInItsShutdown1573 is the same rig with the
+// worker-first order the first cell does not reach: the shutdown seam does not
+// hold the worker, so it goes on, shuts the connections that owe an op, and
+// BLOCKS in the close loop on the stuck handler's detachMu (lockDetachAtShutdown,
+// seen on its stack); only then does Abandon run, so the mark rises while the
+// worker is already blocked, after shutdown's entry shut had no mark to read. The
+// connections that owe no op are shut by the watcher alone: with the watcher
+// removed the cell fails. Not exercised = FAIL when the worker never blocked in
+// the lock, or when the mark was already up before it did.
+func TestAbandonAfterTheWorkerBlockedInItsShutdown1573(t *testing.T) {
+	abandonDuringStuckAsyncShutdown1573(t, true)
+}
+
+// workerBlockedInDetachWait1573 reports whether a goroutine is inside
+// lockDetachAtShutdown parked in a sync.Mutex.Lock.
+func workerBlockedInDetachWait1573() bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "lockDetachAtShutdown(") &&
+			(strings.Contains(g, "sync.(*Mutex).Lock") || strings.Contains(g, "sync.(*Mutex).lockSlow") ||
+				strings.Contains(g, "[sync.Mutex.Lock")) {
+			return true
+		}
+	}
+	return false
+}
+
+func abandonDuringStuckAsyncShutdown1573(t *testing.T, workerFirst bool) {
 	const nR = 12
 	addr := freeAddr639(t)
 	h := newAsyncRoutes1573()
@@ -149,7 +189,9 @@ func TestAbandonWhileShutdownWaitsOnAStuckAsyncHandler1573(t *testing.T) {
 		}
 		owesNothing.Store(n)
 		close(inShutdown)
-		<-releaseShutdown
+		if !workerFirst {
+			<-releaseShutdown
+		}
 	}
 	shutdownEntrySeam.Store(&entry)
 	t.Cleanup(func() { shutdownEntrySeam.Store(nil) })
@@ -207,6 +249,23 @@ func TestAbandonWhileShutdownWaitsOnAStuckAsyncHandler1573(t *testing.T) {
 		t.Fatalf("not exercised: no connection of the worker owed no op at its shutdown (the second requests were not dropped)")
 	}
 
+	if workerFirst {
+		// The worker goes on from the seam and blocks on S's lock; the mark must
+		// still be down when it does, and rise only after.
+		blocked := false
+		for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); time.Sleep(2 * time.Millisecond) {
+			if workerBlockedInDetachWait1573() {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			t.Fatal("not exercised: the worker never blocked in the close loop's detachMu wait")
+		}
+		if wS.Load().abandoned.Load() {
+			t.Fatal("not exercised: Abandon had already run before the worker blocked in the lock")
+		}
+	}
 	run.e.Abandon()
 	releaseShutdownOnce()
 
