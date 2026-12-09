@@ -3,9 +3,11 @@
 package celeris_test
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,23 +17,29 @@ import (
 )
 
 // TestShutdownTimeoutNoHandlerAfterAbandon forces the order of celeris#1573's
-// late-write defect: a connection reaches the listener of a worker (loop) that
-// is stuck in an inline handler, before the shutdown's deadline, and the stuck
+// late-write defect: connections reach the listener of a worker (loop) that is
+// stuck in an inline handler, before the shutdown's deadline, and the stuck
 // handler is released only after the Start call has returned. After the
-// abandon at the deadline no handler may start: the request that connection
-// sent is never served, and no byte reaches its client.
+// abandon at the deadline no handler may start: no request those connections
+// sent is served, and no byte reaches their clients.
 //
-// One worker (loop), so the connection can only go to the stuck one. On
-// io_uring at the base tier (no DEFER_TASKRUN) the kernel completes an armed
-// accept while the worker is stuck, so the connection is accepted before the
-// abandon and is in no table the abandon walks; on epoll it waits in the
-// listen socket's queue. Adaptive is run for whichever engine it serves with.
+// Two workers (the least Config accepts), so a connection can land on either.
+// After the stall begins sixteen connections are made, each sending GET /probe.
+// Those that land on the free worker are answered before the deadline, as
+// usual. Those that land on the stuck worker's listener wait: on io_uring at
+// the base tier (no DEFER_TASKRUN) the kernel completes the armed accept while
+// the worker is stuck, so the connection is accepted before the abandon and is
+// in no table the abandon walks; on epoll it waits in the listen socket's
+// queue. The chance that none of the sixteen lands on the stuck worker is
+// 2^-16, and then the cell fails as not exercised. Where RLIMIT_MEMLOCK funds
+// one io_uring worker only (a runner's 8 MiB) every connection waits.
 //
 // A cell that did not exercise its case fails: the stuck handler must be
-// inside before the connection is made, the connection's request must not
-// have been served before the shutdown began, and the Start call must return
-// with the handler still inside.
+// inside before the connections are made, at least one of them must be left
+// waiting at the deadline, the Start call must return at the deadline with the
+// handler still inside.
 func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
+	const conns = 16
 	cells := []stallCell{
 		{"epoll", celeris.Epoll, false},
 		{"io_uring", celeris.IOUring, false},
@@ -40,9 +48,11 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 	for _, cell := range cells {
 		t.Run(cell.name, func(t *testing.T) {
 			var (
-				entered  = make(chan struct{}, 4)
-				release  = make(chan struct{})
-				probeRan atomic.Int64
+				entered    = make(chan struct{}, 4)
+				release    = make(chan struct{})
+				returned   atomic.Bool // set the moment the Start call has returned
+				probeRan   atomic.Int64
+				lateStarts atomic.Int64 // /probe handlers that started after the return
 			)
 			released := false
 			let := func() {
@@ -53,7 +63,7 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 			}
 			t.Cleanup(let)
 			mk := func(addr string) *celeris.Server {
-				s := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, Workers: 1, ShutdownTimeout: stallTimeout})
+				s := celeris.New(celeris.Config{Engine: cell.eng, Addr: addr, Workers: 2, ShutdownTimeout: stallTimeout})
 				s.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
 				s.GET("/hang", func(c *celeris.Context) error {
 					entered <- struct{}{}
@@ -65,6 +75,9 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				})
 				s.GET("/probe", func(c *celeris.Context) error {
 					probeRan.Add(1)
+					if returned.Load() {
+						lateStarts.Add(1)
+					}
 					return c.String(200, "late-probe")
 				})
 				return s
@@ -81,7 +94,12 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				var ctx context.Context
 				ctx, cancel = context.WithCancel(context.Background())
 				done = make(chan error, 1)
-				go func() { done <- s.StartWithContext(ctx) }()
+				returned.Store(false)
+				go func() {
+					err := s.StartWithContext(ctx)
+					returned.Store(true)
+					done <- err
+				}()
 				err := waitDrainOrderReady(addr, done)
 				if err == nil {
 					break
@@ -94,19 +112,15 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				t.Fatalf("%s: the server did not start: %v", cell.name, err)
 			}
 			t.Cleanup(cancel)
-			info := s.EngineInfo()
-			if info == nil {
+			if info := s.EngineInfo(); info == nil {
 				t.Fatal("no engine info")
-			}
-			// Adaptive reports the sum of its two sub-engines, one worker
-			// (loop) each; only the active one listens.
-			if w := info.Metrics.Workers; cell.eng == celeris.Adaptive && (w < 1 || w > 2) {
-				t.Fatalf("not exercised: %d workers, want 1 per sub-engine", w)
-			} else if cell.eng != celeris.Adaptive && w != 1 {
-				t.Fatalf("not exercised: %d workers, want 1", w)
+			} else if w := info.Metrics.Workers; w < 1 || w > 4 {
+				t.Fatalf("not exercised: %d workers", w)
+			} else {
+				t.Logf("%s: %d workers", cell.name, w)
 			}
 
-			// The worker gets stuck in /hang.
+			// A worker gets stuck in /hang.
 			a, err := net.Dial("tcp", addr)
 			if err != nil {
 				t.Fatal(err)
@@ -121,19 +135,25 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				t.Fatal("not exercised: the /hang handler never started")
 			}
 
-			// The connection the defect is about: made, and its request sent,
-			// while the only worker is stuck.
-			b, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatalf("not exercised: the connection to the stuck worker was not made: %v", err)
+			// The connections the defect is about: made, and their request
+			// sent, while one worker is stuck.
+			ks := make([]*probeConn, conns)
+			for i := range ks {
+				c, err := net.Dial("tcp", addr)
+				if err != nil {
+					t.Fatalf("not exercised: connection %d: %v", i, err)
+				}
+				defer func() { _ = c.Close() }()
+				ks[i] = &probeConn{c: c, br: bufio.NewReader(c)}
+				if _, err := c.Write([]byte("GET /probe HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+					t.Fatalf("not exercised: connection %d: %v", i, err)
+				}
 			}
-			defer func() { _ = b.Close() }()
-			if _, err := b.Write([]byte("GET /probe HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
-				t.Fatalf("not exercised: the request to the stuck worker was not sent: %v", err)
-			}
-			time.Sleep(200 * time.Millisecond) // the kernel takes the connection (io_uring base: accepts it)
-			if n := probeRan.Load(); n != 0 {
-				t.Fatalf("not exercised: /probe was served %d times before the shutdown began (the worker was not stuck)", n)
+			time.Sleep(300 * time.Millisecond) // the free worker answers its share; the kernel takes the rest
+			waiting := classifyAnswered(ks, 300*time.Millisecond)
+			answered := conns - len(waiting)
+			if len(waiting) == 0 {
+				t.Fatalf("not exercised: all %d connections were answered before the deadline, none waited on the stuck worker", conns)
 			}
 
 			begin := time.Now()
@@ -156,30 +176,68 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				t.Fatal("not exercised: the handler was released before the return")
 			default:
 			}
-			if n := probeRan.Load(); n != 0 {
-				t.Fatalf("/probe was served %d times before the Start call returned", n)
-			}
+			ranAtReturn := probeRan.Load()
 
 			// After the return: the stuck handler returns, and the worker unwinds.
 			let()
 			time.Sleep(1500 * time.Millisecond) // past the engines' 250 ms send-drain floor
-			_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
-			got, rerr := io.ReadAll(b)
+			var bytesToWaiting, openWaiting int
+			var sample []byte
+			for _, k := range waiting {
+				_ = k.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				b, rerr := io.ReadAll(k.br)
+				bytesToWaiting += len(b)
+				if len(b) > 0 && sample == nil {
+					sample = b
+				}
+				if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+					openWaiting++
+				}
+			}
 			_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
 			gotA, _ := io.ReadAll(a)
-			t.Logf("%s: Start returned after %v; after the return: /probe served %d times; the waiting client read %d bytes (%q, err %v); the stuck request's client read %q",
-				cell.name, took.Round(10*time.Millisecond), probeRan.Load(), len(got), trimForLog(got), rerr, trimForLog(gotA))
-			if n := probeRan.Load(); n != 0 {
-				t.Errorf("a handler started after the Start call had returned (after the abandon): /probe served %d times", n)
+			t.Logf("%s: %d of %d connections answered before the deadline, %d waiting; Start returned after %v with %d /probe handlers run; after the return %d more started, the waiting clients read %d bytes (%q), %d left open, the stuck request's client read %q",
+				cell.name, answered, conns, len(waiting), took.Round(10*time.Millisecond), ranAtReturn,
+				lateStarts.Load(), bytesToWaiting, trimForLog(sample), openWaiting, trimForLog(gotA))
+			if n := lateStarts.Load(); n != 0 {
+				t.Errorf("%d /probe handlers started after the Start call had returned (after the abandon)", n)
 			}
-			if len(got) != 0 {
-				t.Errorf("%d bytes reached the client of the connection made while the worker was stuck: %q", len(got), trimForLog(got))
+			if bytesToWaiting != 0 {
+				t.Errorf("%d bytes reached the clients of connections that had not been answered when the Start call returned: %q", bytesToWaiting, trimForLog(sample))
 			}
 			if strings.Contains(string(gotA), "late-") {
 				t.Errorf("the late response of the stuck handler reached its client: %q", trimForLog(gotA))
 			}
 		})
 	}
+}
+
+// probeConn is a client connection of the abandon tests with the reader that
+// holds what it has read of the responses.
+type probeConn struct {
+	c  net.Conn
+	br *bufio.Reader
+}
+
+// classifyAnswered gives every connection until wait from now to deliver a
+// complete HTTP response, and returns the ones that did not (the ones still
+// waiting on a stuck worker). A connection whose response arrived is left
+// readable and open.
+func classifyAnswered(ks []*probeConn, wait time.Duration) (waiting []*probeConn) {
+	until := time.Now().Add(wait)
+	for _, k := range ks {
+		_ = k.c.SetReadDeadline(until)
+	}
+	for _, k := range ks {
+		resp, err := http.ReadResponse(k.br, nil)
+		if err != nil {
+			waiting = append(waiting, k)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	return waiting
 }
 
 func trimForLog(b []byte) string {
