@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"runtime"
 	"sort"
@@ -183,6 +184,7 @@ type hangWatch struct {
 	readSockets func() (string, error) // the socket table; the operating system's unless a test sets it
 	shadow      *arShadowResult        // the plain client's result, when the cell has one
 	shadowLog   *hangLog               // the fake server's events of the plain client
+	repairedAs  string                 // the counted line, when the iteration passed by the repair
 	why         string                 // why the repair was not applied, when it was asked
 }
 
@@ -229,8 +231,8 @@ type hangOutcome struct {
 // settle is the part of finish that reads the process and decides; it prints
 // nothing. It waits for the watchdog's snapshot when it started, takes a second
 // snapshot when the call was still running at the watchdog or failed, and asks
-// hangDecide whether the call that ended by its context is the reset the
-// operating system did not deliver.
+// hangDecide whether the call that ended by its context is on a socket that had
+// received no reset.
 func (w *hangWatch) settle(err error, failed bool) hangOutcome {
 	o := hangOutcome{fired: w.fired}
 	if w.fired || failed {
@@ -245,24 +247,76 @@ func (w *hangWatch) settle(err error, failed bool) hangOutcome {
 	return o
 }
 
+// repairLine says only what the snapshot showed (celeris#1673).
+func (w *hangWatch) repairLine() string {
+	return fmt.Sprintf("%s iter %d: the driver's socket received no reset (ESTABLISHED in the OS table at +%.3f s, server side closed at +%.3f ms); the call ended by its context",
+		w.label, w.iter, w.mid.at.Sub(w.log.start).Seconds(), float64(w.mid.facts.closeAt.Sub(w.log.start))/float64(time.Millisecond))
+}
+
+// shadowVerdict is the plain client's result for the same iteration.
+func (w *hangWatch) shadowVerdict() string {
+	if w.shadow == nil {
+		return "shadow plain client for the same iteration: none"
+	}
+	return "shadow plain client for the same iteration: " + w.shadow.String()
+}
+
+// hangAnnotation is the GitHub warning annotation of a repaired hang: one line,
+// no newline inside.
+func hangAnnotation(line string) string {
+	line = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(line)
+	return "::warning title=connloss hang repaired::" + line
+}
+
+var hangBlocksMu sync.Mutex
+
+// hangAppendBlock appends a printed block to the file CELERIS_CONNLOSS_BLOCKS
+// names, when it names one: the Portable fallback job adds the file to its job
+// summary.
+func hangAppendBlock(label string, iter int, block string) {
+	path := os.Getenv("CELERIS_CONNLOSS_BLOCKS")
+	if path == "" {
+		return
+	}
+	hangBlocksMu.Lock()
+	defer hangBlocksMu.Unlock()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = fmt.Fprintf(f, "==== %s iter %d (%s)\n%s\n", label, iter, time.Now().UTC().Format(time.RFC3339), block)
+}
+
 // finish is called when the call returned err (after returned). It prints one
 // block through t.Logf when the call was still running at the watchdog or
 // failed: a call that ended as the test expects prints nothing. When the call
-// ended by its context and hangDecide finds the reset the operating system did
-// not deliver, it prints one line instead and reports true: the cell passes that
-// iteration (celeris#1673). Every other hang prints its block and reports false.
+// ended by its context on a socket that hangDecide finds had received no reset,
+// the iteration passes (finish reports true, celeris#1673) and nothing is hidden:
+// the counted line and the shadow's verdict, then the full block as for a
+// failing hang, one warning annotation when GITHUB_ACTIONS is true, and the block
+// appended to CELERIS_CONNLOSS_BLOCKS. Every other hang prints its block (and
+// appends it) and reports false.
 func (w *hangWatch) finish(t *testing.T, err error, failed bool) bool {
 	o := w.settle(err, failed)
-	if o.repaired {
-		t.Logf("%s iter %d: reset not delivered by the OS, call ended by its context (driver socket local port %s %s, the fake server had set linger 0 and closed it: same connection: %s)",
-			w.label, w.iter, w.mid.driverPort, w.mid.driverSt, w.mid.sameConn)
-		return true
-	}
-	if !o.fired && !failed {
+	if !o.repaired && !o.fired && !failed {
 		return false
 	}
-	t.Logf("%s", w.render(err, o.fired, o.ret))
-	return false
+	line := ""
+	if o.repaired {
+		line = w.repairLine()
+		w.repairedAs = line
+	}
+	block := w.render(err, o.fired, o.ret)
+	if o.repaired {
+		t.Logf("%s\n  %s", line, w.shadowVerdict())
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			_, _ = fmt.Fprintf(os.Stdout, "\n%s\n", hangAnnotation(line))
+		}
+	}
+	t.Logf("%s", block)
+	hangAppendBlock(w.label, w.iter, block)
+	return o.repaired
 }
 
 // take reads the process now. The server's events and the socket table come
@@ -330,6 +384,9 @@ func (w *hangWatch) render(err error, fired bool, ret hangSnap) string {
 				b.WriteByte('\n')
 			}
 		}
+	}
+	if w.repairedAs != "" {
+		fmt.Fprintf(&b, "  repair applied, the iteration passes: %s\n", w.repairedAs)
 	}
 	if w.why != "" {
 		fmt.Fprintf(&b, "  repair not applied (a call that ended by its context passes only when its socket was still ESTABLISHED at the watchdog and is the connection the server closed): %s\n", w.why)

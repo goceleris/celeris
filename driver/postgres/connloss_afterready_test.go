@@ -457,17 +457,28 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								})
 								rows, err := arRun(t, db, p, shape, ext, rn)
 								hw.returned(err)
+								if rst {
+									connlossCount.driverCalls.Add(1)
+									if errors.Is(err, context.DeadlineExceeded) {
+										connlossCount.driverHangs.Add(1)
+									}
+								}
 								if sh != nil {
 									r := sh.result()
 									stats.note(name, i, r)
+									connlossCount.shadowConns.Add(1)
+									if r.missed {
+										connlossCount.shadowMisses.Add(1)
+									}
 									hw.shadow, hw.shadowLog = &r, sh.log
 								}
 								if hw.finish(t, err, err == nil || errors.Is(err, context.DeadlineExceeded) ||
 									!errors.Is(err, ErrClosed) || !errors.Is(err, io.ErrUnexpectedEOF)) {
-									// The call ended by its context with the reset not delivered by the
-									// operating system: counted, logged once by finish, and not a failure.
-									// Every other assertion on the call is unchanged.
+									// The call ended by its context on a socket that had received no
+									// reset: counted, its line, block and warning printed by finish, and not
+									// a failure. Every other assertion on the call is unchanged.
 									stats.repairs.Add(1)
+									connlossCount.repaired.Add(1)
 									continue
 								}
 								if err == nil {

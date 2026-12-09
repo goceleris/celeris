@@ -2,8 +2,8 @@ package postgres
 
 // Tests of the repair's decision, of the socket-table parser and of the shadow
 // plain client (celeris#1673). They print nothing when they pass. The decision
-// cannot be run against a real "the operating system did not deliver the reset"
-// outcome on this or any portable machine, so it is run on recorded data: the
+// cannot be run against a real "the driver's socket received no reset" outcome on
+// this or any portable machine, so it is run on recorded data: the
 // rows of the one hosted Windows hang, and variants of them that each break one
 // condition. TestHangSettle runs the real watchdog, snapshot and settle code
 // against a socket table the test supplies.
@@ -12,6 +12,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -64,8 +66,9 @@ func hangSockTable(listen, driver, drvState, srvState string) string {
 // TestHangSettle runs one hang end to end without a driver: the watchdog fires
 // while the "call" is still running, the call returns the context's error, and
 // settle decides on the watchdog's snapshot from the server events the test
-// logged and the socket table it supplies. Only the pass case is the reset the
-// operating system did not deliver; every other case is a failure.
+// logged and the socket table it supplies. Only the pass cases are a call that
+// ended by its context on a socket that had received no reset; every other case
+// is a failure.
 func TestHangSettle(t *testing.T) {
 	const listen, port = "52069", "52073"
 	type events struct {
@@ -83,7 +86,7 @@ func TestHangSettle(t *testing.T) {
 		want     bool
 		reason   string // a part of the reason when it is refused
 	}{
-		{"delivered-not: row ESTABLISHED, same connection, server closed", pass, hangSockTable(listen, port, "ESTABLISHED", ""), nil, true, 0, true, ""},
+		{"socket ESTABLISHED, same connection, server closed", pass, hangSockTable(listen, port, "ESTABLISHED", ""), nil, true, 0, true, ""},
 		{"server never closed (forced hang: no reply, no close)", events{accepts: []string{port}}, hangSockTable(listen, port, "ESTABLISHED", "ESTABLISHED"), nil, true, 0, false, "had not set linger 0 and closed"},
 		{"server set linger but Close not logged", events{accepts: []string{port}, linger: true}, hangSockTable(listen, port, "ESTABLISHED", ""), nil, true, 0, false, "Close done: false"},
 		{"driver row gone", pass, hangSockTable(listen, "", "", ""), nil, true, 0, false, "row is gone"},
@@ -144,7 +147,9 @@ func TestHangSettle(t *testing.T) {
 func TestShadowSeesTheReset(t *testing.T) {
 	cfg := arCfg{end: arCCPart, n: 50, rst: true, delay: 400 * time.Microsecond}
 	r := startArShadow(t, cfg, false, arShadowWait).result()
-	if r.setupErr != nil || r.missed || r.err == nil || r.n == 0 {
+	// The bytes read before the reset are not asserted: a reset discards what the
+	// client has not read yet, so the count is 0 or any number (Windows, #1675).
+	if r.setupErr != nil || r.missed || r.err == nil {
 		t.Fatalf("the plain client: %v", r)
 	}
 }
@@ -167,5 +172,148 @@ func TestShadowCountsAMiss(t *testing.T) {
 	st.repairs.Add(1)
 	if s := st.summary(); !strings.Contains(s, "1 of 1 resets missed") || !strings.Contains(s, "cell iter 2") || !strings.Contains(s, "repair: 1") {
 		t.Errorf("summary %q", s)
+	}
+}
+
+// realEv is one event of a hosted block, with its time in ms since the iteration began.
+type realEv struct {
+	ms   float64
+	conn int
+	what string
+	n, m int
+	note string
+	err  error
+}
+
+func feedReal(l *hangLog, evs []realEv) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, e := range evs {
+		l.ev = append(l.ev, hangEvent{at: l.start.Add(time.Duration(e.ms * float64(time.Millisecond))), conn: e.conn, what: e.what, n: e.n, m: e.m, err: e.err, note: e.note})
+	}
+	l.conns.Store(int32(len(evs)))
+}
+
+// TestHangSettleHostedHangs runs the two hangs the hosted run 48370852919 caught
+// (job 1 repetition 2, job 3 repetition 6; Windows, GOMAXPROCS 4): their socket
+// rows, with the one stale TIME_WAIT row to the fake server's port beside the
+// driver's ESTABLISHED row, and their server events as the log held them at the
+// watchdog's snapshot. The events that came after the snapshot (the cancel
+// exchange) are fed after it, as they happened. Both must be repaired.
+func TestHangSettleHostedHangs(t *testing.T) {
+	hdr := "  Proto  Local Address          Foreign Address        State           PID\r\n"
+	for _, c := range []struct {
+		name, listen, port, table string
+		before, after             []realEv
+		closedAt                  string
+	}{
+		{
+			name: "job1-rep2 poolDirect/queryRow/ext=true/rst=true/ccPartial iter 3", listen: "56555", port: "56557",
+			table: hdr +
+				"  TCP    127.0.0.1:49270        127.0.0.1:56555        TIME_WAIT       0\r\n" +
+				"  TCP    127.0.0.1:56555        0.0.0.0:0              LISTENING       7980\r\n" +
+				"  TCP    127.0.0.1:56557        127.0.0.1:56555        ESTABLISHED     7980\r\n",
+			before: []realEv{
+				{0, 0, "call begin", 0, 0, "goroutine 6741", nil}, {0.727, 1, "accept", 0, 0, "127.0.0.1:56557", nil},
+				{0.727, 1, "readMsg", 80, 66, "P", nil}, {0.727, 1, "readMsg", 68, 36, "D", nil}, {0.727, 1, "readMsg", 83, 0, "S", nil},
+				{1.178, 1, "readMsg", 66, 51, "B", nil}, {1.178, 1, "readMsg", 69, 5, "E", nil}, {1.178, 1, "readMsg", 83, 0, "S", nil},
+				{1.178, 1, "reply delay", 1200, 0, "us", nil}, {2.741, 1, "Write reply", 31, 31, "ccPartial", nil},
+				{2.741, 1, "SetLinger(0)", 0, 0, "", nil}, {2.741, 1, "Close", 0, 0, "", nil}, {2.741, 1, "handler ended", 0, 0, "", nil},
+			},
+			after: []realEv{
+				{5001.889, 2, "accept", 0, 0, "127.0.0.1:56911", nil}, {6007.954, 2, "readMsg", 0, 0, "", errors.New("EOF")}, {6007.954, 2, "handler ended", 0, 0, "", nil},
+			},
+			closedAt: "closed at +2.741 ms",
+		},
+		{
+			name: "job3-rep6 poolDirect/query/ext=true/rst=true/ccPartial iter 4", listen: "49369", port: "49378",
+			table: hdr +
+				"  TCP    127.0.0.1:49369        0.0.0.0:0              LISTENING       9816\r\n" +
+				"  TCP    127.0.0.1:49378        127.0.0.1:49369        ESTABLISHED     9816\r\n" +
+				"  TCP    127.0.0.1:57500        127.0.0.1:49369        TIME_WAIT       0\r\n",
+			before: []realEv{
+				{0, 0, "call begin", 0, 0, "goroutine 6687", nil}, {0.569, 1, "accept", 0, 0, "127.0.0.1:49378", nil},
+				{0.569, 1, "readMsg", 80, 66, "P", nil}, {0.569, 1, "readMsg", 68, 36, "D", nil}, {0.569, 1, "readMsg", 83, 0, "S", nil},
+				{0.569, 1, "readMsg", 66, 51, "B", nil}, {0.569, 1, "readMsg", 69, 5, "E", nil}, {0.569, 1, "readMsg", 83, 0, "S", nil},
+				{0.569, 1, "reply delay", 1600, 0, "us", nil}, {2.712, 1, "Write reply", 962, 962, "ccPartial", nil},
+				{2.712, 1, "SetLinger(0)", 0, 0, "", nil}, {2.712, 1, "Close", 0, 0, "", nil}, {2.712, 1, "handler ended", 0, 0, "", nil},
+			},
+			after: []realEv{
+				{5002.095, 2, "accept", 0, 0, "127.0.0.1:53489", nil}, {6001.000, 2, "readMsg", 0, 0, "", errors.New("EOF")}, {6001.000, 2, "handler ended", 0, 0, "", nil},
+			},
+			closedAt: "closed at +2.712 ms",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newHangWatch(c.name, 3)
+			w.rst = true
+			w.readSockets = func() (string, error) { return c.table, nil }
+			feedReal(w.log, c.before)
+			w.arm(hangLead+40*time.Millisecond, "127.0.0.1:"+c.listen, nil)
+			time.Sleep(120 * time.Millisecond)
+			<-w.done
+			feedReal(w.log, c.after)
+			w.returned(context.DeadlineExceeded)
+			o := w.settle(context.DeadlineExceeded, true)
+			if !o.repaired {
+				t.Fatalf("not repaired: %s", w.why)
+			}
+			if w.mid.driverPort != c.port || w.mid.sameConn != "yes" || w.mid.driverRows != 1 {
+				t.Errorf("driver port %q rows %d same connection %q", w.mid.driverPort, w.mid.driverRows, w.mid.sameConn)
+			}
+			line := w.repairLine()
+			for _, s := range []string{"the driver's socket received no reset", "ESTABLISHED in the OS table at +", c.closedAt, "the call ended by its context"} {
+				if !strings.Contains(line, s) {
+					t.Errorf("%q missing from %q", s, line)
+				}
+			}
+			if strings.Contains(line, "by the OS") || strings.Contains(line, "not delivered") {
+				t.Errorf("the line claims more than the snapshot showed: %q", line)
+			}
+			if v := w.shadowVerdict(); !strings.HasPrefix(v, "shadow plain client for the same iteration:") {
+				t.Errorf("verdict %q", v)
+			}
+		})
+	}
+}
+
+// A stale TIME_WAIT or CLOSED row does not count; a live one of another state does.
+func TestHangDeriveStaleRows(t *testing.T) {
+	const l = "52069"
+	for _, c := range []struct {
+		name  string
+		extra string // the state of a second row, from another port, to the same listener
+		rows  int
+	}{
+		{"TIME_WAIT is ignored", "TIME_WAIT", 1}, {"CLOSED is ignored", "CLOSED", 1},
+		{"CLOSE_WAIT counts", "CLOSE_WAIT", 2}, {"FIN_WAIT_2 counts", "FIN_WAIT_2", 2}, {"LAST_ACK counts", "LAST_ACK", 2},
+		{"CLOSING counts", "CLOSING", 2}, {"FIN_WAIT_1 counts", "FIN_WAIT_1", 2}, {"ESTABLISHED counts", "ESTABLISHED", 2},
+	} {
+		s := hangSnap{rows: hangParseSockets(hangSockTable(l, "52073", "ESTABLISHED", "") +
+			"  TCP    127.0.0.1:40000        127.0.0.1:" + l + "        " + c.extra + "     0\r\n")}
+		s.derive("127.0.0.1:" + l)
+		if s.driverRows != c.rows {
+			t.Errorf("%s: %d rows connected to the fake server, want %d", c.name, s.driverRows, c.rows)
+		}
+	}
+}
+
+func TestHangAnnotationAndBlocksFile(t *testing.T) {
+	a := hangAnnotation("cell iter 3: 100% of it\nsecond line")
+	if !strings.HasPrefix(a, "::warning title=connloss hang repaired::cell iter 3: 100%25 of it%0Asecond line") || strings.ContainsAny(a, "\r\n") {
+		t.Errorf("annotation %q", a)
+	}
+	f := filepath.Join(t.TempDir(), "blocks.txt")
+	t.Setenv("CELERIS_CONNLOSS_BLOCKS", f)
+	hangAppendBlock("cell", 1, "block one")
+	hangAppendBlock("cell", 2, "block two")
+	b, err := os.ReadFile(f)
+	if err != nil || strings.Count(string(b), "====") != 2 || !strings.Contains(string(b), "block two") {
+		t.Errorf("blocks file %q, %v", b, err)
+	}
+	t.Setenv("CELERIS_CONNLOSS_BLOCKS", "")
+	hangAppendBlock("cell", 3, "not written") // no variable: nothing happens
+	if b2, _ := os.ReadFile(f); strings.Contains(string(b2), "not written") {
+		t.Error("a block was written with the variable unset")
 	}
 }

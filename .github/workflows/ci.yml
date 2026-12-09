@@ -3225,6 +3225,12 @@ jobs:
           go-version: "1.27.4"
       - name: Fallback and driver tests
         shell: bash
+        env:
+          # The connloss cells of driver/postgres append the block of every hang
+          # they print to this file (celeris#1673); the next step adds it to the
+          # job summary. Written with a forward slash after runner.temp so that the
+          # Go test binary and the bash step below name the file in the same form.
+          CELERIS_CONNLOSS_BLOCKS: ${{ runner.temp }}/connloss-blocks.txt
         run: |
           set -o pipefail
           # The race detector needs cgo, which windows-latest's runner has no C
@@ -3253,6 +3259,21 @@ jobs:
             grep -E '^[[:space:]]*--- (FAIL|SKIP): ' fallback.log || true
             echo "expected no FAIL, no SKIP and every required test PASS -- a skip is not coverage"
             exit 1
+          fi
+      - name: Connloss hang blocks (job summary)
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/connloss-blocks.txt"
+          if [ -s "$f" ]; then
+            {
+              echo '### connloss hang blocks'
+              echo
+              echo '```'
+              head -c 900000 "$f"
+              echo
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
   vulncheck:

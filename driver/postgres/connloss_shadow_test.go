@@ -8,8 +8,8 @@ package postgres
 // does for it what it does for the driver: reads the request, waits the cell's
 // delay, writes the partial reply, sets linger 0 and closes. The client records
 // whether its read ended promptly with the reset (or the close) or by its
-// deadline, and the bytes it read. A deadline is a miss: the operating system did
-// not deliver the reset to a socket that has no driver. The misses are counted
+// deadline, and the bytes it read. A deadline is a miss: a socket that has no
+// driver received no reset. The misses are counted
 // even when the driver's call does not hang, and one summary line is logged at
 // the end of the test when the count is not zero.
 //
@@ -121,6 +121,14 @@ func arShadowRun(addr string, exec bool, wait time.Duration) (res arShadowResult
 			return res
 		}
 	}
+}
+
+// connlossCount counts over the whole run of the package's tests, for the one
+// line TestZZConnLossCounters prints: the driver calls of the rst=true cells of
+// TestConnLossPartialReadyIsError, those that ended by their context (repaired or
+// failing), the plain client connections, their misses, and the repaired calls.
+var connlossCount struct {
+	driverCalls, driverHangs, shadowConns, shadowMisses, repaired atomic.Int64
 }
 
 // arShadowStats counts, for one run of a test, the plain clients that missed
