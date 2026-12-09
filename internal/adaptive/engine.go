@@ -78,6 +78,16 @@ type Engine struct {
 	mu        sync.Mutex
 	switchMu  sync.Mutex // protects evaluate + performSwitch coordination
 	slotsMu   sync.Mutex // leaf: guards the primary/secondary slots against Metrics; see the field comment on primary
+	// abandoned and standbys are guarded by slotsMu (celeris#1573). standbys
+	// holds every lazy standby buildAndStartStandby has built, recorded BEFORE
+	// its Listen goroutine starts, so that Abandon reaches a standby a switch is
+	// still starting (not yet in a slot: the switch publishes it only after it
+	// has bound). abandoned goes up in Abandon, under slotsMu: a standby that is
+	// being built after that is never started, and one that bound after it is
+	// reported as stopped. Cold: read and written by Abandon and by a standby's
+	// build only.
+	abandoned bool
+	standbys  []engine.Engine
 	frozen    atomic.Bool
 	logger    *slog.Logger
 
@@ -850,6 +860,15 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		return nil, fmt.Errorf("cannot build standby before Listen has started")
 	}
 
+	// celeris#1573: after an Abandon nothing is built (the check that decides is
+	// the one under slotsMu below, before the standby's Listen starts).
+	e.slotsMu.Lock()
+	gone := e.abandoned
+	e.slotsMu.Unlock()
+	if gone {
+		return nil, fmt.Errorf("%s standby not built: the engine was abandoned", wantType.String())
+	}
+
 	built, err := e.buildStandby()
 	if err != nil {
 		return nil, fmt.Errorf("build %s standby: %w", wantType.String(), err)
@@ -870,6 +889,16 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		}
 	}()
 	wg := e.listenWG
+	// celeris#1573: record the standby for Abandon BEFORE its Listen starts, and
+	// start nothing once Abandon has run (the same lock orders the two: either
+	// Abandon sees this standby and abandons it, or this sees the flag).
+	e.slotsMu.Lock()
+	if e.abandoned {
+		e.slotsMu.Unlock()
+		return nil, fmt.Errorf("%s standby not started: the engine was abandoned", wantType.String())
+	}
+	e.standbys = append(e.standbys, built)
+	e.slotsMu.Unlock()
 	listenErr := make(chan error, 1)
 	wg.Go(func() {
 		lerr := built.Listen(ctx)
@@ -904,6 +933,15 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 			return nil, fmt.Errorf("%s standby failed to bind within 5s", wantType.String())
 		case <-tick.C:
 		}
+	}
+	// After the bind (celeris#1573): an Abandon that ran meanwhile has abandoned
+	// this standby (it was recorded before its Listen started), so it is not
+	// published and no switch goes on to it.
+	e.slotsMu.Lock()
+	gone = e.abandoned
+	e.slotsMu.Unlock()
+	if gone {
+		return nil, fmt.Errorf("%s standby stopped after it bound: the engine was abandoned", wantType.String())
 	}
 	started = true
 	e.standbyCancels = append(e.standbyCancels, cancel)
@@ -1238,14 +1276,18 @@ func (e *Engine) maybeThawLocked() {
 }
 
 // Abandon implements engine.Abandoner: the shutdown has run out of time with
-// handlers still running. It abandons both sub-engines (a standby that a switch
-// built is one), reading the two slots under slotsMu, the leaf that never waits
-// behind a switch, and releases the port hold, so that the address can be bound
-// at once. It never waits for Listen or a handler. Idempotent.
+// handlers still running. It abandons both sub-engines, reading the two slots
+// under slotsMu, the leaf that never waits behind a switch, and every standby a
+// switch has started (recorded under slotsMu before its Listen starts, so one
+// that is still binding and not yet in a slot is reached too, celeris#1573), and
+// releases the port hold, so that the address can be bound at once. From then on
+// a switch builds and starts no standby. It never waits for Listen or a
+// handler. Idempotent.
 func (e *Engine) Abandon() {
 	e.releasePortHold()
 	e.slotsMu.Lock()
-	subs := [2]engine.Engine{e.primary, e.secondary}
+	e.abandoned = true
+	subs := append([]engine.Engine{e.primary, e.secondary}, e.standbys...)
 	e.slotsMu.Unlock()
 	for _, sub := range subs {
 		if a, ok := sub.(engine.Abandoner); ok {
