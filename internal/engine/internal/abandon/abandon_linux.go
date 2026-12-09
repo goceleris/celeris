@@ -27,6 +27,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -147,6 +148,12 @@ func ShutdownByInode(inodes map[uint64]struct{}, port int) (c Counts, ok bool) {
 	return c, true
 }
 
+// AfterEpollSetRead is a test seam (celeris#1573): ShutdownEpollSet calls it
+// after it has read the epoll set and before it shuts any entry down, so a test
+// can make a connection arrive after the read. nil outside tests; read only
+// here, on the abandon's own goroutine, never on a serving path.
+var AfterEpollSetRead atomic.Pointer[func()]
+
 // ShutdownEpollSet shuts down every TCP socket bound to local port port that
 // is registered in the epoll instance epfd, as Shutdown does. The caller holds
 // epfd open for the call (it duplicates it here, so a close afterwards is
@@ -177,6 +184,9 @@ func ShutdownEpollSet(epfd, port int) (c Counts, ok bool) {
 	}
 	if sc.Err() != nil {
 		return Counts{}, false
+	}
+	if h := AfterEpollSetRead.Load(); h != nil {
+		(*h)()
 	}
 	for _, e := range entries {
 		c = c.Add(Shutdown(e.fd, e.ino, port))
