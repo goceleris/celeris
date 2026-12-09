@@ -719,7 +719,10 @@ func (l *Loop) runLoop(ctx context.Context) {
 
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
-		if l.listenFD < 0 && !paused && ctx.Err() == nil {
+		// Not once an Abandon has run (celeris#1573): the engine is given up, and
+		// a re-created listener would be closed again at once, every turn. The
+		// load is reached only while the loop has no listener.
+		if l.listenFD < 0 && !paused && ctx.Err() == nil && (l.abandoned == nil || !l.abandoned.Load()) {
 			fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
 			l.deferCapable = !l.cfg.DisableDeferAccept
 			if err != nil {
