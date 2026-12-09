@@ -2816,6 +2816,15 @@ func hasPrefixFold(s, prefix string) bool {
 	return true
 }
 
+// dropChangedPlan drops a statement the server refused with SQLSTATE 0A000 (its
+// result type changed): the cache entry of query and the server's copy. The
+// next call prepares the query again and takes the columns and result formats of
+// the new description. Callers have checked isCachedPlanChanged.
+func (c *pgConn) dropChangedPlan(query string, prep *protocol.PreparedStmt) {
+	c.stmtCache.remove(query)
+	c.dropPreparedAsync(prep)
+}
+
 // dropPreparedAsync drops an evicted prepared statement on the server with a
 // protocol-level Close('S') + Sync, written on the caller's goroutine ahead of
 // the query that caused the eviction. The caller holds the conn and is the only
@@ -2832,15 +2841,6 @@ func hasPrefixFold(s, prefix string) bool {
 // to Postgres, so it never aborts an open transaction, which an SQL DEALLOCATE
 // of the same name would. Errors are ignored (the name is minted by the driver
 // and the statement is unreachable once it left the cache).
-// dropChangedPlan drops a statement the server refused with SQLSTATE 0A000 (its
-// result type changed): the cache entry of query and the server's copy. The
-// next call prepares the query again and takes the columns and result formats of
-// the new description. Callers have checked isCachedPlanChanged.
-func (c *pgConn) dropChangedPlan(query string, prep *protocol.PreparedStmt) {
-	c.stmtCache.remove(query)
-	c.dropPreparedAsync(prep)
-}
-
 func (c *pgConn) dropPreparedAsync(prep *protocol.PreparedStmt) {
 	if prep == nil || prep.Name == "" {
 		return
