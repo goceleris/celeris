@@ -5943,11 +5943,12 @@ func (l *Loop) shutdown() {
 	// anything else of the shutdown (celeris#1573): a loop blocked in one goes no
 	// further and cannot exit until it returns. Unlike on io_uring the abandon
 	// still reaches this loop's connections, because its walk needs only the epoll
-	// descriptor, which is closed last (closeEpollFD). Accepted: the callbacks of
-	// the in-tree drivers (postgres, redis, memcached and the shared async bridge)
-	// take no lock and wait on no channel that a stuck handler can hold (read from
-	// the code, not run), and internal/engine/provider.go says that a callback must
-	// not block on application code.
+	// descriptor, which is closed last (closeEpollFD), and a readable
+	// /proc/self/fdinfo. Accepted: the callbacks of the in-tree drivers (postgres,
+	// redis, memcached and the shared async bridge) hold only short locks and wait
+	// on no lock or channel that a stuck handler can hold (read from the code, not
+	// run), and internal/engine/provider.go says that a callback must not block on
+	// application code.
 	l.shutdownDrivers()
 
 	// Phase 0 (celeris#1104): close the HTTP/1 conns that hold nothing, now,

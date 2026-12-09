@@ -8989,8 +8989,8 @@ func (w *Worker) shutdown() {
 	// only at the close loop below. A worker blocked in an onClose callback here
 	// therefore keeps its connections open until the callback returns. Accepted:
 	// the callbacks of the in-tree drivers (postgres, redis, memcached and the
-	// shared async bridge) take no lock and wait on no channel that a stuck
-	// handler can hold (read from the code, not run), and
+	// shared async bridge) hold only short locks and wait on no lock or channel
+	// that a stuck handler can hold (read from the code, not run), and
 	// internal/engine/provider.go says that a callback must not block on
 	// application code.
 	w.shutdownDrivers()
