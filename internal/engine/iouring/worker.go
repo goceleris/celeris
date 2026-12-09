@@ -1636,6 +1636,10 @@ func (w *Worker) runLoop(ctx context.Context) {
 			if sb := w.shutdownBegun; sb != nil && !sb.Load() {
 				sb.Store(true)
 			}
+			if ctlNever1573 {
+				ctlHook1573()
+				return
+			}
 			// celeris#595: a response produced by a handler that was
 			// still running when the context was cancelled has only been
 			// PREPARED at this point — flushSend sets cs.sending when it
