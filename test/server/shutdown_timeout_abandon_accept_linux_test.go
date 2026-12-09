@@ -8,8 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,12 @@ import (
 // 2^-16, and then the cell fails as not exercised. Where RLIMIT_MEMLOCK funds
 // one io_uring worker only (a runner's 8 MiB) every connection waits.
 //
+// What counts as late is counted on the server's side, by the time of each
+// handler's start and return against the return of the Start call
+// (probeLog): a handler that started after the return, or a response that a
+// handler finished writing after it, is a violation; a response the server
+// wrote before the return and the client read after it is not.
+//
 // A cell that did not exercise its case fails: the stuck handler must be
 // inside before the connections are made, at least one of them must be left
 // waiting at the deadline, the Start call must return at the deadline with the
@@ -48,11 +55,9 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 	for _, cell := range cells {
 		t.Run(cell.name, func(t *testing.T) {
 			var (
-				entered    = make(chan struct{}, 4)
-				release    = make(chan struct{})
-				returned   atomic.Bool // set the moment the Start call has returned
-				probeRan   atomic.Int64
-				lateStarts atomic.Int64 // /probe handlers that started after the return
+				entered = make(chan struct{}, 4)
+				release = make(chan struct{})
+				plog    = newProbeLog()
 			)
 			released := false
 			let := func() {
@@ -73,13 +78,7 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 					}
 					return c.String(200, "late-hang")
 				})
-				s.GET("/probe", func(c *celeris.Context) error {
-					probeRan.Add(1)
-					if returned.Load() {
-						lateStarts.Add(1)
-					}
-					return c.String(200, "late-probe")
-				})
+				s.GET("/probe", func(c *celeris.Context) error { return plog.handle(c, "late-probe") })
 				return s
 			}
 			var (
@@ -94,10 +93,10 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				var ctx context.Context
 				ctx, cancel = context.WithCancel(context.Background())
 				done = make(chan error, 1)
-				returned.Store(false)
+				plog.reset()
 				go func() {
 					err := s.StartWithContext(ctx)
-					returned.Store(true)
+					plog.markReturned()
 					done <- err
 				}()
 				err := waitDrainOrderReady(addr, done)
@@ -144,8 +143,8 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 					t.Fatalf("not exercised: connection %d: %v", i, err)
 				}
 				defer func() { _ = c.Close() }()
-				ks[i] = &probeConn{c: c, br: bufio.NewReader(c)}
-				if _, err := c.Write([]byte("GET /probe HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+				ks[i] = &probeConn{c: c, br: bufio.NewReader(c), id: i}
+				if _, err := c.Write([]byte("GET /probe?i=" + strconv.Itoa(i) + " HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
 					t.Fatalf("not exercised: connection %d: %v", i, err)
 				}
 			}
@@ -176,12 +175,12 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				t.Fatal("not exercised: the handler was released before the return")
 			default:
 			}
-			ranAtReturn := probeRan.Load()
+			ranAtReturn := plog.count()
 
 			// After the return: the stuck handler returns, and the worker unwinds.
 			let()
 			time.Sleep(1500 * time.Millisecond) // past the engines' 250 ms send-drain floor
-			var bytesToWaiting, openWaiting int
+			var bytesToWaiting, openWaiting, violations int
 			var sample []byte
 			for _, k := range waiting {
 				_ = k.c.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -193,17 +192,24 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 				if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
 					openWaiting++
 				}
+				// Bytes are late only when the handler that made them finished
+				// after the return (or none ran): a response the server wrote
+				// before the return and the client read after it is not.
+				if len(b) > 0 {
+					if why := plog.lateBytes(k.id); why != "" {
+						violations++
+						t.Errorf("connection %d: %d bytes reached its client, and %s: %q", k.id, len(b), why, trimForLog(b))
+					}
+				}
 			}
 			_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
 			gotA, _ := io.ReadAll(a)
-			t.Logf("%s: %d of %d connections answered before the deadline, %d waiting; Start returned after %v with %d /probe handlers run; after the return %d more started, the waiting clients read %d bytes (%q), %d left open, the stuck request's client read %q",
+			lateStarts, endedAfter := plog.lateStarts(), plog.endedAfterReturn()
+			t.Logf("%s: %d of %d connections answered before the deadline, %d waiting; Start returned after %v with %d /probe handlers started; after the return %d more started and %d returned (writes after the return); the waiting clients read %d bytes in all (%q), %d late; %d left open; the stuck request's client read %q",
 				cell.name, answered, conns, len(waiting), took.Round(10*time.Millisecond), ranAtReturn,
-				lateStarts.Load(), bytesToWaiting, trimForLog(sample), openWaiting, trimForLog(gotA))
-			if n := lateStarts.Load(); n != 0 {
-				t.Errorf("%d /probe handlers started after the Start call had returned (after the abandon)", n)
-			}
-			if bytesToWaiting != 0 {
-				t.Errorf("%d bytes reached the clients of connections that had not been answered when the Start call returned: %q", bytesToWaiting, trimForLog(sample))
+				lateStarts, endedAfter, bytesToWaiting, trimForLog(sample), violations, openWaiting, trimForLog(gotA))
+			if lateStarts != 0 {
+				t.Errorf("%d /probe handlers started after the Start call had returned (after the abandon)", lateStarts)
 			}
 			if openWaiting != 0 {
 				t.Errorf("%d connections made while a worker was stuck were left open (no EOF or reset after the engine unwound): their descriptors were not closed", openWaiting)
@@ -216,10 +222,133 @@ func TestShutdownTimeoutNoHandlerAfterAbandon(t *testing.T) {
 }
 
 // probeConn is a client connection of the abandon tests with the reader that
-// holds what it has read of the responses.
+// holds what it has read of the responses, and its number (the i of its
+// request, which names its handler's record in a probeLog).
 type probeConn struct {
 	c  net.Conn
 	br *bufio.Reader
+	id int
+}
+
+// probeLog is the server's side of the abandon tests: for each request
+// (GET /probe?i=N) when its handler started and returned, and what its write
+// returned, against the time the Start call returned. The clock is the test
+// process's, so the comparison needs no ordering between the goroutines but
+// the lock.
+type probeLog struct {
+	mu         sync.Mutex
+	returnedAt time.Time // zero until the Start call has returned
+	recs       map[string]*probeRec
+}
+
+type probeRec struct {
+	started, ended time.Time // ended is zero while the handler runs
+	werr           error     // what the handler's write call returned
+}
+
+func newProbeLog() *probeLog { return &probeLog{recs: map[string]*probeRec{}} }
+
+func (p *probeLog) reset() {
+	p.mu.Lock()
+	p.returnedAt = time.Time{}
+	p.recs = map[string]*probeRec{}
+	p.mu.Unlock()
+}
+
+// markReturned is called by the goroutine of the Start call as it returns.
+func (p *probeLog) markReturned() {
+	p.mu.Lock()
+	p.returnedAt = time.Now()
+	p.mu.Unlock()
+}
+
+// handle is the /probe handler: it answers body and records itself.
+func (p *probeLog) handle(c *celeris.Context, body string) error {
+	rec := &probeRec{started: time.Now()}
+	id := c.Query("i")
+	p.mu.Lock()
+	p.recs[id] = rec
+	p.mu.Unlock()
+	err := c.String(200, "%s", body)
+	p.mu.Lock()
+	rec.werr = err
+	rec.ended = time.Now()
+	p.mu.Unlock()
+	return err
+}
+
+// count is how many handlers have started.
+func (p *probeLog) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.recs)
+}
+
+// lateStarts is how many handlers started after the Start call returned.
+func (p *probeLog) lateStarts() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, r := range p.recs {
+		if !p.returnedAt.IsZero() && r.started.After(p.returnedAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// lateStartsBelow is lateStarts for the requests numbered below n.
+func (p *probeLog) lateStartsBelow(n int) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	late := 0
+	for id, r := range p.recs {
+		if i, err := strconv.Atoi(id); err == nil && i < n && !p.returnedAt.IsZero() && r.started.After(p.returnedAt) {
+			late++
+		}
+	}
+	return late
+}
+
+// endedAfterReturn is how many handlers returned (so wrote, or had their write
+// discarded) after the Start call returned.
+func (p *probeLog) endedAfterReturn() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, r := range p.recs {
+		if !p.returnedAt.IsZero() && r.ended.After(p.returnedAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// lateBytes says why bytes that reached the client of connection id are late,
+// or "" when the handler finished its write before the Start call returned
+// (the client merely read it afterwards).
+func (p *probeLog) lateBytes(id int) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.recs[strconv.Itoa(id)]
+	switch {
+	case r == nil:
+		return "no handler ran for it"
+	case p.returnedAt.IsZero():
+		return "the Start call had not returned"
+	case r.started.After(p.returnedAt):
+		return "its handler started " + r.started.Sub(p.returnedAt).String() + " after the Start call returned"
+	case r.ended.IsZero() || r.ended.After(p.returnedAt):
+		return "its handler returned after the Start call returned (write error " + errString(r.werr) + ")"
+	}
+	return ""
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	return err.Error()
 }
 
 // classifyAnswered gives every connection until wait from now to deliver a

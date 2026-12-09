@@ -8,7 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"sync/atomic"
+	"strconv"
 	"testing"
 	"time"
 
@@ -67,12 +67,10 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 		for _, mode := range modes {
 			t.Run(cell.name+"/"+mode.name, func(t *testing.T) {
 				var (
-					shortIn    = make(chan struct{}, nH)
-					hangIn     = make(chan struct{}, 4)
-					release    = make(chan struct{})
-					returned   atomic.Bool
-					lateStarts atomic.Int64
-					probe2Late atomic.Int64
+					shortIn = make(chan struct{}, nH)
+					hangIn  = make(chan struct{}, 4)
+					release = make(chan struct{})
+					plog    = newProbeLog()
 				)
 				released := false
 				let := func() {
@@ -105,25 +103,15 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 						}
 						return c.String(200, "late-hang")
 					})
-					s.GET("/probe", func(c *celeris.Context) error {
-						if returned.Load() {
-							lateStarts.Add(1)
-						}
-						return c.String(200, "late-probe")
-					})
-					s.GET("/probe2", func(c *celeris.Context) error {
-						if returned.Load() {
-							probe2Late.Add(1)
-						}
-						return c.String(200, "late-probe2")
-					})
+					s.GET("/probe", func(c *celeris.Context) error { return plog.handle(c, "late-probe") })
+					s.GET("/probe2", func(c *celeris.Context) error { return plog.handle(c, "late-probe2") })
 					var ctx context.Context
 					ctx, cancel = context.WithCancel(context.Background())
 					done = make(chan error, 1)
-					returned.Store(false)
+					plog.reset()
 					go func() {
 						err := s.StartWithContext(ctx)
-						returned.Store(true)
+						plog.markReturned()
 						done <- err
 					}()
 					err := waitDrainOrderReady(addr, done)
@@ -146,7 +134,7 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 
 				// Every connection is accepted and served one /ping first, so it
 				// is in a worker's table with its next read armed.
-				dialServed := func(name string) *probeConn {
+				dialServed := func(name string, id int) *probeConn {
 					c, err := net.Dial("tcp", addr)
 					if err != nil {
 						t.Fatalf("not exercised: dial %s: %v", name, err)
@@ -164,17 +152,20 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 					_ = c.SetReadDeadline(time.Time{})
-					return &probeConn{c: c, br: br}
+					return &probeConn{c: c, br: br, id: id}
 				}
 				hs, xs, es := make([]*probeConn, nH), make([]*probeConn, nX), make([]*probeConn, nE)
+				// X connections are numbered 0 to nX-1 and E connections from eBase
+				// (the i of their request, which names the handler's record).
+				const eBase = 100
 				for i := range hs {
-					hs[i] = dialServed("H")
+					hs[i] = dialServed("H", -1)
 				}
 				for i := range xs {
-					xs[i] = dialServed("X")
+					xs[i] = dialServed("X", i)
 				}
 				for i := range es {
-					es[i] = dialServed("E")
+					es[i] = dialServed("E", eBase+i)
 				}
 
 				// Both workers get busy in /short while the X requests are sent.
@@ -192,7 +183,7 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, x := range xs[1:] {
-					if _, err := x.c.Write([]byte("GET /probe HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+					if _, err := x.c.Write([]byte("GET /probe?i=" + strconv.Itoa(x.id) + " HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -233,12 +224,17 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 					// Requests on connections the worker had in its table, sent
 					// while it is inside its drain floor.
 					for _, e := range es {
-						_, _ = e.c.Write([]byte("GET /probe2 HTTP/1.1\r\nHost: x\r\n\r\n"))
+						_, _ = e.c.Write([]byte("GET /probe2?i=" + strconv.Itoa(e.id) + " HTTP/1.1\r\nHost: x\r\n\r\n"))
 					}
 				}
 				time.Sleep(1500 * time.Millisecond)
 
-				readRest := func(ks []*probeConn) (n, open int, sample []byte) {
+				// readRest reads what arrived for ks after the return. late is how
+				// many of the connections got bytes that the server wrote after the
+				// return (or that no handler of the server made). With anyBytesLate
+				// every byte counts as late: the E connections' requests were sent
+				// after the return, and X0's response was never to be delivered.
+				readRest := func(ks []*probeConn, anyBytesLate bool) (n, open, late int, sample []byte) {
 					for _, k := range ks {
 						_ = k.c.SetReadDeadline(time.Now().Add(2 * time.Second))
 						b, err := io.ReadAll(k.br)
@@ -249,28 +245,27 @@ func TestShutdownTimeoutAbandonBatchResidue(t *testing.T) {
 						if ne, ok := err.(net.Error); ok && ne.Timeout() {
 							open++
 						}
+						if len(b) == 0 {
+							continue
+						}
+						if why := plog.lateBytes(k.id); why != "" || anyBytesLate {
+							late++
+							t.Errorf("connection %d: %d bytes reached its client after the return (%s): %q", k.id, len(b), why, trimForLog(b))
+						}
 					}
 					return
 				}
-				nW, openW, sampleW := readRest(waiting)
-				nE2, _, sampleE := readRest(es)
-				nA, _, sampleA := readRest(xs[:1])
-				t.Logf("%s/%s: %d of %d /probe connections waiting at the deadline; Start returned after %v; after the return %d /probe and %d /probe2 handlers started; the waiting clients read %d bytes (%q), %d left open; E read %d bytes (%q); the stuck request's client read %d bytes (%q)",
-					cell.name, mode.name, len(waiting), nX-1, took.Round(10*time.Millisecond), lateStarts.Load(), probe2Late.Load(),
-					nW, trimForLog(sampleW), openW, nE2, trimForLog(sampleE), nA, trimForLog(sampleA))
-				if nW != 0 {
-					t.Errorf("%d bytes reached the clients of requests in the stuck worker's batch: %q", nW, trimForLog(sampleW))
-				}
-				if nE2 != 0 {
-					t.Errorf("%d bytes reached the clients of connections the abandon had shut down: %q", nE2, trimForLog(sampleE))
-				}
-				if nA != 0 {
-					t.Errorf("%d bytes of the stuck handler's late response reached its client: %q", nA, trimForLog(sampleA))
-				}
+				nW, openW, lateW, sampleW := readRest(waiting, false)
+				nE2, _, lateE, _ := readRest(es, true)
+				nA, _, _, sampleA := readRest(xs[:1], true)
+				lateStarts, endedAfter := plog.lateStartsBelow(eBase), plog.endedAfterReturn()
+				t.Logf("%s/%s: %d of %d /probe connections waiting at the deadline; Start returned after %v; after the return %d /probe handlers started and %d handlers returned; the waiting clients read %d bytes (%q), %d late, %d left open; E read %d bytes (%d late); the stuck request's client read %d bytes (%q)",
+					cell.name, mode.name, len(waiting), nX-1, took.Round(10*time.Millisecond), lateStarts, endedAfter,
+					nW, trimForLog(sampleW), lateW, openW, nE2, lateE, nA, trimForLog(sampleA))
 				if openW != 0 {
 					t.Errorf("%d connections of the stuck worker were left open: their descriptors were not closed", openW)
 				}
-				if cell.eng == celeris.IOUring && lateStarts.Load() == 0 {
+				if cell.eng == celeris.IOUring && lateStarts == 0 {
 					t.Errorf("not exercised: no /probe handler started after the return (the requests were to be read in the stuck worker's batch, before the stall)")
 				}
 			})
