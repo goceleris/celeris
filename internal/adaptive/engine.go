@@ -1291,9 +1291,11 @@ func (e *Engine) Abandon() {
 	e.abandoned.Store(true)
 	e.releasePortHold()
 	e.slotsMu.Lock()
-	subs := []engine.Engine{e.primary, e.secondary}
+	primary, secondary := e.primary, e.secondary
 	e.slotsMu.Unlock()
 	e.standbyMu.Lock()
+	subs := make([]engine.Engine, 0, 2+len(e.standbys))
+	subs = append(subs, primary, secondary)
 	subs = append(subs, e.standbys...)
 	e.standbyMu.Unlock()
 	for _, sub := range subs {
