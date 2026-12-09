@@ -8982,6 +8982,17 @@ func (w *Worker) shutdown() {
 	// ring/listen fd. Otherwise driver callbacks are silently dropped. Then
 	// wait for the driver closes handed off the worker before the shutdown,
 	// and fire their onClose (celeris#735): the loop that would have is gone.
+	//
+	// The step the abandon does not reach (celeris#1573): shutdown has raised
+	// connsClosing, which switches Engine.Abandon's walk off, and the watcher that
+	// shuts the table down for a worker waiting on a stuck async handler starts
+	// only at the close loop below. A worker blocked in an onClose callback here
+	// therefore keeps its connections open until the callback returns. Accepted:
+	// the callbacks of the in-tree drivers (postgres, redis, memcached and the
+	// shared async bridge) take no lock and wait on no channel that a stuck
+	// handler can hold (read from the code, not run), and
+	// internal/engine/provider.go says that a callback must not block on
+	// application code.
 	w.shutdownDrivers()
 	w.waitDriverCloses()
 	// Reverse-by-index for the same reason as checkTimeouts (v1.5.0 review
