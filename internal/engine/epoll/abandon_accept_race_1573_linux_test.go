@@ -43,22 +43,36 @@ func (h *raceHandler1573) HandleStream(_ context.Context, s *stream.Stream) erro
 }
 
 // TestAbandonWhileTheDrainAcceptsAConnection1573 forces the order of the
-// reader's R4.2 on epoll: a connection reaches a loop's accept queue AFTER
-// Engine.Abandon has read the loop's epoll set, and the loop, which saw the
-// shutdown only when it came out of a long handler at the deadline, then
-// accepts it in its drain's accept pass (drainQueueAtShutdown), registers it,
-// closes the listener and answers it at once, synchronously. Abandon has no
-// way to reach a connection registered after its read, and epoll has no mark
-// the drain could look at, so the client is served after the abandon.
+// reader's R4.2 on epoll: a connection reaches a loop's accept queue while
+// Engine.Abandon runs, and the loop, which saw the shutdown only when it came
+// out of a long handler at the deadline, then accepts it in its drain's accept
+// pass (drainQueueAtShutdown), registers it, closes the listener and used to
+// answer it at once, synchronously, with Abandon unable to reach it. The mark
+// Abandon raises first makes the drain shut it down instead.
 //
 // Order: two loops; connection B holds the loop it landed on in /busy;
 // Engine.Shutdown (a graceful drain) and the cancel of Listen's context; the
-// free loop drains and leaves. Abandon runs and is held by the seam, after it
-// read the first loop's set; client X connects and sends its request, and
-// queues on the held loop's listener (the free loop's listener is closed);
-// /busy is released, so the loop drains. The client's side is asserted: zero
-// bytes, and the connection ends (a reset or a close, not a hang).
+// free loop drains and leaves. Abandon runs and is held by a seam; client X
+// connects and sends its request, and queues on the held loop's listener (the
+// free loop's listener is closed); /busy is released, so the loop drains and
+// accepts X. The client's side is asserted: zero bytes, and the connection ends
+// (a reset or a close, not a hang). The marked drain's count of connections
+// shut is logged (the window, read from CI) and asserted to be at least one:
+// the drain must be what took X.
+//
+// Two cells. "listeners_open": the seam is right after the mark and before
+// Abandon shuts anything, so the listener is still open for X (Abandon now
+// shuts the listeners directly, before it reads any set). "walk_only": the
+// listener is one Abandon's direct step does not reach (a loop's published
+// listener is dropped, as it is for a listener re-created after a pause), and
+// the seam is after the walk's read of the epoll set, the original order.
 func TestAbandonWhileTheDrainAcceptsAConnection1573(t *testing.T) {
+	for _, cell := range []string{"listeners_open", "walk_only"} {
+		t.Run(cell, func(t *testing.T) { abandonDrainCell1573(t, cell) })
+	}
+}
+
+func abandonDrainCell1573(t *testing.T, cell string) {
 	addr := freeAddr639(t)
 	h := &raceHandler1573{started: make(chan struct{}, 1), release: make(chan struct{})}
 	var releaseOnce sync.Once
@@ -104,7 +118,19 @@ func TestAbandonWhileTheDrainAcceptsAConnection1573(t *testing.T) {
 	cancel()
 	time.Sleep(200 * time.Millisecond)
 
-	// Abandon, held after it read a loop's epoll set.
+	// What the marked paths shut down, from the product's test hook.
+	var drainShut, sweepShut atomic.Int64
+	counter := func(site string, n int) {
+		if site == "drain" {
+			drainShut.Add(int64(n))
+		} else {
+			sweepShut.Add(int64(n))
+		}
+	}
+	testHookMarked.Store(&counter)
+	t.Cleanup(func() { testHookMarked.Store(nil) })
+
+	// Abandon, held at the seam of the cell.
 	reached := make(chan struct{})
 	releaseHook := make(chan struct{})
 	var hookOnce sync.Once
@@ -114,8 +140,17 @@ func TestAbandonWhileTheDrainAcceptsAConnection1573(t *testing.T) {
 			<-releaseHook
 		})
 	}
-	abandon.AfterEpollSetRead.Store(&hook)
-	t.Cleanup(func() { abandon.AfterEpollSetRead.Store(nil) })
+	switch cell {
+	case "listeners_open":
+		testHookAbandonMarked.Store(&hook)
+		t.Cleanup(func() { testHookAbandonMarked.Store(nil) })
+	default:
+		for _, l := range e.loopSnapshot() {
+			l.listenRef.Store(nil)
+		}
+		abandon.AfterEpollSetRead.Store(&hook)
+		t.Cleanup(func() { abandon.AfterEpollSetRead.Store(nil) })
+	}
 	abandoned := make(chan struct{})
 	go func() {
 		e.Abandon()
@@ -124,14 +159,14 @@ func TestAbandonWhileTheDrainAcceptsAConnection1573(t *testing.T) {
 	select {
 	case <-reached:
 	case <-time.After(10 * time.Second):
-		t.Fatal("not exercised: Abandon never read an epoll set")
+		t.Fatal("not exercised: Abandon never reached the seam")
 	}
 
 	// X connects after the read and sends its request: it queues on the busy
 	// loop's listener.
 	x, err := net.Dial("tcp", addr)
 	if err != nil {
-		t.Fatalf("not exercised: the connection after the abandon's read: %v", err)
+		t.Fatalf("not exercised: the connection while Abandon was held: %v", err)
 	}
 	defer func() { _ = x.Close() }()
 	if _, err := x.Write([]byte("GET /plain HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
@@ -151,9 +186,13 @@ func TestAbandonWhileTheDrainAcceptsAConnection1573(t *testing.T) {
 
 	_ = x.SetReadDeadline(time.Now().Add(3 * time.Second))
 	got, rerr := io.ReadAll(x)
-	t.Logf("client X read %d bytes %q (err %v); the handler served %d non-/busy requests", len(got), got, rerr, h.served.Load())
+	t.Logf("cell=%s: client X read %d bytes %q (err %v); the handler served %d non-/busy requests; the marked drain shut %d connection(s), the marked sweep %d",
+		cell, len(got), got, rerr, h.served.Load(), drainShut.Load(), sweepShut.Load())
+	if drainShut.Load() < 1 {
+		t.Errorf("not exercised: the marked drain shut no connection, so it was not the drain that took X")
+	}
 	if len(got) != 0 {
-		t.Errorf("%d bytes reached the client of a connection accepted after the abandon read the epoll set: %q", len(got), got)
+		t.Errorf("%d bytes reached the client of a connection accepted while Abandon ran: %q", len(got), got)
 	}
 	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
 		t.Errorf("the connection accepted after the abandon was left open: no end of stream or reset within 3 s")

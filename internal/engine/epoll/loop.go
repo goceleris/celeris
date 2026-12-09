@@ -406,6 +406,11 @@ type Loop struct {
 	limWaiter   *limit.Waiter
 	acceptGated bool
 
+	// abandonSwept is set once the marked loop has shut its table down
+	// (shutdownConnsMarked, celeris#1573). Loop thread. It sits in the padding
+	// after acceptGated, so no offset moves.
+	abandonSwept bool
+
 	// abandoned points at the engine's mark of an Abandon that has run
 	// (Engine.abandoned, celeris#1573). Read once per shutdown drain, after the
 	// accept pass and before the drained connections are served
@@ -413,6 +418,11 @@ type Loop struct {
 	// without an engine (tests). Declared last, cold, so that no other field
 	// moves.
 	abandoned *atomic.Bool
+
+	// listenRef is the loop's listener as Engine.Abandon needs it: the number
+	// and the inode, published once at the loop's start (publishListenRef,
+	// abandon_1573_linux.go). Declared last, cold, so that no other field moves.
+	listenRef atomic.Pointer[listenRef]
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -591,6 +601,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 		return
 	}
 	l.listenFD = listenFD
+	l.publishListenRef(listenFD)
 	l.deferCapable = !l.cfg.DisableDeferAccept
 
 	if !l.registerListenAndWake(epollFD, listenFD) {
@@ -6167,6 +6178,12 @@ func (l *Loop) h2PoolSettled() bool {
 // closes at once, and what is still in the kernel's accept queue is reset, as
 // the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
+	// Marked by an Abandon (celeris#1573): serve nothing more, whatever the
+	// loop holds. Once per loop; read only here, after the cancel.
+	if a := l.abandoned; a != nil && !l.abandonSwept && a.Load() {
+		l.abandonSwept = true
+		l.shutdownConnsMarked()
+	}
 	if l.listenFD < 0 {
 		return
 	}

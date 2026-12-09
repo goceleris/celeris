@@ -427,7 +427,10 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // is read, so a loop that is not stuck and accepts a connection in its shutdown
 // drain after the read finds the mark and shuts that connection down instead of
 // answering it (celeris#1573). A request a loop had already read may still run;
-// its writes are refused, and its connection is closed.
+// its writes are refused, and its connection is closed. A loop that sees the
+// mark on its cancelled-context pass shuts every connection of its table down
+// (Loop.shutdownConnsMarked). The listeners are shut first, directly and before
+// any set is read, for every loop that published one (Loop.listenRef).
 // Idempotent; never waits for a loop or a handler.
 func (e *Engine) Abandon() {
 	// Before anything is read or shut down: a loop's drain that registers a
@@ -442,9 +445,30 @@ func (e *Engine) Abandon() {
 	if port == 0 {
 		return // not listening (yet): Listen's own unwind needs no handler
 	}
+	if h := testHookAbandonMarked.Load(); h != nil {
+		(*h)()
+	}
 	var total abandon.Counts
 	supported := true
-	for _, l := range e.loopSnapshot() {
+	loops := e.loopSnapshot()
+	// Every loop's listener, directly and before any set is read: the set of a
+	// large table takes time to read, and the listeners are the one thing every
+	// loop knows without it. The number and inode a loop published at its start
+	// are checked on a duplicate (abandon.Shutdown), so a loop that has closed
+	// the descriptor meanwhile, or a number the process has reissued, is left
+	// alone; nothing here reads Loop.listenFD, which is the loop's own. The same
+	// SHUT_RD as the walk's: the listener leaves the SO_REUSEPORT group and the
+	// address is free at once. A listener not published (re-created after a
+	// pause) is reached by the walk below.
+	for _, l := range loops {
+		if l == nil {
+			continue
+		}
+		if r := l.listenRef.Load(); r != nil {
+			total = total.Add(abandon.Shutdown(r.fd, r.ino, port))
+		}
+	}
+	for _, l := range loops {
 		if l == nil {
 			continue
 		}

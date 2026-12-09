@@ -79,10 +79,14 @@ func (l *Loop) drainQueueAtShutdown() {
 	left := portcheck.AcceptQueueLen(l.listenFD)
 	l.closeListenerNow()
 	if a := l.abandoned; a != nil && len(fds) > 0 && a.Load() {
+		shut := 0
 		for _, fd := range fds {
-			if l.conns[fd] != nil {
-				_ = unix.Shutdown(fd, unix.SHUT_RDWR)
+			if l.conns[fd] != nil && unix.Shutdown(fd, unix.SHUT_RDWR) == nil {
+				shut++
 			}
+		}
+		if h := testHookMarked.Load(); h != nil {
+			(*h)("drain", shut)
 		}
 		return
 	}
