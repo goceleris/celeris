@@ -136,8 +136,7 @@ func TestD3FenceInsideAPage(t *testing.T) {
 }
 
 // (1c) An empty page before the fence: the store has nothing after 50 (it lost
-// 51..100). The godoc: the replay ends there, the subscriber goes on with what
-// was recorded after the fence. Observe: is it counted, is the stream ended?
+// 51..100). The stream ends and is counted, so that no hole is written.
 func TestD3EmptyPageBeforeFence(t *testing.T) {
 	st := &d3Store{ReplayStore: NewRingBuffer(5000), capCalls: 10000}
 	st.fn = func(lastID string, all []Event) []Event {
@@ -150,11 +149,12 @@ func TestD3EmptyPageBeforeFence(t *testing.T) {
 		return firstN(10)("", out)
 	}
 	got, closed := d3Run(t, st, 100, 50*time.Millisecond)
-	// Documented (ReplayStore): an empty read before the fence ends the replay
-	// there, silently; the subscriber goes on with what was recorded after it.
-	want := append(d3Want(50), 101)
-	if closed || !slices.Equal(got, want) {
-		t.Fatalf("an empty read before the fence: wire %v ... (closed %v), want 1..50 then 101", got[max(0, len(got)-3):], closed)
+	// Documented (ReplayStore): an empty read before the fence, after the
+	// catch-up has written events, is a store that does not hold what it
+	// recorded: the stream ends (counted), and the client reconnects from 50.
+	// Going on with the queue would skip 51..100 for good.
+	if !closed || !slices.Equal(got, d3Want(50)) {
+		t.Fatalf("an empty read before the fence: wire %v ... (closed %v), want 1..50 and the stream ended", got[max(0, len(got)-3):], closed)
 	}
 }
 

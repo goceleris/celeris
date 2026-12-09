@@ -2,6 +2,7 @@ package sse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
@@ -340,7 +341,29 @@ func TestReview1538OrderingStress(t *testing.T) {
 			} else {
 				st = newKVStoreT(t, 100000)
 			}
-			b := NewBroker(BrokerConfig{ReplayStore: st, SubscriberBuffer: 100000})
+			// The first read of each joiner (Subscribe's, made with the client's own
+			// context; a drain reads with a context of its own) notes the store's
+			// head before it and after it, and its error: a fresh start is checked
+			// against the head at that read, not against what had been published
+			// when the cursor was drawn.
+			h := newHookPager(st)
+			type firstRead struct {
+				before, after int
+				err           error
+			}
+			var readsMu sync.Mutex
+			reads := map[context.Context]*firstRead{}
+			var heads sync.Map // context -> head before the read in flight
+			hp := &ctxHeadPager{hookPager: h, heads: &heads}
+			h.after = func(_ int64, ctx context.Context, _ string, err error) {
+				before, _ := heads.Load(ctx)
+				readsMu.Lock()
+				if _, seen := reads[ctx]; !seen {
+					reads[ctx] = &firstRead{before: before.(int), after: storeHead(st), err: err}
+				}
+				readsMu.Unlock()
+			}
+			b := NewBroker(BrokerConfig{ReplayStore: hp, SubscriberBuffer: 100000})
 			defer b.Close()
 			var published atomic.Int64
 			start := make(chan struct{})
@@ -391,12 +414,20 @@ func TestReview1538OrderingStress(t *testing.T) {
 						t.Fatalf("cursor %d: hole or duplicate at %d->%d", x.cursor, got[i-1], got[i])
 					}
 				}
+				readsMu.Lock()
+				fr := reads[x.j.ctx]
+				readsMu.Unlock()
+				if fr == nil {
+					t.Fatalf("%s cursor %d: no first read recorded", kind, x.cursor)
+				}
 				switch {
-				case got[0] == x.cursor+1: // resumed
-				case got[0] <= x.cursor && got[0] > x.p: // cursor past the tail at Since (tail = got[0]-1): live only
-				case got[0] > x.cursor+1 && kind == "ring" && x.cursor+1 < got[0]-ringSize: // cursor+1 older than the oldest kept at Since: live only
+				case fr.err == nil && got[0] == x.cursor+1: // resumed
+				case errors.Is(fr.err, ErrLastIDUnknown) && got[0] >= fr.before &&
+					(x.cursor > fr.before || // past the newest id at the read (an empty store included): live only
+						(x.cursor == 0 && fr.before == 0) || // the empty store
+						(kind == "ring" && x.cursor+1 < fr.after-ringSize+1)): // older than the oldest kept: live only
 				default:
-					t.Fatalf("%s cursor %d (published>=%d at join): first id %d", kind, x.cursor, x.p, got[0])
+					t.Fatalf("%s cursor %d (published>=%d at join; store head %d..%d at the first read, err %v): first id %d", kind, x.cursor, x.p, fr.before, fr.after, fr.err, got[0])
 				}
 			}
 		})
@@ -489,4 +520,18 @@ func TestReview1538CancelDuringReplay(t *testing.T) {
 	}
 	b.Close()
 	goroutinesSettleTo(t, before)
+}
+
+// ctxHeadPager notes the store's head before each read, by the read's context,
+// for TestReview1538OrderingStress.
+type ctxHeadPager struct {
+	*hookPager
+	heads *sync.Map
+}
+
+func (p *ctxHeadPager) sinceLimit(ctx context.Context, id string, limit int) (replayPage, error) {
+	if _, ok := p.heads.Load(ctx); !ok {
+		p.heads.Store(ctx, storeHead(p.ReplayStore))
+	}
+	return p.hookPager.sinceLimit(ctx, id, limit)
 }
