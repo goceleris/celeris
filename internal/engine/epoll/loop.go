@@ -1654,14 +1654,34 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// handshake before the close and may already have sent a request.
 	// Accept them through the normal path and serve them before the listen
 	// socket goes: the close would otherwise abort them (celeris#662).
+	first := len(l.liveConns) // the pass appends to liveConns; what it took is [first:]
 	l.acceptQueuedOnPause(ctx)
 	// Marked by an Abandon (celeris#1573): the pass registered connections that
 	// Abandon's walk may have read the set before, and this iteration's
 	// epoll_wait would read and answer them. The registration is before this
 	// load and Abandon's mark before its walk, so a connection the walk missed
-	// is shut here. Once per pause close, never in acceptAll.
+	// is dealt with here. The ones the pass took are CLOSED, on this thread
+	// (fresh, no dispatch goroutine yet), so the epoll_wait that follows finds
+	// no conn for their readiness and starts no handler; the rest of the table
+	// is shut down as the sweep does. Once per pause close, never in acceptAll.
 	if a := l.abandoned; a != nil && a.Load() {
-		l.shutdownConnsMarked("pause")
+		var taken []int
+		if first <= len(l.liveConns) {
+			for _, cs := range l.liveConns[first:] {
+				taken = append(taken, cs.fd)
+			}
+		}
+		closed := 0
+		for _, fd := range taken {
+			if fd >= 0 && fd < len(l.conns) && l.conns[fd] != nil {
+				l.closeConn(fd)
+				closed++
+			}
+		}
+		if h := testHookMarked.Load(); h != nil {
+			(*h)("pause", closed)
+		}
+		l.shutdownConnsMarked("pause-table")
 	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
 	_ = unix.Close(l.listenFD)

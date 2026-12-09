@@ -218,16 +218,16 @@ func TestAbandonDuringListenStart1573(t *testing.T) {
 // TestAbandonDuringPauseAcceptPass1573 (finding 2): the pause's accept pass
 // (closeListenerAfterDrain) accepts a connection with a complete request queued
 // after Abandon has raised the mark, and the same iteration's epoll_wait used to
-// read it and answer it synchronously. Now the pass shuts what it registered.
+// read it and answer it synchronously. Now the pass closes what it registered.
 //
 // Order: one loop, no TCP_DEFER_ACCEPT; B holds it in /busy; X connects and sends
 // a complete /plain (it queues on the listener); BeginPauseAccept; Abandon runs
 // on a goroutine and is held right after the mark, before it shuts anything;
 // /busy is released, so the loop's next top runs the pause close, whose pass
-// accepts X. Asserted: the marked pause pass shut at least one connection (not
-// exercised otherwise); zero bytes reach X and its connection ends. The handler
-// starts for X are counted and logged (a request ready when the sweep ran can
-// still start its handler: its response is refused). Expected on 5ad69ab7: the
+// accepts X. Asserted: the marked pause pass closed at least one connection (not
+// exercised otherwise); zero bytes reach X, its connection ends, and ZERO
+// handler starts follow for it (the pass closes what it took, so the same
+// iteration's epoll_wait finds no conn). Expected on 5ad69ab7: the
 // pass registers X, the same iteration's epoll_wait returns its readiness, the
 // handler runs and its response reaches X (Abandon is held, nothing is shut).
 func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
@@ -292,9 +292,12 @@ func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
 		t.Fatal("Abandon did not return")
 	}
 	if pauseShut.Load() < 1 {
-		t.Errorf("not exercised: the marked pause pass shut no connection (the loop never ran the pause close with X queued)")
+		t.Errorf("not exercised: the marked pause pass closed no connection (the loop never ran the pause close with X queued)")
 	}
-	t.Logf("pause pass shut %d connection(s); /plain handler starts: %d", pauseShut.Load(), g.h.plain.Load())
+	t.Logf("pause pass closed %d connection(s); /plain handler starts: %d", pauseShut.Load(), g.h.plain.Load())
+	if n := g.h.plain.Load(); n != 0 {
+		t.Errorf("%d /plain handler(s) started for a connection the marked pause pass accepted: it is closed, so its readiness finds no conn", n)
+	}
 	expectEndNoBytes1573(t, x, "the connection the pause pass accepted")
 	g.cancel()
 	g.waitListen(t)
