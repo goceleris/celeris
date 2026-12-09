@@ -3,6 +3,8 @@
 package epoll
 
 import (
+	"errors"
+	"net"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -21,9 +23,15 @@ import (
 // is reached whatever the loop does next. A listener the loop re-creates after
 // a pause is not published again (that is runLoop's accept-resume step, which
 // this does not touch): it is reached by Abandon's walk of the epoll set.
+// errAbandonedStart1573 is what a loop reports as its ready when an Abandon
+// ran before it bound: Listen then returns nil, as it does for an Abandon that
+// ran before its port hold.
+var errAbandonedStart1573 = errors.New("epoll: abandoned before the listener was bound")
+
 type listenRef struct {
-	fd  int
-	ino uint64
+	fd   int
+	ino  uint64
+	port int // the port the listener is bound to (getsockname at publication)
 }
 
 // publishListenRef records fd, the loop's new listener, for Abandon. Loop
@@ -31,14 +39,57 @@ type listenRef struct {
 // walk of the epoll set reaches the listener instead.
 func (l *Loop) publishListenRef(fd int) {
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) == nil {
-		l.listenRef.Store(&listenRef{fd: fd, ino: st.Ino})
+	if unix.Fstat(fd, &st) != nil {
+		return
 	}
+	port := 0
+	switch a := mustSockname(fd).(type) {
+	case *unix.SockaddrInet4:
+		port = a.Port
+	case *unix.SockaddrInet6:
+		port = a.Port
+	}
+	l.listenRef.Store(&listenRef{fd: fd, ino: st.Ino, port: port})
 }
+
+// mustSockname is Getsockname with the error dropped: a failure leaves the port
+// 0, and the ref then serves no port (Abandon falls back to the address Listen
+// published, or to the walk).
+func mustSockname(fd int) unix.Sockaddr {
+	sa, _ := unix.Getsockname(fd)
+	return sa
+}
+
+// abandonPort is the port Engine.Abandon works on: the address Listen has
+// published, or, in the gap between the loops' ready and that publication, the
+// port of a listener a loop has already published (listenRef). 0 means nothing
+// listens yet that Abandon could reach; Listen's own check after it publishes
+// (abandonAfterPublish) covers that case.
+func (e *Engine) abandonPort() int {
+	if tcp, ok := e.Addr().(*net.TCPAddr); ok && tcp.Port != 0 {
+		return tcp.Port
+	}
+	for _, l := range e.loopSnapshot() {
+		if l == nil {
+			continue
+		}
+		if r := l.listenRef.Load(); r != nil && r.port != 0 {
+			return r.port
+		}
+	}
+	return 0
+}
+
+// testHookBeforeAddrStore, when set, is called by Listen after every loop is
+// ready and before it publishes the address: a test that blocks in it makes an
+// Abandon run in that gap (celeris#1573). Tests only; one atomic load on the
+// start path, once per Listen.
+var testHookBeforeAddrStore atomic.Pointer[func()]
 
 // testHookMarked, when set, is called by the marked shutdown paths with the
 // site that shut connections down ("drain" for drainQueueAtShutdown's accept
-// pass, "sweep" for the loop's walk of its table) and how many it shut. Tests
+// pass, "sweep" for the loop's walk of its table, "pause" for the pause's
+// accept pass, "adopt" for an adoption) and how many it shut. Tests
 // only; loaded only on a marked path, which is the shutdown path, so it costs
 // nothing anywhere else.
 var testHookMarked atomic.Pointer[func(site string, n int)]
@@ -69,7 +120,7 @@ var testHookAbandonMarked atomic.Pointer[func()]
 // under it before it closes the descriptor, so a conn whose slot is still its
 // own has an open descriptor that only this thread closes; the check and the
 // shutdown cannot straddle a close. Loop thread, once.
-func (l *Loop) shutdownConnsMarked() {
+func (l *Loop) shutdownConnsMarked(site string) {
 	n := 0
 	l.driverMu.RLock()
 	for _, cs := range l.liveConns {
@@ -83,6 +134,6 @@ func (l *Loop) shutdownConnsMarked() {
 	}
 	l.driverMu.RUnlock()
 	if h := testHookMarked.Load(); h != nil {
-		(*h)("sweep", n)
+		(*h)(site, n)
 	}
 }

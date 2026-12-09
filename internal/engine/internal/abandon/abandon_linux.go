@@ -172,6 +172,11 @@ func ShutdownByInode(inodes map[uint64]struct{}, port int) (c Counts, ok bool) {
 // here, on the abandon's own goroutine, never on a serving path.
 var AfterEpollSetRead atomic.Pointer[func()]
 
+// FdinfoUnreadableForTest makes ShutdownEpollSet behave as on a host where
+// /proc/self/fdinfo cannot be read (celeris#1573): nothing is shut down and ok
+// is false. Tests only; one atomic load per call, on the shutdown path.
+var FdinfoUnreadableForTest atomic.Bool
+
 // ShutdownEpollSet shuts down every TCP socket bound to local port port that
 // is registered in the epoll instance epfd, as Shutdown does, the listeners
 // first and the connections after them (celeris#1573). The caller holds
@@ -179,6 +184,9 @@ var AfterEpollSetRead atomic.Pointer[func()]
 // harmless). The set is read from /proc/self/fdinfo; where that cannot be read
 // nothing is done and ok is false.
 func ShutdownEpollSet(epfd, port int) (c Counts, ok bool) {
+	if FdinfoUnreadableForTest.Load() {
+		return Counts{}, false // a test of a host where /proc cannot be read
+	}
 	nfd, err := unix.FcntlInt(uintptr(epfd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return Counts{}, false

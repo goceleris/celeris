@@ -21,11 +21,12 @@ func TestAbandonBeforePortHoldStore1573(t *testing.T) {
 	owned := newOwnedSockets1104()
 	reached := make(chan string, 1)
 	release := make(chan struct{})
-	portHoldStoreHook = func(addr string) {
+	storeHook := func(addr string) {
 		owned.notePort(addr) // the hold is open here: name it by inode
 		reached <- addr
 		<-release
 	}
+	portHoldStoreHook.Store(&storeHook)
 	var heldAfterAbandon atomic.Value
 	portHoldHook = func(addr string) {
 		// Runs right after the store. Reached after the abandon only when
@@ -37,7 +38,7 @@ func TestAbandonBeforePortHoldStore1573(t *testing.T) {
 		}
 		_ = ln.Close()
 	}
-	t.Cleanup(func() { portHoldStoreHook, portHoldHook = nil, nil })
+	t.Cleanup(func() { portHoldStoreHook.Store(nil); portHoldHook = nil })
 
 	e := newPort0Engine895(t, 2)
 	ctx, cancel := context.WithCancel(t.Context())

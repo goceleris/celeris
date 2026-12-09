@@ -4,6 +4,7 @@ package epoll
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -160,7 +161,7 @@ var portHoldHook func(addr string)
 // before it is published to Abandon (portHold), with the address it holds. A
 // test that blocks in it makes an Abandon run first (celeris#1573). A test
 // hook, nil outside tests.
-var portHoldStoreHook func(addr string)
+var portHoldStoreHook atomic.Pointer[func(addr string)]
 
 // New creates a new epoll engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
@@ -220,8 +221,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("epoll: %w", err)
 	}
-	if hold != nil && portHoldStoreHook != nil {
-		portHoldStoreHook(concrete)
+	if hold != nil {
+		if h := portHoldStoreHook.Load(); h != nil {
+			(*h)(concrete)
+		}
 	}
 	if hold != nil && !e.portHold.CompareAndSwap(nil, hold) {
 		// Abandon ran first (celeris#1573): the shutdown gave up before the
@@ -278,6 +281,13 @@ func (e *Engine) Listen(ctx context.Context) error {
 
 	resolved.MaxEvents = splitMaxEvents(resolved.MaxEvents, topo, plan.Allowed)
 
+	// An Abandon that ran before this point (the shutdown gave up while Listen
+	// was still probing the address): start no loop, bind no listener
+	// (celeris#1573). With a fixed port there is no hold to tell Listen so.
+	if e.abandoned.Load() {
+		return nil
+	}
+
 	e.mu.Lock()
 	e.loops = make([]*Loop, resolved.Workers)
 	e.loopWatch = stream.NewLoopWatch()
@@ -328,6 +338,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 		if initErr := <-l.ready; initErr != nil {
 			innerCancel()
 			wg.Wait()
+			if errors.Is(initErr, errAbandonedStart1573) {
+				return nil // Abandon ran first (celeris#1573): serve nothing
+			}
 			return initErr
 		}
 	}
@@ -345,6 +358,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// the h2 idle clock needs the answer only long after this.
 	tcpack.Start()
 
+	if h := testHookBeforeAddrStore.Load(); h != nil {
+		(*h)()
+	}
 	if len(e.loops) > 0 {
 		// celeris#639: publish an address a loop recorded before it signalled
 		// ready, never getsockname on a listenFD the loop may have closed since,
@@ -363,6 +379,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 			return fmt.Errorf("epoll: no loop could report the address it bound for %s", e.cfg.Addr)
 		}
 		e.addr.Store(&addr)
+		// The pair of Abandon's mark: see abandonAfterPublish.
+		if tcp, ok := addr.(*net.TCPAddr); ok {
+			e.abandonAfterPublish(tcp.Port)
+		}
 	}
 
 	e.cfg.Logger.Info("epoll engine listening", "addr", e.cfg.Addr, "loops", resolved.Workers)
@@ -438,16 +458,39 @@ func (e *Engine) Abandon() {
 	// the Store and so before the set read below, which then finds it.
 	e.abandoned.Store(true)
 	e.abandonPortHold()
-	var port int
-	if tcp, ok := e.Addr().(*net.TCPAddr); ok {
-		port = tcp.Port
-	}
+	// The published address, or, while Listen is between its loops' ready and
+	// that publication, the port of a listener a loop has published: an Abandon
+	// in that gap reaches the loops that already listen. Nothing listening yet
+	// is Listen's to deal with: it reads the mark after it publishes
+	// (abandonAfterPublish), and again before it starts any loop.
+	port := e.abandonPort()
 	if port == 0 {
-		return // not listening (yet): Listen's own unwind needs no handler
+		return
 	}
 	if h := testHookAbandonMarked.Load(); h != nil {
 		(*h)()
 	}
+	e.abandonSockets(port)
+}
+
+// abandonAfterPublish is Listen's half of the pair with Abandon (celeris#1573):
+// Abandon raises the mark and then reads the address and the loops' published
+// listeners; Listen publishes the loops, the listeners (each loop before its
+// ready) and the address, and then reads the mark, so one of the two always
+// sees the other. A mark that is up at that point means an Abandon that ran in
+// the start (and may have found nothing to shut): Listen shuts the listeners and
+// the connections itself. Idempotent with Abandon's own pass.
+func (e *Engine) abandonAfterPublish(port int) {
+	if e.abandoned.Load() {
+		e.abandonSockets(port)
+	}
+}
+
+// abandonSockets shuts down, for port, every loop's listener (directly, from
+// what the loop published) and then what each loop's epoll set holds,
+// listeners first. Never waits for a loop or a handler. Safe to run twice,
+// concurrently or not.
+func (e *Engine) abandonSockets(port int) {
 	var total abandon.Counts
 	supported := true
 	loops := e.loopSnapshot()

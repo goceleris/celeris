@@ -602,6 +602,19 @@ func (l *Loop) runLoop(ctx context.Context) {
 	}
 	l.listenFD = listenFD
 	l.publishListenRef(listenFD)
+	// The pair of Engine.Abandon's mark (celeris#1573): Abandon raises the mark
+	// and then reads the listeners loops have published; this loop publishes
+	// and then reads the mark, so an Abandon that ran before this bind either
+	// sees the listener (and shuts it) or leaves the mark for this check: no
+	// listener of an abandoned engine is left open after Start has returned.
+	// Cold: once per loop, at its start.
+	if a := l.abandoned; a != nil && a.Load() {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- errAbandonedStart1573
+		return
+	}
 	l.deferCapable = !l.cfg.DisableDeferAccept
 
 	if !l.registerListenAndWake(epollFD, listenFD) {
@@ -729,6 +742,15 @@ func (l *Loop) runLoop(ctx context.Context) {
 				return
 			}
 			l.listenFD = fd
+			// The re-created listener is published again, so that Abandon's direct
+			// step reaches it, and the mark is read after the publication: an
+			// Abandon that ran meanwhile either finds the pair or leaves the mark
+			// for this check (celeris#1573). Cold: only when a resume re-creates
+			// the listener.
+			l.publishListenRef(fd)
+			if a := l.abandoned; a != nil && a.Load() {
+				l.closeListenerNow()
+			}
 		}
 
 		timeoutMs := l.adaptiveTimeoutMs(activeTimeoutMs)
@@ -1630,6 +1652,14 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// Accept them through the normal path and serve them before the listen
 	// socket goes: the close would otherwise abort them (celeris#662).
 	l.acceptQueuedOnPause(ctx)
+	// Marked by an Abandon (celeris#1573): the pass registered connections that
+	// Abandon's walk may have read the set before, and this iteration's
+	// epoll_wait would read and answer them. The registration is before this
+	// load and Abandon's mark before its walk, so a connection the walk missed
+	// is shut here. Once per pause close, never in acceptAll.
+	if a := l.abandoned; a != nil && a.Load() {
+		l.shutdownConnsMarked("pause")
+	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
@@ -6182,7 +6212,7 @@ func (l *Loop) stopAccepting() {
 	// loop holds. Once per loop; read only here, after the cancel.
 	if a := l.abandoned; a != nil && !l.abandonSwept && a.Load() {
 		l.abandonSwept = true
-		l.shutdownConnsMarked()
+		l.shutdownConnsMarked("sweep")
 	}
 	if l.listenFD < 0 {
 		return
