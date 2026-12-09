@@ -201,9 +201,9 @@ type BrokerConfig struct {
 	// subscriber catches up again from the store, which holds what the queue
 	// held. A client slower than the publishers may stay in the catch-up for as
 	// long as that lasts, reading the store; that is not an error and is not
-	// counted. A [Broker.PublishPrepared] event, or a Publish whose Append
-	// failed, that was in a discarded queue does not reach the client, as it does
-	// not reach any catching-up subscriber. Once the subscriber is live it is
+	// counted. An event without an id ([Broker.PublishPrepared], a Publish whose
+	// Append failed) may be skipped for a client that is being caught up; one that
+	// is delivered is in order. Once the subscriber is live it is
 	// an ordinary subscriber: Drop after the client is live stays lossy by
 	// contract (the event is lost to that client for good: the next one it
 	// receives moves its Last-Event-ID past the hole, so no reconnect recovers
@@ -239,11 +239,11 @@ type BrokerConfig struct {
 	// what you ask for. The KV store keeps its index up to [MaxKVReplayIndex]
 	// (65,536 events) by default and its records for
 	// [KVReplayStoreConfig.TTL] (0, no expiry, by default): a client that was away
-	// longer than the index covers gets a fresh start. After a process restart
-	// there is no wave with the in-tree stores: the ring is empty and the KV index
-	// is per process, so every Last-Event-ID is unknown and a fresh start. After a
-	// network blip the clients read their own gaps, concurrently, outside every
-	// lock: one read per piece, and with the KV store one Get per event read.
+	// longer than the index covers gets a fresh start. After a restart the ring,
+	// and the KV store without a shared Counter, start ids at 1: an older
+	// Last-Event-ID is a position in the new log, a fresh start past its newest.
+	// After a network blip the clients read their own gaps, concurrently, outside
+	// every lock: one read per piece, and with the KV store one Get per event read.
 	//
 	// A wave costs CPU and store load, not memory: N clients each D events behind
 	// make N times D record reads, concurrently, and with a networked KV store
@@ -466,8 +466,9 @@ type replayState struct {
 	// publish that finds its queue full then neither drops the event nor runs
 	// the policy: it sets catchingUp again (fanOut, under pubMu), and the drain,
 	// once at the fence, discards the queue and catches up from the fence
-	// (endTail). Set and cleared by the drain under pubMu shared; read by the
-	// publishers only when the queue is full. It sits in the padding before
+	// (endTail). Set and cleared by the drain under pubMu shared (cleared after
+	// endTail's barrier once catchingUp is set again); read by the publishers
+	// only when the queue is full. It sits in the padding before
 	// skipped: the record stays 96 bytes, catchingUp and pending keep their
 	// offsets.
 	inTail atomic.Bool
@@ -967,14 +968,27 @@ func (b *Broker) catchUp(c *Client, s *brokerSubscriber) bool {
 // a discarded queue held without an id (a PublishPrepared, or a Publish whose
 // Append failed) is not written: a catching-up subscriber does not receive such
 // events.
+//
+// Before the discard, b.mu taken and released once waits out every
+// PublishPrepared that read catchingUp before the flip and has not sent yet (it
+// holds b.mu shared from that read to its send): its send finds the queue full
+// and the subscriber still in its tail, and skips it. A later one reads
+// catchingUp set. So no event without an id lands in the queue after the
+// discard, to be written after recorded events published after it. b.mu is
+// taken alone here, as in removeSubscriber, and only after an overflow.
 func (b *Broker) endTail(s *brokerSubscriber) bool {
 	b.pubMu.RLock()
 	back := s.rs.catchingUp.Load()
-	s.rs.inTail.Store(false)
+	if !back {
+		s.rs.inTail.Store(false)
+	}
 	b.pubMu.RUnlock()
 	if !back {
 		return true
 	}
+	b.mu.Lock()
+	b.mu.Unlock() //nolint:staticcheck // SA2001: the empty critical section is the barrier
+	s.rs.inTail.Store(false)
 	for {
 		select {
 		case _, ok := <-s.queue:
@@ -1494,9 +1508,9 @@ func (b *Broker) CallbackPanics() uint64 {
 // such events are counted with that callback's answer, here when it is Drop. A
 // subscriber that is catching up from the store is not offered live events
 // either, but it reads them from the store: they are not dropped and not
-// counted. Nor is an event whose Publish found the queue full while the drain
-// was still reading the store up to the fence (see [BrokerConfig.ReplayStore],
-// "Slow subscribers"): the subscriber catches up again instead.
+// counted. Nor is an event that found the queue full while the drain read the
+// store up to the fence (see [BrokerConfig.ReplayStore], "Slow subscribers"):
+// it is read from the store again, or, with no id, skipped.
 func (b *Broker) DroppedEvents() uint64 {
 	return b.droppedEvents.Load()
 }

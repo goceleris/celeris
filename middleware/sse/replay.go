@@ -72,11 +72,11 @@ type ReplayStore interface {
 	// append order. The Broker never calls it with an empty lastID.
 	// Returns ErrLastIDUnknown if lastID is non-empty but cannot be
 	// interpreted. On any other error the Broker discards what Since
-	// returned with it. An id after the newest one the store has recorded is
-	// one it never recorded: Since returns ErrLastIDUnknown for it, not an empty
-	// read (the Broker would take the client for caught up, and the events
-	// recorded after that id while the catch-up runs would reach it twice or
-	// end the stream).
+	// returned with it. An id after the newest one the store has recorded, or
+	// one whose next events it no longer holds, is unknown: Since returns
+	// ErrLastIDUnknown, not an empty read (the Broker would take the client for
+	// caught up, and events recorded after that id during the catch-up would
+	// reach it twice or end the stream).
 	//
 	// A store may return fewer events than it holds (a page), if the events it
 	// returns are the first ones after lastID, in order: the Broker reads on from

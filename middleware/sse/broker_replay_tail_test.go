@@ -499,3 +499,104 @@ func TestBrokerReplayEmptyTailReadAfterWritesEndsTheStream(t *testing.T) {
 		t.Fatalf("wire %v, replayErrors %d, subs %d: want 9 10, the stream ended and counted once", g, b.ReplayErrors(), b.SubscriberCount())
 	}
 }
+
+// parkedPrepared is publishPreparedStore's step for the one subscriber, run by
+// the test so that it can stop between the catchingUp read and the send, where
+// a PublishPrepared can be preempted, with no hook on the publish path: it holds
+// b.mu shared across both, as publishPreparedStore does, and its queue-full
+// branch is that function's.
+func parkedPrepared(b *Broker, pe *PreparedEvent, checked chan<- struct{}, release <-chan struct{}) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, s := range b.subscribers {
+		if s.rs.catchingUp.Load() {
+			close(checked)
+			return
+		}
+		close(checked)
+		<-release
+		select {
+		case s.queue <- pe:
+		default:
+			if s.rs.inTail.Load() {
+				return
+			}
+			b.droppedEvents.Add(1)
+		}
+		return
+	}
+	close(checked)
+}
+
+// wireTokens is the id of each event with data on the wire, or its data when
+// it has no id.
+func wireTokens(wire string) (out []string) {
+	for _, e := range wireEvents(wire) {
+		if e.Data == "" {
+			continue
+		}
+		if e.ID != "" {
+			out = append(out, e.ID)
+		} else {
+			out = append(out, e.Data)
+		}
+	}
+	return out
+}
+
+// A PublishPrepared that read catchingUp before a tail overflow and sends after
+// it must not land in the queue after endTail has discarded it: it would be
+// written after 11, a Publish that began after the PublishPrepared returned
+// (store 1..5, SubscriberBuffer 2, Last-Event-ID 3: the fence read is 6, 7; 8, 9
+// fill the queue, 10 sends the subscriber back). With endTail's barrier the
+// prepared event's send finds the queue still full and the subscriber still in
+// its tail: it is skipped, not written and not counted.
+func TestBrokerReplayTailPreparedEventIsNotReordered(t *testing.T) {
+	for _, arm := range tailArms(t) {
+		t.Run(arm.name, func(t *testing.T) {
+			b := NewBroker(BrokerConfig{ReplayStore: arm.st, SubscriberBuffer: 2})
+			defer b.Close()
+			for range 5 {
+				b.Publish(Event{Data: "x"})
+			}
+			checked := make(chan struct{})
+			release := make(chan struct{})
+			pDone := make(chan struct{})
+			arm.set(func(n int64) {
+				switch n {
+				case 2: // the fence read (fence 7): P reads catchingUp (false) and stops
+					go func() {
+						parkedPrepared(b, NewPreparedEvent(Event{Data: "P"}), checked, release)
+						close(pDone)
+					}()
+					<-checked
+					for range 3 { // 8, 9 fill the queue; 10 sends the subscriber back
+						b.Publish(Event{Data: "x"})
+					}
+					time.AfterFunc(100*time.Millisecond, func() { close(release) }) // P goes on later, on its own
+				case 3: // the read from the fence, after endTail
+					<-pDone                     // P has returned
+					b.Publish(Event{Data: "x"}) // 11, after P
+				}
+			}, func(n int64) {
+				if n == 1 { // 6, 7 recorded, not offered
+					for range 2 {
+						b.Publish(Event{Data: "x"})
+					}
+				}
+			})
+			j := join(t, b, "3")
+			deadline := time.Now().Add(5 * time.Second)
+			for !slices.Contains(wireTokens(j.wire()), "11") && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond) // a late P
+			g := wireTokens(j.wire())
+			t.Logf("%s: reads %d wire %v dropped %d replayErrors %d subs %d", arm.name, arm.reads(), g, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
+			want := []string{"4", "5", "6", "7", "8", "9", "10", "11"}
+			if !slices.Equal(g, want) || b.DroppedEvents() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
+				t.Fatalf("%s: wire %v dropped %d replayErrors %d subs %d: want %v (P skipped, not counted), 0, 0, 1", arm.name, g, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount(), want)
+			}
+		})
+	}
+}
