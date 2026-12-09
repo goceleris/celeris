@@ -47,21 +47,35 @@ type arCfg struct {
 	// (CommandComplete, ReadyForQuery) is followed at once by the close.
 	commit bool
 	delay  time.Duration // before the reply is written
+	// rec, when set, receives the fake server's events (connloss_hangdump_test.go):
+	// the server only appends to it, and it changes nothing the server does.
+	rec *hangLog
 }
+
+// arCallTimeout is the context of every call arRun makes.
+const arCallTimeout = 5 * time.Second
 
 func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 	cols := buildRowDescription([]colSpec{{name: "g", typeOID: protocol.OIDInt8, typeSize: 8, format: protocol.FormatText}})
 	colsBin := buildRowDescription([]colSpec{{name: "g", typeOID: protocol.OIDInt8, typeSize: 8, format: protocol.FormatBinary}})
 	return func(c net.Conn) {
+		rec := cfg.rec
+		id := rec.nextConn()
+		if rec != nil {
+			rec.add(id, "accept", 0, 0, nil, c.RemoteAddr().String())
+		}
+		defer rec.add(id, "handler ended", 0, 0, nil, "")
 		fakePGTrustStartupB(tb, c, 1, 2, func(c net.Conn) {
 			status := byte('I')
 			var buf []byte
 			add := func(typ byte, payload []byte) { buf = append(buf, pgMsg(typ, payload)...) }
 			cut := func() {
 				if tc, ok := c.(*net.TCPConn); ok && cfg.rst {
-					_ = tc.SetLinger(0)
+					err := tc.SetLinger(0)
+					rec.add(id, "SetLinger(0)", 0, 0, err, "")
 				}
-				_ = c.Close()
+				err := c.Close()
+				rec.add(id, "Close", 0, 0, err, "")
 			}
 			script := func(extended bool) bool {
 				served.Add(1)
@@ -99,9 +113,11 @@ func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 					buf = append(buf, cc[:len(cc)/2]...)
 				}
 				if cfg.delay > 0 {
+					rec.add(id, "reply delay", int(cfg.delay/time.Microsecond), 0, nil, "us")
 					time.Sleep(cfg.delay)
 				}
-				_, _ = c.Write(buf)
+				wn, werr := c.Write(buf)
+				rec.add(id, "Write reply", wn, len(buf), werr, string(cfg.end))
 				buf = buf[:0]
 				switch cfg.end {
 				case arFullKeep:
@@ -115,6 +131,7 @@ func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 			executed := false
 			for {
 				typ, body, err := readMsg(c)
+				rec.add(id, "readMsg", int(typ), len(body), err, string(rune(typ)))
 				if err != nil {
 					return
 				}
@@ -197,7 +214,7 @@ func arCarriers() []arCarrier {
 
 // arRun runs one call of shape on the carrier; returns rows read, error.
 func arRun(t *testing.T, db *sql.DB, p *Pool, shape string, ext bool, n int) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), arCallTimeout)
 	defer cancel()
 	q, args := lossQuery(shape == "exec", ext)
 	switch shape {
@@ -390,7 +407,10 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								rn = 1
 							}
 							for i := 0; i < 5; i++ {
-								cfg := arCfg{end: end, n: rn, rst: rst, exec: shape == "exec", delay: time.Duration(i) * 400 * time.Microsecond}
+								// hw records the iteration for the dump an iteration that
+								// hangs or fails prints; a passing one prints nothing.
+								hw := newHangWatch(name, i)
+								cfg := arCfg{end: end, n: rn, rst: rst, exec: shape == "exec", delay: time.Duration(i) * 400 * time.Microsecond, rec: hw.log}
 								var served atomic.Int32
 								addr := startFakePG(t, arServer(t, cfg, &served))
 								var db *sql.DB
@@ -400,7 +420,15 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								} else {
 									p = lossPool(t, addr, car.direct)
 								}
+								hw.arm(arCallTimeout, addr, func() string {
+									if db != nil {
+										return fmt.Sprintf("%+v", db.Stats())
+									}
+									return fmt.Sprintf("%+v", p.Stats())
+								})
 								rows, err := arRun(t, db, p, shape, ext, rn)
+								hw.finish(t, err, err == nil || errors.Is(err, context.DeadlineExceeded) ||
+									!errors.Is(err, ErrClosed) || !errors.Is(err, io.ErrUnexpectedEOF))
 								if err == nil {
 									t.Fatalf("iter %d: nil error after %d rows: a reply cut at %s read as complete", i, rows, end)
 								}
