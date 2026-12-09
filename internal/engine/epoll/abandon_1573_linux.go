@@ -137,3 +137,40 @@ func (l *Loop) shutdownConnsMarked(site string) {
 		(*h)(site, n)
 	}
 }
+
+// abandonedUp reports whether Engine.Abandon has run. A method of its own, not
+// inlined, so that the loops' cold call sites hold one call and no body.
+//
+//go:noinline
+func (l *Loop) abandonedUp() bool {
+	a := l.abandoned
+	return a != nil && a.Load()
+}
+
+// listenerUp is what a loop does after it has bound a listener, at its start
+// (start true) or when a resume re-created it (start false): it publishes the
+// pair for Abandon's direct step, then reads the mark, the other half of the
+// pair with Abandon (Abandon raises the mark, then reads the published
+// listeners; the loop publishes, then reads the mark: one sees the other). If
+// the mark is up, no listener of an abandoned engine may stay open: at the
+// start the listener, the epoll descriptor are closed and the loop reports
+// errAbandonedStart1573 as its ready; after a resume the listener is closed
+// (closeListenerNow). It reports whether the mark was up. Not inlined, so
+// that runLoop holds one call at each of its two sites.
+//
+//go:noinline
+func (l *Loop) listenerUp(fd int, start bool) bool {
+	l.publishListenRef(fd)
+	if !l.abandonedUp() {
+		return false
+	}
+	if start {
+		_ = unix.Close(fd)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- errAbandonedStart1573
+		return true
+	}
+	l.closeListenerNow()
+	return true
+}
