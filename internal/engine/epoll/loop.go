@@ -500,6 +500,21 @@ func newLoop(id, cpuID int, handler stream.Handler,
 // method of its own so that run keeps the number of returns that lets the
 // compiler open-code its defers.
 func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
+	// The listener is published for Engine.Abandon and the mark read after it
+	// (celeris#1573): Abandon raises the mark and then reads the published
+	// listeners, this loop publishes and then reads the mark, so one sees the
+	// other. If an Abandon ran before this bind, no listener of an abandoned
+	// engine is left: the socket and the epoll descriptor are closed and the
+	// loop reports it as its ready. Here and not in runLoop, which keeps its
+	// text (and its open-coded defers).
+	l.publishListenRef(listenFD)
+	if l.abandonedUp() {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- errAbandonedStart1573
+		return false
+	}
 	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
 		Events: unix.EPOLLIN | unix.EPOLLET,
 		Fd:     int32(listenFD),
@@ -603,14 +618,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 	l.listenFD = listenFD
 	l.deferCapable = !l.cfg.DisableDeferAccept
 
-	// listenerUp publishes the listener for Engine.Abandon and reads its mark
-	// (celeris#1573): if an Abandon ran before this bind the listener is closed
-	// again and this loop reports it. Cold: once per loop. It shares the return
-	// of the registration: runLoop's defers are open-coded only while its
-	// returns times its defers stay within the compiler's limit, and a return
-	// of its own here takes them out of it (a larger frame, a runtime call at
-	// every exit).
-	if l.listenerUp(listenFD, true) || !l.registerListenAndWake(epollFD, listenFD) {
+	if !l.registerListenAndWake(epollFD, listenFD) {
 		return
 	}
 
@@ -713,13 +721,9 @@ func (l *Loop) runLoop(ctx context.Context) {
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
 		if l.listenFD < 0 && !paused && ctx.Err() == nil {
-			// Not once an Abandon has run (celeris#1573): the engine is given
-			// up, and a re-created listener would be closed again at once,
-			// every turn. Reached only while the loop has no listener.
-			if l.abandonedUp() {
-				goto resumeSkipped
-			}
-			fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+			// recreateListenSocket is createListenSocket for this loop, and refuses
+			// once an Abandon has run (celeris#1573).
+			fd, err := l.recreateListenSocket()
 			l.deferCapable = !l.cfg.DisableDeferAccept
 			if err != nil {
 				// This loop is about to stop accepting for good, so
@@ -741,11 +745,8 @@ func (l *Loop) runLoop(ctx context.Context) {
 				return
 			}
 			l.listenFD = fd
-			// Published again, and the mark read after it (listenerUp).
-			l.listenerUp(fd, false)
 		}
 
-	resumeSkipped:
 		timeoutMs := l.adaptiveTimeoutMs(activeTimeoutMs)
 		if l.listenFD < 0 {
 			timeoutMs = 500

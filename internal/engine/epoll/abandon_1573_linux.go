@@ -147,30 +147,30 @@ func (l *Loop) abandonedUp() bool {
 	return a != nil && a.Load()
 }
 
-// listenerUp is what a loop does after it has bound a listener, at its start
-// (start true) or when a resume re-created it (start false): it publishes the
-// pair for Abandon's direct step, then reads the mark, the other half of the
-// pair with Abandon (Abandon raises the mark, then reads the published
-// listeners; the loop publishes, then reads the mark: one sees the other). If
-// the mark is up, no listener of an abandoned engine may stay open: at the
-// start the listener, the epoll descriptor are closed and the loop reports
-// errAbandonedStart1573 as its ready; after a resume the listener is closed
-// (closeListenerNow). It reports whether the mark was up. Not inlined, so
-// that runLoop holds one call at each of its two sites.
+// recreateListenSocket is createListenSocket for a loop that re-creates its
+// listener after a resume (celeris#1573): with the mark up it creates nothing
+// (the engine is given up) and the error ends the loop as any failure to
+// re-create does; otherwise it publishes the new listener for Abandon's direct
+// step and reads the mark again, the other half of the pair with Abandon, and
+// closes the socket if the mark came up meanwhile. A Server cancels Listen's
+// context before it abandons, and the branch that calls this is not entered
+// then, so the refusal is reached only by an Abandon called with a live
+// context. Not inlined, and the only call in runLoop that changes: runLoop's
+// text keeps its shape.
 //
 //go:noinline
-func (l *Loop) listenerUp(fd int, start bool) bool {
+func (l *Loop) recreateListenSocket() (int, error) {
+	if l.abandonedUp() {
+		return -1, errAbandonedStart1573
+	}
+	fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+	if err != nil {
+		return fd, err
+	}
 	l.publishListenRef(fd)
-	if !l.abandonedUp() {
-		return false
-	}
-	if start {
+	if l.abandonedUp() {
 		_ = unix.Close(fd)
-		l.listenFD = -1
-		l.closeEpollFD()
-		l.ready <- errAbandonedStart1573
-		return true
+		return -1, errAbandonedStart1573
 	}
-	l.closeListenerNow()
-	return true
+	return fd, nil
 }
