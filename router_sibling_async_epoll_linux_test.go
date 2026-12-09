@@ -4,7 +4,6 @@ package celeris
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"sync"
 	"testing"
@@ -20,7 +19,12 @@ func TestSiblingRegistrationKeepsAsyncEpoll(t *testing.T) {
 	const slow = 600 * time.Millisecond
 	for _, order := range []string{"async then sibling", "sibling then async"} {
 		t.Run(order, func(t *testing.T) {
-			s := New(Config{Engine: Epoll, Workers: 2})
+			// The engine picks the port itself (port 0): it holds the number it
+			// is given until its loops listen, so no other server of the
+			// runner can take it. A listener picked here and handed to
+			// StartWithListener would be closed and its number free until the
+			// loops bind again.
+			s := New(Config{Addr: "127.0.0.1:0", Engine: Epoll, Workers: 2})
 			block := func(c *Context) error {
 				time.Sleep(slow)
 				return c.NoContent(204)
@@ -36,12 +40,8 @@ func TestSiblingRegistrationKeepsAsyncEpoll(t *testing.T) {
 			}
 			s.GET("/quick", quick)
 
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
 			done := make(chan error, 1)
-			go func() { done <- s.StartWithListener(ln) }()
+			go func() { done <- s.Start() }()
 			defer func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
