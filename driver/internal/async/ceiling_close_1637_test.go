@@ -124,12 +124,38 @@ func pollFor(t *testing.T, what string, cond func() bool, state func() string) {
 	for !cond() {
 		if time.Now().After(deadline) {
 			st := state()
-			buf := make([]byte, 1<<20)
-			buf = buf[:runtime.Stack(buf, true)]
-			t.Logf("goroutines at the failure:\n%s", buf)
+			dumpGoroutines(t)
 			t.Fatalf("%s within 5 s: %s", what, st)
 		}
 		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// dumpGoroutines logs every goroutine's stack; tests call it only on the way
+// to a failure.
+func dumpGoroutines(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	t.Logf("goroutines at the failure:\n%s", buf[:runtime.Stack(buf, true)])
+}
+
+// waitCallers waits for the callers to return after the Close, for at most
+// 5 s (a bound for a lost wake, not a wait the pool needs): on a miss, the
+// state and the goroutines are logged before the test fails, so a caller left
+// waiting names its place.
+func waitCallers(t *testing.T, wg *sync.WaitGroup, what string, state func() string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		st := state()
+		dumpGoroutines(t)
+		t.Fatalf("%s: the callers did not return within 5 s after Close: %s", what, st)
 	}
 }
 
@@ -181,7 +207,7 @@ func TestCeilingCloseDuringDialAgain1637(t *testing.T) {
 		if err := p.Close(); err != nil {
 			t.Fatal(err)
 		}
-		wg.Wait()
+		waitCallers(t, wg, "round "+strconv.Itoa(round), state)
 		if el := time.Since(closed); el > time.Second {
 			t.Errorf("round %d: the callers returned %v after Close", round, el)
 		}
@@ -228,7 +254,7 @@ func TestCeilingCloseDuringDialAgainInFlight1637(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv.release(3) // the server refuses the dial again, after the close
-		wg.Wait()
+		waitCallers(t, wg, "round "+strconv.Itoa(round), state)
 		closeResults(t, errs)
 		for i, err := range errs {
 			if errors.Is(err, errLimit) {
