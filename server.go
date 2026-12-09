@@ -638,23 +638,15 @@ func (s *Server) cancelListen() {
 // On every engine Shutdown waits for that drain, bounded by ctx: it runs the
 // hooks, and returns, once the Listen call of the Start* entry point has
 // returned, or when ctx is done, whichever comes first. If ctx is done first
-// (its deadline passed, or it was cancelled), a handler is still running and
-// no engine can stop one: the hooks still run, with ctx, which is done, and
-// Shutdown returns ctx's error (on epoll, io_uring and adaptive a drain that
-// ctx's deadline ends can finish at that same instant, and Shutdown then
-// returns nil: nil at the deadline does not mean nothing was cut,
-// celeris#1225). The engine does not wait for the handler either: at ctx's end
-// it releases its listeners, so the address can be bound again at once, and
-// (epoll, io_uring and adaptive; std leaves them open, as net/http does) shuts
-// down the connections still open, and the Start* call that the server was
-// started with returns after the hooks, with the handler still running. A
-// handler that outlives the shutdown keeps its [Context], request and response
-// (nothing recycles them under it), a write it makes on a native engine is
-// discarded and never reaches another connection (what the write returns, nil
-// or an error, depends on the route), and what the hooks released is gone: see
-// [Config.ShutdownTimeout]. The engines do this once per server, however many
-// times Shutdown is called. Because it
-// waits for the requests in flight, a handler
+// (its deadline passed, or it was cancelled), the hooks still run, with ctx,
+// which is done, and Shutdown returns ctx's error (on epoll, io_uring and
+// adaptive a drain that ctx's deadline ends can finish at that same instant,
+// and Shutdown then returns nil: nil at the deadline does not mean nothing was
+// cut, celeris#1225). A handler that is still running keeps running: no engine
+// can stop one. The Start* call that the server was started with returns after
+// the hooks; see [Config.ShutdownTimeout] for what the engines guarantee from
+// then on, which they do once per server, however many times Shutdown is called.
+// Because it waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
 // call it from another goroutine (celeris#703). The Start* call that the
 // server was started with returns only after Shutdown has returned.

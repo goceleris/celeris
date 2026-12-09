@@ -626,63 +626,26 @@ type Config struct {
 	// is already done, when the drain used all of it: the hooks run all the
 	// same, and the Start call returns after them).
 	//
-	// On every engine (std, epoll, io_uring and adaptive, inline and async
-	// routes) the Start call returns at the deadline, plus the time the hooks
-	// take, whether or not a handler is still running. A handler cannot be
-	// stopped, so one that outlives the deadline goes on running after the
-	// return. What it can touch then, on the native engines (epoll, io_uring,
-	// adaptive):
-	//   - its [Context], its request and its response are its own and stay
-	//     valid until it returns; the server does not recycle them under it.
-	//   - its connection, for an HTTP/1 handler that holds the request (inline
-	//     or async), has been shut down at the deadline: the client sees the
-	//     end of the stream, and the descriptor stays open, and the engine's,
-	//     until the handler has returned, when the engine closes it (measured:
-	//     about 35 ms later); it is never reused under the handler. Two cases
-	//     differ. A detached stream (Detach, WebSocket, SSE) has its descriptor
-	//     closed at the deadline while its goroutine runs, and a guard on its
-	//     writes makes them fail. An HTTP/2 stream on the shared worker pool can
-	//     still be running when the engine closes its connection (read from the
-	//     code, not measured: io_uring's Worker.shutdown and epoll's
-	//     Loop.shutdown close every connection they hold once the HTTP/2 wait
-	//     has ended, and neither waits for the pool's handlers). Hijacked
-	//     connections are the application's and are left alone. A connection of
-	//     the development-only io_uring fixed-files mode is not shut down.
-	//   - every late write is discarded and reaches neither the client nor
-	//     another connection. What it returns depends on the route (measured):
-	//     nil for a buffered response method ([Context.String], JSON, Blob), for
-	//     [Context.File] (sendfile included) and for a [StreamWriter] write on an
-	//     inline route. For a [StreamWriter] write on an async route and for a
-	//     detached write it may return an error ("celeris: response write on a
-	//     closed connection: use of closed network connection"), but the first
-	//     write can still return nil (seen on io_uring under the race detector).
-	//     A WebSocket write returns "websocket: write on closed connection" and
-	//     an SSE write "context canceled". No errno such as EPIPE reaches the
-	//     handler.
-	//   - no connection is accepted and served after the return, and nothing
-	//     a handler writes after it reaches a client. A request the engine had
-	//     already read from its connection when the deadline passed (taken in
-	//     the same batch as a stuck handler's, or by a worker still inside the
-	//     first 250 ms of its drain) may still run its handler after the
-	//     return: like the handlers that were running, it runs to its end, its
-	//     writes are discarded and its connection is closed.
-	//   - the listener is released at the return: the address can be bound
-	//     again at once, by a bind with SO_REUSEADDR (as Go's net.Listen sets)
-	//     or SO_REUSEPORT, or by a second Server. On io_uring the second
-	//     Server can still fail to get its ring memory (RLIMIT_MEMLOCK) while
-	//     the first engine's rings, held by the unwinding workers, exist.
-	//   - the OnShutdown hooks have already run, so what they released (a
-	//     database pool, say) is gone: a handler that uses it gets errors.
-	//   - a handler that never returns keeps a bounded set that does not grow
-	//     with later requests: its connection socket; on an inline route its
-	//     loop's listener socket (shut down); on epoll the loop's epoll
-	//     descriptor and timerfd, on io_uring its ring; an eventfd; and one to
-	//     four goroutines.
+	// When the timeout runs out with a handler still running, the Start call
+	// returns anyway, after the OnShutdown hooks. A handler cannot be stopped:
+	// it keeps running.
 	//
-	// std leaves the connections open, as net/http does: a handler that writes
-	// after the deadline reaches its client if the client is still connected.
-	// What a detached writer does on std after the shutdown is not changed by
-	// this setting.
+	// On epoll, io_uring and adaptive, from that return on:
+	//   - the server has no listener and creates none: the address can be
+	//     bound again at once, by net.Listen or by a second Server;
+	//   - no connection is accepted;
+	//   - the connections the engine holds are shut down, and their clients see
+	//     the end of the stream. A hijacked connection stays the application's.
+	//
+	// A handler that outlives the timeout keeps its [Context], request and
+	// response. What it writes after its connection was shut down is discarded.
+	// A loop or worker that was busy at that moment may still start handlers for
+	// requests that had already arrived, and such a request may still be
+	// answered. What the OnShutdown hooks released is gone, so a program that
+	// gets the timeout error should exit, not keep serving. A loop or worker
+	// stuck in a handler keeps its own descriptors until that handler returns;
+	// the remaining cases are in docs/shutdown-timeout.md. std leaves the
+	// connections of running handlers open, as net/http does.
 	//
 	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
 	// cancel); a ctx that is never done waits for the handler. Set the timeout
