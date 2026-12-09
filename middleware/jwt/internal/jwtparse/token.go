@@ -340,7 +340,8 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 	}
 	// 9. Validate claims with leeway support. A claims struct whose embedded
 	// *RegisteredClaims is nil (the token carried no registered claim) has
-	// its Valid called under a recover; see validNilEmbedded.
+	// its Valid called under a recover; see validNilEmbedded and
+	// errNilEmbeddedRegistered.
 	var verr error
 	if embeddedRegisteredNil(claims) {
 		verr = validNilEmbedded(claims)
@@ -457,17 +458,27 @@ func embeddedRegisteredNil(claims Claims) bool {
 // *RegisteredClaims is nil. If Valid returns, it is the struct's own Valid
 // (or one that is safe on the nil pointer) and its answer stands. If it
 // panics, which the Valid promoted from the nil *RegisteredClaims does, the
-// token is refused with an error that says why. Only this case is recovered:
-// a panic in Valid for any other claims value is not caught here.
+// token is refused with errNilEmbeddedRegistered. Only this case is
+// recovered: a panic in Valid for any other claims value is not caught here.
 func validNilEmbedded(claims Claims) (err error) {
 	defer func() {
 		// A Valid that panics with http.ErrAbortHandler here also becomes
 		// this refusal (a 401) rather than an aborted response.
 		if r := recover(); r != nil {
-			err = fmt.Errorf("the token has no registered claims (claims type %T has a nil pointer on the way to its RegisteredClaims) and Valid panicked: %v", claims, r)
+			err = errNilEmbeddedRegistered(claims)
 		}
 	}()
 	return claims.Valid()
+}
+
+// errNilEmbeddedRegistered is the refusal of a token that carries no
+// registered claims when the claims type reaches its RegisteredClaims through
+// a pointer and its Valid cannot run on that nil pointer. It says what the
+// token lacks and how to accept such tokens. It wraps no sentinel of this
+// package (errors.Is matches none of them), so the middleware classifies it
+// as ErrTokenInvalid, a 401.
+func errNilEmbeddedRegistered(claims Claims) error {
+	return fmt.Errorf("the token carries no registered claims: claims type %T embeds RegisteredClaims through a pointer, which stays nil for such a token, and its Valid could not validate it; to accept such tokens, embed RegisteredClaims by value or give %T a Valid of its own that does not read through the nil pointer", claims, claims)
 }
 
 // errAbsentRegistered is the issuer, audience or subject refusal for a claims
