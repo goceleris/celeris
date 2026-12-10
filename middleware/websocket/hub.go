@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/goceleris/celeris/internal/safefmt"
 )
 
 // HubPolicy controls what the [Hub] does with a [Conn] whose
@@ -234,7 +236,7 @@ func (d *hubDispatch) writeOne(c *Conn) (delivered bool) {
 			delivered = false
 			d.mu.Lock()
 			if d.firstErr == nil {
-				d.firstErr = fmt.Errorf("panic in dispatch goroutine: %v", r)
+				d.firstErr = fmt.Errorf("panic in dispatch goroutine: %s", safefmt.Sprint(r))
 			}
 			d.toClose = append(d.toClose, c)
 			d.mu.Unlock()
