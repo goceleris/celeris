@@ -149,7 +149,11 @@ func (g *giveBack1573) exercisedAt1573(t *testing.T, format string, args ...any)
 // Config.MaxConns set. The listeners have no TCP_DEFER_ACCEPT, so a connection
 // is in an accept queue from its handshake. release frees whatever a hook of
 // the test holds. An engine that does not start fails the cell with the tag
-// GIVEBACK1573 setup, never a skip.
+// GIVEBACK1573 setup, never a skip; the one skip is a host whose RLIMIT_MEMLOCK
+// funds fewer than two workers (a failure under CELERIS_REQUIRE_IOURING_WORKERS=1),
+// which each top-level test checks before its first t.Run (needWorkers895), because
+// the `unit` job's package step allows a skipped top-level test by name and cannot
+// allow a subtest.
 func startGiveBack1573(t *testing.T, g *giveBack1573, release func()) string {
 	t.Helper()
 	addr := freeAddr639(t)
@@ -209,6 +213,12 @@ func startGiveBack1573(t *testing.T, g *giveBack1573, release func()) string {
 	ws := append([]*Worker(nil), run.e.workers...)
 	run.e.mu.Unlock()
 	if len(ws) != resource.MinWorkers {
+		// RLIMIT_MEMLOCK capped the request (capWorkersToMemlock): a host skip, and a
+		// failure under CELERIS_REQUIRE_IOURING_WORKERS=1. Any other count is a setup error.
+		if maxW := MaxWorkersForMemlock(); maxW >= 0 && maxW < resource.MinWorkers {
+			skipOrFail656(t, "RLIMIT_MEMLOCK funds %d io_uring workers, the engine has %d, the test needs %d "+
+				"(raise it: `ulimit -l unlimited`, or run as root)", maxW, len(ws), resource.MinWorkers)
+		}
 		t.Fatalf("GIVEBACK1573 setup: the engine has %d workers, want %d", len(ws), resource.MinWorkers)
 	}
 	g.a, g.b = ws[0], ws[1]
@@ -391,6 +401,7 @@ func takeSlots1573(t *testing.T, lim *limit.Limiter) {
 //     removing closeConnsFrom does not turn this cell red; a slot given back
 //     twice or never does.
 func TestLimiterGiveBack1573Drain(t *testing.T) {
+	needWorkers895(t, resource.MinWorkers)
 	t.Run("mark-before-registration", func(t *testing.T) { giveBackDrain1573(t, true) })
 	t.Run("mark-after-registration", func(t *testing.T) { giveBackDrain1573(t, false) })
 }
@@ -532,6 +543,7 @@ func giveBackDrain1573(t *testing.T, before bool) {
 //     while the test runs Engine.Abandon: closeConnsFrom closes it (an
 //     accounting check, as in the drain's cell).
 func TestLimiterGiveBack1573Pause(t *testing.T) {
+	needWorkers895(t, resource.MinWorkers)
 	t.Run("mark-before-registration", func(t *testing.T) { giveBackPause1573(t, true) })
 	t.Run("mark-after-registration", func(t *testing.T) { giveBackPause1573(t, false) })
 }
