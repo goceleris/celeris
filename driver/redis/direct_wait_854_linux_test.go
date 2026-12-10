@@ -208,18 +208,26 @@ func TestDirectWaitSilentServerHitsTheDeadline854(t *testing.T) {
 			f.fault.Store(int32(waitFaultSilent))
 			before := directWaitSnapshot()
 			var err error
-			var el time.Duration
+			var el, early time.Duration
 			withWatchdog(t, 5*time.Second, func() {
+				// t0 before the context: the deadline is at or after t0+dline,
+				// so a pause of the runner between the two lines cannot shorten
+				// el (it did by 2.5 ms in CI job 147787777337).
+				t0 := time.Now()
 				ctx, cancel := context.WithTimeout(context.Background(), dline)
 				defer cancel()
-				t0 := time.Now()
+				dl, _ := ctx.Deadline()
 				err = waitExec(ctx, cl, 3)
 				el = time.Since(t0)
+				early = time.Until(dl) // > 0: the Exec returned before the deadline
 			})
 			d := directWaitSnapshot().since(before)
 			t.Logf("mode=%s: err=%v after %v, %+v", m.name, err, el, d)
 			if err == nil || !isDeadlineErr(err) {
 				t.Fatalf("err = %v, want a deadline error", err)
+			}
+			if early > 0 {
+				t.Errorf("returned %v before the ctx deadline", early)
 			}
 			if el < dline-2*time.Millisecond || el > upper {
 				t.Errorf("returned after %v, want %v .. %v", el, dline, upper)

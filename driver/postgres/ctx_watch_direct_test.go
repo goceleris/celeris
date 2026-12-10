@@ -444,12 +444,17 @@ func TestDirectCancelAtEachPointOfAStatement(t *testing.T) {
 			if _, err := marker(context.Background(), p, "warm"); err != nil {
 				t.Fatal(err)
 			}
+			// The start is read before the cancel's timer starts, so a pause of
+			// the runner between the two cannot shorten el (#1659).
+			start := time.Now()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			time.AfterFunc(80*time.Millisecond, cancel)
 			var err error
-			start := time.Now()
 			watchdog(t, 5*time.Second, "the cancelled statement", func() { err = run(ctx, p, "SELECT slow") })
+			if ctx.Err() == nil {
+				t.Fatalf("returned (%v) before the cancel", err)
+			}
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("err = %v, want context.Canceled", err)
 			}
@@ -490,12 +495,18 @@ func TestDirectCancelAtEachPointOfAStatement(t *testing.T) {
 			if _, err := marker(context.Background(), p, "warm"); err != nil {
 				t.Fatal(err)
 			}
+			// The start is read before the context's timer starts, so a pause
+			// of the runner between the two cannot shorten el (#1659).
+			start := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 			defer cancel()
+			dl, _ := ctx.Deadline()
 			time.AfterFunc(100*time.Millisecond, cancel)
 			var err error
-			start := time.Now()
 			watchdog(t, 5*time.Second, "the cancelled statement", func() { err = run(ctx, p, "SELECT draindelay") })
+			if early := time.Until(dl); early > 0 {
+				t.Fatalf("returned %v before the ctx deadline (err = %v)", early, err)
+			}
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 			}
