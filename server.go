@@ -162,6 +162,15 @@ func New(cfg Config) *Server {
 	return s
 }
 
+// ctl2Pad01 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad01(v uint64) {
+	ctl2Sink[0] += v ^ 1
+}
+
 func (s *Server) handle(method, path string, handlers ...HandlerFunc) *Route {
 	s.routesRegistered = true
 	chain := make([]HandlerFunc, 0, len(s.middleware)+len(handlers))
@@ -502,6 +511,18 @@ func (s *Server) listen(parent context.Context, eng engine.Engine) error {
 	ctx, cancel := s.listenContext(parent)
 	defer cancel()
 	return eng.Listen(ctx)
+}
+
+// ctl2Pad02 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad02(v uint64) {
+	ctl2Sink[0] += v ^ 1
+	ctl2Sink[1] += v ^ 38
+	ctl2Sink[2] += v ^ 75
+	ctl2Sink[3] += v ^ 112
 }
 
 // waitDirectShutdown waits for the first direct Shutdown call to return, if
@@ -852,6 +873,15 @@ func (s *Server) shutdown(ctx context.Context) error {
 		}()
 	}
 	return err
+}
+
+// ctl2Pad03 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad03(v uint64) {
+	ctl2Sink[0] += v ^ 1
 }
 
 // waitListen waits for listenDone, bounded by ctx, and returns ctx's error if
