@@ -689,6 +689,8 @@ func (p *probe1430) logSched1630(t *testing.T, a string, m0 int64, ck clock1630,
 // request to that clock includes the handler, the copy of the body into the
 // write buffer and the loop thread's wait for a CPU, and it is printed in the
 // row's line, not asserted (except for a park that never comes, parkNever1630).
+// The row sees a loop that does not lower its next walk (the lowerNextDue mutant
+// of celeris#1635) only while the park comes well before the loop's next walk at the cap.
 func TestDeadlinesAreMetOnALoopThatSkipsItsWalks1430(t *testing.T) {
 	big := make([]byte, 32<<20)
 	h := handler1194{big: big}
