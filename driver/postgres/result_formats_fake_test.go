@@ -41,12 +41,14 @@ type fakeFormatServer struct {
 	mu       sync.Mutex
 	colsFor  func(query string) []fakeCol
 	binds    []fakeBind
-	loseNext map[string]string // statement name -> SQLSTATE its next Bind gets
+	loseNext map[string][]string // statement name -> SQLSTATEs its next Binds get, in order
+	loseAny  string              // SQLSTATE the next Bind of any statement gets
+	stuck    map[string]string   // statement name -> SQLSTATE of every Bind of it, once loseAny hit it
 	parses   int
 }
 
 func newFakeFormatServer(colsFor func(query string) []fakeCol) *fakeFormatServer {
-	return &fakeFormatServer{colsFor: colsFor, loseNext: map[string]string{}}
+	return &fakeFormatServer{colsFor: colsFor, loseNext: map[string][]string{}}
 }
 
 func (s *fakeFormatServer) setCols(colsFor func(query string) []fakeCol) {
@@ -57,10 +59,33 @@ func (s *fakeFormatServer) setCols(colsFor func(query string) []fakeCol) {
 
 func (s *fakeFormatServer) lose(stmt string) { s.failNext(stmt, "26000") }
 
-// failNext makes the next Bind of stmt fail with the SQLSTATE code.
+// failNext makes the next Bind of stmt fail with the SQLSTATE code (after the
+// Binds already queued for it).
 func (s *fakeFormatServer) failNext(stmt, code string) {
 	s.mu.Lock()
-	s.loseNext[stmt] = code
+	s.loseNext[stmt] = append(s.loseNext[stmt], code)
+	s.mu.Unlock()
+}
+
+// failNextAny makes the next Bind of any statement fail with the SQLSTATE
+// code, and every later Bind of that statement too, as a server does for a
+// statement whose plan changed: the name of a statement the driver has not
+// prepared yet is not known to the test, so a cold-cache call cannot be aimed
+// by name.
+func (s *fakeFormatServer) failNextAny(code string) {
+	s.mu.Lock()
+	s.loseAny = code
+	s.mu.Unlock()
+}
+
+// failAlways makes every Bind of stmt fail with the SQLSTATE code, as a server
+// does for a statement whose plan changed.
+func (s *fakeFormatServer) failAlways(stmt, code string) {
+	s.mu.Lock()
+	if s.stuck == nil {
+		s.stuck = map[string]string{}
+	}
+	s.stuck[stmt] = code
 	s.mu.Unlock()
 }
 
@@ -216,8 +241,26 @@ func (s *fakeFormatServer) serve(c net.Conn) {
 			stmt, codes := bindResultCodes(p)
 			s.mu.Lock()
 			s.binds = append(s.binds, fakeBind{stmt: stmt, codes: codes})
-			code, lost := s.loseNext[stmt]
-			delete(s.loseNext, stmt)
+			var code string
+			lost := len(s.loseNext[stmt]) > 0
+			if lost {
+				code = s.loseNext[stmt][0]
+				s.loseNext[stmt] = s.loseNext[stmt][1:]
+			}
+			if c, ok := s.stuck[stmt]; ok && !lost {
+				code, lost = c, true
+			}
+			if _, known := stmts[stmt]; !lost && stmt != "" && !known {
+				// A statement the connection never prepared or has closed.
+				code, lost = "26000", true
+			}
+			if !lost && s.loseAny != "" {
+				code, lost, s.loseAny = s.loseAny, true, ""
+				if s.stuck == nil {
+					s.stuck = map[string]string{}
+				}
+				s.stuck[stmt] = code
+			}
 			s.mu.Unlock()
 			if lost {
 				errored = true
@@ -255,6 +298,9 @@ func (s *fakeFormatServer) serve(c net.Conn) {
 			_, _ = c.Write(buf)
 			buf = buf[:0]
 		case protocol.MsgClose:
+			if p[0] == 'S' {
+				delete(stmts, string(p[1:len(p)-1]))
+			}
 			buf = fakeFormatMsg(buf, protocol.BackendCloseComplete, nil)
 		}
 	}
