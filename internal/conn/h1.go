@@ -17,6 +17,7 @@ import (
 	"github.com/goceleris/celeris/internal/mono"
 	h1 "github.com/goceleris/celeris/internal/protocol/h1"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/validation"
 )
 
@@ -1427,7 +1428,7 @@ func (s *H1State) expectPanicked(r any, method, path string) {
 	// method and path are views of the receive buffer, which the engine reuses
 	// for the next request, and a log handler may keep the record.
 	s.Logger.Error("OnExpectContinue panicked; the request is answered 417 and the connection closed",
-		"panic", panicText(r),
+		"panic", safefmt.Sprint(r),
 		"method", strings.Clone(method),
 		"path", strings.Clone(path),
 		"stack", string(debug.Stack()),

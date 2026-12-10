@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/nativetest"
 	"github.com/goceleris/celeris/middleware/sse"
 	"github.com/goceleris/celeris/middleware/websocket"
 )
@@ -56,45 +57,24 @@ import (
 // when the kernel will not run it.
 func startIOUringRevert(t *testing.T, routes func(*celeris.Server)) (*celeris.Server, string) {
 	t.Helper()
-	s := celeris.New(celeris.Config{Engine: celeris.IOUring, AsyncHandlers: true, Workers: 2})
-	routes(s)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- s.StartWithListener(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = s.Shutdown(ctx)
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			t.Errorf("Start did not return within 15s of Shutdown")
-		}
+	// The engine binds 127.0.0.1:0 and holds the port itself
+	// (nativetest.StartAddr, celeris#1653), and the helper hands over the
+	// server's own address once it is bound. Any other Start error skips the
+	// test (fails it under CELERIS_REQUIRE_IOURING_WORKERS=1); an address
+	// refusal is never read as an io_uring that cannot run.
+	// A server that does not bind fails the test, as it did (the
+	// helper never asks Skip or Absent about that).
+	r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
+		s := celeris.New(celeris.Config{Engine: celeris.IOUring, AsyncHandlers: true, Workers: 2, Addr: addr})
+		routes(s)
+		return s
+	}, nativetest.Options[*celeris.Server]{
+		Skip: func(error) bool { return os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") != "1" },
+		// As before: under REQUIRE=1 any Start error fails at once, ENOMEM
+		// included; without it, it skips.
+		NoMemlockRetry: true,
 	})
-	for dl := time.Now().Add(15 * time.Second); ; {
-		select {
-		case err := <-done:
-			done <- err
-			if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") == "1" {
-				t.Fatalf("io_uring engine did not start: %v (CELERIS_REQUIRE_IOURING_WORKERS=1 forbids skipping)", err)
-			}
-			t.Skipf("io_uring engine did not start: %v", err)
-		default:
-		}
-		if a := s.Addr(); a != nil {
-			if c, err := net.DialTimeout("tcp", a.String(), 200*time.Millisecond); err == nil {
-				_ = c.Close()
-				return s, a.String()
-			}
-		}
-		if time.Now().After(dl) {
-			t.Fatal("io_uring server not ready within 15s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	return r.Server, r.Addr
 }
 
 func ioRevertSlow(c *celeris.Context) error {

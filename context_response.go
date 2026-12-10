@@ -1244,7 +1244,7 @@ func (c *Context) serveStaticFile(root, tail string) error {
 		return NewHTTPError(404, "Not Found")
 	}
 	err := c.fileFromDir(root, tail, "", nil, ctxkit.HiddenPath)
-	if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) ||
+	if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) || errors.Is(err, ctxkit.ErrIsDir) ||
 		errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		// a path to a hidden file is a 404 whether or not it exists, and so is a
 		// file that is not there (the raw lstat error was a 500)
@@ -1294,7 +1294,7 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 		return err
 	}
 	if info.IsDir() {
-		return NewHTTPError(400, "invalid file path")
+		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrIsDir)
 	}
 	if !info.Mode().IsRegular() {
 		return errNotRegular()
@@ -1900,6 +1900,9 @@ func (c *Context) Detach() (done func()) {
 		// OnDetach, which std leaves nil: EngineSupportsAsyncDetach reads it.
 		if dn, ok := c.stream.ResponseWriter.(stream.DetachNotifier); ok {
 			dn.StreamDetached()
+		} else if dn, ok := c.stream.ResponseWriter.(stream.DetachOnNotifier); ok {
+			// ToHandler's writer (celeris#1615).
+			dn.StreamDetachedOn(c.stream)
 		}
 	}
 	ch := make(chan struct{})
