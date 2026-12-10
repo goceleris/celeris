@@ -11,12 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/resource"
 )
 
@@ -49,10 +51,18 @@ var errInjected656 = errors.New("injected worker init failure (celeris#656)")
 const envRequireIOUring656 = "CELERIS_REQUIRE_IOURING_WORKERS"
 
 // skipOrFail656 skips with the given reason, or fails when the environment
-// declares these tests mandatory.
+// declares these tests mandatory. An address refusal among args always fails:
+// the tests that pick a port, close it and hand the address to the engine can
+// lose it to another server before the engine binds it, and a refusal is not
+// an io_uring this host cannot run (celeris#1653).
 func skipOrFail656(t *testing.T, format string, args ...any) {
 	t.Helper()
 	msg := fmt.Sprintf(format, args...)
+	for _, a := range args {
+		if err, ok := a.(error); ok && (errors.Is(err, portcheck.ErrAddrInUse) || errors.Is(err, syscall.EADDRINUSE)) {
+			t.Fatal(msg + " -- an address refusal is not a reason to skip")
+		}
+	}
 	if os.Getenv(envRequireIOUring656) == "1" {
 		t.Fatal(msg + " -- " + envRequireIOUring656 + "=1 forbids skipping")
 	}

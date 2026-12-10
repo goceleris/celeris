@@ -20,6 +20,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 )
@@ -83,17 +84,13 @@ func workers662(e *Engine) []*Worker {
 }
 
 func runPauseQueued662(t *testing.T, pause bool) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("pick port: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
 	var connects, disconnects atomic.Int64
 	h := &queuedBlockHandler662{entered: make(chan struct{}, 64), gate: make(chan struct{})}
 	e, err := New(resource.Config{
-		Addr:         addr,
+		// Port 0: the engine picks the port and holds it until its workers
+		// have bound it; a port picked here and closed could be taken by
+		// another server first, and the start refused (celeris#1653).
+		Addr:         "127.0.0.1:0",
 		Protocol:     engine.HTTP1,
 		Resources:    resource.Resources{Workers: 2}, // the engine refuses fewer
 		Logger:       slog.New(slog.DiscardHandler),
@@ -134,6 +131,10 @@ func runPauseQueued662(t *testing.T, pause bool) {
 		select {
 		case lerr := <-done:
 			stopped = true
+			if errors.Is(lerr, portcheck.ErrAddrInUse) {
+				// A refused address is not an io_uring this host cannot run.
+				t.Fatalf("io_uring Listen: %v", lerr)
+			}
 			t.Skipf("io_uring Listen failed here: %v", lerr)
 		default:
 		}
@@ -142,6 +143,7 @@ func runPauseQueued662(t *testing.T, pause bool) {
 	if e.Addr() == nil || e.NumWorkers() == 0 {
 		t.Fatal("engine did not bind with workers")
 	}
+	addr := e.Addr().String()
 	// Block exactly the workers the engine runs: under a low RLIMIT_MEMLOCK
 	// capWorkersToMemlock starts fewer than the two requested.
 	ws := workers662(e)
