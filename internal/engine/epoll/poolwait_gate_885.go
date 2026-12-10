@@ -446,6 +446,14 @@ func (l *Loop) poolWaitSettled() bool {
 	return !more
 }
 
+// ctl2Pad01 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad01(v uint64) {
+}
+
 // h1InProgress reports whether an HTTP/1 conn of the loop has a request in
 // progress: part of one in its parser (headers in pieces, a body arriving, an
 // upgrade pending), the protocol decision of its first bytes begun, a dispatch

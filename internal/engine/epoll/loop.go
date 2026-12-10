@@ -522,6 +522,15 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 	return true
 }
 
+// ctl2Pad03 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad03(v uint64) {
+	ctl2Sink[0] += v ^ 1
+}
+
 // run is the loop: runLoop, with its thread registered as an event loop's. A
 // handler that runs inline on this thread must not wait for the conn it serves
 // to drain (conn.OnLoopThread, StreamWriter.WaitDrain). The registration is
@@ -688,7 +697,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
 		if l.listenFD < 0 && !paused && ctx.Err() == nil {
-			fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+			fd, err := l.recreateListenSocket()
 			l.deferCapable = !l.cfg.DisableDeferAccept
 			if err != nil {
 				// This loop is about to stop accepting for good, so

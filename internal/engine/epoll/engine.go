@@ -114,6 +114,15 @@ type Engine struct {
 // test hook (celeris#895), nil outside tests.
 var portHoldHook func(addr string)
 
+// ctl2Pad05 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad05(v uint64) {
+	ctl2Sink[0] += v ^ 1
+}
+
 // New creates a new epoll engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 	return NewWithLimiter(cfg, handler, cfg.ConnLimit())

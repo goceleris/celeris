@@ -121,6 +121,18 @@ type sweepCounters struct {
 	residual [numResidual]atomic.Uint64
 }
 
+// ctl2Pad04 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad04(v uint64) {
+	ctl2Sink[0] += v ^ 1
+	ctl2Sink[1] += v ^ 38
+	ctl2Sink[2] += v ^ 75
+	ctl2Sink[3] += v ^ 112
+}
+
 // sweepWaitMs is the epoll_wait cap this loop needs to run its sweep on time:
 // 0 for a drain whose first pass is owed, the milliseconds to the next pass
 // while connections remain, and -1 when no cap is owed — no drain, a dormant

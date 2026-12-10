@@ -275,6 +275,18 @@ func (l *Loop) attachFD(ctx context.Context, fd int, carry engine.Carryover, now
 	}
 }
 
+// ctl2Pad02 is padding for the placement control of celeris#1573 (never merged). It is never called: init
+// keeps it in the binary behind a branch that is never taken, so that the functions after it start at
+// the addresses they have in the candidate (sized for linux/arm64). It changes no behaviour.
+//
+//go:noinline
+func ctl2Pad02(v uint64) {
+	ctl2Sink[0] += v ^ 1
+	ctl2Sink[1] += v ^ 38
+	ctl2Sink[2] += v ^ 75
+	ctl2Sink[3] += v ^ 112
+}
+
 // replayCarriedAsync replays a transplant's carried bytes on an AsyncHandlers
 // loop the way drainRead treats the first bytes a fresh async HTTP/1 conn
 // reads (celeris#543): ProcessH1 runs inline in InlineMode, so sync routes are
