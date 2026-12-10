@@ -50,6 +50,9 @@ type arCfg struct {
 	// rec, when set, receives the fake server's events (connloss_hangdump_test.go):
 	// the server only appends to it, and it changes nothing the server does.
 	rec *hangLog
+	// shadow marks the server of the plain client of connloss_shadow_test.go; only
+	// the forced-hang knobs tell the two servers apart.
+	shadow bool
 }
 
 // arCallTimeout is the context of every call arRun makes.
@@ -79,6 +82,15 @@ func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 			}
 			script := func(extended bool) bool {
 				served.Add(1)
+				knob := &arForceHang
+				if cfg.shadow {
+					knob = &arForceShadowHang
+				}
+				if arForceTake(knob) {
+					rec.add(id, "FORCED HANG: no reply, no close", 0, 0, nil, "")
+					time.Sleep(arForceHangFor)
+					return true
+				}
 				n := cfg.n
 				if cfg.exec {
 					n = 0
@@ -393,6 +405,15 @@ func TestConnLossCloseAfterReadyIsComplete(t *testing.T) {
 // TestConnLossPartialReadyIsError: a reply cut inside CommandComplete or ReadyForQuery is
 // an error matching ErrClosed and io.ErrUnexpectedEOF.
 func TestConnLossPartialReadyIsError(t *testing.T) {
+	// stats counts, over the whole run, the plain clients that missed their reset
+	// and the driver calls the repair let pass; its line is logged once when the
+	// subtests are done, and only when something was counted.
+	var stats arShadowStats
+	t.Cleanup(func() {
+		if s := stats.summary(); s != "" {
+			t.Log(s)
+		}
+	})
 	for _, car := range arCarriers() {
 		for _, shape := range []string{"query", "queryRow", "exec", "txQueryCommit"} {
 			for _, ext := range []bool{false, true} {
@@ -410,6 +431,7 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								// hw records the iteration for the dump an iteration that
 								// hangs or fails prints; a passing one prints nothing.
 								hw := newHangWatch(name, i)
+								hw.rst = rst
 								cfg := arCfg{end: end, n: rn, rst: rst, exec: shape == "exec", delay: time.Duration(i) * 400 * time.Microsecond, rec: hw.log}
 								var served atomic.Int32
 								addr := startFakePG(t, arServer(t, cfg, &served))
@@ -420,6 +442,13 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								} else {
 									p = lossPool(t, addr, car.direct)
 								}
+								// A plain client with no driver in it is served beside the driver's
+								// call by a second fake server (celeris#1673): its misses are counted
+								// whether or not the driver's call hangs.
+								var sh *arShadow
+								if rst {
+									sh = startArShadow(t, cfg, shape == "exec", arShadowWait)
+								}
 								hw.arm(arCallTimeout, addr, func() string {
 									if db != nil {
 										return fmt.Sprintf("%+v", db.Stats())
@@ -427,8 +456,31 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 									return fmt.Sprintf("%+v", p.Stats())
 								})
 								rows, err := arRun(t, db, p, shape, ext, rn)
-								hw.finish(t, err, err == nil || errors.Is(err, context.DeadlineExceeded) ||
-									!errors.Is(err, ErrClosed) || !errors.Is(err, io.ErrUnexpectedEOF))
+								hw.returned(err)
+								if rst {
+									connlossCount.driverCalls.Add(1)
+									if errors.Is(err, context.DeadlineExceeded) {
+										connlossCount.driverHangs.Add(1)
+									}
+								}
+								if sh != nil {
+									r := sh.result()
+									stats.note(name, i, r)
+									connlossCount.shadowConns.Add(1)
+									if r.missed {
+										connlossCount.shadowMisses.Add(1)
+									}
+									hw.shadow, hw.shadowLog = &r, sh.log
+								}
+								if hw.finish(t, err, err == nil || errors.Is(err, context.DeadlineExceeded) ||
+									!errors.Is(err, ErrClosed) || !errors.Is(err, io.ErrUnexpectedEOF)) {
+									// The call ended by its context on a socket that had received no
+									// reset: counted, its line, block and warning printed by finish, and not
+									// a failure. Every other assertion on the call is unchanged.
+									stats.repairs.Add(1)
+									connlossCount.repaired.Add(1)
+									continue
+								}
 								if err == nil {
 									t.Fatalf("iter %d: nil error after %d rows: a reply cut at %s read as complete", i, rows, end)
 								}
