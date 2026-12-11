@@ -137,6 +137,8 @@ var workerMainOffsets = []struct {
 	{"dirtyHead", 1152},
 	{"hasBufReturns", 1160},
 	{"sendsPending", 1161},
+	{"wsPending", 1162},
+	{"wsBackoff", 1164},
 	{"h2Conns", 1168},
 	{"wakeFD", 1192},
 	{"h2PollArmed", 1200},

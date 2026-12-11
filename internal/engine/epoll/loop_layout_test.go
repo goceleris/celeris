@@ -110,6 +110,8 @@ var loopMainOffsets = []struct {
 	{"xferAskPending", 1064},
 	{"fdCapDrops", 1072},
 	{"fdCapWarned", 1080},
+	{"wsPending", 1081},
+	{"wsBackoff", 1082},
 	{"dirtyHead", 1088},
 	{"h2Conns", 1096},
 	{"h2cfg", 1120},
