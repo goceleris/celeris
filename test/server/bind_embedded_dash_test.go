@@ -2,6 +2,7 @@ package celeris_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/goceleris/celeris"
@@ -18,8 +19,10 @@ type DashFields struct {
 	Level int    `param:"level" query:"level" header:"x-level" form:"level" default:"1"`
 }
 
+// dashFields is DashFields as an unexported type.
 type dashFields struct {
-	Role string `param:"role" query:"role" header:"x-role" form:"role"`
+	Role  string `param:"role" query:"role" header:"x-role" form:"role"`
+	Level int    `param:"level" query:"level" header:"x-level" form:"level" default:"1"`
 }
 
 type DashNest struct {
@@ -98,6 +101,144 @@ func TestBindDashOnEmbeddedStruct(t *testing.T) {
 	}
 }
 
+// dashBinders are the four single-source binders and what each reads from
+// dashRequest.
+var dashBinders = []struct {
+	source string
+	bind   func(*celeris.Context, any) error
+	want   DashFields
+}{
+	{"param", (*celeris.Context).BindParams, DashFields{"param", 2}},
+	{"query", (*celeris.Context).BindQuery, DashFields{"query", 3}},
+	{"header", (*celeris.Context).BindHeader, DashFields{"header", 4}},
+	{"form", (*celeris.Context).BindForm, DashFields{"form", 5}},
+}
+
+const nilEmbedError = "cannot bind into the embedded pointer to unexported struct type"
+
+// An embedded struct with no tag binds from every source: by value, by pointer
+// (allocated for the value), and of an unexported type, by value or through a
+// pointer the caller has set. A nil pointer to an unexported type cannot be
+// set, and a request value for it is an error. None of this is changed by the
+// "-" rule.
+func TestBindUntaggedEmbeddedStructStillBinds(t *testing.T) {
+	for _, b := range dashBinders {
+		t.Run(b.source, func(t *testing.T) {
+			bind := func(v any) {
+				t.Helper()
+				if err := b.bind(dashRequest(t), v); err != nil {
+					t.Fatalf("%T: %v", v, err)
+				}
+			}
+
+			var value struct{ DashFields }
+			bind(&value)
+			if value.DashFields != b.want {
+				t.Errorf("by value: got %+v, want %+v", value.DashFields, b.want)
+			}
+
+			var pointer struct{ *DashFields }
+			bind(&pointer)
+			if pointer.DashFields == nil || *pointer.DashFields != b.want {
+				t.Errorf("by pointer: got %+v, want %+v", pointer.DashFields, b.want)
+			}
+
+			var unexported struct{ dashFields }
+			bind(&unexported)
+			if unexported.dashFields != dashFields(b.want) {
+				t.Errorf("unexported: got %+v, want %+v", unexported.dashFields, b.want)
+			}
+
+			set := struct{ *dashFields }{&dashFields{}}
+			bind(&set)
+			if *set.dashFields != dashFields(b.want) {
+				t.Errorf("unexported pointer, set: got %+v, want %+v", *set.dashFields, b.want)
+			}
+
+			var unset struct{ *dashFields }
+			err := b.bind(dashRequest(t), &unset)
+			if err == nil || !strings.Contains(err.Error(), nilEmbedError) || unset.dashFields != nil {
+				t.Errorf("unexported pointer, nil: err %v, pointer %v; want the error and nil", err, unset.dashFields)
+			}
+		})
+	}
+}
+
+// The same shapes with a "-" for two of the sources: those two set nothing,
+// allocate nothing and report nothing, and the other two bind as above.
+func TestBindDashOnPointerAndUnexportedEmbeds(t *testing.T) {
+	for _, b := range dashBinders {
+		t.Run(b.source, func(t *testing.T) {
+			excluded := b.source == "query" || b.source == "header"
+			want := b.want
+			if excluded {
+				want = DashFields{}
+			}
+			bind := func(v any) {
+				t.Helper()
+				if err := b.bind(dashRequest(t), v); err != nil {
+					t.Fatalf("%T: %v", v, err)
+				}
+			}
+
+			var pointer struct {
+				*DashFields `query:"-" header:"-"`
+			}
+			bind(&pointer)
+			switch {
+			case excluded && pointer.DashFields != nil:
+				t.Errorf("by pointer: allocated %+v, want nil", *pointer.DashFields)
+			case !excluded && (pointer.DashFields == nil || *pointer.DashFields != want):
+				t.Errorf("by pointer: got %+v, want %+v", pointer.DashFields, want)
+			}
+
+			var unexported struct {
+				dashFields `query:"-" header:"-"`
+			}
+			bind(&unexported)
+			if unexported.dashFields != dashFields(want) {
+				t.Errorf("unexported: got %+v, want %+v", unexported.dashFields, want)
+			}
+
+			var unset struct {
+				*dashFields `query:"-" header:"-"`
+			}
+			err := b.bind(dashRequest(t), &unset)
+			switch {
+			case excluded && err != nil:
+				t.Errorf("unexported pointer, nil, excluded: %v, want no error", err)
+			case !excluded && (err == nil || !strings.Contains(err.Error(), nilEmbedError)):
+				t.Errorf("unexported pointer, nil: err %v, want %q", err, nilEmbedError)
+			}
+			if unset.dashFields != nil {
+				t.Errorf("unexported pointer, nil: now %+v", *unset.dashFields)
+			}
+		})
+	}
+}
+
+// A request that names none of the keys: the default reaches an embedded
+// struct with no tag, and not one the source is excluded from.
+func TestBindDashOnEmbeddedStructDefaults(t *testing.T) {
+	ctx, _ := celeristest.NewContextT(t, "GET", "/x")
+	var plain struct{ *DashFields }
+	if err := ctx.BindQuery(&plain); err != nil {
+		t.Fatal(err)
+	}
+	if plain.DashFields == nil || plain.Level != 1 {
+		t.Errorf("untagged: got %+v, want the default Level 1", plain.DashFields)
+	}
+	var dashed struct {
+		*DashFields `query:"-"`
+	}
+	if err := ctx.BindQuery(&dashed); err != nil {
+		t.Fatal(err)
+	}
+	if dashed.DashFields != nil {
+		t.Errorf("excluded: allocated %+v, want nil", *dashed.DashFields)
+	}
+}
+
 // BindAll applies the same rule source by source.
 func TestBindAllDashOnEmbeddedStruct(t *testing.T) {
 	t.Run("one source excluded", func(t *testing.T) {
@@ -137,31 +278,9 @@ func TestBindAllDashOnEmbeddedStruct(t *testing.T) {
 	})
 }
 
-// The shapes an embedded struct comes in: by pointer, unexported, nested, and
-// with a tag option after the "-".
+// What else can sit behind the "-": a nested embed, a tag with an option, and
+// the controls that must still bind.
 func TestBindDashOnEmbeddedStructShapes(t *testing.T) {
-	t.Run("pointer stays nil", func(t *testing.T) {
-		var v struct {
-			*DashFields `query:"-"`
-		}
-		if err := dashRequest(t).BindQuery(&v); err != nil {
-			t.Fatal(err)
-		}
-		if v.DashFields != nil {
-			t.Errorf("allocated %+v, want nil", *v.DashFields)
-		}
-	})
-	t.Run("unexported", func(t *testing.T) {
-		var v struct {
-			dashFields `query:"-"`
-		}
-		if err := dashRequest(t).BindQuery(&v); err != nil {
-			t.Fatal(err)
-		}
-		if v.Role != "" {
-			t.Errorf("Role = %q, want it left empty", v.Role)
-		}
-	})
 	t.Run("everything below it", func(t *testing.T) {
 		var v struct {
 			DashNest `query:"-"`
@@ -263,8 +382,8 @@ func TestBindDashOnEmbeddedStructOtherPath(t *testing.T) {
 		if v.DashFields != (DashFields{}) {
 			t.Errorf("excluded embed: got %+v, want the zero value", v.DashFields)
 		}
-		if want := (DashFields{"query", 3}); v.DashDeep.DashNest.DashFields != want {
-			t.Errorf("deeper path: got %+v, want %+v", v.DashDeep.DashNest.DashFields, want)
+		if want := (DashFields{"query", 3}); v.DashNest.DashFields != want {
+			t.Errorf("deeper path: got %+v, want %+v", v.DashNest.DashFields, want)
 		}
 	})
 	t.Run("cycle", func(t *testing.T) {
