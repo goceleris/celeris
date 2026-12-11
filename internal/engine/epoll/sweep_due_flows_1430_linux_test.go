@@ -129,6 +129,10 @@ var startSites1430 = []startSite1430{
 		why: "restarts a drain that is running when the peer took bytes: only later; the walk rearms for as long as it is set"},
 	{fn: "noteClosingAcked", field: "closeSince", kind: "sweep",
 		why: "in the sweep: the peer's acknowledged bytes restart the drain at the look"},
+	{fn: "beginLinger", field: "closeSince", kind: "hook", dues: []string{"lowerNextDue"},
+		why: "a lingering close (celeris#1695) with no drain clock yet: its delivery is dated from here, and its first look is owed lingerPoll on"},
+	{fn: "lingerAtShutdown", field: "closeSince", kind: "sweep",
+		why: "the shutdown's linger stage (celeris#1695), after the run loop: no sweep runs any more, and the stage's own poll loop looks at the conn (lingerStep)"},
 	{fn: "detachedStalled", field: "closeSince", kind: "pinned",
 		why: "the stall clock of a detached conn: the loop holds a detached conn, so sweepDue never skips it (checked below)"},
 
@@ -137,6 +141,7 @@ var startSites1430 = []startSite1430{
 	{fn: "noteClosingAcked", field: "closeSampled", kind: "sweep", why: "in the sweep: the drain's sample, taken at the look the walk rearms"},
 	{fn: "detachedStalled", field: "closeSampled", kind: "sweep", why: "in the sweep: the stall's sample, taken at the look the detached branch rearms"},
 	{fn: "parkedBelowRate", field: "closeSampled", kind: "sweep", why: "in the sweep: the write-rate window's sample, at the look the write branch rearms"},
+	{fn: "lingerStep", field: "drainDeadline", kind: "sweep", why: "in the sweep (and the shutdown's linger stage): the end of a lingering close's 500 ms (celeris#1695), which lingerStep returns as the next look"},
 	{fn: "checkTimeouts", field: "drainDeadline", kind: "sweep", why: "in the sweep: the grace of a detached connection's reap, rearmed by the detached branch"},
 
 	// The idle and read clock: an event, dated by the walk that follows.

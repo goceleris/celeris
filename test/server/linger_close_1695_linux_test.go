@@ -118,6 +118,30 @@ func (r slowReaderLinger1695) Read(p []byte) (int, error) {
 	return r.c.Read(p[:min(len(p), 16<<10)])
 }
 
+// keepSending1695 writes a small request to c every 50 ms until the returned
+// stop is called, ignoring write errors: a client that keeps sending while it
+// reads. Whatever the engine does with the first ones (reads and answers them,
+// or leaves them unread), the later ones arrive while the server is closing,
+// and without the linger the close finds them unread and resets.
+func keepSending1695(c net.Conn) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-tick.C:
+				_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+				_, _ = io.WriteString(c, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n")
+			}
+		}
+	}()
+	return func() { close(quit); <-done }
+}
+
 // readWholeThenEOF1695 reads one response from br and then the end of the
 // stream: it fails t unless the response is whole (status 200, want bytes of
 // body) and the stream then ends cleanly. A reset (ECONNRESET), anywhere, is a
@@ -165,7 +189,9 @@ func TestLingerServerCloseLargeBody1695(t *testing.T) {
 				if _, err := io.WriteString(c, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 					t.Fatalf("follow-up write: %v", err)
 				}
+				stop := keepSending1695(c)
 				head := readWholeThenEOF1695(t, br, lingerBody1695)
+				stop()
 				if !strings.Contains(strings.ToLower(head), "connection: close") {
 					t.Errorf("the head does not say connection: close: %q", head)
 				}
@@ -234,7 +260,9 @@ func TestLingerShutdownMidDownload1695(t *testing.T) {
 				}()
 				time.Sleep(100 * time.Millisecond)
 				_, _ = io.WriteString(c, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n")
+				stop := keepSending1695(c)
 				readWholeThenEOF1695(t, br, lingerBody1695)
+				stop()
 				_ = c.Close()
 				select {
 				case err := <-shut:

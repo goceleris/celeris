@@ -47,6 +47,9 @@ const lingerMaxBytes = 256 << 10
 // (EPOLLRDHUP) long before; the sweep is not held at its floor for them.
 const lingerPoll = 100 * time.Millisecond
 
+// lingerPollNanos is lingerPoll for the mono clock's arithmetic.
+const lingerPollNanos = int64(lingerPoll)
+
 // beginLinger starts the lingering close of cs, an HTTP/1 conn whose response
 // has all reached the kernel and whose protocol state closeConn has torn down:
 // SHUT_WR (the client sees the end of the response at once, as before), then
@@ -81,13 +84,14 @@ func (l *Loop) beginLinger(cs *connState) bool {
 		cs.closeSince = now
 		cs.closeAckedKnown = false
 		cs.closeSampled = 0
+		l.lowerNextDue(now + lingerPollNanos)
 	}
 	// Reused while lingering (both idle on a closing HTTP/1 conn):
 	// drainDeadline is when lingerTime ends once the send queue is empty,
 	// closePending the bytes discarded so far.
 	cs.drainDeadline = 0
 	cs.closePending = 0
-	l.lowerNextDue(now + int64(lingerPoll))
+	l.lowerNextDue(now + lingerPollNanos)
 	return true
 }
 
@@ -116,7 +120,9 @@ func (l *Loop) lingerStep(cs *connState, now int64) (done bool, next int64) {
 		if now >= cs.drainDeadline {
 			return true, 0
 		}
-		return false, cs.drainDeadline
+		// Looked at every lingerPoll meanwhile, so the byte bound ends a
+		// client that keeps sending before the time bound does.
+		return false, min(cs.drainDeadline, now+lingerPollNanos)
 	}
 	bound := l.closingDrainBound()
 	if time.Duration(now-cs.closeSampled) >= bound/4 ||
@@ -126,7 +132,7 @@ func (l *Loop) lingerStep(cs *connState, now int64) (done bool, next int64) {
 	if time.Duration(now-cs.closeSince) > bound {
 		return true, 0
 	}
-	return false, now + int64(lingerPoll)
+	return false, now + lingerPollNanos
 }
 
 // lingerDiscard reads and discards what the peer of a lingering conn has sent,

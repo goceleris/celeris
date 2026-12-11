@@ -1749,7 +1749,11 @@ func (w *Worker) runLoop(ctx context.Context) {
 					w.stopAccepting(ctx)
 				}
 				if end, bounded := w.drainEnd(w.shutdownDrainStart, shutdownSendDrainNanos); bounded && now > end {
-					w.noteSendDrainGaveUp(now - w.shutdownDrainStart)
+					if !done {
+						// Not the linger stage (celeris#1695): every send had
+						// finished when it began.
+						w.noteSendDrainGaveUp(now - w.shutdownDrainStart)
+					}
 					w.shutdown()
 					return
 				}
@@ -8344,11 +8348,11 @@ func (w *Worker) checkTimeouts() {
 		if cs.transplantHold && !cs.closing {
 			w.rescueHold(cs)
 		}
-		if cs.closing && cs.linger == lingerActive {
-			w.sweepLinger(fd, cs, now) // a lingering close's own look (celeris#1695)
-			continue
-		}
 		if cs.closing {
+			if cs.linger == lingerActive {
+				w.sweepLinger(fd, cs, now) // a lingering close's own look (celeris#1695)
+				continue
+			}
 			// The peer's acknowledged bytes are progress as much as a SEND
 			// completion that sent some (celeris#884 item 52). Read before
 			// the bound is tested: growth restamps the clock.
