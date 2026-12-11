@@ -3,6 +3,7 @@
 package swaptest
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,7 @@ func Start(tb testing.TB, a, b string) (stop func() int64) {
 			count.Add(1)
 			// A busy wait: a sleep this short lasts far longer than asked.
 			for t := time.Now(); time.Since(t) < time.Duration(i%37)*time.Microsecond; {
+				runtime.Gosched()
 			}
 		}
 	})
