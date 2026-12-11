@@ -124,8 +124,8 @@ type router struct {
 	// and any NotFound / MethodNotAllowed handler, which can block, so it
 	// starts inline and is promoted, under unmatchedAdaptiveKey, once an
 	// inline run is observed to block. Set by buildUnmatchedChains when the
-	// server default is async and that chain runs more than the built-in
-	// answer; read-only while serving.
+	// server default is async or a route is (celeris#886) and that chain runs
+	// more than the built-in answer; read-only while serving.
 	unmatchedAdaptive bool
 	// promoted records adaptive fullPaths that have been promoted to async
 	// after sustained blocking inline runs. sync.Map: concurrent reads on the
@@ -316,12 +316,12 @@ func (r *Route) Async() *Route {
 // HTTP/1.1 the native engines close that connection and log an Error; on
 // HTTP/2 the stream gets no answer and nothing is logged). Marking routes
 // does not cover a request that matches no route: its global middleware and
-// its NotFound or MethodNotAllowed handler run inline whatever the routes are
-// marked (see [Config.AsyncHandlers]), and a Goexit in them ends the loop the
-// same way. The [Std] engine runs each request on its own goroutine, where a
-// Goexit ends that request's goroutine (net/http closes an HTTP/1.1
-// connection). Panics are different: the router answers a panic in a handler
-// with a 500.
+// its NotFound or MethodNotAllowed handler run inline, at least until a run of
+// them blocks (see [Config.AsyncHandlers]), and a Goexit in an inline run ends
+// the loop the same way. The [Std] engine runs each request on its own
+// goroutine, where a Goexit ends that request's goroutine (net/http closes an
+// HTTP/1.1 connection). Panics are different: the router answers a panic in a
+// handler with a 500.
 func (r *Route) Sync() *Route {
 	return r.setAsync(false)
 }
@@ -466,8 +466,8 @@ func (r *router) recordInlineRun(fullPath string, slow bool) {
 		// has no .Async() opt-out as a route has. A settled key would run
 		// that request inline on the engine worker until the re-opener
 		// happened to time it, so the unmatched key stays on the timed path:
-		// about two clock reads per unmatched request under AsyncHandlers
-		// with a chain that does more than the built-in answer.
+		// about two clock reads per unmatched request where that chain is
+		// adaptive (router.unmatchedAdaptive).
 		if fullPath == unmatchedAdaptiveKey {
 			return
 		}
@@ -677,7 +677,9 @@ func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, 
 // hasAsyncRoutes reports whether any registered route, or the unmatched
 // chain (unmatchedAdaptive), can resolve to async dispatch. The engine uses
 // this (OR'd with the server default) to decide whether to wire up the async
-// dispatch infrastructure at all.
+// dispatch infrastructure at all. The count is tested first on purpose: Start
+// writes unmatchedAdaptive under the sync default only when the count is not
+// zero, while Server.AsyncHandlers may be reading (buildUnmatchedChains).
 func (r *router) hasAsyncRoutes() bool {
 	return r.asyncRouteCount > 0 || r.unmatchedAdaptive
 }
@@ -700,8 +702,8 @@ func (r *router) unmatchedPromoted() bool {
 // common async-annotated case, e.g. /api/...) resolve via the O(1) static
 // map with zero allocation; parameterised routes pay a scratch Params walk.
 // When no route matches, the request runs the unmatched chain, which is
-// dispatched like a route inheriting the server default (unmatchedPromoted,
-// celeris#852).
+// dispatched adaptively where the server dispatches async at all
+// (unmatchedPromoted, celeris#852, celeris#886).
 func (r *router) routeAsync(method, path string) bool {
 	idx := methodIndex(method)
 	if idx >= 0 {

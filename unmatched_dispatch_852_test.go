@@ -16,10 +16,11 @@ import (
 
 // celeris#852, dispatch: an unmatched request runs the global middleware (and
 // any NotFound / MethodNotAllowed handler), which can block as a route's
-// chain can. Under the AsyncHandlers default it is dispatched like a route
-// that inherits that default: inline until a run of its chain blocks, then
-// async, for 404s, 405s and the automatic OPTIONS answer alike. Without the
-// default it runs inline, as such a route does.
+// chain can. Where the server dispatches async at all (the AsyncHandlers
+// default, or, since celeris#886, any .Async() route under the sync default)
+// it is dispatched adaptively: inline until a run of its chain blocks, then
+// async, for 404s, 405s and the automatic OPTIONS answer alike. On a server
+// with neither it runs inline.
 
 // startStd852 starts s on the std engine (Start builds the unmatched chains
 // and decides their dispatch, as on every engine) and returns its base URL
@@ -88,10 +89,10 @@ func get852(t *testing.T, cl *http.Client, method, url string) int {
 // TestUnmatchedDispatchedLikeDefaultRoute852: after one unmatched request
 // whose chain blocked (5 ms, over adaptiveBlockingThreshold), routeAsync, the
 // engines' inline-or-async decision (H1 per request, H2 per stream), answers
-// true for every unmatched request when the server default is async, and
-// false when it is not; routed requests are decided as before. Fast runs do
-// not promote. (The startup probe, GET /ready-852, is itself an unmatched
-// request: fast.)
+// true for every unmatched request when the server default is async or a
+// route is .Async() (celeris#886), and false when neither is so; routed
+// requests are decided as before. Fast runs do not promote. (The startup
+// probe, GET /ready-852, is itself an unmatched request: fast.)
 func TestUnmatchedDispatchedLikeDefaultRoute852(t *testing.T) {
 	block := func(c *Context) {
 		if c.Path() == "/block" {
@@ -108,12 +109,15 @@ func TestUnmatchedDispatchedLikeDefaultRoute852(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		async        bool // Config.AsyncHandlers
+		asyncRoute   bool // an .Async() route, GET /db
 		blocker      string
 		wantPromoted bool
 	}{
-		{"async-default/global-middleware-blocks", true, "middleware", true},
-		{"async-default/notfound-handler-blocks", true, "notfound", true},
-		{"sync-default/global-middleware-blocks", false, "middleware", false},
+		{"async-default/global-middleware-blocks", true, true, "middleware", true},
+		{"async-default/notfound-handler-blocks", true, true, "notfound", true},
+		{"sync-default/async-route/global-middleware-blocks", false, true, "middleware", true},
+		{"sync-default/async-route/notfound-handler-blocks", false, true, "notfound", true},
+		{"sync-default/no-async-route/global-middleware-blocks", false, false, "middleware", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newServer := func() (*router, string, *http.Client) {
@@ -124,7 +128,9 @@ func TestUnmatchedDispatchedLikeDefaultRoute852(t *testing.T) {
 					s.NotFound(func(c *Context) error { block(c); return c.String(404, "nf") })
 				}
 				s.GET("/ping", func(c *Context) error { return c.String(200, "pong") })
-				s.GET("/db", func(c *Context) error { return c.String(200, "db") }).Async()
+				if tc.asyncRoute {
+					s.GET("/db", func(c *Context) error { return c.String(200, "db") }).Async()
+				}
 				base, cl := startStd852(t, s)
 				return s.router, base, cl
 			}
@@ -169,6 +175,9 @@ func TestUnmatchedDispatchedLikeDefaultRoute852(t *testing.T) {
 				method, path string
 				want         bool
 			}{{"GET", "/ping", false}, {"HEAD", "/ping", false}, {"GET", "/db", true}} {
+				if rq.path == "/db" && !tc.asyncRoute {
+					continue
+				}
 				if got := rt.routeAsync(rq.method, rq.path); got != rq.want {
 					t.Errorf("routed: routeAsync(%s %s) = %v, want %v", rq.method, rq.path, got, rq.want)
 				}
@@ -235,25 +244,31 @@ func TestUnmatchedBuiltinAnswerNotTimed852(t *testing.T) {
 
 // TestAsyncHandlersReadWhileStarting852: a driver opened WithEngine(srv)
 // calls Server.AsyncHandlers first, possibly while Start runs on another
-// goroutine with nothing ordering the two. With the sync default that call
-// reads router.unmatchedAdaptive, so Start must not write it then; with the
-// async default it returns before reading it. No route is registered, as an
-// async one would answer hasAsyncRoutes before the flag is read. Under -race
-// a write by Start is a DATA RACE report, which fails the test.
+// goroutine with nothing ordering the two. With the sync default and no async
+// route that call reads router.unmatchedAdaptive, so Start must not write it
+// then; with the async default, or with an async route (celeris#886: Start
+// writes the flag then), it returns before reading it. Under -race a read that
+// races Start's write is a DATA RACE report, which fails the test.
 func TestAsyncHandlersReadWhileStarting852(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		async bool // Config.AsyncHandlers
 		mw    bool // a global middleware
+		route bool // an .Async() route
+		want  bool // AsyncHandlers()
 	}{
-		{"sync-default", false, false},
-		{"sync-default/global-middleware", false, true},
-		{"async-default/global-middleware", true, true},
+		{"sync-default", false, false, false, false},
+		{"sync-default/global-middleware", false, true, false, false},
+		{"sync-default/async-route/global-middleware", false, true, true, true},
+		{"async-default/global-middleware", true, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := New(Config{Engine: Std, AsyncHandlers: tc.async})
 			if tc.mw {
 				s.Use(func(c *Context) error { return c.Next() })
+			}
+			if tc.route {
+				s.GET("/db", func(c *Context) error { return nil }).Async()
 			}
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -263,8 +278,8 @@ func TestAsyncHandlersReadWhileStarting852(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- s.StartWithListenerAndContext(ctx, ln) }()
 			for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
-				if got := s.AsyncHandlers(); got != tc.async {
-					t.Errorf("AsyncHandlers() = %v during Start, want %v", got, tc.async)
+				if got := s.AsyncHandlers(); got != tc.want {
+					t.Errorf("AsyncHandlers() = %v during Start, want %v", got, tc.want)
 					break
 				}
 			}

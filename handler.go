@@ -57,20 +57,24 @@ func newOptionsChain(middleware []HandlerFunc) []HandlerFunc {
 // unmatched requests too, whether or not a NotFound / MethodNotAllowed
 // handler is set (celeris#852).
 //
-// Under the AsyncHandlers default those chains can block an engine worker as
-// a route's can, so when they run more than the built-in answer an
-// unmatched request is dispatched like a route inheriting that default:
-// inline until a run blocks, then async (router.unmatchedAdaptive). Without
-// that, every 404 from a blocking global middleware (a remote session store,
-// an auth upstream) would stall the worker and every connection on it.
+// Those chains can block an engine worker as a route's can. So where the
+// server dispatches async at all (the AsyncHandlers default, or a route that is
+// .Async() under the sync default, celeris#886) and they run more than the
+// built-in answer, an unmatched request is dispatched adaptively: inline until
+// a run blocks, then async (router.unmatchedAdaptive). Without that, every 404
+// from a blocking global middleware (a remote session store, an auth upstream)
+// would stall the worker and every connection on it, and it has no .Async()
+// mark to carry.
 func (a *routerAdapter) buildUnmatchedChains() {
 	s := a.server
 	a.notFoundChain = newUnmatchedChain(s.middleware, s.notFoundHandler, builtinNotFound)
 	a.methodNotAllowedChain = newMethodNotAllowedChain(s.middleware, s.methodNotAllowedHandler)
-	// Written only when true: Server.AsyncHandlers, which a driver opened
-	// WithEngine may call while Start runs, reads the flag only when the
-	// default is sync, and then nothing writes it.
-	if s.router.defaultAsync &&
+	// Written only when true, and only when the default is async or a route is:
+	// Server.AsyncHandlers, which a driver opened WithEngine may call while
+	// Start runs, reads the flag only when neither is so (it returns on the
+	// config flag, and hasAsyncRoutes tests asyncRouteCount before the flag),
+	// and then nothing writes it.
+	if (s.router.defaultAsync || s.router.asyncRouteCount > 0) &&
 		(len(s.middleware) > 0 || s.notFoundHandler != nil || s.methodNotAllowedHandler != nil) {
 		s.router.unmatchedAdaptive = true
 	}
