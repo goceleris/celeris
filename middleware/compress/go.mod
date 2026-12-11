@@ -3,14 +3,14 @@ module github.com/goceleris/celeris/middleware/compress
 go 1.27.4
 
 require (
-	github.com/andybalholm/brotli v1.2.7
+	github.com/andybalholm/brotli v1.3.0
 	github.com/goceleris/celeris v1.5.11
-	github.com/klauspost/compress v1.20.3
+	github.com/klauspost/compress v1.20.5
 )
 
 require (
 	golang.org/x/net v0.64.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
 
