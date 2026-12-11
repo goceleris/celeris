@@ -1327,6 +1327,17 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // This enables zero-downtime restarts via socket inheritance (e.g., passing
 // the listener FD to a child process via environment variable).
 //
+// Which listeners: the std engine serves any [net.Listener], wrappers
+// included, so a listener from [crypto/tls.NewListener] gives HTTPS. The
+// epoll, io_uring and adaptive engines (adaptive is the default on Linux)
+// serve the raw TCP socket only, and accept only a *[net.TCPListener], the
+// type [net.Listen] and [net.FileListener] return for TCP: they take its
+// address and never call its Accept. Any other type (a TLS listener, a
+// connection limit or PROXY protocol wrapper, a type that embeds
+// *net.TCPListener, a unix socket) is refused before the server starts, with
+// an error that names the type, and the listener is closed. Socket options set
+// on a *net.TCPListener are not carried over to the engine's own sockets.
+//
 // Listener ownership: on the std engine, the supplied listener is used
 // directly. On the native engines (epoll, io_uring), the address is
 // extracted from ln and the listener is closed so the engine workers can
@@ -1344,9 +1355,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 //
 // On the adaptive engine (the default on Linux) the listener goes to whichever
 // sub-engine starts, and a later switch binds the second sub-engine to that
-// same address; ln must therefore be a TCP listener, and the server keeps
-// serving on ln's port across the switch. [Config.Addr] is ignored in favour
-// of ln's address.
+// same address, so the server keeps serving on ln's port across the switch.
+// [Config.Addr] is ignored in favour of ln's address.
 //
 // On the native engines the address is checked after ln is closed, as for
 // [Server.Start]: when another socket still listens on it, the start fails
