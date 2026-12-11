@@ -250,9 +250,11 @@ func serveOS(c *celeris.Context, cleanRoot, filePath, index string, browse, spa 
 		return c.Next()
 	}
 
-	// The Root of this request's lookups. A symlink in its own path is the
-	// operator's and is followed, at most once per request; below it no
-	// symlink is followed unchecked (see rootfs.Base).
+	// The Root for this request's single-call lookups. A symlink in its own
+	// path is the operator's and is followed: the handle that takes is opened
+	// at most once and closed with the request. Below it no symlink is
+	// followed unchecked (see rootfs.Base). resolvesInside's resolving branch
+	// and FileFromDir resolve the Root again for themselves.
 	root := rootfs.Base{Dir: cleanRoot}
 	defer root.Close()
 
