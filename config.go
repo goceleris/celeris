@@ -164,7 +164,17 @@ type Config struct {
 	// count is honoured and never left unpinned: the extra loops wrap
 	// round-robin over the non-little CPUs, each pinned, so the CPUs that get a
 	// second loop (4 of 8 for Workers 12) take about twice the connections of
-	// the others, which get one. On io_uring a count is still capped by
+	// the others, which get one. With Workers not set, new connections are
+	// also shared among those loops in proportion to the capacity of each
+	// loop's CPU, where the kernel alone would spread them evenly: a classic
+	// BPF program on the address's SO_REUSEPORT group (SO_ATTACH_REUSEPORT_CBPF,
+	// no privilege needed, Linux 4.6 or later) picks loop i with probability
+	// w_i / sum(w), w_i being the capacity of loop i's CPU divided by the loops
+	// on that CPU. It is not attached on a host whose CPUs are alike or that
+	// exports no capacity, with a Workers you set, or with [Config.ReusePort]
+	// (the group may then hold another process's listeners); when it cannot
+	// be attached the even spread stays and the engine logs one line saying
+	// why. On io_uring a count is still capped by
 	// RLIMIT_MEMLOCK. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and

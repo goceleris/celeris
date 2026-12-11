@@ -117,6 +117,10 @@ func (p CPUPlan) Truncate(n int, why string) CPUPlan {
 	}
 	q := p
 	q.CPUs = slices.Clone(p.CPUs[:n])
+	if p.Capacity == CapacityDiffer {
+		// The loops left may all sit on CPUs of one capacity: nothing to weigh.
+		q.Capacity, q.Capacities = capacityStateOf(subMap(p.Capacities, q.CPUs))
+	}
 	if q.Note != "" {
 		q.Note += fmt.Sprintf("; only %d of the %d planned loops start (%s)", n, len(p.CPUs), why)
 	}
@@ -154,6 +158,11 @@ func (p CPUPlan) Truncate(n int, why string) CPUPlan {
 // Any read error means "homogeneous"; the plan then is what a host without
 // the information gets.
 //
+// On a host with little CPUs, with numWorkers not set by the user, the plan
+// also carries the capacities of the CPUs its loops are pinned to (Capacity
+// and Capacities), by which the engines weigh new connections among the loops
+// (internal/capweight). They never change which CPU a loop is pinned to.
+//
 // PlanWorkerCPUs does not know where the server listens and so never applies
 // the rx-port rule; the engines call [PlanWorkerCPUsFor].
 func PlanWorkerCPUs(numWorkers int, explicit bool) CPUPlan {
@@ -171,7 +180,7 @@ func PlanWorkerCPUs(numWorkers int, explicit bool) CPUPlan {
 func PlanWorkerCPUsFor(numWorkers int, explicit bool, addr string) CPUPlan {
 	src := planSource{
 		allowed:  schedAllowedCPUs,
-		cpuDir:   "/sys/devices/system/cpu",
+		cpuDir:   cpuSysDir(),
 		cpuinfo:  "/proc/cpuinfo",
 		nodeCPUs: nil,
 	}
@@ -283,6 +292,12 @@ func planWorkerCPUs(numWorkers int, explicit bool, src planSource) CPUPlan {
 		loops = numWorkers
 	}
 	plan.CPUs = spread(loops, cands, src.nodeCPUs)
+	if !explicit {
+		// What the engines weigh new connections by: the capacities of the
+		// CPUs that hold a loop. Read, never used to place a loop.
+		caps, ok := readCapacities(src.cpuDir, allowed)
+		plan.Capacity, plan.Capacities = loopCapacities(caps, ok, plan.CPUs)
+	}
 	switch {
 	case loops > len(cands):
 		plan.Note = fmt.Sprintf("heterogeneous CPU capacities (%s): the little CPUs %s are avoided; "+
@@ -305,6 +320,17 @@ func planWorkerCPUs(numWorkers int, explicit bool, src planSource) CPUPlan {
 		plan.Note += "; " + f.Sentence()
 	}
 	return plan
+}
+
+// subMap returns the entries of m whose key is in keys.
+func subMap(m map[int]int, keys []int) map[int]int {
+	out := make(map[int]int, len(keys))
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // spread picks numWorkers CPUs out of cands, taking the CPUs of the host's
