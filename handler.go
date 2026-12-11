@@ -74,7 +74,7 @@ func (a *routerAdapter) buildUnmatchedChains() {
 	// Start runs, reads the flag only when neither is so (it returns on the
 	// config flag, and hasAsyncRoutes tests asyncRouteCount before the flag),
 	// and then nothing writes it.
-	if (s.router.defaultAsync || s.router.asyncRouteCount > 0) &&
+	if (s.router.defaultAsync || (rows56ctlOn && s.router.asyncRouteCount > 0)) &&
 		(len(s.middleware) > 0 || s.notFoundHandler != nil || s.methodNotAllowedHandler != nil) {
 		s.router.unmatchedAdaptive = true
 	}
@@ -390,11 +390,18 @@ func emptyAnswerHeaders(c *Context, head bool) [][2]string {
 // after a detach that left the loop (hook): the stream is not read then, and
 // the caller does not classify the latter.
 func ownRunTime(c *Context, s *stream.Stream, hook bool, dur time.Duration) time.Duration {
-	if dur <= adaptivePromoteThreshold || c.hijacked || (c.detached && hook) {
+	if dur <= adaptivePromoteThreshold || c.hijacked || (c.detached && hook) || !rows56ctlOn {
 		return dur
 	}
 	return dur - s.SendWaited()
 }
+
+// rows56ctlOn is never set. THROWAWAY, not for merge: the placement control of
+// the cost read of celeris#1689 and celeris#1690. The code of both is compiled
+// in and their behaviour is switched off: a long timed run keeps its whole
+// duration (ownRunTime), and the unmatched chain is adaptive only under the
+// async default (buildUnmatchedChains).
+var rows56ctlOn bool
 
 // adaptivePromoteThreshold is the inline handler duration that counts as a
 // "slow" run for adaptive promotion (celeris#356). A non-blocking handler —
