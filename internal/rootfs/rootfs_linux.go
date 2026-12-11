@@ -25,11 +25,11 @@ const noLinks = unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 // on goes through os.Root.
 var openat2Off atomic.Bool
 
-// fastOpen opens name below dir in one openat2 call that follows no symlink.
+// fastOpen opens name below b with openat2, following no symlink below b.
 // answered false means the call has no answer and os.Root must be asked.
-func fastOpen(dir, name string) (f *os.File, answered bool, err error) {
-	full := filepath.Join(dir, name)
-	fd, err := openat2(full, openFlags)
+func fastOpen(b *Base, name string) (f *os.File, answered bool, err error) {
+	full := filepath.Join(b.Dir, name)
+	fd, err := b.openNoLinks(full, name, openFlags)
 	switch err {
 	case nil:
 		return os.NewFile(uintptr(fd), full), true, nil
@@ -41,11 +41,11 @@ func fastOpen(dir, name string) (f *os.File, answered bool, err error) {
 }
 
 // fastStat is fastOpen with O_PATH and a fstat of the descriptor.
-func fastStat(dir, name string) (info Info, answered bool, err error) {
-	full := filepath.Join(dir, name)
+func fastStat(b *Base, name string) (info Info, answered bool, err error) {
+	full := filepath.Join(b.Dir, name)
 	// O_NOFOLLOW is not set: with O_PATH it would return a descriptor for a
 	// final symlink itself where RESOLVE_NO_SYMLINKS refuses it.
-	fd, err := openat2(full, unix.O_PATH)
+	fd, err := b.openNoLinks(full, name, unix.O_PATH)
 	switch err {
 	case nil:
 	case unix.ENOENT, unix.ENOTDIR:
@@ -62,15 +62,36 @@ func fastStat(dir, name string) (info Info, answered bool, err error) {
 	return Info{Mode: fileMode(st.Mode), Size: st.Size, ModTime: time.Unix(st.Mtim.Unix())}, true, nil
 }
 
-// openat2 opens path with every symlink refused. ENOSYS and EPERM turn it off
-// for the life of the process.
-func openat2(path string, flags int) (int, error) {
+// openNoLinks opens name below b, following no symlink below b: full, the whole
+// path, while b has no handle, and name beneath the handle once it has one.
+func (b *Base) openNoLinks(full, name string, flags int) (int, error) {
+	dirfd, path := b.at(full, name)
+	fd, err := openat2(dirfd, path, flags)
+	if b.retry(name, err) {
+		dirfd, path = b.at(full, name)
+		fd, err = openat2(dirfd, path, flags)
+	}
+	return fd, err
+}
+
+// openDir opens a base directory, following its symlinks.
+func openDir(dir string) (int, error) {
+	return unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+}
+
+// openat2 opens path, taken from dirfd, with every symlink in it refused.
+// Beneath a handle it also refuses to leave it. ENOSYS and EPERM turn openat2
+// off for the life of the process.
+func openat2(dirfd int, path string, flags int) (int, error) {
 	if openat2Off.Load() {
 		return -1, unix.ENOSYS
 	}
 	how := unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Resolve: noLinks}
+	if dirfd != unix.AT_FDCWD {
+		how.Resolve |= unix.RESOLVE_BENEATH
+	}
 	for {
-		fd, err := unix.Openat2(unix.AT_FDCWD, path, &how)
+		fd, err := unix.Openat2(dirfd, path, &how)
 		switch err {
 		case unix.EINTR:
 			continue

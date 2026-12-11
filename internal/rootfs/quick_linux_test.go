@@ -14,10 +14,10 @@ func hasFast() bool { return !openat2Off.Load() }
 // test.
 func TestOpenat2IsUsed(t *testing.T) {
 	root, _ := tree(t)
-	if _, answered, err := fastStat(root, "a/b/f.txt"); !answered || err != nil {
+	if _, answered, err := fastStat(base(t, root), "a/b/f.txt"); !answered || err != nil {
 		t.Errorf("openat2 did not answer for a plain file (answered %v, %v): not available on this kernel, or filtered", answered, err)
 	}
-	if got, err := content(mustAnswer(t)(fastOpen(root, "a/b/f.txt"))); err != nil || got != "inside" {
+	if got, err := content(mustAnswer(t)(fastOpen(base(t, root), "a/b/f.txt"))); err != nil || got != "inside" {
 		t.Errorf("fastOpen = %q, %v", got, err)
 	}
 }
@@ -32,7 +32,7 @@ func TestWithoutOpenat2(t *testing.T) {
 	symlink(t, "b", filepath.Join(root, "a", "link-b"))
 	symlink(t, filepath.Join(root, "a", "b"), filepath.Join(root, "abs-b"))
 	symlink(t, outside, filepath.Join(root, "dir-out"))
-	if _, answered, _ := fastOpen(root, "a/b/f.txt"); answered {
+	if _, answered, _ := fastOpen(base(t, root), "a/b/f.txt"); answered {
 		t.Error("fastOpen answered without openat2")
 	}
 	for _, c := range []struct{ requested, resolved string }{

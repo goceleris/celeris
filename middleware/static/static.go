@@ -250,8 +250,14 @@ func serveOS(c *celeris.Context, cleanRoot, filePath, index string, browse, spa 
 		return c.Next()
 	}
 
+	// The Root of this request's lookups. A symlink in its own path is the
+	// operator's and is followed, at most once per request; below it no
+	// symlink is followed unchecked (see rootfs.Base).
+	root := rootfs.Base{Dir: cleanRoot}
+	defer root.Close()
+
 	conditional := c.Header("if-none-match") != "" || c.Header("if-modified-since") != ""
-	info, contained, err := lookup(conditional, cleanRoot, fullPath)
+	info, contained, err := lookup(conditional, &root, fullPath)
 	if err != nil {
 		// "file.txt/x" fails with ENOTDIR: no file, as for a missing name.
 		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
@@ -266,7 +272,7 @@ func serveOS(c *celeris.Context, cleanRoot, filePath, index string, browse, spa 
 	if info.IsDir() {
 		// Try index file in the directory.
 		indexPath := filepath.Join(fullPath, index)
-		indexInfo, indexContained, indexErr := lookup(conditional, cleanRoot, indexPath)
+		indexInfo, indexContained, indexErr := lookup(conditional, &root, indexPath)
 		if indexErr == nil && indexInfo.Mode.IsRegular() {
 			filePath = filepath.Join(filePath, index)
 			// fullPath follows the file served: its pre-compressed variant is
@@ -334,26 +340,26 @@ func serveOS(c *celeris.Context, cleanRoot, filePath, index string, browse, spa 
 	// answers a 304 only when contained says it was a lookup that could not
 	// leave the root.
 	if compress {
-		if served, err := servePreCompressed(c, cleanRoot, filePath, fullPath, cacheControl, hidden); served {
+		if served, err := servePreCompressed(c, &root, filePath, fullPath, cacheControl, hidden); served {
 			return err
 		}
 	}
 
-	return serveOSFile(c, cleanRoot, filePath, "", "", cacheControl, info, contained, hidden)
+	return serveOSFile(c, &root, filePath, "", "", cacheControl, info, contained, hidden)
 }
 
 // lookup stats fullPath. For a conditional request it first asks for a stat that
-// cannot leave cleanRoot (rootfs.Quick: no symlink below the root on the way);
+// cannot leave the root (rootfs.Base.Quick: no symlink below the root on the way);
 // contained says that the result is that one, so a 304 may be answered from it.
 // Otherwise it is os.Stat, which follows symlinks wherever they lead. That
 // result only says what is there (a file, a directory, nothing) and so which
 // way the request goes: it is never put in a 304, and no byte is read by it.
 // A 304 then takes its validators from resolvesInside, and a body from
 // FileFromDir, both of which look the file up through rootfs.
-func lookup(conditional bool, cleanRoot, fullPath string) (info rootfs.Info, contained bool, err error) {
-	if conditional && ctxkit.PathWithin(cleanRoot, fullPath) {
-		if name, ok := ctxkit.RelWithin(cleanRoot, fullPath); ok {
-			if info, ok, err := rootfs.Quick(fullPath, cleanRoot, name); ok {
+func lookup(conditional bool, root *rootfs.Base, fullPath string) (info rootfs.Info, contained bool, err error) {
+	if conditional && ctxkit.PathWithin(root.Dir, fullPath) {
+		if name, ok := ctxkit.RelWithin(root.Dir, fullPath); ok {
+			if info, ok, err := root.Quick(fullPath, name); ok {
 				return info, err == nil, err
 			}
 		}
@@ -370,7 +376,7 @@ func lookup(conditional bool, cleanRoot, fullPath string) (info rootfs.Info, con
 // the path used to be replaced under the validators.
 var serveOSHook func()
 
-// serveOSFile serves filePath under cleanRoot through Context.FileFromDir.
+// serveOSFile serves filePath under the root through Context.FileFromDir.
 // early is a stat of the path made just before, and contained says that it came
 // from a lookup that cannot leave the root (see lookup).
 //
@@ -392,7 +398,7 @@ var serveOSHook func()
 // variant is served with its original's, not the one its ".gz" maps to).
 // encoding, when not empty, is set as Content-Encoding on the response that
 // carries the file, not on a 304; File drops it again from a 416.
-func serveOSFile(c *celeris.Context, cleanRoot, filePath, contentType, encoding, cacheControl string, early rootfs.Info, contained bool, hidden func(rel string) bool) error {
+func serveOSFile(c *celeris.Context, root *rootfs.Base, filePath, contentType, encoding, cacheControl string, early rootfs.Info, contained bool, hidden func(rel string) bool) error {
 	if c.Header("if-none-match") != "" || c.Header("if-modified-since") != "" {
 		// Nothing goes on the response until the 304 is decided: a refused
 		// path must not leave its target's tag and date on the error. A
@@ -407,7 +413,7 @@ func serveOSFile(c *celeris.Context, cleanRoot, filePath, contentType, encoding,
 		}
 		info, inside := early, contained
 		if !contained {
-			info, inside = resolvesInside(cleanRoot, filePath, hidden)
+			info, inside = resolvesInside(root, filePath, hidden)
 		}
 		if inside {
 			var etag string
@@ -422,7 +428,7 @@ func serveOSFile(c *celeris.Context, cleanRoot, filePath, contentType, encoding,
 			}
 		}
 	}
-	return ctxkit.FileFromDir(c, cleanRoot, filePath, contentType, func(modTime time.Time, size int64) {
+	return ctxkit.FileFromDir(c, root.Dir, filePath, contentType, func(modTime time.Time, size int64) {
 		setCacheHeaders(c, modTime, size, cacheControl)
 		if encoding != "" {
 			c.SetHeader("content-encoding", encoding)
@@ -430,12 +436,12 @@ func serveOSFile(c *celeris.Context, cleanRoot, filePath, contentType, encoding,
 	}, hidden)
 }
 
-// resolvesInside reports whether filePath, a slash path below cleanRoot, still
-// names a place inside cleanRoot once its symlinks are resolved: the check
+// resolvesInside reports whether filePath, a slash path below the root, still
+// names a place inside the root once its symlinks are resolved: the check
 // Context.FileFromDir makes before it opens a file, ahead of a 304 that is
 // answered without opening it. When it does, info is of the file at that place,
-// taken after the check by a lookup that cannot leave the root (rootfs.Stat,
-// which goes through os.Root for a path with a symlink in it). serveOSFile
+// taken after the check by a lookup that cannot leave the root (rootfs's Stat,
+// which goes through os.Root for a path with a symlink below it). serveOSFile
 // calls it when lookup had no single-call answer: a symlink on the way, or a
 // platform without that call.
 //
@@ -447,7 +453,8 @@ func serveOSFile(c *celeris.Context, cleanRoot, filePath, contentType, encoding,
 // lexically outside the root (Config.Index is joined to the requested
 // directory unchecked) is refused without a syscall. The tree can change after
 // the check: the lookup that follows then refuses a path that now leads out.
-func resolvesInside(cleanRoot, filePath string, hidden func(rel string) bool) (info rootfs.Info, inside bool) {
+func resolvesInside(root *rootfs.Base, filePath string, hidden func(rel string) bool) (info rootfs.Info, inside bool) {
+	cleanRoot := root.Dir
 	full := filepath.Join(cleanRoot, filepath.FromSlash(filePath))
 	if !ctxkit.PathWithin(cleanRoot, full) {
 		return rootfs.Info{}, false
@@ -478,7 +485,7 @@ func resolvesInside(cleanRoot, filePath string, hidden func(rel string) bool) (i
 		return rootfs.Info{}, false
 	}
 	if linkFree && len(full) > start {
-		info, err := rootfs.Stat(cleanRoot, requested, requested)
+		info, err := root.Stat(requested, requested)
 		return info, err == nil
 	}
 	resolved, err := filepath.EvalSymlinks(full)
@@ -506,7 +513,11 @@ func resolvesInside(cleanRoot, filePath string, hidden func(rel string) bool) (i
 		info, err = rootfs.Stat(dir, name, name)
 		return info, err == nil
 	}
-	info, err = rootfs.Stat(resolvedRoot, requested, rel)
+	if resolvedRoot == cleanRoot {
+		info, err = root.Stat(requested, rel)
+	} else {
+		info, err = rootfs.Stat(resolvedRoot, requested, rel)
+	}
 	return info, err == nil
 }
 
@@ -531,7 +542,7 @@ func acceptsCoding(c *celeris.Context, enc string) bool {
 // 304, If-Range and Content-Range are its own (celeris#846), and it is served
 // with the original's content type. Returns (true, err) if a pre-compressed
 // file was served, (false, nil) to fall through to normal serving.
-func servePreCompressed(c *celeris.Context, cleanRoot, filePath, fullPath, cacheControl string, hidden func(rel string) bool) (bool, error) {
+func servePreCompressed(c *celeris.Context, root *rootfs.Base, filePath, fullPath, cacheControl string, hidden func(rel string) bool) (bool, error) {
 	if c.Header("accept-encoding") == "" {
 		return false, nil
 	}
@@ -545,7 +556,7 @@ func servePreCompressed(c *celeris.Context, cleanRoot, filePath, fullPath, cache
 			continue
 		}
 		conditional := c.Header("if-none-match") != "" || c.Header("if-modified-since") != ""
-		vi, contained, err := lookup(conditional, cleanRoot, fullPath+v.suffix)
+		vi, contained, err := lookup(conditional, root, fullPath+v.suffix)
 		if err != nil || !vi.Mode.IsRegular() {
 			continue
 		}
@@ -553,7 +564,7 @@ func servePreCompressed(c *celeris.Context, cleanRoot, filePath, fullPath, cache
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		err = serveOSFile(c, cleanRoot, filePath+v.suffix, ct, v.encoding, cacheControl, vi, contained, hidden)
+		err = serveOSFile(c, root, filePath+v.suffix, ct, v.encoding, cacheControl, vi, contained, hidden)
 		if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) {
 			// a variant that is a symlink to a hidden file, or out of the root,
 			// or not a regular file, is no variant: the file itself is served

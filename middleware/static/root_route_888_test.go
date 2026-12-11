@@ -67,10 +67,13 @@ func inRootLinkRoute888(t *testing.T, fastLookup bool) {
 		// the control: no symlink, so no os.Root where there is a faster way
 		request{"no-link/200", r.root, "/real/f.txt", false, !fastLookup},
 		request{"no-link/304", r.root, "/real/f.txt", true, !fastLookup},
-		// current -> release: the 304 looks the path up as it was asked for,
-		// through the link; the 200 resolves the Root first.
-		request{"linked-root/304", current, "/real/f.txt", true, true},
+		// current -> release: the Root's own link is no reason for os.Root.
+		// The 304 looks the path up beneath a handle of the Root, the 200
+		// resolves the Root first. A link below it still goes to os.Root.
+		request{"linked-root/304", current, "/real/f.txt", true, !fastLookup},
 		request{"linked-root/200", current, "/real/f.txt", false, !fastLookup},
+		request{"linked-root-and-link-below/304", current, "/rel-dir/f.txt", true, true},
+		request{"linked-root-and-link-below/200", current, "/rel-dir/f.txt", false, true},
 	)
 
 	tag := weakETag(insideTime888, int64(len(insideBytes888)))

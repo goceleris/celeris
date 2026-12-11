@@ -194,18 +194,20 @@ func stress888(t *testing.T, r root888, swapped, linkTarget string, mw celeris.H
 
 // TestRoot304SwapStress888: a directory of the path is exchanged with a symlink
 // out of the Root while conditional requests run, with no hook. The Root is
-// taken as the temporary directory names it, and with its own symlinks
-// resolved: on macOS the first goes through /var, a symlink, so every lookup is
-// os.Root's, and only the second reaches the single-call one.
+// taken as the temporary directory names it (on macOS through /var, a symlink),
+// with its own symlinks resolved (the single-call lookup of the whole path), and
+// as a symlink to it (the lookup beneath a handle of the Root).
 func TestRoot304SwapStress888(t *testing.T) {
 	for _, tc := range []struct {
-		name, file, path string
-		resolveRoot      bool
+		name, file, path        string
+		resolveRoot, linkedRoot bool
 	}{
-		{"depth2", "a/f.txt", "/a/f.txt", false},
-		{"depth4", "a/b/c/f.txt", "/a/b/c/f.txt", false},
-		{"depth2-resolved-root", "a/f.txt", "/a/f.txt", true},
-		{"depth4-resolved-root", "a/b/c/f.txt", "/a/b/c/f.txt", true},
+		{"depth2", "a/f.txt", "/a/f.txt", false, false},
+		{"depth4", "a/b/c/f.txt", "/a/b/c/f.txt", false, false},
+		{"depth2-resolved-root", "a/f.txt", "/a/f.txt", true, false},
+		{"depth4-resolved-root", "a/b/c/f.txt", "/a/b/c/f.txt", true, false},
+		{"depth2-linked-root", "a/f.txt", "/a/f.txt", true, true},
+		{"depth4-linked-root", "a/b/c/f.txt", "/a/b/c/f.txt", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRoot888(t)
@@ -223,7 +225,14 @@ func TestRoot304SwapStress888(t *testing.T) {
 				reqs = append(reqs, hdr)
 			}
 			want := weakETag(insideTime888, int64(len(insideBytes888)))
-			stress888(t, r, "a", filepath.Join(r.outside, "tree"), New(Config{Root: r.root, MaxAge: time.Hour}), tc.path, reqs,
+			served := r.root
+			if tc.linkedRoot {
+				served = r.root + "-current"
+				if err := os.Symlink(r.root, served); err != nil {
+					t.Skipf("symlinks are not available here: %v", err)
+				}
+			}
+			stress888(t, r, "a", filepath.Join(r.outside, "tree"), New(Config{Root: served, MaxAge: time.Hour}), tc.path, reqs,
 				func(rec *celeristest.ResponseRecorder, _ error) bool { return outsideValidators888(rec) },
 				func(rec *celeristest.ResponseRecorder, _ error) bool { return rec.Header("etag") == want })
 		})

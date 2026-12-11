@@ -12,14 +12,17 @@
 // symlink in the path: openat2(2) with RESOLVE_NO_SYMLINKS on Linux,
 // O_NOFOLLOW_ANY and AT_SYMLINK_NOFOLLOW_ANY on macOS. Whatever it does not
 // answer, with the file or with "no such file", goes to [os.Root], opened for
-// the call: a symlink anywhere in the path (the directory's own included), a
-// kernel without the call, a filter or a filesystem that refuses it, any other
-// error. Windows and the other platforms have only os.Root. There is no
-// fallback to an open or a stat by name.
+// the call: a symlink below the directory, a kernel without the call, a filter
+// or a filesystem that refuses it, any other error. Windows and the other
+// platforms have only os.Root. There is no fallback to an open or a stat by
+// name.
 //
 // The directory itself is the caller's: symlinks in its own path are followed,
-// on every call, so a directory that is a symlink a deploy repoints
-// (current -> release-N) follows the deploy.
+// so a directory that is a symlink a deploy repoints (current -> release-N)
+// follows the deploy. When the fast call is refused for a symlink, it may be
+// that one: the directory is opened by itself, its symlinks followed, and the
+// same call runs beneath the handle, where it still refuses every symlink. A
+// [Base] holds that handle for one request and no longer.
 package rootfs
 
 import (
@@ -52,28 +55,74 @@ func InfoOf(fi fs.FileInfo) Info {
 	return Info{Mode: fi.Mode(), Size: fi.Size(), ModTime: fi.ModTime()}
 }
 
-// Open opens a file below dir for reading, without leaving dir.
+// Base is a base directory for the lookups of one request.
 //
-// requested is the path below dir as the request names it, symlinks and all, and
-// resolved is where that led when the caller resolved it: a path below dir with
-// no symlink in it. The fast lookup is given requested, so it answers only for a
-// path without a symlink. Otherwise os.Root is given resolved: it refuses an
-// absolute symlink wherever it points, and resolved has none, so a path through
-// an absolute symlink that stays inside is served. Pass the same name twice
-// when there is only one. "" is dir itself.
+// Dir is followed wherever its own symlinks lead. The first lookup that finds a
+// symlink there opens it, once, and the later lookups of the Base go beneath
+// that handle, so they see one directory even while Dir is repointed. The next
+// request makes a new Base and follows Dir afresh. Everything below the handle
+// is looked up without following a symlink, or through os.Root.
 //
-// The error wraps [ErrChanged] when what is in the path now leads out of dir.
+// The zero value with Dir set is ready to use. Close releases the handle. A
+// Base is not for concurrent use.
+type Base struct {
+	Dir    string
+	handle int // the descriptor of Dir plus one; 0 while it is not open
+}
+
+// Close releases the handle, if one was opened.
+func (b *Base) Close() {
+	if b.handle != 0 {
+		closeHandle(b.handle - 1)
+		b.handle = 0
+	}
+}
+
+// Open is [Base.Open] for a single lookup below dir.
 func Open(dir, requested, resolved string) (*os.File, error) {
+	b := Base{Dir: dir}
+	defer b.Close()
+	return b.Open(requested, resolved)
+}
+
+// Stat is [Base.Stat] for a single lookup below dir.
+func Stat(dir, requested, resolved string) (Info, error) {
+	b := Base{Dir: dir}
+	defer b.Close()
+	return b.Stat(requested, resolved)
+}
+
+// Quick is [Base.Quick] for a single lookup below dir.
+func Quick(full, dir, name string) (info Info, ok bool, err error) {
+	b := Base{Dir: dir}
+	defer b.Close()
+	return b.Quick(full, name)
+}
+
+// Open opens a file below the base for reading, without leaving it.
+//
+// requested is the path below the base as the request names it, symlinks and
+// all, and resolved is where that led when the caller resolved it: a path below
+// the base with no symlink in it. The fast lookup is given requested, so it
+// answers only for a path without a symlink below the base. Otherwise os.Root is
+// given resolved: it refuses an absolute symlink wherever it points, and
+// resolved has none, so a path through an absolute symlink that stays inside is
+// served. Pass the same name twice when there is only one. "" is the base
+// itself.
+//
+// The error wraps [ErrChanged] when what is in the path now leads out of the
+// base.
+func (b *Base) Open(requested, resolved string) (*os.File, error) {
 	requested, resolved = orDot(requested), orDot(resolved)
-	if f, answered, err := fastOpen(dir, requested); answered {
+	if f, answered, err := fastOpen(b, requested); answered {
 		return f, err
 	}
-	f, err := rootOpen(dir, resolved)
+	f, err := rootOpen(b.Dir, resolved)
 	if errors.Is(err, fs.ErrPermission) && resolved != requested {
 		// os.Root opens every directory on the way for reading. The fast
 		// lookup needs only the permission to search them, and resolved holds
 		// no symlink for it to refuse.
-		if f, answered, ferr := fastOpen(dir, resolved); answered && ferr == nil {
+		if f, answered, ferr := fastOpen(b, resolved); answered && ferr == nil {
 			return f, nil
 		}
 	}
@@ -82,14 +131,14 @@ func Open(dir, requested, resolved string) (*os.File, error) {
 
 // Stat is the Info of the file Open would reach, without opening it: a FIFO does
 // not wait and a device's open is not called.
-func Stat(dir, requested, resolved string) (Info, error) {
+func (b *Base) Stat(requested, resolved string) (Info, error) {
 	requested, resolved = orDot(requested), orDot(resolved)
-	if info, answered, err := fastStat(dir, requested); answered {
+	if info, answered, err := fastStat(b, requested); answered {
 		return info, err
 	}
-	info, err := rootStat(dir, resolved)
+	info, err := rootStat(b.Dir, resolved)
 	if errors.Is(err, fs.ErrPermission) && resolved != requested {
-		if info, answered, ferr := fastStat(dir, resolved); answered && ferr == nil {
+		if info, answered, ferr := fastStat(b, resolved); answered && ferr == nil {
 			return info, nil
 		}
 	}
@@ -113,22 +162,22 @@ func orDot(name string) string {
 	return name
 }
 
-// Quick stats name, a slash path below dir with no "." or ".." element, when one
-// system call that follows no symlink below dir can do it. full is
-// filepath.Join(dir, name).
+// Quick stats name, a slash path below the base with no "." or ".." element,
+// when the fast lookup alone can do it. full is filepath.Join(b.Dir, name).
 //
 // ok true means that err, or info, is the answer: info is of a file reached
-// without a symlink, so it is inside dir and is the file name says; err says
-// there is no such file. ok false means that Quick has no answer (a symlink on
-// the way, an error, a platform with no single-call form for a name of more than
-// one element) and the caller must resolve the path and call Stat.
-func Quick(full, dir, name string) (info Info, ok bool, err error) {
+// without a symlink below the base, so it is inside it and is the file name
+// says; err says there is no such file. ok false means that Quick has no answer
+// (a symlink on the way, an error, a platform with no single-call form for a
+// name of more than one element) and the caller must resolve the path and call
+// Stat.
+func (b *Base) Quick(full, name string) (info Info, ok bool, err error) {
 	if name == "" || name == "." {
 		return Info{}, false, nil
 	}
 	if !strings.ContainsRune(filepath.FromSlash(name), filepath.Separator) {
-		// One element: there is no parent below dir that could be replaced, and
-		// lstat does not follow the element itself.
+		// One element: there is no parent below the base that could be
+		// replaced, and lstat does not follow the element itself.
 		fi, err := os.Lstat(full)
 		if err != nil {
 			if isMissing(err) {
@@ -141,7 +190,7 @@ func Quick(full, dir, name string) (info Info, ok bool, err error) {
 		}
 		return InfoOf(fi), true, nil
 	}
-	return fastStat(dir, name)
+	return fastStat(b, name)
 }
 
 func isMissing(err error) bool {

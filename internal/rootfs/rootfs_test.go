@@ -51,6 +51,14 @@ func content(f *os.File, err error) (string, error) {
 	return string(b), err
 }
 
+// base is a Base for dir that is closed when the test ends.
+func base(t *testing.T, dir string) *Base {
+	t.Helper()
+	b := &Base{Dir: dir}
+	t.Cleanup(b.Close)
+	return b
+}
+
 type form struct {
 	name string
 	open func(dir, name string) (*os.File, error)
@@ -83,10 +91,10 @@ func TestSymlinksInsideAreServedByOSRoot(t *testing.T) {
 		{"a/b/rel-file", "a/b/f.txt"},
 		{"a/b/abs-file", "f.txt"},
 	} {
-		if f, answered, err := fastOpen(root, c.requested); answered {
+		if f, answered, err := fastOpen(base(t, root), c.requested); answered {
 			t.Errorf("fastOpen(%s) answered (%v, %v) for a path with a symlink", c.requested, f, err)
 		}
-		if info, answered, err := fastStat(root, c.requested); answered {
+		if info, answered, err := fastStat(base(t, root), c.requested); answered {
 			t.Errorf("fastStat(%s) answered (%+v, %v) for a path with a symlink", c.requested, info, err)
 		}
 		if got, err := content(Open(root, c.requested, c.resolved)); err != nil || got != "inside" {
