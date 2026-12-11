@@ -193,14 +193,29 @@ func stress888(t *testing.T, r root888, swapped, linkTarget string, mw celeris.H
 }
 
 // TestRoot304SwapStress888: a directory of the path is exchanged with a symlink
-// out of the Root while conditional requests run, with no hook.
+// out of the Root while conditional requests run, with no hook. The Root is
+// taken as the temporary directory names it, and with its own symlinks
+// resolved: on macOS the first goes through /var, a symlink, so every lookup is
+// os.Root's, and only the second reaches the single-call one.
 func TestRoot304SwapStress888(t *testing.T) {
-	for _, tc := range []struct{ name, file, path string }{
-		{"depth2", "a/f.txt", "/a/f.txt"},
-		{"depth4", "a/b/c/f.txt", "/a/b/c/f.txt"},
+	for _, tc := range []struct {
+		name, file, path string
+		resolveRoot      bool
+	}{
+		{"depth2", "a/f.txt", "/a/f.txt", false},
+		{"depth4", "a/b/c/f.txt", "/a/b/c/f.txt", false},
+		{"depth2-resolved-root", "a/f.txt", "/a/f.txt", true},
+		{"depth4-resolved-root", "a/b/c/f.txt", "/a/b/c/f.txt", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRoot888(t)
+			if tc.resolveRoot {
+				root, err := filepath.EvalSymlinks(r.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.root = root
+			}
 			r.write(t, filepath.Join(r.root, filepath.FromSlash(tc.file)), []byte(insideBytes888), insideTime888)
 			r.write(t, filepath.Join(r.outside, "tree", filepath.FromSlash(strings.TrimPrefix(tc.file, "a/"))), secretBytes888, secretTime888)
 			var reqs [][]string
