@@ -217,7 +217,14 @@ type H1State struct {
 	// (AtRequestBoundary) uses it to refuse a conn whose buffer holds a
 	// half-received chunked body.
 	chunkedInProgress bool
-	chunkHeadLen      int
+	// serverClose: the connection ends after a final response the server
+	// queued and chose to end it with (EndedByServer, celeris#1695). Set on the
+	// closing paths only (never per request): once set the connection ends.
+	// Written by the goroutine that runs ProcessH1; reset by CloseH1. Declared
+	// beside chunkedInProgress, in the padding before chunkHeadLen, so that
+	// H1State stays in its size class (TestH1StateStaysInItsSizeClass).
+	serverClose  bool
+	chunkHeadLen int
 	// chunkExcess is the non-data framing of the chunked request in flight
 	// beyond what its data pays for, as net/http counts it (celeris#889): each
 	// chunk adds its size line and the CRLF after its data, takes off 16 plus
@@ -425,12 +432,6 @@ type H1State struct {
 	// Not for 1xx heads (101 is a handshake), a detached stream (its conn is the
 	// handler's), a hijacked conn or HTTP/2.
 	Shutdown *atomic.Bool
-
-	// serverClose: the connection ends after a final response the server
-	// queued and chose to end it with (EndedByServer, celeris#1695). Set on the
-	// closing paths only (never per request): once set the connection ends.
-	// Written by the goroutine that runs ProcessH1; reset by CloseH1.
-	serverClose bool
 }
 
 // TakeBufferedBytes returns a copy of any bytes ProcessH1 stashed in the
