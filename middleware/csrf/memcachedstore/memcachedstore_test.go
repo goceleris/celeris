@@ -3,6 +3,7 @@ package memcachedstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -101,4 +102,47 @@ func TestInterfaceConformance(t *testing.T) {
 	c := newTestClient(t)
 	var _ store.KV = New(c)
 	var _ store.GetAndDeleter = New(c)
+}
+
+// TestGetAndDeleteLostRaceIsErrNotFound: when a redemption loses the CAS
+// race, the loser must get store.ErrNotFound, as the GetAndDelete contract
+// says, and never a raw driver error. Rounds use fresh keys so the race
+// recurs; every round has exactly one winner and every loser is ErrNotFound.
+func TestGetAndDeleteLostRaceIsErrNotFound(t *testing.T) {
+	c := newTestClient(t)
+	s := New(c)
+	ctx := context.Background()
+	const rounds, callers = 40, 16
+	for r := 0; r < rounds; r++ {
+		key := fmt.Sprintf("lost-%d", r)
+		_ = s.Set(ctx, key, []byte("tok"), time.Minute)
+		var winners, raw atomic.Int32
+		var rawErr atomic.Value // last unexpected outcome, as text
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				v, err := s.GetAndDelete(ctx, key)
+				switch {
+				case err == nil && string(v) == "tok":
+					winners.Add(1)
+				case errors.Is(err, store.ErrNotFound):
+				default:
+					raw.Add(1)
+					rawErr.Store(fmt.Sprintf("err=%v value=%q", err, v))
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if got := winners.Load(); got != 1 {
+			t.Fatalf("round %d: winners = %d, want 1", r, got)
+		}
+		if n := raw.Load(); n != 0 {
+			t.Fatalf("round %d: %d losers got a raw error, not ErrNotFound (last: %v)", r, n, rawErr.Load())
+		}
+	}
 }

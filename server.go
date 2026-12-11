@@ -1331,6 +1331,10 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // directly. On the native engines (epoll, io_uring), the address is
 // extracted from ln and the listener is closed so the engine workers can
 // rebind their own SO_REUSEPORT sockets bound to the same (host, port).
+// On epoll, io_uring and adaptive the given listener is closed and the engine
+// binds its own sockets, so for a moment the port is unbound and another
+// socket can take it; [Config.Addr] avoids this, since the engine then holds
+// its own port with no such moment.
 // In both cases, the caller must not Accept on or close the supplied
 // listener after calling this function. If the server fails to start before
 // its engine runs (a configuration error or an engine that cannot be

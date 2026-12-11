@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/goceleris/celeris/internal/adaptive"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/epoll"
+	"github.com/goceleris/celeris/internal/portcheck"
 )
 
 func TestAdaptiveAutoProtocol(t *testing.T) {
@@ -250,9 +252,22 @@ func adaptiveSwitchUnderLoad(t *testing.T, beforeSwitch func(*testing.T)) {
 	}
 }
 
+// skipUnlessRefused1653 skips on a start error, as the test always did, but
+// fails on an address refusal: that is not an engine this host cannot run
+// (celeris#1653).
+func skipUnlessRefused1653(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, portcheck.ErrAddrInUse) {
+		t.Fatalf("engine Listen: %v", err)
+	}
+	t.Skipf("engine failed to start: %v", err)
+}
+
 func TestAdaptiveResourceCleanup(t *testing.T) {
-	port := freePort(t)
-	cfg := defaultTestConfig(port, engine.HTTP1)
+	// Port 0: the engine picks the port and holds it until its loops bind
+	// it. A port picked here and closed could be taken by another server
+	// first, and the start refused (celeris#1653).
+	cfg := defaultTestConfig(0, engine.HTTP1)
 	cfg.Engine = engine.Adaptive
 	cfg.Resources.Workers = 2
 
@@ -272,7 +287,7 @@ func TestAdaptiveResourceCleanup(t *testing.T) {
 		case err := <-errCh:
 			cancel()
 			if err != nil {
-				t.Skipf("engine failed to start: %v", err)
+				skipUnlessRefused1653(t, err)
 			}
 			t.Skip("engine Listen returned nil without addr")
 		default:
@@ -284,7 +299,7 @@ func TestAdaptiveResourceCleanup(t *testing.T) {
 		select {
 		case err := <-errCh:
 			if err != nil {
-				t.Skipf("engine failed to start: %v", err)
+				skipUnlessRefused1653(t, err)
 			}
 		case <-time.After(5 * time.Second):
 		}
