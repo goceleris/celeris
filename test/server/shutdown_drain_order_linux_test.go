@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 // TestShutdownHooksRunAfterTheDrain pins celeris#703: Server.Shutdown's godoc
@@ -247,33 +248,56 @@ func runDrainOrderCase(t *testing.T, engType celeris.EngineType, async, h2c, asy
 	var s *celeris.Server
 	var startDone chan error
 	var addr string
+	if mode == drainDirectAfterStartWithListener {
+		// The listener is handed to the server: nativetest fails at once on
+		// a Start error, waits for this server's own address (a /ping
+		// answer could come from another server that took the port in the
+		// native engines' close and rebind of the listener), and retries
+		// ENOMEM and that taken port with a new server (celeris#1653).
+		var startReturned chan struct{}
+		var lnAddr string
+		run := nativetest.StartOpts(t, func() *celeris.Server {
+			startReturned = make(chan struct{})
+			return build(lnAddr, startReturned)
+		}, nativetest.Options[*celeris.Server]{
+			Listen: func() (net.Listener, error) {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err == nil {
+					lnAddr = ln.Addr().String()
+				}
+				return ln, err
+			},
+			Start: func(s *celeris.Server, ln net.Listener) error {
+				returned := startReturned
+				err := s.StartWithListener(ln)
+				startReturn.Store(seq.Add(1))
+				close(returned)
+				return err
+			},
+		})
+		s, addr = run.Server, run.Addr
+		startDone = make(chan error, 1)
+		go func() { startDone <- run.Wait() }()
+	}
 	retryUntil := time.Now().Add(10 * time.Second)
-	for tries := 1; ; tries++ {
+	for tries := 1; mode != drainDirectAfterStartWithListener; tries++ {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("listen: %v", err)
 		}
 		addr = ln.Addr().String()
-		if mode != drainDirectAfterStartWithListener {
-			if cerr := ln.Close(); cerr != nil {
-				t.Fatalf("close probe listener: %v", cerr)
-			}
+		if cerr := ln.Close(); cerr != nil {
+			t.Fatalf("close probe listener: %v", cerr)
 		}
 		startReturned := make(chan struct{})
 		s = build(addr, startReturned)
 		startDone = make(chan error, 1)
-		go func(s *celeris.Server, ln net.Listener, done chan<- error) {
-			var err error
-			switch mode {
-			case drainDirectAfterStartWithListener:
-				err = s.StartWithListener(ln)
-			default:
-				err = s.StartWithContext(ctx)
-			}
+		go func(s *celeris.Server, done chan<- error) {
+			err := s.StartWithContext(ctx)
 			startReturn.Store(seq.Add(1))
 			close(startReturned)
 			done <- err
-		}(s, ln, startDone)
+		}(s, startDone)
 		err = waitDrainOrderReady(addr, startDone)
 		if err == nil {
 			if tries > 1 {

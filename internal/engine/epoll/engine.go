@@ -114,6 +114,12 @@ type Engine struct {
 // test hook (celeris#895), nil outside tests.
 var portHoldHook func(addr string)
 
+// handOverClosedHook is called by Listen right after it closed a listener
+// handed to StartWithListener, in the moment before the engine's own sockets
+// bind its address: a test measures that moment, or takes the port in it
+// (celeris#1654). nil outside tests. Atomic, as listenedHook.
+var handOverClosedHook atomic.Pointer[func(addr string)]
+
 // New creates a new epoll engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
 	return NewWithLimiter(cfg, handler, cfg.ConnLimit())
@@ -146,17 +152,24 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// and close the Go-managed listener so our raw epoll sockets can bind
 	// with SO_REUSEPORT. Log the ownership transfer so users see it.
 	var handedInode uint64
+	handedAlone := false
 	if e.cfg.Listener != nil {
 		// celeris#1589: the socket's inode, to tell after the close below
 		// whether the same socket still listens (its descriptor open in
 		// another process).
 		handedInode = portcheck.ListenerInode(e.cfg.Listener)
+		// celeris#1654: whether the listener's own bind proved nothing else
+		// listened on the address, to word a refusal after the close.
+		handedAlone = portcheck.HandedAlone(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		if e.cfg.Logger != nil {
 			e.cfg.Logger.Info("epoll: closing supplied listener to rebind via SO_REUSEPORT",
 				"addr", e.cfg.Addr)
 		}
 		_ = e.cfg.Listener.Close()
+		if h := handOverClosedHook.Load(); h != nil {
+			(*h)(e.cfg.Addr)
+		}
 		e.cfg.Listener = nil
 	}
 
@@ -183,13 +196,11 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// check; a port 0 was given a port nothing is bound to and is not
 	// checked. Never at a resume or a listener re-create: those bind beside
 	// this engine's other loops, which are listening.
-	// A handed-over listener whose socket still listens after the close is
-	// open in another process: no socket of this engine can bind beside it,
-	// whatever ReusePort says, and the error says so and names the way that
-	// works (celeris#1589).
-	if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
-		return fmt.Errorf("epoll: %w", err)
-	}
+	//
+	// celeris#1654: the probe comes first, and /proc/net/tcp is read
+	// (HandedOver) only to word a refusal, so the moment between the close of
+	// a supplied listener and the loops' bind is no longer than before
+	// celeris#1589's read.
 	releaseCheck := func() {}
 	// hold != nil: the address had port 0, and the engine holds the port the
 	// kernel just gave it, which nothing else listens on; the probe would only
@@ -197,12 +208,30 @@ func (e *Engine) Listen(ctx context.Context) error {
 	if !e.cfg.ReusePort && hold == nil {
 		release, err := portcheck.Start(e.cfg.Addr, parseAddr)
 		if err != nil {
+			// A handed-over listener whose socket still listens after the
+			// close is open in another process (celeris#1589), and the error
+			// says so. One whose own bind proved the address free was taken in
+			// the moment between the close and the bind (celeris#1654).
+			if herr := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); herr != nil {
+				return fmt.Errorf("epoll: %w", herr)
+			}
+			// Only when /proc could be read: otherwise HandedOver could not
+			// have seen a copy open elsewhere, which the probe refuses alike.
+			if handedAlone && portcheck.ProcNetReadable(e.cfg.Addr, parseAddr) {
+				err = portcheck.TakenInGap(err)
+			}
 			return fmt.Errorf("epoll: %w", err)
 		}
 		// Released once every loop listens (below), or on any return
 		// before that.
 		releaseCheck = release
 		defer release()
+	} else if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
+		// ReusePort set, no probe: a handed-over listener whose socket still
+		// listens after the close is open in another process, and no socket
+		// of this engine can bind beside it, whatever ReusePort says
+		// (celeris#1589).
+		return fmt.Errorf("epoll: %w", err)
 	}
 
 	resolved := e.cfg.Resources.Resolve()
