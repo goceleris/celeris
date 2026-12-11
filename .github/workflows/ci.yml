@@ -2830,6 +2830,25 @@ jobs:
             grep -E -B12 '^[[:space:]]*--- (FAIL|SKIP)' linger.log | head -300 || true
             exit 1
           fi
+      # The io_uring shutdown's snapshot rule (celeris#1229) on the base tier
+      # (single-shot recv): a head that reaches a conn after the drain's first
+      # pass is not answered, also while a lingering conn keeps the worker
+      # serving (celeris#1695).
+      - name: The shutdown snapshot rule on the io_uring base tier, with the linger
+        shell: bash
+        env:
+          CELERIS_MAX_IOURING_TIER: base
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          go test -race -count=3 -timeout=300s -v -run '^TestShutdownSnapshotIsTakenOnce1229$' ./internal/engine/iouring/ > snapshot.log 2>&1 || true
+          grep -E '^[[:space:]]*(--- |ok|FAIL)|_test.go:[0-9]+:' snapshot.log | head -60 || true
+          passed=$(grep -cE '^--- PASS: TestShutdownSnapshotIsTakenOnce1229 ' snapshot.log || true)
+          bad=$(grep -cE '^[[:space:]]*--- (FAIL|SKIP)' snapshot.log || true)
+          echo "celeris#1229 snapshot on the base tier: PASS $passed (want 3), FAIL or SKIP lines $bad (want 0)"
+          if [ "$passed" -ne 3 ] || [ "$bad" -ne 0 ]; then
+            exit 1
+          fi
       - name: "Control: without the linger the repro tests fail, for the reason they exist"
         shell: bash
         run: |

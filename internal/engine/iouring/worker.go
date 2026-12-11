@@ -1734,9 +1734,19 @@ func (w *Worker) runLoop(ctx context.Context) {
 				// Then the shutdown's linger stage (celeris#1695): the conns that
 				// still owe output linger, served by this loop, until none is
 				// left or the drain's end below.
-				if done && w.lingerAtShutdown() {
-					w.shutdown()
-					return
+				if done {
+					if w.lingerAtShutdown() {
+						w.shutdown()
+						return
+					}
+					// Lingering conns remain (celeris#1695): the worker goes on
+					// only to serve their recvs and bounds. It is done for every
+					// other conn, as it was when it shut down here: no request
+					// read from now on is answered (the snapshot of the drain's
+					// first pass is the only one, celeris#1229: refuseRecv drops
+					// a new head and arms no recv), and nothing is accepted.
+					w.refuseRecv = true
+					w.stopAccepting(ctx)
 				}
 				if held {
 					// The worker waits for requests that were already in the
