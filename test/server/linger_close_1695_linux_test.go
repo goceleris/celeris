@@ -308,10 +308,33 @@ func TestLingerServerCloseSmallBody1695(t *testing.T) {
 // Shutdown has begun (the loop reads no more, so the bytes stay unread). The
 // shutdown's close must not destroy the rest of the body: the whole body, then
 // a clean end. Fails on main: the shutdown's last close is a bare close(2).
+//
+// On io_uring the cut needs sends that are not zero-copy. With SEND_ZC on (the
+// default wherever its probe finds it working) every remainder of a partial send
+// of 4 KiB or more goes out zero-copy (prepSendSQE, useSendZC), and the send
+// drain and the deferred close both wait for its notification (connSendInFlight
+// counts zcNotifPending; closeConn defers on it), which the kernel posts only
+// once the pages are freed, after the client acknowledged them. So today's
+// io_uring already closes only once the response is delivered, and its default
+// cell passes on both builds. The send-zc-off cell (CELERIS_IOURING_SEND_ZC=0, as
+// on a kernel where the probe fails) is io_uring's repro: there a send is done
+// once its bytes are copied, and the close comes with the response still queued.
 func TestLingerShutdownMidDownload1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
-		for _, path := range []string{"/big", "/big-async"} {
-			t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
+		type cell struct {
+			path, name string
+			zcOff      bool
+		}
+		cells := []cell{{"/big", "big", false}, {"/big-async", "big-async", false}}
+		if eng == celeris.IOUring {
+			cells = append(cells, cell{"/big", "big/send-zc-off", true}, cell{"/big-async", "big-async/send-zc-off", true})
+		}
+		for _, tc := range cells {
+			path := tc.path
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.zcOff {
+					t.Setenv("CELERIS_IOURING_SEND_ZC", "0") // read once, when the engine is made
+				}
 				s, addr := startPickedPing1104(t, celeris.Config{Engine: eng}, func(s *celeris.Server) {
 					ping1104(s) // the readiness probe's route
 					lingerRoutes1695(true)(s)
@@ -325,10 +348,9 @@ func TestLingerShutdownMidDownload1695(t *testing.T) {
 				// (shutdownSendDrainNanos, 250 ms, while a request the client sent is
 				// unread in the kernel: sendDrainDone, shutdown_gate_884.go) and ends
 				// the descriptors' owed ops (up to 250 ms more: endOwedOpsAtShutdown,
-				// fd_lifetime.go) before it closes. At the other cells' pace the
-				// client has read the whole body by then, so a close without the
-				// linger cuts nothing. Its client reads more slowly (about 2 s for the
-				// body), so the response is still being delivered at that close.
+				// fd_lifetime.go) before it closes. Its client reads more slowly
+				// (about 2 s for the body), so that with sends that are not
+				// zero-copy the response is still being delivered at that close.
 				pause := time.Millisecond
 				if eng == celeris.IOUring {
 					pause = 8 * time.Millisecond
