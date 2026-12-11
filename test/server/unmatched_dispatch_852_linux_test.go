@@ -25,8 +25,9 @@ const pingers852 = 16
 // AsyncHandlers, a global middleware that blocks on an unmatched request (a
 // remote session store, an auth upstream) must not hold the engine worker,
 // and every connection on it, as it would not on a route inheriting that
-// default. One unmatched request whose middleware sleeps 10 ms promotes the
-// unmatched chain; then an unmatched request's middleware waits, for up to
+// default. The same holds under the sync default once a route is .Async()
+// (celeris#886). One unmatched request whose middleware sleeps 10 ms promotes
+// the unmatched chain; then an unmatched request's middleware waits, for up to
 // 3 s, until pingers852 fresh connections have each been answered GET /ping.
 // Run inline on a worker, it holds every connection that worker owns, so it
 // waits the full 3 s.
@@ -36,17 +37,20 @@ func TestUnmatchedBlockingChainLeavesWorkerFree852(t *testing.T) {
 		eng  celeris.EngineType
 	}{{"epoll", celeris.Epoll}, {"io_uring", celeris.IOUring}, {"adaptive", celeris.Adaptive}} {
 		for _, proto := range []string{"h1", "h2c"} {
-			t.Run(e.name+"/"+proto, func(t *testing.T) { checkUnmatchedOffWorker852(t, e.eng, proto) })
+			t.Run(e.name+"/"+proto, func(t *testing.T) { checkUnmatchedOffWorker852(t, e.eng, proto, true) })
+			t.Run(e.name+"/"+proto+"/sync-default", func(t *testing.T) { checkUnmatchedOffWorker852(t, e.eng, proto, false) })
 		}
 	}
 }
 
-func checkUnmatchedOffWorker852(t *testing.T, eng celeris.EngineType, proto string) {
+// checkUnmatchedOffWorker852 runs one engine and protocol, with the async
+// default (asyncDefault) or with the sync default and one .Async() route.
+func checkUnmatchedOffWorker852(t *testing.T, eng celeris.EngineType, proto string, asyncDefault bool) {
 	var pinged atomic.Int32
 	var once sync.Once
 	waiting := make(chan struct{})
 	waited := make(chan int32, 1) // pings answered when the wait ended
-	addr := startServerConfig852(t, celeris.Config{Engine: eng, AsyncHandlers: true, Workers: 2}, func(s *celeris.Server) {
+	addr := startServerConfig852(t, celeris.Config{Engine: eng, AsyncHandlers: asyncDefault, Workers: 2}, func(s *celeris.Server) {
 		s.Use(func(c *celeris.Context) error {
 			switch c.Path() {
 			case "/warm-852":
@@ -68,6 +72,9 @@ func checkUnmatchedOffWorker852(t *testing.T, eng celeris.EngineType, proto stri
 			pinged.Add(1)
 			return c.String(200, "pong")
 		})
+		if !asyncDefault {
+			s.GET("/db-886", func(c *celeris.Context) error { return c.String(200, "db") }).Async()
+		}
 	})
 
 	unmatched := func(path string) error {

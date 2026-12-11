@@ -951,8 +951,9 @@ type Config struct {
 	// and a Goexit ends that loop for good, leaving its connections and its
 	// SO_REUSEPORT listener unserved. The engine logs an Error and cannot
 	// recover; see [Route.Sync]. The global middleware and the NotFound or
-	// MethodNotAllowed handler of a request no route matches run inline too
-	// (see below), so they must not call it either. An [Route.Async] route's
+	// MethodNotAllowed handler of a request no route matches run inline too,
+	// at least until a run of them blocks (see below), so they must not call
+	// it either. An [Route.Async] route's
 	// handler does not run on the loop, so a Goexit there leaves the loop
 	// serving: on HTTP/1.1 the native engines close that connection and log an
 	// Error; on HTTP/2 the stream gets no answer and nothing is logged (see
@@ -988,17 +989,18 @@ type Config struct {
 	//
 	// A request no route matches (a 404, a 405, the automatic OPTIONS
 	// answer) runs the global middleware ([Server.Use]) and any NotFound /
-	// MethodNotAllowed handler. With this set it is dispatched like a route
-	// that inherits this default: inline until a timed run of that chain
+	// MethodNotAllowed handler. With this set, or with at least one route
+	// marked [Route.Async] / [Route.UsesDriver], it is dispatched like a route
+	// that inherits an async default: inline until a timed run of that chain
 	// blocks, then async. All unmatched requests share that one state, and
 	// unlike a route's it never settles: every unmatched request is timed
 	// (two clock reads), so a blocking one is caught however many fast ones
 	// came before it, though the first such request still runs inline and
-	// holds its worker until it returns. With this unset it always runs
-	// inline, even when routes are .Async(). So a global middleware that can
-	// block (a remote session store, an auth upstream, pprof's profile) can
-	// hold a worker for unmatched requests; mount it on .Async() routes where
-	// that matters.
+	// holds its worker until it returns, as does the first after a promotion
+	// expires (a few seconds). With this unset and no async route it always
+	// runs inline. So a global middleware that can block (a remote session
+	// store, an auth upstream, pprof's profile) can hold a worker for
+	// unmatched requests; mount it on .Async() routes where that matters.
 	//
 	// DRIVERS: celeris drivers opened WithEngine(srv) pick their netpoll-park
 	// fast path from the server's EFFECTIVE async state — true when this flag
