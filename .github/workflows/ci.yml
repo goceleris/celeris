@@ -3199,8 +3199,16 @@ jobs:
             grep -E -B8 '^[[:space:]]*--- (FAIL|SKIP): ' swap.log | head -200 || true
             exit 1
           fi
-      - name: The lookup package
-        run: go test -race -count=1 -timeout=120s -v ./internal/rootfs/
+      # A symlink that stays inside the Root is served by os.Root, on openat2's
+      # platform and on O_NOFOLLOW_ANY's: one test per platform, which must have
+      # run and passed.
+      - name: The lookup package, and which lookup serves a symlink
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=120s -v ./internal/rootfs/
+          go test -race -count=1 -timeout=120s -v -run '^TestInRootLinkGoesThroughOSRoot' ./middleware/static/ 2>&1 | tee route.log
+          grep -qE '^--- PASS: TestInRootLinkGoesThroughOSRoot(Linux|Darwin)888 ' route.log
       - name: Cost of each form of the lookup (printed, not asserted)
         run: go test -run '^$' -bench BenchmarkForms -benchtime 100ms -count 3 -timeout=300s ./internal/rootfs/
 
@@ -3314,7 +3322,8 @@ jobs:
           set -o pipefail
           go test -count=1 -timeout=300s -v ./internal/rootfs/
           go test -count=1 -timeout=300s -v -run '^(TestFileFromDirParentSwappedBeforeOpen888|TestServeOpenFileChecksTheOpenDescriptor888)$' .
-          go test -count=1 -timeout=300s -v -run '^(TestRoot304SwapBetweenStatAndCheck888|TestRoot304SwapAfterStat888)$' ./middleware/static/
+          go test -count=1 -timeout=300s -v -run '^(TestRoot304SwapBetweenStatAndCheck888|TestRoot304SwapAfterStat888|TestInRootLinkGoesThroughOSRoot(Darwin|Other)888)$' ./middleware/static/ 2>&1 | tee route.log
+          grep -qE '^--- PASS: TestInRootLinkGoesThroughOSRoot(Darwin|Other)888 ' route.log
       - name: Connloss hang blocks (job summary)
         if: always() && runner.os == 'Windows'
         shell: bash

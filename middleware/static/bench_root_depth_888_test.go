@@ -11,8 +11,16 @@ import (
 
 // BenchmarkStaticRootDepth888 is the cost read of celeris#888's lookup below
 // the Root: the 304 and the 200 of a 4 KiB file 1, 3 and 5 elements below the
-// Root (the file included), with a Root that is a plain directory and one that
-// is a symlink to it (current -> release).
+// Root (the file included):
+//
+//   - root-dir: no symlink anywhere, the single-call lookup;
+//   - root-symlink: the Root is a symlink (current -> release);
+//   - in-root-link-relative and -absolute: the first element of the path is a
+//     symlink that stays inside the Root (at depth 1 it is the file).
+//
+// The last three go through os.Root where the plain one does not. Only the
+// public API and helpers older than this change are used, so the same file
+// runs against the code before it.
 func BenchmarkStaticRootDepth888(b *testing.B) {
 	for _, depth := range []int{1, 3, 5} {
 		tmp, err := filepath.EvalSymlinks(b.TempDir())
@@ -32,18 +40,34 @@ func BenchmarkStaticRootDepth888(b *testing.B) {
 		if err := os.Chtimes(file, mod, mod); err != nil {
 			b.Fatal(err)
 		}
-		roots := []struct{ kind, path string }{{"dir", release}}
+		type row struct{ kind, root, path string }
+		rows := []row{{"root-dir", release, name}}
 		current := filepath.Join(tmp, "current")
 		if err := os.Symlink("release", current); err == nil {
-			roots = append(roots, struct{ kind, path string }{"symlink", current})
+			rows = append(rows, row{"root-symlink", current, name})
 		}
-		for _, r := range roots {
-			mw := New(Config{Root: r.path, MaxAge: time.Hour})
-			b.Run(fmt.Sprintf("304/depth%d/root-%s", depth, r.kind), func(b *testing.B) {
-				benchPath888(b, mw, "/"+name, "if-none-match", weakETag(mod, 4096))
+		// the element the links stand for, and the names that go through them
+		first, rest, deep := strings.Cut(name, "/")
+		for _, l := range []struct{ kind, link, target string }{
+			{"in-root-link-relative", "rl", first},
+			{"in-root-link-absolute", "al", filepath.Join(release, first)},
+		} {
+			if err := os.Symlink(l.target, filepath.Join(release, l.link)); err != nil {
+				continue
+			}
+			p := l.link
+			if deep {
+				p += "/" + rest
+			}
+			rows = append(rows, row{l.kind, release, p})
+		}
+		for _, r := range rows {
+			mw := New(Config{Root: r.root, MaxAge: time.Hour})
+			b.Run(fmt.Sprintf("304/depth%d/%s", depth, r.kind), func(b *testing.B) {
+				benchPath888(b, mw, "/"+r.path, "if-none-match", weakETag(mod, 4096))
 			})
-			b.Run(fmt.Sprintf("200/depth%d/root-%s", depth, r.kind), func(b *testing.B) {
-				benchPath888(b, mw, "/"+name)
+			b.Run(fmt.Sprintf("200/depth%d/%s", depth, r.kind), func(b *testing.B) {
+				benchPath888(b, mw, "/"+r.path)
 			})
 		}
 	}
