@@ -6,4 +6,4 @@ package epoll
 // celeris_nolinger turns it off: CI builds the wire tests that way and
 // requires them to fail, which shows the tests see the truncation the linger
 // prevents.
-const lingerOn = true
+const lingerOn = false
