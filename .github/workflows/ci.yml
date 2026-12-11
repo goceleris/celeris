@@ -192,6 +192,15 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zizmor-venv"
           "$RUNNER_TEMP/zizmor-venv/bin/pip" install --quiet --disable-pip-version-check -r .github/tools/requirements.txt
           "$RUNNER_TEMP/zizmor-venv/bin/zizmor" --color always .github/workflows
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # The required check "Unit (root + middleware sub-modules)" is the `unit-gate`
   # job below: it passes only when this job AND every root-package shard passed.
@@ -1688,6 +1697,15 @@ jobs:
             echo "was a test renamed or removed, did one skip, or does the legacy build differ from the default one again?"
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # celeris#890: the root package's tests run one after another and took about
   # 590 s of the Unit job's 21 minutes. The 41 slowest are listed in
@@ -1736,6 +1754,15 @@ jobs:
           # shellcheck disable=SC2046  # the packages are word-split on purpose
           CELERIS_REQUIRE_DUALSTACK=1 go test -p 1 -race -count=1 -timeout=660s -v -run "$run" $(.github/scripts/root-shards.sh pkgs) 2>&1 | tee /tmp/shard.log
           .github/scripts/root-shards.sh tally-shard "$SHARD" /tmp/shard.log
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # The required check. It carries the name the repository's ruleset requires and
   # passes only when the `unit` job and every root-package shard passed: a
@@ -2068,6 +2095,15 @@ jobs:
           "$GITHUB_WORKSPACE"/.github/scripts/named-tally.sh 'test/integration skip guard (celeris#890 item 96)' /tmp/integration-skip-guard.log \
             TestAdaptiveSkipRoutingIntegration890 \
             TestAdaptiveSkipRoutingGuardSelfTest890
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # NOT a required check: the repository's ruleset ("Main — CI") requires Lint,
   # "Unit (root + middleware sub-modules)" (the `unit-gate` job), Conformance,
@@ -2220,6 +2256,15 @@ jobs:
             echo "was a test renamed or removed, or did one skip or fail?"
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   zc-window:
     name: io_uring SEND_ZC window under -race, with its detector control (celeris#587, ${{ matrix.os }})
@@ -2340,6 +2385,15 @@ jobs:
           tally mutant kill 10 || ok=1
           if [ -n "$killed_log" ]; then grep -h -A30 'WARNING: DATA RACE' "$killed_log" | head -60 || true; fi
           exit "$ok"
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   recv-theft:
     name: io_uring close paths never release a descriptor an op can still resolve (celeris#685, ${{ matrix.os }})
@@ -2612,6 +2666,15 @@ jobs:
           skipped=$(grep -cE '^[[:space:]]*--- SKIP' "$log" || true)
           if [ "$skipped" -ne 0 ]; then echo "a SKIP is not a result ($skipped SKIP lines)"; bad=1; fi
           exit "$bad"
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # NOT a required check for merging (see the note above `iouring`), but a gate of
   # releases: release.yml calls this workflow and tag-submodules needs its result to
@@ -2712,6 +2775,15 @@ jobs:
           echo "root and test/server at the base tier took $((SECONDS - start)) s"
           .github/scripts/base-tier-tally.sh root /tmp/base-root.log
           .github/scripts/timeout-headroom.sh /tmp/base-root.log "$root_timeout"
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # NOT a required check for merging, but a gate of releases (release.yml calls this
   # workflow and tag-submodules needs its result to be success). celeris#890 item 92: the large-response tests of
@@ -2790,6 +2862,15 @@ jobs:
             echo "expected the full-size bodies, not the lean ones -- did lean761() become true here (race or coverage), or did a size change?"
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # celeris#809: a 64 MiB HTTP/2 response to golang.org/x/net's http2.Transport took
   # about 16 s on epoll, io_uring and adaptive and 0.07 s on std (fixed by #965).
@@ -2834,6 +2915,15 @@ jobs:
             echo "expected 8 H2XNET809 lines (sync and async, on std, epoll, io_uring and adaptive)"
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # celeris#1430: epoll walks its connections when a deadline is due. The tests that
   # guard it run in the Unit job's race steps on x86; this job runs them, by name and
@@ -2897,6 +2987,15 @@ jobs:
           if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ]; then
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   conformance:
     name: Conformance
@@ -2922,6 +3021,15 @@ jobs:
             echo "expected no SKIP line -- a skip is not coverage"
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   driver-conformance:
     name: Driver Conformance (Postgres + Redis)
@@ -3130,6 +3238,15 @@ jobs:
             echo "expected no SKIP line -- a skip is not coverage"
             exit 1
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   build:
     name: Build (${{ matrix.os }})
@@ -3275,6 +3392,15 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   vulncheck:
     name: Vulnerability Check

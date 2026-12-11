@@ -181,6 +181,15 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' pgspec.log || { echo "::error::pgspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # ------------------------------------------------------------------
   # PostgreSQL through PgBouncer (pool modes session and transaction)
@@ -295,6 +304,15 @@ jobs:
         run: |
           docker logs pgbouncer 2>&1 | tail -60
           docker logs pgbouncer-noprep 2>&1 | tail -60
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # ------------------------------------------------------------------
   # Redis matrix
@@ -367,6 +385,15 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' redisspec.log || { echo "::error::redisspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # ------------------------------------------------------------------
   # Valkey matrix — open-source Redis-compatible continuation.
@@ -416,6 +443,15 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' redisspec.log || { echo "::error::redisspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # ------------------------------------------------------------------
   # Memcached matrix (#238) — LTS + latest 1.6.x.
@@ -484,6 +520,15 @@ jobs:
           # A wrong build tag prints "[no test files]" and exits 0, and a
           # missing server makes every test skip; either way nothing ran.
           grep -q -- '^--- PASS' mcspec.log || { echo "::error::mcspec: no test passed (wrong build tag, or the suite skipped)"; exit 1; }
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # ------------------------------------------------------------------
   # Memcached Cluster — 3-node ketama ring per memcached version.
@@ -539,6 +584,15 @@ jobs:
         run: >-
           go test -tags memcached_cluster -race -count=1 -timeout=300s
           ./test/conformance/memcached/...
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # NOTE: memcached-cluster-failover, redis-cluster-failover, and
   # redis-sentinel-failover were removed 2026-04-28. All three drilled
@@ -631,6 +685,15 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f test/conformance/redis/docker-compose.cluster.yml down -v
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # NOTE: redis-cluster-failover removed 2026-04-28 (see comment above
   # the redis-cluster job for the rationale shared with the memcached/
@@ -684,6 +747,15 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f test/conformance/redis/docker-compose.sentinel.yml down -v
+      - name: Conntrack read (celeris#1630)
+        # One read-only line of the runner's conntrack and TCP retry counters; it
+        # runs after a failure too and never changes the job's result.
+        if: ${{ always() && runner.os == 'Linux' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CONNTRACK_MATRIX: ${{ toJSON(matrix) }}
+        run: bash .github/scripts/conntrack-read.sh
 
   # NOTE: redis-sentinel-failover removed 2026-04-28 (see comment above
   # the redis-cluster job for the rationale shared with the memcached/
