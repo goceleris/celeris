@@ -21,9 +21,10 @@ import (
 // celeris#848: more than a route's handler runs on the event loop. The docs
 // (HandlerFunc, Route.Sync, Config.OnConnect, OnDisconnect, OnExpectContinue)
 // say that for a request no route matches, the global middleware and the
-// NotFound or MethodNotAllowed handler run inline whatever the routes are
-// marked, and the three connection callbacks run on the loop; a Goexit in any
-// of them ends the loop and is reported like a handler's. The negative arms
+// NotFound or MethodNotAllowed handler run inline, at least until a run of
+// them blocks (the Goexit cases below are a server's first such request), and
+// the three connection callbacks run on the loop; a Goexit in any of them ends
+// the loop and is reported like a handler's. The negative arms
 // pin the other half of those sentences: the global middleware of a request
 // that matches an async route, and OnExpectContinue on a connection already
 // promoted to async dispatch, do not run on the loop.
