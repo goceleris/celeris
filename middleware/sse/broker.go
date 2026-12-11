@@ -2,6 +2,7 @@ package sse
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -42,9 +43,14 @@ type BrokerConfig struct {
 	// OnSlowSubscriber is consulted when a subscriber's queue is full at
 	// Publish time. When nil, [BrokerPolicyDrop] is used. The Drop
 	// default is deliberate for SSE: dropping one event from one slow
-	// subscriber leaves the stream coherent (the next event with a
-	// fresh id replaces it, and replay via Last-Event-ID can recover).
-	// websocket.HubConfig.OnSlowConn defaults to Close instead — a
+	// subscriber leaves the stream coherent, since every event is whole.
+	// Drop does not make the loss recoverable, though: with a
+	// [BrokerConfig.ReplayStore] the next event the subscriber does
+	// receive moves its Last-Event-ID past the one it missed, so a
+	// reconnect replays from after the hole. [BrokerPolicyClose] is the
+	// policy that loses nothing within the store's retention: the client's
+	// last id is the one before the hole, and its reconnect replays the
+	// rest. websocket.HubConfig.OnSlowConn defaults to Close instead — a
 	// dropped WS frame would corrupt the message-boundary contract,
 	// so the safer default is to evict the bad peer.
 	//
@@ -90,6 +96,184 @@ type BrokerConfig struct {
 	// was held instead). Publish from a goroutine, not from an inline handler,
 	// when that matters.
 	SlowSubscriberConcurrency int
+
+	// ReplayStore makes the Broker resumable: it records what [Broker.Publish]
+	// publishes, and [Broker.Subscribe] replays to a client that reconnects
+	// with a Last-Event-ID what it missed. Nil (the default) records nothing and
+	// ignores the Last-Event-ID, as a Broker always did. Use [NewRingBuffer]
+	// (in memory, bounded) or [NewKVReplayStore]; one store belongs to one
+	// Broker, which is one topic.
+	//
+	// What it changes, exactly:
+	//
+	//   - Publish records the event first. The id the store returns replaces
+	//     Event.ID on the wire, and ids are assigned in delivery order: Publish
+	//     records and enqueues to every subscriber in one critical section, so
+	//     every subscriber sees the ids in increasing order.
+	//   - Subscribe, for a client with a non-empty [Client.LastEventID], catches
+	//     the client up from the store, and then the client is live. The
+	//     subscriber's own goroutine reads the store, outside every lock, and
+	//     writes what it reads 64 events at a time; while it does, the publishers
+	//     skip the subscriber (what they publish is in the store, which the
+	//     catch-up reads next), so the catch-up takes nothing from the
+	//     subscriber's queue, the slow-subscriber policy does not apply to it, and
+	//     however many events are published meanwhile, however long the client
+	//     takes, each recorded event after its id reaches it once and in order:
+	//     none missing, none twice. When a read has reached the head of the store
+	//     and was short (fewer than 64 events), or nothing was recorded while it
+	//     ran, the subscriber goes live under the publish lock, noting the id of
+	//     the last event recorded (the fence): from then on the publishers enqueue
+	//     to it, and the drain reads the store once more, outside the lock, up to
+	//     the fence, and then goes on with the queue, which holds exactly what
+	//     follows the fence. Under the lock there is a compare and a flag, never a
+	//     store call. A client that takes events faster than they are recorded
+	//     reaches a short read after a number of reads that grows with the
+	//     logarithm of its backlog, since each pass finds only what was recorded
+	//     during the last (measured: 2 to 8 reads, live within 10 ms, with
+	//     publishers at 5,000 to 100,000 events a second and a write of 50 us); one
+	//     that takes them slower than they are recorded stays in the catch-up,
+	//     reading the store, and loses nothing as long as the store retains what it
+	//     has not read. A handler that returns, a client that goes away and a Close
+	//     stop the catch-up at the next chunk (and cancel a store read in flight);
+	//     the live events are then not written either, since they would follow a
+	//     gap, and the client resumes from the last id it received. The catch-up
+	//     writes as the live drain does: on epoll, io_uring and Adaptive over
+	//     HTTP/1.1 it waits for a client that is more than 4 MiB behind (see
+	//     [Broker]), and a Client subscribed before its stream has written its
+	//     headers (from [Config.OnConnect]) is caught up after them, never
+	//     before.
+	//   - A Since that fails with any error but [ErrLastIDUnknown] (a store that
+	//     errors, or returns an event with no id), on the first read or a later
+	//     one, ends the stream after the headers and the retry line, with nothing
+	//     more written: the client's context is cancelled and the stream closed,
+	//     so that the client reconnects from the last id it received and is
+	//     caught up without a hole; it is counted in [Broker.ReplayErrors]. Going
+	//     live instead would send events past the range the client missed, and
+	//     its reconnect would skip that range for good. An id the store does not
+	//     know ([ErrLastIDUnknown]: aged out, never recorded, not a number) is a
+	//     fresh start: live events only. A store that prefers a fresh start to an
+	//     ended stream when it fails returns ErrLastIDUnknown for its own failures
+	//     (wrapped, errors.Is finds it). A cursor that ages out of the store
+	//     during the catch-up (a ring that wrapped over it) makes the subscriber
+	//     live from where it is: what the store no longer has is lost to it, and
+	//     only a larger store prevents that. [Broker.Subscribe] has no error to
+	//     return; see [Broker.ReplayErrors].
+	//   - [Broker.PublishPrepared] is not recorded: a PreparedEvent is bytes
+	//     shared by every broadcast, with its id (if any) baked in, and
+	//     recording it would mean encoding it again under the store's id, which is
+	//     what PublishPrepared exists to avoid. It reaches the subscribers
+	//     that are live (a catching-up subscriber is skipped, so that no policy
+	//     can close a client that is being caught up because of it) and is not in a
+	//     replay. Give a prepared event no id, so the client's Last-Event-ID stays
+	//     on the last recorded event.
+	//   - A Publish whose Append fails is not dropped: it is delivered, live,
+	//     without an id, and not recorded, so a store outage does not take the
+	//     live stream down; it is counted in [Broker.ReplayErrors]. A subscriber
+	//     that is catching up does not receive it.
+	//
+	// Only the Broker is recorded. [Client.Send] to one client is never in the
+	// log, and a client's Last-Event-ID is never answered with another client's
+	// Send: a per-client Send is on its own stream only. A handler that Subscribes
+	// and also Sends has one id space, the store's; Send events to it with no
+	// Event.ID, so the browser's Last-Event-ID stays on the last Broker event.
+	// An id you set on a Send reaches the wire as given, and if the client later
+	// resumes from it, the store reads it as its own: a number is taken for a
+	// position in the log (the wrong replay), anything else is unknown (a fresh
+	// start). Resume for a private per-client stream is not offered: it needs a
+	// key per client, planned for v1.6.1.
+	//
+	// A stream resumes from at most one Broker with a store, and Subscribes once
+	// per connection. A stream that subscribes to two Brokers with stores has one
+	// Last-Event-ID for two id spaces (both start at 1), and each Broker replays
+	// from it as if it were its own, so a reconnect repeats events the client
+	// already had. A second Subscribe of the same stream, after an unsubscribe,
+	// replays again from the Last-Event-ID of the request.
+	//
+	// Slow subscribers. With a replay store, Drop still loses events for a client
+	// that cannot keep up; only Close (the client reconnects and is caught up)
+	// loses nothing, within the store's retention. The catch-up is not charged to
+	// [BrokerConfig.SubscriberBuffer], and no policy applies to it: the Drop of
+	// the default policy cannot lose an event that arrives during a catch-up,
+	// because the subscriber is not offered it. The catch-up ends with a last
+	// read of the store, up to the event recorded last when the subscriber went
+	// live, while the publishers already queue for it; if its queue fills then,
+	// nothing is dropped and no policy runs: the queue is discarded and the
+	// subscriber catches up again from the store, which holds what the queue
+	// held. A client slower than the publishers may stay in the catch-up for as
+	// long as that lasts, reading the store; that is not an error and is not
+	// counted. An event without an id ([Broker.PublishPrepared], a Publish whose
+	// Append failed) may be skipped for a client that is being caught up; one that
+	// is delivered is in order. Once the subscriber is live it is
+	// an ordinary subscriber: Drop after the client is live stays lossy by
+	// contract (the event is lost to that client for good: the next one it
+	// receives moves its Last-Event-ID past the hole, so no reconnect recovers
+	// it, although it is in the store). A client whose cost per write is high
+	// keeps up during the catch-up, which writes 64 events at a time, and not live,
+	// where the queue is written one event per write: it loses events under Drop
+	// right after the switch to live, as it would on any live subscription. A
+	// Broker with a store wants [BrokerPolicyClose] for such a client (it
+	// reconnects from the last id it received and is caught up from the store) or
+	// a SubscriberBuffer sized for the burst. With a store, while a policy callback for a subscriber is
+	// pending, the later events are not offered to that subscriber either, so
+	// that none can overtake the one that did not fit; with Close the client then
+	// never receives an event past the hole, and its reconnect replays it.
+	//
+	// Memory and reconnect waves. A catch-up reads the store in pieces of at most
+	// 256 events when the store can limit a read (the in-tree stores can), and
+	// writes them 64 at a time, so what a reconnecting subscriber holds is a piece
+	// and a chunk, about 25 KB for small events (more for large events: 256 times
+	// their size), whatever the store retains and however far behind the client
+	// is: a wave of N clients reconnecting at once with old ids holds about N times
+	// that. Measured (2,000 clients reconnecting at once, each far behind, each
+	// write taking what a client on a network takes, linux/arm64, peak heap over
+	// the idle server): ring of 1,000 events 25 MB, ring of 10,000 events 27 MB,
+	// KV store with 100,000 events retained 90 MB (the test is
+	// TestReplayWaveMemory). A store that has only Since (a store of your own, or one wrapped in a
+	// decorator that hides the in-tree store's read) is read whole: a catch-up then
+	// holds everything after the client's id, up to the retention, times the size of
+	// an Event (56 bytes and its strings) per reconnecting client, and a store of
+	// your own should return fewer events than it holds (a page) only if it also
+	// returns the id of the last record it covered; see [ReplayStore.Since]. What
+	// bounds a wave is therefore the pieces; what the retention bounds is how much
+	// there is to read. The ring buffer has no default size: [NewRingBuffer] keeps
+	// what you ask for. The KV store keeps its index up to [MaxKVReplayIndex]
+	// (65,536 events) by default and its records for
+	// [KVReplayStoreConfig.TTL] (0, no expiry, by default): a client that was away
+	// longer than the index covers gets a fresh start. After a restart the ring,
+	// and the KV store without a shared Counter, start ids at 1: an older
+	// Last-Event-ID is a position in the new log, a fresh start past its newest.
+	// After a network blip the clients read their own gaps, concurrently, outside
+	// every lock: one read per piece, and with the KV store one Get per event read.
+	//
+	// A wave costs CPU and store load, not memory: N clients each D events behind
+	// make N times D record reads, concurrently, and with a networked KV store
+	// N times D round trips, so the KV's throughput bounds how fast the wave is
+	// served (in-memory KV, 200 clients 100,000 events behind: 20 million reads in
+	// 17 s of wall time, about 0.9 us an event). Nothing of that is under the
+	// publish lock. A limit on what a client may be sent, or batched KV reads,
+	// would bound it further.
+	//
+	// Cost. Publishers serialise on the publish lock and on the store: an Append
+	// that takes d bounds the whole Broker at 1/d events a second, however many
+	// publishers there are. A store read is never made under the publish lock,
+	// so a Since, however slow, and however many clients reconnect, does not hold
+	// a publisher (measured with a Since of 60 ms and 8 publishers: 23,600 events
+	// in a window before it, 26,900 during it, 23,300 after it). The slow-subscriber
+	// callback runs after the lock is released. The Broker calls Append with
+	// context.Background() and Since with a context that ends with the client or
+	// the subscription, and sets no timeout of its own, so a store has to bound
+	// its calls: a stuck Append holds every publisher and, behind them, the
+	// switch to live of every catching-up subscriber. Measured (darwin/arm64
+	// laptop, indicative; benchmarks BenchmarkBrokerPublishStore and
+	// BenchmarkBrokerReplayStoreSince): an Append of 5 ms with 8 publishers gave
+	// 182 events a second (the bound is 200). With no subscriber, Publish takes
+	// about 0.13 us with the ring store and 0.9 us with the in-memory KV store
+	// (about 0.05 us with no store), and a Since of 1000 missed events takes
+	// 26 us with the ring and 360 us with the in-memory KV (one Get each; over a
+	// network that is 1000 round trips, outside the lock, but replay from a KV is
+	// for a short gap). A Broker without a store, PublishPrepared and a Subscribe
+	// without a Last-Event-ID do not take the lock.
+	ReplayStore ReplayStore
 }
 
 // DefaultBrokerSubscriberBuffer is the queue capacity used when
@@ -136,12 +320,23 @@ func DefaultBrokerSlowConcurrency() int { return runtime.GOMAXPROCS(0) * 4 }
 // it, and on one they return [celeris.ErrWaitOnLoop]. On the native engines the
 // default Drop discards the events of a client that cannot keep up, silently.
 // On std and over HTTP/2 the drain adds no wait.
+//
+// A Broker is resumable when [BrokerConfig.ReplayStore] is set: a client that
+// reconnects with a Last-Event-ID gets what it missed, once, however many
+// clients are connected; see there for the exact rules and their cost.
 type Broker struct {
-	cfg BrokerConfig
+	// The fields up to closedSubscribers are the ones a Broker without a store
+	// uses, at the offsets they have without replay; the replay fields follow
+	// them (see TestBrokerLayoutHotFields).
+	cfg brokerSettings
 
 	mu          sync.RWMutex
 	subscribers map[*Client]*brokerSubscriber
 	closed      bool
+	// hasStore is true when a replay store is configured. It sits next to mu and
+	// subscribers, so the one test per publish that picks the loop reads a line
+	// the publish touches anyway.
+	hasStore bool
 
 	// slowSema is the bounded semaphore for slow-path policy goroutines.
 	// Cached on the Broker rather than allocated per Publish — under
@@ -167,23 +362,135 @@ type Broker struct {
 	droppedEvents      atomic.Uint64
 	removedSubscribers atomic.Uint64
 	closedSubscribers  atomic.Uint64
+
+	// The replay fields. Nothing below is read or written by a Broker without a
+	// store.
+
+	// store is BrokerConfig.ReplayStore.
+	store ReplayStore
+
+	// pubMu makes "record, then enqueue to every subscriber" one step for a
+	// publisher. Publishers take it exclusively, a catching-up subscriber shared
+	// for the compare that lets it go live. It is used only when there is a
+	// store. Lock order: pubMu, then mu.
+	pubMu sync.RWMutex
+
+	// replayErrors counts failures of the replay store (see ReplayErrors).
+	replayErrors atomic.Uint64
+
+	// recorded counts the events recorded so far. It is incremented under
+	// pubMu (exclusive) after a successful Append, so while a catching-up
+	// subscriber holds pubMu shared it cannot change: it is how the subscriber
+	// knows that what it has read is everything the store holds.
+	recorded atomic.Uint64
+
+	// lastID is the id of the last event recorded, set with recorded under pubMu
+	// (exclusive) and read under pubMu (shared): the fence a catching-up
+	// subscriber notes when it goes live.
+	lastID string
+
+	// pager is the store's piecewise read when it has one (the in-tree stores
+	// do), nil for a store that has only Since.
+	pager pagedStore
+}
+
+// brokerSettings are the BrokerConfig fields a Broker uses, in the order and
+// with the sizes BrokerConfig had before ReplayStore was added, so that the
+// Broker's other fields stay where they were.
+type brokerSettings struct {
+	SubscriberBuffer          int
+	OnSlowSubscriber          func(c *Client, pe *PreparedEvent) BrokerPolicy
+	SlowSubscriberConcurrency int
 }
 
 type brokerSubscriber struct {
 	queue chan *PreparedEvent
 	done  chan struct{}
-	// closeOnce guards close(queue). Multiple paths may try to close
-	// it: removeSubscriber called from a slow-disconnect goroutine,
-	// the unsubscribe closure returned by Subscribe, and Broker.Close
-	// during shutdown. sync.Once collapses them into a single safe
-	// close — close-of-closed-channel is a runtime panic.
-	closeOnce sync.Once
+	// closing guards close(queue): the first closeQueue sets it and closes, a
+	// later one returns at once (close-of-closed-channel is a runtime panic).
+	// Every path that closes the queue (removeSubscriber, from a slow-disconnect
+	// goroutine, the drain's exit or the unsubscribe closure, and Broker.Close)
+	// first deletes the subscriber from the map under mu, and only the one that
+	// found it there goes on, so in practice one caller reaches closeQueue; no
+	// caller relies on a second one waiting for the first to finish, as a
+	// sync.Once makes it (a CAS flag keeps the record at 32 bytes with rs).
+	closing atomic.Bool
+
+	// rs is the replay state of a subscriber of a Broker with a store, nil
+	// otherwise (the last field: a Broker without a store never reads it).
+	rs *replayState
+}
+
+// replayState is what a subscriber of a Broker with a store carries. Every such
+// subscriber has one (the publishers read catchingUp and pending on all of them);
+// only a replaying one has a stopCh.
+type replayState struct {
+	// replay is set when the client reconnected with a Last-Event-ID and the
+	// store gave a first read: the drain first catches the client up from the
+	// store (catchUp), then reads the queue. Immutable after the subscriber is made.
+	replay bool
+
+	// first and seen are the first read of the store, made by Subscribe: the
+	// events after the client's Last-Event-ID and the value of Broker.recorded
+	// before the read. Read only by the drain, which drops them when it has
+	// written them.
+	first replayPage
+	seen  uint64
+
+	// catchingUp is true from the registration of a replay subscriber until its
+	// drain has written everything the store holds and goes live. While it is
+	// set, recorded publishes skip the subscriber (their events are in the
+	// store, which the drain reads), so the replay never takes a slot of the
+	// live queue and the slow-subscriber policy does not apply to it. It is
+	// set before the subscriber is registered and cleared only under
+	// pubMu.RLock, which excludes the publishers that read it.
+	catchingUp atomic.Bool
+
+	// stopped is set, and stopCh closed, when a replaying subscriber is removed
+	// or the Broker closes. A drain that is catching up stops at the next chunk
+	// and cancels the store call it is in.
+	stopped atomic.Bool
+	stopCh  chan struct{}
+
+	// pending is set, under pubMu, by a recorded publish that found the queue
+	// full and handed the subscriber to the slow-subscriber callback, and is
+	// cleared when the callback has run and its decision is carried out. While
+	// it is set, later recorded publishes skip the subscriber: if the decision
+	// is to close it, an event that overtook the one that did not fit would move
+	// the client's Last-Event-ID past a hole that its reconnect never replays.
+	pending atomic.Bool
+
+	// inTail is set, with catchingUp cleared, when a replaying subscriber goes
+	// live with a fence ahead of its cursor: the drain still reads the store up
+	// to the fence (readToFence) while the publishers queue for it. A recorded
+	// publish that finds its queue full then neither drops the event nor runs
+	// the policy: it sets catchingUp again (fanOut, under pubMu), and the drain,
+	// once at the fence, discards the queue and catches up from the fence
+	// (endTail). Set and cleared by the drain under pubMu shared (cleared after
+	// endTail's barrier once catchingUp is set again); read by the publishers
+	// only when the queue is full. It sits in the padding before
+	// skipped: the record stays 96 bytes, catchingUp and pending keep their
+	// offsets.
+	inTail atomic.Bool
+
+	// skipped counts the recorded publishes that skipped the subscriber while
+	// pending was set (fanOut, under pubMu). settleSlow reads and clears it
+	// with pending, under pubMu shared, and adds it to Broker.DroppedEvents when
+	// the callback answered Drop.
+	skipped atomic.Uint64
 }
 
 // closeQueue closes s.queue exactly once, regardless of how many
 // callers reach this method.
 func (s *brokerSubscriber) closeQueue() {
-	s.closeOnce.Do(func() { close(s.queue) })
+	if !s.closing.CompareAndSwap(false, true) {
+		return
+	}
+	if rs := s.rs; rs != nil && rs.stopCh != nil {
+		rs.stopped.Store(true)
+		close(rs.stopCh)
+	}
+	close(s.queue)
 }
 
 // NewBroker constructs a Broker with the provided config.
@@ -199,11 +506,15 @@ func NewBroker(cfg BrokerConfig) *Broker {
 	if maxConc > 0 {
 		sema = make(chan struct{}, maxConc)
 	}
-	return &Broker{
-		cfg:         cfg,
+	b := &Broker{
+		cfg:         brokerSettings{cfg.SubscriberBuffer, cfg.OnSlowSubscriber, cfg.SlowSubscriberConcurrency},
 		subscribers: make(map[*Client]*brokerSubscriber),
 		slowSema:    sema,
+		store:       cfg.ReplayStore,
+		hasStore:    cfg.ReplayStore != nil,
 	}
+	b.pager, _ = cfg.ReplayStore.(pagedStore)
+	return b
 }
 
 // Subscribe registers c to receive every subsequent Publish. Spawns a
@@ -230,9 +541,38 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // that waits for its client, and events already queued for the subscriber, up
 // to [BrokerConfig.SubscriberBuffer], can still reach the wire after it returns.
 //
+// When [BrokerConfig.ReplayStore] is set and c carries a Last-Event-ID
+// ([Client.LastEventID]), c is caught up from the store: the events recorded
+// after that id are written to it, in order and once each, and when it has
+// caught up it receives the live ones. The replay has no gap and no
+// duplicate however many events are published while it is written, and the
+// live events that arrive meanwhile are not queued for c (they are in the
+// store, which the catch-up reads), so the slow-subscriber policy does not
+// apply to the catch-up (the last read of the catch-up, while the publishers
+// already queue for c, included: if the queue fills then, c is caught up again
+// from the store). What holds after c is live is the policy as for any
+// subscriber: Drop after the client is live stays lossy by contract. An id the
+// store does not know ([ErrLastIDUnknown]) is a fresh start: live events only;
+// a store read that fails otherwise ends the stream (see
+// [BrokerConfig.ReplayStore]), and nothing is subscribed. Without a store the
+// Last-Event-ID is ignored. Subscribe a stream once per connection, and to at
+// most one Broker with a store: with two, or after an unsubscribe, the
+// Last-Event-ID of the request is read again (see [BrokerConfig.ReplayStore]).
+//
+// Subscribe itself does one read of the store, in the caller's goroutine and
+// outside every lock, when there is a Last-Event-ID; the rest of the catch-up
+// is the subscriber's own goroutine.
+//
 // Subscribing a Client to a Broker that has already been Close()'d is a
 // no-op — the returned unsubscribe is also a no-op.
 func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
+	var rs *replayState
+	if b.hasStore {
+		var ok bool
+		if rs, ok = b.replayStart(c); !ok {
+			return func() {}
+		}
+	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -245,6 +585,7 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 	s := &brokerSubscriber{
 		queue: make(chan *PreparedEvent, b.cfg.SubscriberBuffer),
 		done:  make(chan struct{}),
+		rs:    rs,
 	}
 	b.subscribers[c] = s
 	// The drain goroutine uses c until it exits; releaseClient waits for
@@ -273,6 +614,54 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 	}
 }
 
+// replayStart makes the replay state of a subscriber of a Broker with a store.
+// A client with a Last-Event-ID gets one read of the store here, outside every
+// lock; the drain writes it and then keeps reading until it has caught up
+// (catchUp), and the subscriber is registered as catching up: the publishers skip
+// it until then. An id the store does not know (ErrLastIDUnknown) is a fresh
+// start: the subscriber is registered live at once, with no replay. Any other
+// failure of that read ends the stream (counted in ReplayErrors) and registers
+// nothing. It reports false then, and when the Broker is closed or c is already
+// subscribed (no read is made), or the client is gone.
+func (b *Broker) replayStart(c *Client) (*replayState, bool) {
+	if c.lastEventID == "" {
+		return &replayState{}, true
+	}
+	b.mu.RLock()
+	skip := b.closed
+	if !skip {
+		_, skip = b.subscribers[c]
+	}
+	b.mu.RUnlock()
+	if skip {
+		return nil, false
+	}
+	seen := b.recorded.Load()
+	pg, err := b.readStore(c.Context(), c.lastEventID)
+	if err != nil {
+		if errors.Is(err, ErrLastIDUnknown) {
+			return &replayState{}, true // an id the store does not know: a fresh start
+		}
+		if c.Context().Err() != nil {
+			return nil, false // the client is gone: no subscriber, nothing counted
+		}
+		// The store cannot say what the client missed. Going live would send
+		// it events past that range, and its reconnect, from the last of them,
+		// would skip the range for good. The stream ends instead, as a failed
+		// read later in the catch-up ends it (catchUpFailed): the client
+		// reconnects from the same Last-Event-ID. Before the stream has
+		// started, Close leaves the response to the start, which writes the
+		// headers, the retry line and its end, nothing more.
+		b.replayErrors.Add(1)
+		c.cancel()
+		_ = c.Close()
+		return nil, false
+	}
+	rs := &replayState{replay: true, first: pg, seen: seen, stopCh: make(chan struct{})}
+	rs.catchingUp.Store(true)
+	return rs, true
+}
+
 // drain consumes the per-subscriber queue and writes each PreparedEvent
 // to the Client. Exits when the queue is closed (graceful) or a wire write
 // fails (unhealthy — client is gone).
@@ -288,7 +677,9 @@ func (b *Broker) Subscribe(c *Client) (unsubscribe func()) {
 // On a paced stream (epoll, io_uring and Adaptive over HTTP/1.1: Client.paced)
 // the loop is drainPaced, which also waits for the client now and then so that
 // the queue fills for a slow client; every other stream runs the loop below
-// unchanged.
+// unchanged. A subscriber of a Broker with a store that replays first catches
+// up (catchUp, whose writes wait for the client the same way, see
+// writeEvents) and then runs the same loop as any other.
 //
 // However the drain exits (a failed write included), it unsubscribes before
 // it is done (deferred calls run last to first): the AfterFunc may still be
@@ -300,6 +691,9 @@ func (b *Broker) drain(c *Client, s *brokerSubscriber) {
 	defer b.removeSubscriber(c, s)
 	stop := context.AfterFunc(c.Context(), func() { b.removeSubscriber(c, s) })
 	defer stop()
+	if rs := s.rs; rs != nil && rs.replay && !b.catchUp(c, s) {
+		return
+	}
 	if c.paced && (paceDefaultPolicy || b.cfg.OnSlowSubscriber != nil) {
 		b.drainPaced(c, s)
 		return
@@ -311,9 +705,396 @@ func (b *Broker) drain(c *Client, s *brokerSubscriber) {
 	}
 }
 
+// replayChunk is the number of replayed events the drain writes, and flushes,
+// at once.
+const replayChunk = 64
+
+// replayPageSize is the number of events a catch-up reads from the store at a time
+// when the store can limit a read: it bounds the memory a reconnecting
+// subscriber holds, whatever the store retains.
+const replayPageSize = 256
+
+// replayPage is one read of the store.
+type replayPage struct {
+	events []Event
+	// last is the id of the last record the read covered (the id of the last
+	// event, or, for a store that skips a record it cannot return, of the last
+	// record it looked at), the cursor of the next read.
+	last string
+	// more is true when the store holds records after last that the read did
+	// not cover because of the limit.
+	more bool
+	// noProgress is set for a store read with Since only: the read did not move
+	// past the cursor (see readStore).
+	noProgress bool
+}
+
+// pagedStore is implemented by the in-tree stores: Since with an upper bound on
+// the records it reads (limit <= 0: all of them). A store that does not have it
+// is read with Since, whole.
+type pagedStore interface {
+	sinceLimit(ctx context.Context, lastID string, limit int) (replayPage, error)
+}
+
+// errReplayNoID is what a catch-up makes of a store whose Since returns an event
+// with no id: the next cursor would be empty, which means "no checkpoint".
+var errReplayNoID = errors.New("sse: replay store returned an event with no id")
+
+// errReplayNoProgress is a store whose Since does not move past lastID: what it
+// returned ends at the id it was asked from.
+var errReplayNoProgress = errors.New("sse: replay store did not move past the last-event-id it was asked for")
+
+// errReplayFence is a store that, asked for the events up to the one that was
+// last recorded when a catch-up went live, ends before it.
+var errReplayFence = errors.New("sse: replay store does not hold the last recorded event")
+
+// readStore reads the store after cursor: a piece of it when the store can limit
+// a read, the whole of it otherwise.
+func (b *Broker) readStore(ctx context.Context, cursor string) (replayPage, error) {
+	var pg replayPage
+	var err error
+	if b.pager != nil {
+		pg, err = b.pager.sinceLimit(ctx, cursor, replayPageSize)
+	} else {
+		pg.events, err = b.store.Since(ctx, cursor)
+		if err == nil && len(pg.events) > 0 {
+			dropped := false
+			if pg.events[0].ID == cursor {
+				pg.events = pg.events[1:] // a store whose Since includes lastID: the client has it
+				dropped = true
+			}
+			if n := len(pg.events); n > 0 {
+				pg.last = pg.events[n-1].ID
+			}
+			// The read did not move past the cursor: the same page again, or only
+			// the cursor's own event. That is no failure where nothing is known to
+			// follow the cursor (a client that missed nothing, at an inclusive
+			// store's head); readToFence, which knows events follow it, takes it
+			// for one.
+			pg.noProgress = (dropped && len(pg.events) == 0) || (pg.last != "" && pg.last == cursor)
+			if pg.noProgress {
+				// Such a read holds only events the client already has: it is an
+				// empty read, whatever it was asked by.
+				pg.events, pg.last = nil, ""
+			}
+		}
+	}
+	if err == nil && len(pg.events) > 0 && pg.events[len(pg.events)-1].ID == "" {
+		err = errReplayNoID
+	}
+	return pg, err
+}
+
+// replayWriter is what a catch-up writes with: the chunk it formats the events
+// into and, on a paced stream, how many bytes it may still write before it looks
+// at how far its client is behind (see drainPaced).
+type replayWriter struct {
+	buf []byte
+	one []byte // one event at a time, in a scratch reused for every event
+	// paced is drain's own condition for drainPaced; left counts down from
+	// paceEvery as drainPaced's does.
+	paced bool
+	left  int64
+	// wrote is set once the catch-up has written an event.
+	wrote bool
+}
+
+// newReplayWriter is the writer of one catch-up of c.
+func (b *Broker) newReplayWriter(c *Client) replayWriter {
+	return replayWriter{
+		paced: c.paced && (paceDefaultPolicy || b.cfg.OnSlowSubscriber != nil),
+		left:  paceEvery.Load(),
+	}
+}
+
+// writeEvents writes events to c, replayChunk at a time, and reports false when
+// the subscriber was stopped or a write failed.
+//
+// Each chunk is written as the live drain writes an event (Client.writePrepared):
+// before the stream has written its headers the write waits for them
+// (awaitStart, celeris#1595), so a replay is never ahead of the status line, even
+// for a Client subscribed from OnConnect. On a paced stream the catch-up waits
+// for its client as drainPaced does: once per paceEvery bytes it looks at the
+// client's backlog (Client.waitForClient) and waits while more than paceHigh
+// are unsent (a chunk ends early where a look is due), so what the engine holds
+// for a catching-up subscriber is bounded by the high mark, paceEvery and an
+// event, as for a live one, not by the 64 MiB at which it cuts the stream. The publishers skip a catching-up subscriber, so the wait fills no
+// queue: a client slower than the feed stays in the catch-up, reading the store.
+func (b *Broker) writeEvents(c *Client, s *brokerSubscriber, w *replayWriter, events []Event) bool {
+	for len(events) > 0 {
+		if s.rs.stopped.Load() {
+			return false
+		}
+		w.buf = w.buf[:0]
+		n := 0
+		for n < len(events) && n < replayChunk {
+			w.one = formatEvent(w.one, &events[n])
+			w.buf = append(w.buf, w.one...)
+			n++
+			if w.paced && int64(len(w.buf)) >= w.left {
+				// A chunk ends where the next look is due, so that what is
+				// written between two looks is paceEvery and an event, as in
+				// drainPaced, however large the events are.
+				break
+			}
+		}
+		if w.paced {
+			w.left -= int64(len(w.buf))
+			if w.left <= 0 {
+				w.left = paceEvery.Load()
+				if !c.waitForClient() {
+					return false
+				}
+			}
+		}
+		if err := c.writePrepared(&PreparedEvent{bytes: w.buf}); err != nil {
+			return false
+		}
+		w.wrote = true
+		events = events[n:]
+	}
+	return true
+}
+
+// catchUp brings a reconnected client up to date from the store, then lets the
+// drain go on with the live queue. The publishers skip a catching-up subscriber
+// (what they publish is in the store), so the catch-up takes nothing from its
+// queue and no policy applies to it. The drain loops: write the events read (the
+// first read was Subscribe's, the later ones are made here, outside every lock),
+// read again from the last one. Reads are pieces of at most replayPageSize events
+// when the store can limit a read, so the memory a subscriber holds does not
+// depend on how much the store retains. When a read returned the rest of the
+// store and either nothing was recorded since it began (Broker.recorded is the
+// same under pubMu, shared) or it was a short one, the subscriber goes live
+// under pubMu, shared, noting the id of the last event recorded (the fence); the
+// publishers enqueue to it from then on, so the queue holds exactly the events
+// after the fence. It then reads the store, outside the lock, up to the fence,
+// writes that, and goes on with the queue. Each recorded event after the
+// client's id reaches it once, from the store or from the queue, never both and
+// never neither, and no publisher waits for a store read or a wire write: under
+// the lock there is a compare and a flag.
+//
+// While the drain reads up to the fence (the tail, rs.inTail), a recorded publish
+// that finds the queue full sets catchingUp again instead of dropping or running
+// the policy; the drain then discards the queue (endTail) and goes on catching
+// up from the fence, as many times as that happens.
+//
+// A subscriber that takes events faster than they are recorded gets a short read
+// after a number of reads that grows with the logarithm of its backlog (each pass
+// finds the events recorded during the last one, fewer than it wrote); one that
+// takes them slower stays in the catch-up, reading from the store, and loses
+// nothing as long as the store retains what it has not read.
+//
+// It reports false when the subscriber was stopped (unsubscribed, Close, the
+// client's context ended) or a write failed: the live queue is then not
+// written either, since it would follow a gap in the ids, and the client
+// resumes from the last id it received. A Since that fails ends the stream
+// (endStream), so that the client reconnects from the last id it received and is
+// caught up without a hole; one whose cursor has aged out of the store
+// (ErrLastIDUnknown) makes the subscriber live from where it is, as a fresh
+// start does.
+func (b *Broker) catchUp(c *Client, s *brokerSubscriber) bool {
+	ctx, cancel := context.WithCancel(c.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-s.rs.stopCh:
+			cancel() // a store call in flight is not waited for
+		case <-ctx.Done():
+		}
+	}()
+	cursor := c.lastEventID
+	w := b.newReplayWriter(c)
+	pg, seen := s.rs.first, s.rs.seen
+	s.rs.first = replayPage{}
+	for first := true; ; first = false {
+		if s.rs.stopped.Load() {
+			return false
+		}
+		if !first {
+			seen = b.recorded.Load()
+			var err error
+			if pg, err = b.readStore(ctx, cursor); err != nil {
+				return b.catchUpFailed(ctx, c, s, err, false)
+			}
+		}
+		if !b.writeEvents(c, s, &w, pg.events) {
+			return false
+		}
+		if pg.last != "" {
+			cursor = pg.last
+		}
+		if pg.more {
+			continue
+		}
+		b.pubMu.RLock()
+		complete := b.recorded.Load() == seen
+		if complete || (len(pg.events) < replayChunk && b.lastID != "") {
+			fence := b.lastID
+			tail := fence != "" && cursor != fence
+			s.rs.inTail.Store(tail)
+			s.rs.catchingUp.Store(false)
+			b.pubMu.RUnlock()
+			if !tail {
+				return !s.rs.stopped.Load() // caught up: nothing recorded by this Broker, or all of it written
+			}
+			// Recorded meanwhile, or the store gave less than it holds: the queue
+			// has what follows the fence, the store the rest up to it.
+			if !b.readToFence(ctx, c, s, &w, cursor, fence) {
+				return false
+			}
+			if b.endTail(s) {
+				return !s.rs.stopped.Load()
+			}
+			if s.rs.stopped.Load() {
+				return false
+			}
+			// The queue overflowed during the tail and was discarded: what it
+			// held, and what was published after it, is in the store after the
+			// fence, which the drain has written. Catch up from there.
+			cursor = fence
+			continue
+		}
+		b.pubMu.RUnlock()
+	}
+}
+
+// endTail ends the tail of a catch-up (the read up to the fence) and reports
+// whether the subscriber is live. When no recorded publish found its queue full
+// meanwhile, the subscriber is live and the queue holds what follows the fence,
+// in order. When one did (fanOut set catchingUp again, and offered nothing more
+// after it), the queue is discarded and the drain catches up from the fence: the
+// store holds every recorded event the queue held and those that followed. What
+// a discarded queue held without an id (a PublishPrepared, or a Publish whose
+// Append failed) is not written: a catching-up subscriber does not receive such
+// events.
+//
+// Before the discard, b.mu taken and released once waits out every
+// PublishPrepared that read catchingUp before the flip and has not sent yet (it
+// holds b.mu shared from that read to its send): its send finds the queue full
+// and the subscriber still in its tail, and skips it. A later one reads
+// catchingUp set. So no event without an id lands in the queue after the
+// discard, to be written after recorded events published after it. b.mu is
+// taken alone here, as in removeSubscriber, and only after an overflow.
+func (b *Broker) endTail(s *brokerSubscriber) bool {
+	b.pubMu.RLock()
+	back := s.rs.catchingUp.Load()
+	if !back {
+		s.rs.inTail.Store(false)
+	}
+	b.pubMu.RUnlock()
+	if !back {
+		return true
+	}
+	b.mu.Lock()
+	b.mu.Unlock() //nolint:staticcheck // SA2001: the empty critical section is the barrier
+	s.rs.inTail.Store(false)
+	for {
+		select {
+		case _, ok := <-s.queue:
+			if !ok {
+				return false // removed: the drain ends (stopped is set)
+			}
+		default:
+			return false
+		}
+	}
+}
+
+// readToFence writes the events after cursor up to and including the one with the
+// id fence, the last recorded when the subscriber went live; the queue holds the
+// ones after it.
+func (b *Broker) readToFence(ctx context.Context, c *Client, s *brokerSubscriber, w *replayWriter, cursor, fence string) bool {
+	for cursor != fence {
+		if s.rs.stopped.Load() {
+			return false
+		}
+		pg, err := b.readStore(ctx, cursor)
+		if err != nil {
+			return b.catchUpFailed(ctx, c, s, err, true)
+		}
+		if pg.noProgress {
+			// Events after the cursor are known to exist (the fence is beyond it),
+			// and the read does not move past it: reading on would repeat for ever.
+			return b.catchUpFailed(ctx, c, s, errReplayNoProgress, true)
+		}
+		if pg.last == "" {
+			if w.wrote {
+				// The store held events after the client's id and has nothing
+				// after the last one written, before the fence: it does not hold
+				// what it recorded (or it took an id past its newest for one it
+				// knows, which the contract makes ErrLastIDUnknown). Going on with
+				// the queue would write a hole or what was written already.
+				return b.catchUpFailed(ctx, c, s, errReplayFence, true)
+			}
+			// Nothing after the client's id: a store of your own that returned
+			// an empty read for an id past its newest; a fresh start, the queue
+			// has what follows.
+			return !s.rs.stopped.Load()
+		}
+		events, reached := pg.events, pg.last == fence
+		for i := range events {
+			if events[i].ID == fence {
+				events, reached = events[:i+1], true
+				break
+			}
+		}
+		if !b.writeEvents(c, s, w, events) {
+			return false
+		}
+		// A store of your own has no "more" to report: any page it returns is read
+		// on from its last event, until the fence or an empty read.
+		if !reached && !pg.more && b.pager != nil {
+			return b.catchUpFailed(ctx, c, s, errReplayFence, true)
+		}
+		cursor = pg.last
+		if reached {
+			cursor = fence
+		}
+	}
+	return !s.rs.stopped.Load()
+}
+
+// catchUpFailed handles a store that failed during a catch-up. A cursor that
+// aged out of the store (ErrLastIDUnknown) is not a failure: the subscriber goes
+// live from where it is (it is, already, when live is true). Any other failure is
+// counted, unless the client or the subscription had ended, and ends the stream:
+// going live would leave a hole that neither side can see, where a reconnect
+// from the last id the client received is caught up without one.
+func (b *Broker) catchUpFailed(ctx context.Context, c *Client, s *brokerSubscriber, err error, live bool) bool {
+	if errors.Is(err, ErrLastIDUnknown) {
+		if live {
+			return !s.rs.stopped.Load()
+		}
+		return b.goLive(s)
+	}
+	if ctx.Err() != nil || s.rs.stopped.Load() {
+		return false
+	}
+	b.replayErrors.Add(1)
+	// The same two steps as BrokerPolicyClose: the handler sees its context end
+	// and returns, and the stream is closed. The drain holds no lock.
+	c.cancel()
+	_ = c.Close()
+	return false
+}
+
+// goLive ends a catch-up with nothing more to replay.
+func (b *Broker) goLive(s *brokerSubscriber) bool {
+	b.pubMu.RLock()
+	s.rs.catchingUp.Store(false)
+	b.pubMu.RUnlock()
+	return !s.rs.stopped.Load()
+}
+
 // Publish formats e once into a [PreparedEvent], dispatches it to every
-// current subscriber, and returns the PreparedEvent so the caller can
-// reuse it (e.g. for replay-store appends).
+// current subscriber, and returns the PreparedEvent.
+//
+// With a [BrokerConfig.ReplayStore], Publish records e first, and the id the
+// store assigns replaces e.ID on the wire (see [BrokerConfig.ReplayStore]); the
+// returned PreparedEvent carries that id, so do not hand it to another
+// Broker's [Broker.PublishPrepared]: that would put this Broker's id on the
+// other's stream.
 //
 // Ordering: per subscriber, events are delivered in publish order
 // (the per-subscriber drain goroutine pulls from a FIFO channel).
@@ -321,10 +1102,70 @@ func (b *Broker) drain(c *Client, s *brokerSubscriber) {
 // is concurrent and a fast subscriber may observe event N before a
 // slow subscriber observes event N-1.
 func (b *Broker) Publish(e Event) *PreparedEvent {
+	if b.hasStore {
+		return b.publishRecorded(e)
+	}
 	pe := NewPreparedEvent(e)
 	b.PublishPrepared(pe)
 	return pe
 }
+
+// publishRecorded records e and enqueues it to every subscriber in one
+// critical section under pubMu, so the order of the ids is the order of
+// delivery for every subscriber, and a replaying Subscribe sees each recorded
+// event either in its replay or behind its registration. The slow-subscriber
+// policy runs after the lock is released, so a slow callback does not hold the
+// other publishers; from an event loop thread it runs in a goroutine of its own,
+// as PublishPrepared's does.
+func (b *Broker) publishRecorded(e Event) *PreparedEvent {
+	pe, slowClients, slowStates := b.recordAndFanOut(e)
+	if len(slowClients) > 0 {
+		if conn.OnLoopThread() {
+			go b.settleSlow(b.cfg.OnSlowSubscriber, pe, slowClients, slowStates, true)
+		} else {
+			b.settleSlow(b.cfg.OnSlowSubscriber, pe, slowClients, slowStates, true)
+		}
+	}
+	return pe
+}
+
+func (b *Broker) recordAndFanOut(e Event) (*PreparedEvent, []*Client, []*brokerSubscriber) {
+	b.pubMu.Lock()
+	defer b.pubMu.Unlock()
+	b.mu.RLock()
+	closed := b.closed
+	b.mu.RUnlock()
+	if closed {
+		// Nobody is subscribed and nobody can be: record nothing.
+		return NewPreparedEvent(e), nil, nil
+	}
+	if id, err := b.store.Append(context.Background(), e); err != nil {
+		// The store failed: the event still goes out, live, as it would
+		// without a store, but not recorded and with no id, so the id the
+		// client resumes from stays that of the last event that was recorded.
+		b.replayErrors.Add(1)
+		e.ID = ""
+	} else {
+		e.ID = id
+		b.lastID = id
+		b.recorded.Add(1)
+	}
+	pe := NewPreparedEvent(e)
+	slowClients, slowStates := b.fanOut(pe)
+	return pe, slowClients, slowStates
+}
+
+// ReplayErrors returns the cumulative number of times the
+// [BrokerConfig.ReplayStore] failed: an Append that returned an error (the
+// event was delivered live, unrecorded and without an id), a Since that
+// returned an error other than [ErrLastIDUnknown], and a Since that, after the
+// catch-up had written events, came back empty before the event recorded last
+// when the subscriber went live (the store does not hold what it recorded); in
+// the last two the stream was ended, so that the client reconnects from the last
+// id it received. A subscriber whose client
+// had gone away before its Since returned is not counted. Always zero without a
+// store.
+func (b *Broker) ReplayErrors() uint64 { return b.replayErrors.Load() }
 
 // PublishPrepared dispatches an already-prepared event to every current
 // subscriber. Each subscriber has its own bounded queue + drain
@@ -376,6 +1217,12 @@ func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 	if pe == nil {
 		return
 	}
+	// The loop is picked once per call: a Broker without a store runs the loop
+	// below, which is the loop it ran before replay existed.
+	if b.hasStore {
+		b.publishPreparedStore(pe)
+		return
+	}
 	policy := b.cfg.OnSlowSubscriber
 	var slowClients []*Client
 	var slowStates []*brokerSubscriber
@@ -413,16 +1260,113 @@ func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 	// Publish returns. The test is made only here, for a Publish that has a slow
 	// subscriber and a policy; every other Publish returns above.
 	if conn.OnLoopThread() {
-		go b.settleSlow(policy, pe, slowClients, slowStates)
+		go b.settleSlow(policy, pe, slowClients, slowStates, false)
 		return
 	}
-	b.settleSlow(policy, pe, slowClients, slowStates)
+	b.settleSlow(policy, pe, slowClients, slowStates, false)
+}
+
+// publishPreparedStore is PublishPrepared's loop for a Broker with a store. A
+// subscriber that is catching up is not offered a prepared event: it is
+// live-only, and no policy may close a client that is being caught up because of
+// it. It is the loop above plus that skip, kept apart so that the loop of a
+// Broker without a store is not changed; it counts and settles as that loop
+// does (DroppedEvents for a full queue with no policy, settleSlow off an event
+// loop thread, a goroutine of its own on one).
+func (b *Broker) publishPreparedStore(pe *PreparedEvent) {
+	policy := b.cfg.OnSlowSubscriber
+	var slowClients []*Client
+	var slowStates []*brokerSubscriber
+
+	b.mu.RLock()
+	for c, s := range b.subscribers {
+		if s.rs.catchingUp.Load() {
+			continue
+		}
+		select {
+		case s.queue <- pe:
+		default:
+			if s.rs.inTail.Load() {
+				// Still being caught up (the tail): skipped, as a catching-up
+				// subscriber is, with no policy.
+				continue
+			}
+			if policy == nil {
+				b.droppedEvents.Add(1)
+				continue
+			}
+			c.brokerRefs.Add(1)
+			slowClients = append(slowClients, c)
+			slowStates = append(slowStates, s)
+		}
+	}
+	b.mu.RUnlock()
+
+	if len(slowClients) == 0 {
+		return
+	}
+	if conn.OnLoopThread() {
+		go b.settleSlow(policy, pe, slowClients, slowStates, false)
+		return
+	}
+	b.settleSlow(policy, pe, slowClients, slowStates, false)
+}
+
+// fanOut does PublishPrepared's non-blocking sends for a recorded publish; it
+// is the same loop as there plus the pending mark (see brokerSubscriber), kept
+// apart so that the loop of a Broker without a store is not changed. It counts
+// as that loop does: a full queue with no policy is one event in
+// DroppedEvents. An event it does not offer a subscriber whose callback for an
+// earlier event is still running (pending) is counted in rs.skipped and goes to
+// DroppedEvents with that callback's answer when the answer is Drop (see
+// settleSlow): the subscriber stays and has lost it, as a Broker without a
+// store would have lost it to the full queue under that answer.
+func (b *Broker) fanOut(pe *PreparedEvent) (slowClients []*Client, slowStates []*brokerSubscriber) {
+	policy := b.cfg.OnSlowSubscriber
+	b.mu.RLock()
+	for c, s := range b.subscribers {
+		if s.rs.catchingUp.Load() {
+			// The drain reads this one from the store (catchUp).
+			continue
+		}
+		if s.rs.pending.Load() {
+			// An earlier event of this subscriber is waiting for its
+			// policy: this one is dropped for it, as the earlier one was, and
+			// is in the log for a reconnect.
+			s.rs.skipped.Add(1)
+			continue
+		}
+		select {
+		case s.queue <- pe:
+		default:
+			if s.rs.inTail.Load() {
+				// The drain is still writing the replay up to the fence: the
+				// subscriber is caught up again from the store (endTail), so
+				// nothing is dropped and no policy runs, and nothing later is
+				// offered to it.
+				s.rs.catchingUp.Store(true)
+				continue
+			}
+			if policy == nil {
+				b.droppedEvents.Add(1)
+				continue
+			}
+			s.rs.pending.Store(true)
+			c.brokerRefs.Add(1)
+			slowClients = append(slowClients, c)
+			slowStates = append(slowStates, s)
+		}
+	}
+	b.mu.RUnlock()
+	return slowClients, slowStates
 }
 
 // settleSlow applies the slow-subscriber policy to the subscribers whose queue
 // was full at a Publish and waits for the callbacks and their unregistrations:
-// the tail of [Broker.PublishPrepared].
-func (b *Broker) settleSlow(policy func(*Client, *PreparedEvent) BrokerPolicy, pe *PreparedEvent, slowClients []*Client, slowStates []*brokerSubscriber) {
+// the tail of [Broker.PublishPrepared]. recorded is true for a recorded publish
+// that marked them pending (fanOut): the mark is cleared when the decision is
+// carried out, and the events skipped meanwhile are counted with it.
+func (b *Broker) settleSlow(policy func(*Client, *PreparedEvent) BrokerPolicy, pe *PreparedEvent, slowClients []*Client, slowStates []*brokerSubscriber, recorded bool) {
 	// Concurrency cap is materialised once on the Broker (see NewBroker).
 	// Re-aliased here so the loop body reads sema, not b.slowSema.
 	sema := b.slowSema
@@ -454,6 +1398,29 @@ func (b *Broker) settleSlow(policy func(*Client, *PreparedEvent) BrokerPolicy, p
 			if sema != nil {
 				defer func() { <-sema }()
 			}
+			// answer is the callback's decision; it keeps a value no policy has
+			// when the callback panicked (the subscriber stays registered and
+			// receiving).
+			answer := BrokerPolicy(255)
+			if recorded {
+				// After the decision (and after a panic in the callback, which
+				// runs first: deferred calls run last to first). The mark is
+				// cleared, and the events fanOut skipped while it was set are
+				// read, under pubMu shared, which excludes the recorded publishes
+				// that set and read both: each skipped event is counted once,
+				// under this answer. A Drop keeps the subscriber, which has lost
+				// them, so they are dropped events; a Remove or a Close ends the
+				// subscription, and a panic decided nothing, so they are not.
+				defer func() {
+					b.pubMu.RLock()
+					state.rs.pending.Store(false)
+					n := state.rs.skipped.Swap(0)
+					b.pubMu.RUnlock()
+					if answer == BrokerPolicyDrop && n > 0 {
+						b.droppedEvents.Add(n)
+					}
+				}()
+			}
 			// Recover from panics in the user policy callback. Without
 			// this, one bad callback brings down every other in-flight
 			// slow-path goroutine and the publisher itself. The
@@ -465,7 +1432,8 @@ func (b *Broker) settleSlow(policy func(*Client, *PreparedEvent) BrokerPolicy, p
 					b.callbackPanics.Add(1)
 				}
 			}()
-			switch policy(c, pe) {
+			answer = policy(c, pe)
+			switch answer {
 			case BrokerPolicyDrop:
 				// Keep the subscriber registered; this Publish dropped
 				// its event but future ones may land.
@@ -532,6 +1500,17 @@ func (b *Broker) CallbackPanics() uint64 {
 // a rising count is the operator's sign of such a client. An event refused
 // while the callback answered [BrokerPolicyRemove] or [BrokerPolicyClose], or
 // panicked ([Broker.CallbackPanics]), is not counted here.
+//
+// With a [BrokerConfig.ReplayStore] the count is the same: a full queue under
+// Drop, from [Broker.Publish] and [Broker.PublishPrepared] alike. A recorded
+// Publish does not offer an event to a subscriber whose callback for an earlier
+// event is still running (see [BrokerConfig.ReplayStore], "Slow subscribers");
+// such events are counted with that callback's answer, here when it is Drop. A
+// subscriber that is catching up from the store is not offered live events
+// either, but it reads them from the store: they are not dropped and not
+// counted. Nor is an event that found the queue full while the drain read the
+// store up to the fence (see [BrokerConfig.ReplayStore], "Slow subscribers"):
+// it is read from the store again, or, with no id, skipped.
 func (b *Broker) DroppedEvents() uint64 {
 	return b.droppedEvents.Load()
 }
