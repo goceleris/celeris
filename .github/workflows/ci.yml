@@ -2856,8 +2856,10 @@ jobs:
           bad=0
           for t in "${repros[@]}"; do
             for e in epoll io_uring adaptive; do
-              # A cut by a reset only: a timeout, or a clean end, is no reason.
-              got=$(awk -v name="$t/$e" -v reason='(body bytes, then|stream ended with) .*(connection reset|broken pipe)|answered with a reset' -f check.awk control.log)
+              # A cut only: a body or stream ended by a reset, or short of its
+              # length by an early end (unexpected EOF). A timeout, or a clean
+              # end, is no reason.
+              got=$(awk -v name="$t/$e" -v reason='(body bytes, then|stream ended with) .*(connection reset|broken pipe|unexpected EOF)|answered with a reset' -f check.awk control.log)
               echo "control: $t/$e: $got"
               if [ "$got" != ok ]; then bad=1; fi
             done
