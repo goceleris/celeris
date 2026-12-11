@@ -24,7 +24,10 @@ func TestServeOpenFileChecksTheOpenDescriptor888(t *testing.T) {
 	}
 	old := openForServe
 	t.Cleanup(func() { openForServe = old })
-	openForServe = func(string, string, string) (*os.File, error) { return os.Open(os.DevNull) }
+	openForServe = func(string, string, bool, func(string) bool) (*os.File, string, error) {
+		f, err := os.Open(os.DevNull)
+		return f, "reg.txt", err
+	}
 	status, body, err := fileFromDir888(t, dir, "reg.txt")
 	if !isNotRegular888(err) || status == 200 || body != "" {
 		t.Errorf("FileFromDir with a device under the path: status %d body %q err %v, want an HTTPError 404 (not a regular file)", status, body, err)

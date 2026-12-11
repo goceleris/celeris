@@ -68,18 +68,14 @@ type form struct {
 // forms are Open and Stat as built for this platform, and the os.Root form on
 // its own, which is what they use for whatever the single call does not answer.
 var forms = []form{
-	{
-		"lookup",
-		func(dir, name string) (*os.File, error) { return Open(dir, name, name) },
-		func(dir, name string) (Info, error) { return Stat(dir, name, name) },
-	},
+	{"lookup", Open, Stat},
 	{"os.Root", rootOpen, rootStat},
 }
 
-// A symlink that stays inside is served, relative or absolute, and not by the
-// single call: it refuses every symlink, and os.Root is then given the resolved
-// name, which holds none.
-func TestSymlinksInsideAreServedByOSRoot(t *testing.T) {
+// A path through a symlink that stays inside, relative or absolute, is served
+// once resolved: the single call refuses it as asked for, and answers for the
+// resolved name, which holds no symlink. os.Root is not needed for it.
+func TestSymlinksInsideAreServedByTheirResolvedName(t *testing.T) {
 	root, _ := tree(t)
 	symlink(t, "b", filepath.Join(root, "a", "rel-dir"))
 	symlink(t, filepath.Join(root, "a", "b"), filepath.Join(root, "abs-dir"))
@@ -97,17 +93,29 @@ func TestSymlinksInsideAreServedByOSRoot(t *testing.T) {
 		if info, answered, err := fastStat(base(t, root), c.requested); answered {
 			t.Errorf("fastStat(%s) answered (%+v, %v) for a path with a symlink", c.requested, info, err)
 		}
-		if got, err := content(Open(root, c.requested, c.resolved)); err != nil || got != "inside" {
-			t.Errorf("Open(%s) = %q, %v", c.requested, got, err)
+		if hasFast() {
+			if got, err := content(mustAnswerAny(t)(fastOpen(base(t, root), c.resolved))); err != nil || got != "inside" {
+				t.Errorf("fastOpen of the resolved %s = %q, %v", c.resolved, got, err)
+			}
 		}
-		if info, err := Stat(root, c.requested, c.resolved); err != nil || info.Size != 6 || !info.Mode.IsRegular() {
-			t.Errorf("Stat(%s) = %+v, %v", c.requested, info, err)
+		if got, err := content(Open(root, c.resolved)); err != nil || got != "inside" {
+			t.Errorf("Open(%s) = %q, %v", c.resolved, got, err)
+		}
+		if info, err := Stat(root, c.resolved); err != nil || info.Size != 6 || !info.Mode.IsRegular() {
+			t.Errorf("Stat(%s) = %+v, %v", c.resolved, info, err)
 		}
 	}
-	// os.Root refuses an absolute symlink wherever it points, which is why it is
-	// given the resolved name.
-	if _, err := rootStat(root, "abs-dir/f.txt"); !errors.Is(err, ErrChanged) {
-		t.Errorf("os.Root through an absolute symlink: %v, want ErrChanged", err)
+}
+
+// mustAnswerAny is for a platform-independent test: it fails when there was no
+// answer.
+func mustAnswerAny(t *testing.T) func(*os.File, bool, error) (*os.File, error) {
+	return func(f *os.File, answered bool, err error) (*os.File, error) {
+		t.Helper()
+		if !answered {
+			t.Fatal("the single-call lookup did not answer")
+		}
+		return f, err
 	}
 }
 
@@ -163,23 +171,34 @@ func TestSymlinksOutAreRefused(t *testing.T) {
 	}
 }
 
-// Quick answers only when no symlink is on the way, and what it does answer is
-// what os.Stat says.
+// Quick answers for a path with no symlink, and on Linux for one whose symlinks
+// stay inside. It never answers for one that leaves, nor, on Linux, for an
+// absolute one.
 func TestQuick(t *testing.T) {
 	root, outside := tree(t)
 	symlink(t, "f.txt", filepath.Join(root, "link-in"))
 	symlink(t, filepath.Join(outside, "f.txt"), filepath.Join(root, "link-out"))
 	symlink(t, outside, filepath.Join(root, "dir-out"))
 	symlink(t, "b", filepath.Join(root, "a", "link-b"))
+	symlink(t, filepath.Join(root, "f.txt"), filepath.Join(root, "link-abs"))
 	// the last element of a deep name: the macOS fstatat returns such a link
 	// itself instead of failing
 	symlink(t, "f.txt", filepath.Join(root, "a", "b", "last-in"))
-	symlink(t, filepath.Join(outside, "f.txt"), filepath.Join(root, "a", "b", "last-out"))
+	symlink(t, filepath.Join("..", "..", "..", "outside", "f.txt"), filepath.Join(root, "a", "b", "last-out"))
 	quick := func(name string) (Info, bool, error) {
-		return Quick(filepath.Join(root, filepath.FromSlash(name)), root, name)
+		return Quick(filepath.Join(root, filepath.FromSlash(name)), root, name, nil)
 	}
-	for _, name := range []string{"link-in", "link-out", "dir-out/f.txt", "dir-out/no", "a/link-b/f.txt", "a/b/last-in", "a/b/last-out"} {
+	for _, name := range []string{"link-out", "dir-out/f.txt", "dir-out/no", "link-abs", "a/b/last-out"} {
 		if info, ok, err := quick(name); ok {
+			t.Errorf("Quick(%s) answered %+v, %v", name, info, err)
+		}
+	}
+	for _, name := range []string{"link-in", "a/link-b/f.txt", "a/b/last-in"} {
+		info, ok, err := quick(name)
+		switch {
+		case Follows() && (!ok || err != nil || info.Size != 6 || !info.Mode.IsRegular()):
+			t.Errorf("Quick(%s) = %+v, %v, %v, want the file it leads to", name, info, ok, err)
+		case !Follows() && ok:
 			t.Errorf("Quick(%s) answered %+v, %v for a path with a symlink", name, info, err)
 		}
 	}

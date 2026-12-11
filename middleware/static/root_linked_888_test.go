@@ -5,8 +5,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/goceleris/celeris/celeristest"
 )
 
 // Tests for a Root that is itself a symlink (current -> release-N). The link is
@@ -150,6 +153,62 @@ func TestLinkedRootLinkOutIsRefused888(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// A symlink inside the Root is served with the content type of the file it leads
+// to, relative or absolute, as before.
+func TestContentTypeThroughALinkIsTheTargets888(t *testing.T) {
+	r := newRoot888(t)
+	r.write(t, filepath.Join(r.root, "real", "page.css"), []byte(insideBytes888), insideTime888)
+	r.link(t, filepath.Join("real", "page.css"), "rel.js")
+	r.link(t, filepath.Join(r.root, "real", "page.css"), "abs.js")
+	r.link(t, "rel.js", "chain")
+	root, err := filepath.EvalSymlinks(r.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, served := range []string{r.root, root} {
+		mw := New(Config{Root: served})
+		for _, p := range []string{"/real/page.css", "/rel.js", "/abs.js", "/chain"} {
+			rec, err := get888(t, mw, p)
+			if err != nil || rec.StatusCode != 200 || !strings.HasPrefix(rec.Header("content-type"), "text/css") {
+				t.Errorf("GET %s: status %d content-type %q err %v, want 200 text/css", p, rec.StatusCode, rec.Header("content-type"), err)
+			}
+		}
+	}
+}
+
+// A FIFO reached through a symlink inside the Root does not hold the request,
+// with a validator or without one.
+func TestFIFOThroughALinkDoesNotBlock888(t *testing.T) {
+	skipWindows888(t)
+	r := newRoot888(t)
+	root, err := filepath.EvalSymlinks(r.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.root = root
+	r.write(t, filepath.Join(r.root, "dir", "f.txt"), []byte(insideBytes888), insideTime888)
+	if err := mkfifo888(filepath.Join(r.root, "dir", "pipe")); err != nil {
+		t.Skip(err)
+	}
+	r.link(t, "dir", "via")
+	r.link(t, filepath.Join("dir", "pipe"), "to-pipe")
+	r.link(t, filepath.Join(r.root, "dir", "pipe"), "to-pipe-abs")
+	mw := New(Config{Root: r.root})
+	conds := conditions888()
+	conds["unconditional"] = nil
+	for _, p := range []string{"/dir/pipe", "/via/pipe", "/to-pipe", "/to-pipe-abs"} {
+		for cond, hdr := range conds {
+			rec := within888(t, "GET "+p+" "+cond, 5*time.Second, func() *celeristest.ResponseRecorder {
+				rec, _ := get888(t, mw, p, hdr...)
+				return rec
+			})
+			if rec.StatusCode != 0 || len(rec.Body) != 0 {
+				t.Errorf("GET %s %s: status %d body %q, want it passed on as a missing file", p, cond, rec.StatusCode, rec.Body)
+			}
 		}
 	}
 }

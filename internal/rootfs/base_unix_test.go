@@ -51,10 +51,10 @@ func TestLinkedBaseIsLookedUpBeneathAHandle(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"dir-out/f.txt", "a/b/file-out"} {
-		if got, err := content(b.Open(name, name)); !errors.Is(err, ErrChanged) {
+		if got, err := content(b.Open(name)); !errors.Is(err, ErrChanged) {
 			t.Errorf("Open(%s) = %q, %v, want ErrChanged", name, got, err)
 		}
-		if info, err := b.Stat(name, name); !errors.Is(err, ErrChanged) {
+		if info, err := b.Stat(name); !errors.Is(err, ErrChanged) {
 			t.Errorf("Stat(%s) = %+v, %v, want ErrChanged", name, info, err)
 		}
 	}
@@ -83,7 +83,7 @@ func TestBaseFollowsItsLinkAfresh(t *testing.T) {
 	symlink(t, "root", current)
 	size := func(b *Base) int64 {
 		t.Helper()
-		info, err := b.Stat("a/b/f.txt", "a/b/f.txt")
+		info, err := b.Stat("a/b/f.txt")
 		if err != nil {
 			t.Fatal(err)
 		}

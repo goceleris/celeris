@@ -196,18 +196,25 @@ func stress888(t *testing.T, r root888, swapped, linkTarget string, mw celeris.H
 // out of the Root while conditional requests run, with no hook. The Root is
 // taken as the temporary directory names it (on macOS through /var, a symlink),
 // with its own symlinks resolved (the single-call lookup of the whole path), and
-// as a symlink to it (the lookup beneath a handle of the Root).
+// as a symlink to it (the lookup beneath a handle of the Root). In the
+// in-root-link cases the request names the directory through a symlink that
+// stays inside the Root, relative or absolute.
 func TestRoot304SwapStress888(t *testing.T) {
 	for _, tc := range []struct {
 		name, file, path        string
 		resolveRoot, linkedRoot bool
+		via                     string // see via888
 	}{
-		{"depth2", "a/f.txt", "/a/f.txt", false, false},
-		{"depth4", "a/b/c/f.txt", "/a/b/c/f.txt", false, false},
-		{"depth2-resolved-root", "a/f.txt", "/a/f.txt", true, false},
-		{"depth4-resolved-root", "a/b/c/f.txt", "/a/b/c/f.txt", true, false},
-		{"depth2-linked-root", "a/f.txt", "/a/f.txt", true, true},
-		{"depth4-linked-root", "a/b/c/f.txt", "/a/b/c/f.txt", true, true},
+		{"depth2", "a/f.txt", "/a/f.txt", false, false, ""},
+		{"depth4", "a/b/c/f.txt", "/a/b/c/f.txt", false, false, ""},
+		{"depth2-resolved-root", "a/f.txt", "/a/f.txt", true, false, ""},
+		{"depth4-resolved-root", "a/b/c/f.txt", "/a/b/c/f.txt", true, false, ""},
+		{"depth2-linked-root", "a/f.txt", "/a/f.txt", true, true, ""},
+		{"depth4-linked-root", "a/b/c/f.txt", "/a/b/c/f.txt", true, true, ""},
+		{"in-root-link-relative", "a/f.txt", "/via/f.txt", true, false, "relative"},
+		{"in-root-link-absolute", "a/f.txt", "/via/f.txt", true, false, "absolute"},
+		{"in-root-link-relative-linked-root", "a/b/c/f.txt", "/via/b/c/f.txt", true, true, "relative"},
+		{"in-root-link-absolute-linked-root", "a/b/c/f.txt", "/via/b/c/f.txt", true, true, "absolute"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRoot888(t)
@@ -220,6 +227,7 @@ func TestRoot304SwapStress888(t *testing.T) {
 			}
 			r.write(t, filepath.Join(r.root, filepath.FromSlash(tc.file)), []byte(insideBytes888), insideTime888)
 			r.write(t, filepath.Join(r.outside, "tree", filepath.FromSlash(strings.TrimPrefix(tc.file, "a/"))), secretBytes888, secretTime888)
+			via888(t, r, tc.via)
 			var reqs [][]string
 			for _, hdr := range conditions888() {
 				reqs = append(reqs, hdr)
@@ -239,15 +247,41 @@ func TestRoot304SwapStress888(t *testing.T) {
 	}
 }
 
+// via888 adds <root>/via, a symlink to <root>/a, the directory the swap tests
+// exchange: "relative" or "absolute"; "" adds nothing.
+func via888(t *testing.T, r root888, kind string) {
+	t.Helper()
+	switch kind {
+	case "relative":
+		r.link(t, "a", "via")
+	case "absolute":
+		r.link(t, filepath.Join(r.root, "a"), "via")
+	}
+}
+
 // TestRootSendSwapStress888: the same for requests that send the file.
 func TestRootSendSwapStress888(t *testing.T) {
-	r := newRoot888(t)
-	r.write(t, filepath.Join(r.root, "a", "f.txt"), []byte(insideBytes888), insideTime888)
-	r.write(t, filepath.Join(r.outside, "tree", "f.txt"), secretBytes888, secretTime888)
-	stress888(t, r, "a", filepath.Join(r.outside, "tree"), New(Config{Root: r.root}), "/a/f.txt",
-		[][]string{nil, {"if-none-match", `"other"`}},
-		func(rec *celeristest.ResponseRecorder, _ error) bool { return outsideValidators888(rec) },
-		func(rec *celeristest.ResponseRecorder, _ error) bool { return string(rec.Body) == insideBytes888 })
+	for _, tc := range []struct{ name, path, via string }{
+		{"plain", "/a/f.txt", ""},
+		{"in-root-link-relative", "/via/f.txt", "relative"},
+		{"in-root-link-absolute", "/via/f.txt", "absolute"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRoot888(t)
+			root, err := filepath.EvalSymlinks(r.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.root = root
+			r.write(t, filepath.Join(r.root, "a", "f.txt"), []byte(insideBytes888), insideTime888)
+			r.write(t, filepath.Join(r.outside, "tree", "f.txt"), secretBytes888, secretTime888)
+			via888(t, r, tc.via)
+			stress888(t, r, "a", filepath.Join(r.outside, "tree"), New(Config{Root: r.root}), tc.path,
+				[][]string{nil, {"if-none-match", `"other"`}},
+				func(rec *celeristest.ResponseRecorder, _ error) bool { return outsideValidators888(rec) },
+				func(rec *celeristest.ResponseRecorder, _ error) bool { return string(rec.Body) == insideBytes888 })
+		})
+	}
 }
 
 // TestRootBrowseSwapStress888: the directory listing was read by name after the

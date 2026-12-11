@@ -11,21 +11,44 @@ import (
 	"testing"
 )
 
-// A path with a symlink that stays inside the Root is served as it was, and by
-// os.Root: the single-call lookup refuses every symlink, and what it refuses
-// goes to os.Root, never to an open or a stat by name (celeris#888).
+// A path with a symlink that stays inside the Root is served as it was, by a
+// lookup that cannot leave the Root (celeris#888): on Linux the kernel follows
+// the link as it opens; where it will not (an absolute link, or macOS) the path
+// is resolved and the result given to a lookup that follows no symlink. os.Root
+// is for Windows and the rest, and for what those two refuse.
 //
-// Which lookup ran is seen from outside, with no hook in the product. The
-// testing package keeps a log of the files a test opens (go test uses it for its
-// cache), os.OpenRoot reports to it as "open <dir>", and the single-call lookup
-// does not. So each request is made in a child of this test binary run with
-// -test.testlogfile, and a line that opens the Root says os.Root was used.
+// Which way a request went is seen from outside, with no hook in the product.
+// The testing package keeps a log of what a test stats and opens (go test uses it
+// for its cache). os.OpenRoot writes "open <dir>" there. filepath.EvalSymlinks
+// calls os.Lstat on every element of a path from the top, so resolving a path
+// below the Root writes "stat <the Root's parent>". The kernel lookups write
+// nothing. Each request is made in a child of this test binary run with
+// -test.testlogfile.
 
-const routeEnv888 = "CELERIS_888_ROUTE"
+const (
+	routeEnv888 = "CELERIS_888_ROUTE"
+	// routeBegins888 is stat-ed by the child just before the request: what the
+	// log holds before it is the making of the middleware.
+	routeBegins888 = "celeris888-request-begins"
+)
 
-// inRootLinkRoute888 is the test; fastLookup says that the platform has a
-// single-call lookup, so that a path with no symlink must not use os.Root.
-func inRootLinkRoute888(t *testing.T, fastLookup bool) {
+type link888 int
+
+const (
+	noLink888 link888 = iota
+	relativeLink888
+	absoluteLink888
+)
+
+// route888 is the way a request must take.
+type route888 struct {
+	osRoot  bool // os.Root was used
+	resolve bool // the path was resolved in user space
+}
+
+// inRootLinkRoute888 is the test; want says which way a platform takes.
+// checkResolve false: only os.Root is checked.
+func inRootLinkRoute888(t *testing.T, checkResolve bool, want func(link link888, conditional bool) route888) {
 	t.Helper()
 	if spec := os.Getenv(routeEnv888); spec != "" {
 		routeChild888(t, strings.Split(spec, "\n"))
@@ -47,62 +70,63 @@ func inRootLinkRoute888(t *testing.T, fastLookup bool) {
 		t.Skipf("symlinks are not available here: %v", err)
 	}
 
-	type request struct {
-		name, root, path string
-		conditional      bool
-		osRoot           bool // the lookup that must have answered
-	}
-	var requests []request
-	for _, p := range []struct{ name, path string }{
-		{"relative-directory-link", "/rel-dir/f.txt"},
-		{"absolute-directory-link", "/abs-dir/f.txt"},
-		{"relative-file-link", "/rel.txt"},
-		{"absolute-file-link", "/abs.txt"},
-	} {
-		requests = append(requests,
-			request{p.name + "/200", r.root, p.path, false, true},
-			request{p.name + "/304", r.root, p.path, true, true})
-	}
-	requests = append(requests,
-		// the control: no symlink, so no os.Root where there is a faster way
-		request{"no-link/200", r.root, "/real/f.txt", false, !fastLookup},
-		request{"no-link/304", r.root, "/real/f.txt", true, !fastLookup},
-		// current -> release: the Root's own link is no reason for os.Root.
-		// The 304 looks the path up beneath a handle of the Root, the 200
-		// resolves the Root first. A link below it still goes to os.Root.
-		request{"linked-root/304", current, "/real/f.txt", true, !fastLookup},
-		request{"linked-root/200", current, "/real/f.txt", false, !fastLookup},
-		request{"linked-root-and-link-below/304", current, "/rel-dir/f.txt", true, true},
-		request{"linked-root-and-link-below/200", current, "/rel-dir/f.txt", false, true},
-	)
-
 	tag := weakETag(insideTime888, int64(len(insideBytes888)))
-	for _, q := range requests {
-		t.Run(q.name, func(t *testing.T) {
-			actions := filepath.Join(t.TempDir(), "actions")
-			cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$", "-test.count=1", "-test.v", "-test.testlogfile="+actions)
-			cmd.Env = append(os.Environ(), routeEnv888+"="+q.root+"\n"+q.path+"\n"+strconv.FormatBool(q.conditional))
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("child: %v\n%s", err, out)
+	for _, p := range []struct {
+		name, path string
+		link       link888
+	}{
+		{"no-link", "/real/f.txt", noLink888},
+		{"relative-directory-link", "/rel-dir/f.txt", relativeLink888},
+		{"absolute-directory-link", "/abs-dir/f.txt", absoluteLink888},
+		{"relative-file-link", "/rel.txt", relativeLink888},
+		{"absolute-file-link", "/abs.txt", absoluteLink888},
+	} {
+		for _, root := range []struct{ name, dir string }{{"", r.root}, {"linked-root/", current}} {
+			for _, conditional := range []bool{false, true} {
+				status := "200"
+				if conditional {
+					status = "304"
+				}
+				t.Run(root.name+p.name+"/"+status, func(t *testing.T) {
+					actions := filepath.Join(t.TempDir(), "actions")
+					cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$", "-test.count=1", "-test.v", "-test.testlogfile="+actions)
+					cmd.Env = append(os.Environ(), routeEnv888+"="+root.dir+"\n"+p.path+"\n"+strconv.FormatBool(conditional))
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						t.Fatalf("child: %v\n%s", err, out)
+					}
+					body := insideBytes888
+					if conditional {
+						body = ""
+					}
+					said := fmt.Sprintf("ROUTE status=%s etag=%s body=%q err=<nil>", status, tag, body)
+					if !strings.Contains(string(out), said+"\n") {
+						t.Errorf("want %s, child said:\n%s", said, out)
+					}
+					log, err := os.ReadFile(actions)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, after, found := strings.Cut(string(log), "stat "+routeBegins888+"\n")
+					if !found {
+						t.Fatalf("the child's log has no start of the request:\n%s", log)
+					}
+					lines := strings.Split(after, "\n")
+					got := route888{
+						osRoot:  slices.Contains(lines, "open "+root.dir) || slices.Contains(lines, "open "+r.root),
+						resolve: slices.Contains(lines, "stat "+tmp),
+					}
+					w := want(p.link, conditional)
+					if !checkResolve {
+						w.resolve = got.resolve
+					}
+					if got != w {
+						t.Errorf("os.Root used %v, path resolved in user space %v; want %v and %v; the request did:\n%s",
+							got.osRoot, got.resolve, w.osRoot, w.resolve, after)
+					}
+				})
 			}
-			want := fmt.Sprintf("ROUTE status=200 etag=%s body=%q err=<nil>", tag, insideBytes888)
-			if q.conditional {
-				want = fmt.Sprintf("ROUTE status=304 etag=%s body=%q err=<nil>", tag, "")
-			}
-			if !strings.Contains(string(out), want+"\n") {
-				t.Errorf("want %s, child said:\n%s", want, out)
-			}
-			log, err := os.ReadFile(actions)
-			if err != nil {
-				t.Fatal(err)
-			}
-			lines := strings.Split(string(log), "\n")
-			osRoot := slices.Contains(lines, "open "+q.root) || slices.Contains(lines, "open "+r.root)
-			if osRoot != q.osRoot {
-				t.Errorf("os.Root used: %v, want %v; the child's actions:\n%s", osRoot, q.osRoot, log)
-			}
-		})
+		}
 	}
 }
 
@@ -114,6 +138,8 @@ func routeChild888(t *testing.T, spec []string) {
 	if spec[2] == "true" {
 		hdr = []string{"if-none-match", weakETag(insideTime888, int64(len(insideBytes888)))}
 	}
-	rec, err := get888(t, New(Config{Root: root}), path, hdr...)
+	mw := New(Config{Root: root})
+	_, _ = os.Stat(routeBegins888)
+	rec, err := get888(t, mw, path, hdr...)
 	fmt.Printf("ROUTE status=%d etag=%s body=%q err=%v\n", rec.StatusCode, rec.Header("etag"), rec.Body, err)
 }

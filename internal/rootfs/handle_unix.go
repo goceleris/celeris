@@ -25,6 +25,15 @@ func (b *Base) retry(name string, err error) bool {
 	if err != unix.ELOOP || b.handle != 0 || !filepath.IsLocal(name) {
 		return false
 	}
+	return b.open()
+}
+
+// open opens the handle of the base, following the symlinks in Dir, unless it is
+// open already.
+func (b *Base) open() bool {
+	if b.handle != 0 {
+		return true
+	}
 	for {
 		fd, err := openDir(b.Dir)
 		switch err {

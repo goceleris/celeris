@@ -23,37 +23,40 @@ func TestOpenat2IsUsed(t *testing.T) {
 }
 
 // Where openat2 is refused (openat2Off is what an ENOSYS from an old kernel or
-// an EPERM from a seccomp filter sets), every lookup goes through os.Root.
+// an EPERM from a seccomp filter sets), nothing is followed by the kernel and
+// every lookup of a resolved name goes through os.Root.
 func TestWithoutOpenat2(t *testing.T) {
 	was := openat2Off.Load()
 	openat2Off.Store(true)
 	t.Cleanup(func() { openat2Off.Store(was) })
 	root, outside := tree(t)
 	symlink(t, "b", filepath.Join(root, "a", "link-b"))
-	symlink(t, filepath.Join(root, "a", "b"), filepath.Join(root, "abs-b"))
 	symlink(t, outside, filepath.Join(root, "dir-out"))
+	if Follows() {
+		t.Error("Follows without openat2")
+	}
 	if _, answered, _ := fastOpen(base(t, root), "a/b/f.txt"); answered {
 		t.Error("fastOpen answered without openat2")
 	}
-	for _, c := range []struct{ requested, resolved string }{
-		{"a/b/f.txt", "a/b/f.txt"},
-		{"a/link-b/f.txt", "a/b/f.txt"},
-		{"abs-b/f.txt", "a/b/f.txt"},
-	} {
-		if got, err := content(Open(root, c.requested, c.resolved)); err != nil || got != "inside" {
-			t.Errorf("Open(%s) = %q, %v", c.requested, got, err)
-		}
-		if info, err := Stat(root, c.requested, c.resolved); err != nil || info.Size != 6 {
-			t.Errorf("Stat(%s) = %+v, %v", c.requested, info, err)
-		}
+	if f, _, ok := base(t, root).OpenFollow("a/link-b/f.txt", nil); ok {
+		_ = f.Close()
+		t.Error("OpenFollow opened without openat2")
 	}
-	if _, err := content(Open(root, "dir-out/f.txt", "dir-out/f.txt")); !errors.Is(err, ErrChanged) {
+	if got, err := content(Open(root, "a/b/f.txt")); err != nil || got != "inside" {
+		t.Errorf("Open = %q, %v", got, err)
+	}
+	if info, err := Stat(root, "a/b/f.txt"); err != nil || info.Size != 6 {
+		t.Errorf("Stat = %+v, %v", info, err)
+	}
+	if _, err := content(Open(root, "dir-out/f.txt")); !errors.Is(err, ErrChanged) {
 		t.Errorf("Open out of the directory: %v", err)
 	}
-	if _, err := Stat(root, "dir-out/f.txt", "dir-out/f.txt"); !errors.Is(err, ErrChanged) {
+	if _, err := Stat(root, "dir-out/f.txt"); !errors.Is(err, ErrChanged) {
 		t.Errorf("Stat out of the directory: %v", err)
 	}
-	if _, ok, _ := Quick(filepath.Join(root, "a", "b", "f.txt"), root, "a/b/f.txt"); ok {
-		t.Error("Quick answered a deep name without openat2")
+	for _, name := range []string{"a/b/f.txt", "a/link-b/f.txt"} {
+		if _, ok, _ := Quick(filepath.Join(root, filepath.FromSlash(name)), root, name, nil); ok {
+			t.Errorf("Quick(%s) answered a deep name without openat2", name)
+		}
 	}
 }

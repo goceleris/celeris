@@ -13,16 +13,13 @@ import (
 // the Root: the 304 and the 200 of a 4 KiB file 1, 3 and 5 elements below the
 // Root (the file included):
 //
-//   - root-dir: no symlink anywhere, the single-call lookup;
-//   - root-symlink: the Root is a symlink (current -> release), looked up
-//     beneath a handle of it;
+//   - root-dir: no symlink anywhere;
+//   - root-symlink: the Root is a symlink (current -> release);
 //   - in-root-link-relative and -absolute: the first element of the path is a
-//     symlink that stays inside the Root (at depth 1 it is the file), which
-//     goes through os.Root.
+//     symlink that stays inside the Root (at depth 1 it is the file).
 //
-// Only the
-// public API and helpers older than this change are used, so the same file
-// runs against the code before it.
+// Only the public API and helpers older than this change are used, so the same
+// file runs against the code before it.
 func BenchmarkStaticRootDepth888(b *testing.B) {
 	for _, depth := range []int{1, 3, 5} {
 		tmp, err := filepath.EvalSymlinks(b.TempDir())
