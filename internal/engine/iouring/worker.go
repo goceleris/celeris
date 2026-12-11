@@ -1747,6 +1747,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 					// a new head and arms no recv), and nothing is accepted.
 					w.refuseRecv = true
 					w.stopAccepting(ctx)
+					w.stopDetachedProducers() // as the shutdown it stands in for ended them
 				}
 				if held {
 					// The worker waits for requests that were already in the

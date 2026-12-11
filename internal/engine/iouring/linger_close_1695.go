@@ -250,8 +250,8 @@ func (w *Worker) endLinger(fd int, cs *connState) {
 
 // lingerAtShutdown is the shutdown's linger stage (celeris#1695), run by the
 // worker's loop once its send drain is done, while the ring still serves:
-// every plain HTTP/1 conn that still holds output in the kernel, or has bytes
-// unread (a fixed file, which cannot be asked, always), is closed the way a
+// every plain HTTP/1 conn that still holds output in the kernel (a fixed file,
+// which cannot be asked, always) is closed the way a
 // server close is, so it lingers (beginLinger, at its close). The loop goes on
 // serving the lingering conns' recvs, and its sweep their bounds; the stage is
 // over when none is left (true), and the drain's end (drainEnd, what is left of
@@ -292,13 +292,12 @@ func (w *Worker) lingerAtShutdown() (over bool) {
 }
 
 // socketOwesOutput reports whether fd's socket has bytes in its send queue
-// (unsent or unacknowledged) or in its receive queue: a close now could cut a
-// response still in flight. An ioctl that fails counts as yes.
+// (unsent or unacknowledged): a close now could cut a response still in
+// flight. Only output counts: a conn whose response is all delivered has
+// nothing for a linger to protect, and at the shutdown it is closed at the
+// moment it was before (a conn holding only an unread request it will not be
+// answered, celeris#1229, included). An ioctl that fails counts as yes.
 func socketOwesOutput(fd int) bool {
 	out, err := unix.IoctlGetInt(fd, unix.TIOCOUTQ)
-	if err != nil || out != 0 {
-		return true
-	}
-	in, err := unix.IoctlGetInt(fd, unix.TIOCINQ)
-	return err != nil || in != 0
+	return err != nil || out != 0
 }
