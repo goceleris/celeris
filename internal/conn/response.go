@@ -312,8 +312,11 @@ func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if status < 200 {
 		return false
 	}
-	if sd := a.shutdown; (sd != nil && sd.Load()) || (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
+	if sd := a.shutdown; sd != nil && sd.Load() {
 		a.keepAlive = false
+		return true
+	}
+	if len(headers) == 0 && (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
 		return true
 	}
 	return false
