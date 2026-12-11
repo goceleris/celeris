@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -517,5 +518,31 @@ func BenchmarkWriterCommand2(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		w.Reset()
 		_ = w.AppendCommand2("GET", "key")
+	}
+}
+
+// celeris#1362: Release keeps a buffer up to MaxRetainedBuf and drops a bigger
+// one, so a connection that once encoded a huge command does not hold it.
+func TestWriterReleaseDropsALargeBuffer1362(t *testing.T) {
+	w := NewWriter()
+	w.WriteCommand3("SET", "k", strings.Repeat("x", 1<<10))
+	small := cap(w.Bytes())
+	w.Release()
+	if got := cap(w.Bytes()); got != small || len(w.Bytes()) != 0 {
+		t.Fatalf("small buffer after Release: cap %d len %d, want cap %d (kept) len 0", got, len(w.Bytes()), small)
+	}
+
+	w.WriteCommand3("SET", "k", strings.Repeat("x", MaxRetainedBuf+1<<20))
+	if cap(w.Bytes()) <= MaxRetainedBuf {
+		t.Fatalf("fixture: the buffer did not grow past MaxRetainedBuf (cap %d)", cap(w.Bytes()))
+	}
+	w.Release()
+	if got := cap(w.Bytes()); got > MaxRetainedBuf {
+		t.Fatalf("buffer after Release: cap %d, want at most %d", got, MaxRetainedBuf)
+	}
+	// The Writer still works after it let the buffer go.
+	got := string(w.WriteCommand2("GET", "k"))
+	if want := "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"; got != want {
+		t.Fatalf("command after Release = %q, want %q", got, want)
 	}
 }
