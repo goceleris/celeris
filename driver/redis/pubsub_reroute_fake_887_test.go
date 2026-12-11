@@ -13,6 +13,8 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -724,13 +726,166 @@ func (rc *rpCollector) count(payload string) int {
 // poll waits for cond, failing the test after d.
 func poll(t *testing.T, what string, d time.Duration, cond func() bool) {
 	t.Helper()
+	pollThen(t, what, d, cond, nil)
+}
+
+// pollThen is poll that runs onTimeout (when it is not nil) just before it
+// fails the test: the place to print the state the failure message does not
+// carry. The message of the failure is poll's, unchanged.
+func pollThen(t *testing.T, what string, d time.Duration, cond func() bool, onTimeout func()) {
+	t.Helper()
 	deadline := time.Now().Add(d)
 	for !cond() {
 		if time.Now().After(deadline) {
+			if onTimeout != nil {
+				onTimeout()
+			}
 			t.Fatalf("timed out after %v waiting for %s", d, what)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// rpStateGuard is how long one piece of a failure report may take to build.
+const rpStateGuard = 2 * time.Second
+
+// rpGuarded runs build on its own goroutine and returns what it returned, or a
+// note when it did not return within rpStateGuard (a lock held for ever): the
+// report of a failure must not hang the test it describes, and a build that
+// panics is reported, not propagated.
+func rpGuarded(build func() string) string { return rpGuardedFor(rpStateGuard, build) }
+
+// rpGuardedFor is rpGuarded with its own limit.
+func rpGuardedFor(limit time.Duration, build func() string) string {
+	res := make(chan string, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				res <- fmt.Sprintf("(report panicked: %v)", r)
+			}
+		}()
+		res <- build()
+	}()
+	select {
+	case s := <-res:
+		return s
+	case <-time.After(limit):
+		return fmt.Sprintf("(not built within %v)", limit)
+	}
+}
+
+// rpDumpLimit bounds the goroutine dump of a failure report.
+const rpDumpLimit = 256 << 10
+
+// rpDumpRead is how much of the all-goroutines stack goroutineDump reads before
+// it picks the goroutines worth printing: the fake nodes of the 40 iterations
+// leave up to 120 accept loops, and the newest goroutines, which are the ones
+// of the failing iteration, come last.
+const rpDumpRead = 8 << 20
+
+// goroutineDump is the stacks of the goroutines that belong to the driver (a
+// frame in driver/redis or driver/internal), cut at limit bytes, with a line
+// that counts the others: the accept loops of the fake nodes (collapsed) and
+// the rest (left out).
+func goroutineDump(limit int) string {
+	buf := make([]byte, rpDumpRead)
+	n := runtime.Stack(buf, true)
+	all := string(buf[:n])
+	var b strings.Builder
+	total, shown, accept := 0, 0, 0
+	var body strings.Builder
+	for _, g := range strings.Split(all, "\n\n") {
+		if strings.TrimSpace(g) == "" {
+			continue
+		}
+		total++
+		switch {
+		case strings.Contains(g, "(*rpNode).accept"):
+			accept++
+		case strings.Contains(g, "driver/redis") || strings.Contains(g, "driver/internal"):
+			shown++
+			body.WriteString(g)
+			body.WriteString("\n\n")
+		}
+	}
+	cut := ""
+	if n == len(buf) {
+		cut = fmt.Sprintf(" (the stack read stopped at %d bytes)", len(buf))
+	}
+	fmt.Fprintf(&b, "%d goroutines%s: %d of the driver shown below, %d accept loops of the fake nodes, %d others left out\n",
+		total, cut, shown, accept, total-shown-accept)
+	out := body.String()
+	if len(out) > limit {
+		out = out[:limit] + "\n... (dump cut at the limit)"
+	}
+	b.WriteString(out)
+	return b.String()
+}
+
+// nodesReport lists every node of the cluster: its address, how many conns it
+// accepted, how many it still counts live, and for each live conn its remote
+// address and the number of subscriptions of each kind the rig tracks for it. It only reads, and only under the locks the rig itself takes.
+func (cl *rpCluster) nodesReport() string {
+	var b strings.Builder
+	for i, nd := range cl.nodes {
+		nd.mu.Lock()
+		accepted, dead, severed, hang := nd.accepted, nd.dead, nd.severed, nd.hang
+		conns := make([]*rpConn, 0, len(nd.conns))
+		for c := range nd.conns {
+			conns = append(conns, c)
+		}
+		nd.mu.Unlock()
+		fmt.Fprintf(&b, "  node %d %s: accepted %d, live conns %d (dead %v, severed %v, hang %v)\n",
+			i, nd.addr, accepted, len(conns), dead, severed, hang)
+		for j, c := range conns {
+			c.mu.Lock()
+			subs, psubs, ssubs := len(c.subs), len(c.psubs), len(c.ssubs)
+			c.mu.Unlock()
+			remote := "?"
+			if c.nc != nil {
+				if a := c.nc.RemoteAddr(); a != nil {
+					remote = a.String()
+				}
+			}
+			fmt.Fprintf(&b, "    conn %d from %s: subs %d, psubs %d, ssubs %d\n", j, remote, subs, psubs, ssubs)
+		}
+	}
+	return b.String()
+}
+
+// poolsReport lists, for every node's client (by address), the command pool's
+// and the pubsub pool's Stats.
+func poolsReport(pools map[string]*redisPool) string {
+	addrs := make([]string, 0, len(pools))
+	for a := range pools {
+		addrs = append(addrs, a)
+	}
+	sort.Strings(addrs)
+	var b strings.Builder
+	for _, a := range addrs {
+		pl := pools[a]
+		cmd, ps := pl.cmd.Stats(), pl.pubsub.Stats()
+		fmt.Fprintf(&b, "  client of %s: command pool open %d idle %d in use %d; pubsub pool open %d idle %d in use %d\n",
+			a, cmd.Open, cmd.Idle, cmd.InUse, ps.Open, ps.Idle, ps.InUse)
+	}
+	return b.String()
+}
+
+// closeStateReport is what a test whose conns did not all close prints: the
+// iteration, the time cc.Close took, every node with its live conns, both
+// pools of every node's client, and a bounded goroutine dump. Every piece is
+// built under rpGuarded.
+func closeStateReport(iter int, closeTook time.Duration, cl *rpCluster, pools map[string]*redisPool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "state at the timeout of \"every conn closed\": iteration %d, cc.Close took %v, live conns %d\n",
+		iter, closeTook, cl.liveConns())
+	b.WriteString("fake nodes:\n")
+	b.WriteString(rpGuarded(cl.nodesReport))
+	b.WriteString("client pools (read now, after cc.Close):\n")
+	b.WriteString(rpGuarded(func() string { return poolsReport(pools) }))
+	b.WriteString("goroutines:\n")
+	b.WriteString(rpGuarded(func() string { return goroutineDump(rpDumpLimit) }))
+	return b.String()
 }
 
 // rpLoopIdle reports whether ps has no reconnect loop running. After Close the
