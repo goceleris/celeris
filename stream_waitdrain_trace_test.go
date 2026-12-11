@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -48,14 +49,18 @@ type wdTrace struct {
 	start  time.Time
 	expect int64 // size of the body, to place the socket samples; 0 samples none
 
+	// writes is filled by the one writer goroutine without a lock, so that
+	// recording does not slow the writer this test paces: the slice is made
+	// whole up front, and nWrites publishes how much of it is filled.
+	writes        []wdWriteSample
+	nWrites       atomic.Int64
+	writesDropped atomic.Int64
+
 	mu          sync.Mutex
-	writes      []wdWriteSample
 	reads       []wdReadSample
 	socks       []wdSockSample
 	dropped     int
-	writerFirst time.Duration
-	writerLast  time.Duration
-	writerSet   bool
+	writerEnd   time.Duration
 	writerEnded bool
 	clientEnd   time.Duration
 	clientEnded bool
@@ -69,29 +74,25 @@ type wdTrace struct {
 var wdSockMarks = []int64{1, 2, 4, 6, 7}
 
 func newWdTrace(expect int64) *wdTrace {
-	return &wdTrace{start: time.Now(), expect: expect}
+	return &wdTrace{start: time.Now(), expect: expect, writes: make([]wdWriteSample, wdTraceMax)}
 }
 
 func (tr *wdTrace) now() time.Duration { return time.Since(tr.start) }
 
 // written records one Write of the writer: the bytes written so far and what
-// the engine reported unsent after it.
+// the engine reported unsent after it. Only the writer goroutine calls it. It
+// takes no lock and allocates nothing.
 func (tr *wdTrace) written(sent int64, unsent int) {
 	if tr == nil {
 		return
 	}
-	at := tr.now()
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	if !tr.writerSet {
-		tr.writerSet, tr.writerFirst = true, at
-	}
-	tr.writerLast = at
-	if len(tr.writes) >= wdTraceMax {
-		tr.dropped++
+	n := tr.nWrites.Load()
+	if n >= int64(len(tr.writes)) {
+		tr.writesDropped.Add(1)
 		return
 	}
-	tr.writes = append(tr.writes, wdWriteSample{at, sent, unsent})
+	tr.writes[n] = wdWriteSample{tr.now(), sent, unsent}
+	tr.nWrites.Store(n + 1)
 }
 
 // writerDone marks the end of the writer's loop (the first call counts).
@@ -103,10 +104,7 @@ func (tr *wdTrace) writerDone() {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if !tr.writerEnded {
-		tr.writerEnded = true
-		if tr.writerSet {
-			tr.writerLast = at
-		}
+		tr.writerEnded, tr.writerEnd = true, at
 	}
 }
 
@@ -198,44 +196,49 @@ func (tr *wdTrace) report(name, extra string) string {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	fmt.Fprintf(&b, "paced WaitDrain state (%s), times from the start of the request:\n", name)
-	if !tr.writerSet {
+	writes := tr.writes[:tr.nWrites.Load()]
+	var writerFirst, writerLast time.Duration
+	if n := len(writes); n > 0 {
+		writerFirst, writerLast = writes[0].at, writes[n-1].at
+		if tr.writerEnded {
+			writerLast = tr.writerEnd
+		}
+	}
+	if len(writes) == 0 {
 		b.WriteString("  writer: wrote nothing\n")
 	} else {
 		var maxU int
-		for _, w := range tr.writes {
+		for _, w := range writes {
 			maxU = max(maxU, w.unsent)
 		}
-		last := int64(0)
-		if n := len(tr.writes); n > 0 {
-			last = tr.writes[n-1].sent
-		}
+		last := writes[len(writes)-1].sent
 		first := "never"
-		for i, w := range tr.writes {
+		for i, w := range writes {
 			if w.unsent > 0 {
-				first = fmt.Sprintf("write %d of %d at %v, after %d KiB written", i+1, len(tr.writes), w.at.Round(time.Millisecond), w.sent>>10)
+				first = fmt.Sprintf("write %d of %d at %v, after %d KiB written", i+1, len(writes), w.at.Round(time.Millisecond), w.sent>>10)
 				break
 			}
 		}
 		fmt.Fprintf(&b, "  writer: unsent first above zero: %s\n", first)
 		fmt.Fprintf(&b, "  writer: %d writes (%d KiB), first at %v, last at %v, elapsed %v (ended %v), %d WaitDrain calls (%v in them), max unsent %d KiB\n",
-			len(tr.writes), last>>10, tr.writerFirst.Round(time.Millisecond), tr.writerLast.Round(time.Millisecond),
-			(tr.writerLast - tr.writerFirst).Round(time.Millisecond), tr.writerEnded, tr.waits, tr.waitTotal.Round(time.Millisecond), maxU>>10)
+			len(writes), last>>10, writerFirst.Round(time.Millisecond), writerLast.Round(time.Millisecond),
+			(writerLast - writerFirst).Round(time.Millisecond), tr.writerEnded, tr.waits, tr.waitTotal.Round(time.Millisecond), maxU>>10)
 	}
 	var total int64
 	if n := len(tr.reads); n > 0 {
 		total = tr.reads[n-1].got
 	}
 	fmt.Fprintf(&b, "  client: %d reads (%d KiB), elapsed %v (ended %v)\n", len(tr.reads), total>>10, tr.clientEnd.Round(time.Millisecond), tr.clientEnded)
-	if tr.dropped > 0 {
-		fmt.Fprintf(&b, "  (%d samples past the bound of %d per series were not kept)\n", tr.dropped, wdTraceMax)
+	if dropped := tr.dropped + int(tr.writesDropped.Load()); dropped > 0 {
+		fmt.Fprintf(&b, "  (%d samples past the bound of %d per series were not kept)\n", dropped, wdTraceMax)
 	}
-	if tr.writerSet && len(tr.writes) > 0 {
+	if len(writes) > 0 {
 		b.WriteString("  phases of the writer's elapsed time: bytes the writer had written and the client had read, KiB\n")
 		for _, pct := range []int64{25, 50, 75, 100} {
-			at := tr.writerFirst + (tr.writerLast-tr.writerFirst)*time.Duration(pct)/100
+			at := writerFirst + (writerLast-writerFirst)*time.Duration(pct)/100
 			var sent int64
 			var maxU int
-			for _, w := range tr.writes {
+			for _, w := range writes {
 				if w.at > at {
 					break
 				}
