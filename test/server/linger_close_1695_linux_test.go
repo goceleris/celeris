@@ -39,13 +39,13 @@ import (
 // server's send buffer.
 const lingerBody1695 = 4 << 20
 
-// lingerEngines1695 are the engines the lingering close is built for. io_uring,
-// and Adaptive (which serves on both), get it in the second phase of the change.
+// lingerEngines1695 are the engines the lingering close is built for; Adaptive
+// serves on both of the others. ready false would skip an engine's cells.
 var lingerEngines1695 = []struct {
 	name  string
 	eng   celeris.EngineType
 	ready bool
-}{{"epoll", celeris.Epoll, true}, {"io_uring", celeris.IOUring, false}, {"adaptive", celeris.Adaptive, false}}
+}{{"epoll", celeris.Epoll, true}, {"io_uring", celeris.IOUring, true}, {"adaptive", celeris.Adaptive, true}}
 
 func lingerEngineRun1695(t *testing.T, f func(t *testing.T, eng celeris.EngineType)) {
 	for _, e := range lingerEngines1695 {
@@ -470,7 +470,13 @@ func TestLingerCountsTowardMaxConns1695(t *testing.T) {
 		_ = third.SetReadDeadline(time.Now().Add(10 * time.Second))
 		br := bufio.NewReader(third)
 		if _, err := br.Peek(1); err != nil {
-			t.Fatalf("the third connection was not served: %v", err)
+			// io_uring's multishot accept can take a connection the limit then
+			// refuses, closing it at once (Config.MaxConns): refused while both
+			// slots are held is the limit counting the lingering connections.
+			if ls.gone.Load() != 0 {
+				t.Fatalf("the third connection was not served after a slot was given back: %v", err)
+			}
+			return
 		}
 		if ls.gone.Load() == 0 {
 			t.Fatal("the third connection was served while two lingering connections held both MaxConns slots")

@@ -2790,6 +2790,62 @@ jobs:
             echo "expected the full-size bodies, not the lean ones -- did lean761() become true here (race or coverage), or did a size change?"
             exit 1
           fi
+  # celeris#1695: the lingering close of an HTTP/1 connection the server ends
+  # after a response, on epoll, io_uring and Adaptive. The first step runs the
+  # 1695 wire tests under the race detector, memlock raised (they start io_uring
+  # engines), and requires each to PASS with no SKIP line. The control step
+  # builds the same tests with the linger switched off (tag celeris_nolinger:
+  # main plus the handler-close half) and requires the two repro tests to FAIL on
+  # every engine, by their FAIL lines: a test that cannot see the truncation
+  # proves nothing, and a build error also exits non-zero.
+  linger-close:
+    name: Lingering close and its control (./test/server, celeris#1695)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: The 1695 wire tests, race detector, no SKIP
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          go test -race -count=1 -timeout=600s -v -run '^(TestLinger[A-Za-z]*1695|TestHandlerConnectionCloseEndsHTTP1H1c1695)$' ./test/server/ > linger.log 2>&1 || true
+          grep -E '^(=== RUN|--- |    --- |ok|FAIL|PASS)' linger.log | grep -vE '^=== RUN' | head -300 || true
+          tests=$(grep -cE '^--- PASS: Test(Linger[A-Za-z]*|HandlerConnectionCloseEndsHTTP1H1c)1695 ' linger.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL' linger.log || true)
+          skipped=$(grep -cE '^[[:space:]]*--- SKIP' linger.log || true)
+          echo "celeris#1695 wire tests: PASS $tests (want 9), FAIL lines $failed (want 0), SKIP lines $skipped (want 0)"
+          if [ "$tests" -ne 9 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E -B12 '^[[:space:]]*--- (FAIL|SKIP)' linger.log | head -300 || true
+            exit 1
+          fi
+      - name: "Control: without the linger the repro tests fail"
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          if go test -tags celeris_nolinger -count=1 -timeout=300s -v -run '^(TestLingerServerCloseLargeBody1695|TestLingerShutdownMidDownload1695)$' ./test/server/ > control.log 2>&1; then
+            echo "the repro tests passed with the linger switched off: they do not see the truncation"
+            exit 1
+          fi
+          grep -E '^[[:space:]]*--- (FAIL|PASS|SKIP)' control.log || true
+          bad=0
+          for e in epoll io_uring adaptive; do
+            for t in TestLingerServerCloseLargeBody1695 TestLingerShutdownMidDownload1695; do
+              if ! grep -qE "^[[:space:]]*--- FAIL: ${t}/${e} " control.log; then
+                echo "control: ${t}/${e} did not fail without the linger"
+                bad=1
+              fi
+            done
+          done
+          exit $bad
+
 
   # celeris#809: a 64 MiB HTTP/2 response to golang.org/x/net's http2.Transport took
   # about 16 s on epoll, io_uring and adaptive and 0.07 s on std (fixed by #965).

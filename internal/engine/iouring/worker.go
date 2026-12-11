@@ -1731,7 +1731,10 @@ func (w *Worker) runLoop(ctx context.Context) {
 				// pass marks such a request (gateRead) and h1RequestInProgress waits
 				// for it.
 				done, held := w.sendDrainDone(now)
-				if done {
+				// Then the shutdown's linger stage (celeris#1695): the conns that
+				// still owe output linger, served by this loop, until none is
+				// left or the drain's end below.
+				if done && w.lingerAtShutdown() {
 					w.shutdown()
 					return
 				}
@@ -4166,6 +4169,12 @@ func (w *Worker) handleRecv(c *completionEntry, fd int, now int64) {
 		cs.lastRecvCQE = now
 	}
 	if cs == nil || cs.closing {
+		if cs != nil && cs.linger == lingerActive {
+			// A lingering close (celeris#1695): its recv is read and
+			// discarded, and its FIN ends the linger.
+			w.lingerRecv(c, fd, cs)
+			return
+		}
 		// If multishot recv with provided buffers, batch-return the buffer
 		// even for unknown/closing connections to prevent buffer leak (P0).
 		if cqeHasBuffer(c.Flags) && w.bufRing != nil {
@@ -5346,6 +5355,12 @@ func (w *Worker) closeConn(fd int) {
 	if cs == nil {
 		return
 	}
+	if cs.linger == lingerActive {
+		// The second close of a lingering conn is its real one (celeris#1695):
+		// its protocol state was torn down when the linger began.
+		w.endLinger(fd, cs)
+		return
+	}
 	// A send completion held for the dispatch goroutine (celeris#750) is
 	// applied first: the close below defers itself behind cs.sending, and
 	// the completion that would end that wait has already arrived. If the
@@ -5892,6 +5907,11 @@ func (w *Worker) drainPendingRelease() {
 
 func (w *Worker) finishClose(fd int) {
 	cs := w.conns[fd]
+	// A close the server decided after a response lingers (celeris#1695):
+	// the conn stays whole, and counted, until endLinger.
+	if cs != nil && cs.linger == lingerOwed && w.beginLinger(fd, cs) {
+		return
+	}
 	// Unlink from the dirty list before the connState leaves w.conns
 	// (celeris#527). Nothing downstream can do it: the dirty loop's only
 	// removeDirty sits inside "if !cs.sending", so a conn torn down with a
@@ -6044,6 +6064,11 @@ func (w *Worker) finishCloseAny(fd int, cs *connState) {
 // WITHOUT returning the connState to the pool. Used when a detached goroutine
 // still holds closure references to the connState.
 func (w *Worker) finishCloseDetached(fd int, cs *connState) {
+	// An async-mode HTTP/1 conn (detachMu set, not truly detached) whose
+	// server ended it after a response lingers too (celeris#1695).
+	if cs.linger == lingerOwed && w.beginLinger(fd, cs) {
+		return
+	}
 	// Unlink from the dirty list first (celeris#527). Detached entries skip
 	// releaseConnState entirely, so one torn down with cs.sending true is
 	// otherwise immortal: nothing ever clears sending (the cancelled SEND's
@@ -7215,6 +7240,7 @@ func (w *Worker) drainDetachQueue() {
 		// where the conn-table teardown has to happen (dispatch
 		// goroutine can't touch w.conns or the dirty list safely).
 		if cs.asyncClosed.Load() {
+			w.noteServerClose(cs)
 			w.closeConn(cs.fd)
 			continue
 		}
@@ -8318,6 +8344,10 @@ func (w *Worker) checkTimeouts() {
 		if cs.transplantHold && !cs.closing {
 			w.rescueHold(cs)
 		}
+		if cs.closing && cs.linger == lingerActive {
+			w.sweepLinger(fd, cs, now) // a lingering close's own look (celeris#1695)
+			continue
+		}
 		if cs.closing {
 			// The peer's acknowledged bytes are progress as much as a SEND
 			// completion that sent some (celeris#884 item 52). Read before
@@ -8377,6 +8407,9 @@ func (w *Worker) checkTimeouts() {
 					}
 				}
 				w.removeDirty(cs)
+				// A peer that took nothing of its response for the bound is not
+				// lingered on (celeris#1695): the drain is over, not delivered.
+				cs.linger = lingerNone
 				w.finishCloseAny(fd, cs)
 			}
 			continue
