@@ -1808,6 +1808,10 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // to a [StreamWriter] after Detach: a write that is in flight while Detach runs
 // races with the engine's switch of the write path (celeris#1577).
 //
+// There, a response that is not detached and says Connection: close ends its
+// connection once it has been sent. The connection of a detached stream is
+// closed by its owner, not by that header (celeris#1696).
+//
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the
 // pool until done is called. The connection is the caller's by then, so no
