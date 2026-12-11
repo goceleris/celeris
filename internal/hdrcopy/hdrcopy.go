@@ -30,6 +30,23 @@ func AppendOnly(lk string) bool {
 	return false
 }
 
+// HopByHop reports whether the lowercase header name lk belongs to one
+// connection, not to the message, so it must not travel from a net/http
+// handler's header map to a celeris response: HTTP/2 rejects them on a
+// response (RFC 9113 8.2.2), and a copied "Connection: close" made the bridge
+// send the line while it kept the connection open. net/http's server consumes
+// Connection itself and httputil.ReverseProxy strips these names, so only a
+// hand-written handler could put one there. Transfer-Encoding is listed with
+// them; [Copy] skips it as framing as well.
+func HopByHop(lk string) bool {
+	switch lk {
+	case "connection", "keep-alive", "proxy-connection", "upgrade", "te", "trailer",
+		"transfer-encoding":
+		return true
+	}
+	return false
+}
+
 // Copy writes the header map h to dst. For each name the first value replaces
 // what dst holds (as the handler's Header().Set does) and the others are added,
 // except for append-only names (see [AppendOnly]), whose values are all added.
@@ -42,6 +59,10 @@ func AppendOnly(lk string) bool {
 // frames the body it sends, and a copied figure or encoding (a handler's idea
 // of the length, "chunked") would add a second, conflicting framing.
 //
+// The hop-by-hop names (see [HopByHop]) are never copied either: they describe
+// a connection, not a message. A handler's "Connection: close" is dropped with
+// them, so the bridge does not send it while it keeps the connection open.
+//
 // With takeContentType, Content-Type is not written either: Copy returns its
 // first value for the caller to pass to Context.Blob, which writes the
 // response's content type itself, and to drop the Content-Type a middleware set
@@ -52,7 +73,7 @@ func Copy(dst Writer, h http.Header, takeContentType bool) (contentType string) 
 	replaced := buf[:0]
 	for key, values := range h {
 		lk := lowerKey(key)
-		if lk == "content-length" || lk == "transfer-encoding" {
+		if lk == "content-length" || HopByHop(lk) {
 			continue
 		}
 		if takeContentType && lk == "content-type" {

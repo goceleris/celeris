@@ -101,3 +101,39 @@ func TestLowerKeyNoAllocWhenClean(t *testing.T) {
 		t.Errorf("lowerKey = %q", got)
 	}
 }
+
+func TestCopyDropsHopByHop(t *testing.T) {
+	f := &fake{}
+	h := http.Header{}
+	h.Set("ConNection", "close")
+	h.Set("Keep-Alive", "timeout=5")
+	h.Set("Proxy-Connection", "keep-alive")
+	h.Set("Upgrade", "websocket")
+	h.Set("TE", "trailers")
+	h.Set("Trailer", "X-Checksum")
+	h.Set("X-A", "1")
+
+	Copy(f, h, false)
+
+	for _, name := range []string{"connection", "keep-alive", "proxy-connection", "upgrade", "te", "trailer"} {
+		if got := f.get(name); got != nil {
+			t.Errorf("%s = %q, want dropped: it belongs to the connection, and HTTP/2 rejects it on a response (RFC 9113 8.2.2)", name, got)
+		}
+	}
+	if got := f.get("x-a"); !slices.Equal(got, []string{"1"}) {
+		t.Errorf("x-a = %q, want 1 — an end-to-end header must still be copied", got)
+	}
+}
+
+func TestHopByHop(t *testing.T) {
+	for _, n := range []string{"connection", "keep-alive", "proxy-connection", "upgrade", "te", "trailer", "transfer-encoding"} {
+		if !HopByHop(n) {
+			t.Errorf("%s: not hop-by-hop", n)
+		}
+	}
+	for _, n := range []string{"content-type", "cache-control", "x-request-id", "proxy-authenticate", "allow"} {
+		if HopByHop(n) {
+			t.Errorf("%s: hop-by-hop", n)
+		}
+	}
+}
