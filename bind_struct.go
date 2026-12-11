@@ -369,6 +369,17 @@ func sourceIndex(tagName string) int {
 	return -1
 }
 
+// taggedAbsent reports whether tag names "-" on sf: the field, or for an
+// embedded struct its whole subtree, is left out of that source.
+func taggedAbsent(tag reflect.StructTag, name string) bool {
+	v, ok := tag.Lookup(name)
+	if !ok {
+		return false
+	}
+	key, _, _ := strings.Cut(v, ",")
+	return key == "-"
+}
+
 // fieldPlan is one bindable field of a struct type, with the path to it
 // through embedded structs and the wire key it has for each source.
 type fieldPlan struct {
@@ -418,24 +429,34 @@ func planFor(t reflect.Type) *structPlan {
 // paths at one depth is bound through the first path only).
 func buildPlan(t reflect.Type) *structPlan {
 	type leaf struct {
-		index []int
-		sf    reflect.StructField
-		depth int
+		index  []int
+		sf     reflect.StructField
+		depth  int
+		absent [len(sourceTags)]bool
 	}
 	type embedded struct {
-		index []int
-		typ   reflect.Type
+		index  []int
+		typ    reflect.Type
+		absent [len(sourceTags)]bool
+	}
+	type visitKey struct {
+		typ    reflect.Type
+		absent [len(sourceTags)]bool
 	}
 	var leaves []leaf
-	visited := map[reflect.Type]bool{}
-	current := []embedded{{nil, t}}
+	visited := map[visitKey]bool{}
+	current := []embedded{{nil, t, [len(sourceTags)]bool{}}}
 	for depth := 0; len(current) > 0; depth++ {
 		var next []embedded
 		for _, e := range current {
-			if visited[e.typ] {
+			// The same type can be reached once with a "-" tag and once
+			// without, and the two paths bind differently, so a plain type
+			// key would hide the second.
+			key := visitKey{e.typ, e.absent}
+			if visited[key] {
 				continue
 			}
-			visited[e.typ] = true
+			visited[key] = true
 			for i := range e.typ.NumField() {
 				sf := e.typ.Field(i)
 				index := append(append(make([]int, 0, len(e.index)+1), e.index...), i)
@@ -445,14 +466,20 @@ func buildPlan(t reflect.Type) *structPlan {
 						ft = ft.Elem()
 					}
 					if ft.Kind() == reflect.Struct {
-						next = append(next, embedded{index, ft})
+						absent := e.absent
+						for s, tag := range sourceTags {
+							if taggedAbsent(sf.Tag, tag) {
+								absent[s] = true
+							}
+						}
+						next = append(next, embedded{index, ft, absent})
 						continue
 					}
 				}
 				if !sf.IsExported() {
 					continue
 				}
-				leaves = append(leaves, leaf{index, sf, depth})
+				leaves = append(leaves, leaf{index, sf, depth, e.absent})
 			}
 		}
 		current = next
@@ -465,6 +492,9 @@ func buildPlan(t reflect.Type) *structPlan {
 	}
 	for _, l := range leaves {
 		for i, tag := range sourceTags {
+			if l.absent[i] {
+				continue
+			}
 			if key, ok := tagKey(l.sf.Tag, tag); ok {
 				if d, seen := minDepth[i][key]; !seen || l.depth < d {
 					minDepth[i][key] = l.depth
@@ -480,6 +510,9 @@ func buildPlan(t reflect.Type) *structPlan {
 		fp := fieldPlan{index: l.index, name: l.sf.Name, typ: l.sf.Type}
 		bound := false
 		for i, tag := range sourceTags {
+			if l.absent[i] {
+				continue
+			}
 			if key, ok := tagKey(l.sf.Tag, tag); ok && minDepth[i][key] == l.depth {
 				fp.keys[i] = key
 				p.hasKey[i] = true

@@ -310,3 +310,55 @@ func TestBindErrorMessageNamesFieldAndSource(t *testing.T) {
 		t.Error("BindError should unwrap to the underlying conversion error")
 	}
 }
+
+func TestEmbeddedStructWithMinusTagBindsNothing(t *testing.T) {
+	type Account struct {
+		Role string `query:"role"`
+	}
+	ctx, _ := celeristest.NewContextT(t, "GET", "/search",
+		celeristest.WithQuery("q", "x"),
+		celeristest.WithQuery("role", "admin"),
+	)
+
+	got := struct {
+		Account `query:"-"`
+		Term    string `query:"q"`
+	}{Account: Account{Role: "member"}}
+
+	if err := ctx.BindQuery(&got); err != nil {
+		t.Fatalf("BindQuery: %v", err)
+	}
+	if got.Role != "member" {
+		t.Errorf("embedded Role = %q, want member — a \"-\" tag on an embedded struct leaves its fields out, as in encoding/json", got.Role)
+	}
+	if got.Term != "x" {
+		t.Errorf("Term = %q, want x — the other fields of the outer struct must still bind", got.Term)
+	}
+}
+
+func TestEmbeddedStructMinusTagIsPerSource(t *testing.T) {
+	type Account struct {
+		Role string `query:"role" header:"role"`
+	}
+	ctx, _ := celeristest.NewContextT(t, "GET", "/search",
+		celeristest.WithQuery("role", "admin"),
+		celeristest.WithHeader("role", "auditor"),
+	)
+
+	got := struct {
+		Account `query:"-"`
+	}{}
+
+	if err := ctx.BindQuery(&got); err != nil {
+		t.Fatalf("BindQuery: %v", err)
+	}
+	if got.Role != "" {
+		t.Errorf("Role = %q after BindQuery, want empty", got.Role)
+	}
+	if err := ctx.BindHeader(&got); err != nil {
+		t.Fatalf("BindHeader: %v", err)
+	}
+	if got.Role != "auditor" {
+		t.Errorf("Role = %q after BindHeader, want auditor — the \"-\" tag names one source only", got.Role)
+	}
+}
