@@ -13,9 +13,9 @@ Thank you for your interest in contributing to celeris!
 
 ### Prerequisites
 
-- Go 1.27.4+ — the `go` directive in `go.mod` is the single source of truth for the floor, and
-  CI pins the same version. Quote it from there rather than restating it here, so the two
-  cannot drift apart again.
+- Go 1.27.4+ — the `go` directive in `go.mod` is the single source of truth for the floor.
+  Quote it from there rather than restating it here, so the two cannot drift apart again.
+  CI runs Go 1.27.5.
 - [Mage](https://magefile.org) build tool, at the version CI runs: `GOWORK=off go install -modfile=.github/tools/go.mod tool`,
   from the repository root. `.github/tools/go.mod` pins mage, actionlint, govulncheck and benchstat, Dependabot bumps
   them, and this installs all four. `GOWORK=off` is there because go refuses `-modfile` in workspace mode, which a local

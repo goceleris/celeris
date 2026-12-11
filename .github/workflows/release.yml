@@ -61,7 +61,7 @@ jobs:
       # used to rely on the runner image's Go.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: "1.27.5"
           # A release-triggered job does not restore a cache that other runs
           # can write (zizmor cache-poisoning); building mage takes seconds.
           cache: false
@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
       - name: Request the root module and the sub-modules from the proxy
         env:
