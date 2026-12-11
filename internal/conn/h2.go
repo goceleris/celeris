@@ -336,10 +336,15 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	// The common block has no such field, and then no field is looked at
 	// again. A field a connection value names is only possible with one.
 	filter := false
-	for _, h := range headers {
-		if connectionSpecific(h[0], h[1]) {
-			filter = true
-			break
+	// THROWAWAY, not for merge: the placement control of the cost read of
+	// celeris#1697. hdr1695ctlOn is never set, so the scan is compiled in and
+	// never runs, and filter stays false.
+	if hdr1695ctlOn {
+		for _, h := range headers {
+			if connectionSpecific(h[0], h[1]) {
+				filter = true
+				break
+			}
 		}
 	}
 	for _, h := range headers {
@@ -352,6 +357,9 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	}
 	return e.hpackBuf.Bytes(), nil
 }
+
+// hdr1695ctlOn is never set. THROWAWAY, not for merge: see encodeHeaders.
+var hdr1695ctlOn bool
 
 // H2 frame building helpers — produce raw frame bytes without shared state.
 // These replace the shared frame.Writer for the response hot path.
