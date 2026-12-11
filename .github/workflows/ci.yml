@@ -3159,6 +3159,51 @@ jobs:
         run: go build ./...
         working-directory: middleware/protobuf
 
+  # celeris#888: a file below a Root or a FileFromDir base is looked up in a way
+  # that a symlink put in the path while the request runs cannot take outside.
+  # The tests change the tree under the requests, some from a hook and some from
+  # a goroutine that exchanges a directory with a symlink without end, so one run
+  # says little: each runs 200 times here, under the race detector. The tally
+  # needs every one of the 200 runs of all seven to PASS and no SKIP line (a
+  # skip is not coverage). The last step prints the cost of each form of the
+  # lookup on this runner; it asserts nothing.
+  static-root-swap:
+    name: Static root swaps, 200 runs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: Swap tests, 200 runs each
+        shell: bash
+        run: |
+          set -o pipefail
+          root='TestFileFromDirParentSwappedBeforeOpen888|TestFileFromDirParentSwapStress888'
+          static='TestRoot304SwapBetweenStatAndCheck888|TestRoot304SwapAfterStat888|TestRoot304SwapStress888|TestRootSendSwapStress888|TestRootBrowseSwapStress888'
+          failed=0
+          go test -race -count=200 -timeout=600s -v -run "^(${root})\$" . > swap.log 2>&1 || failed=$((failed + 1))
+          go test -race -count=200 -timeout=600s -v -run "^(${static})\$" ./middleware/static/ >> swap.log 2>&1 || failed=$((failed + 1))
+          passed=$(grep -cE '^--- PASS: Test' swap.log || true)
+          skipped=$(grep -cE '^[[:space:]]*--- SKIP: ' swap.log || true)
+          echo "celeris#888 swap tests: PASS $passed (want 1400), SKIP lines $skipped (want 0), go test runs failed $failed (want 0)"
+          grep -E '^ok|^FAIL' swap.log || true
+          if [ "$passed" -ne 1400 ] || [ "$skipped" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            grep -E -B8 '^[[:space:]]*--- (FAIL|SKIP): ' swap.log | head -200 || true
+            exit 1
+          fi
+      - name: The lookup package
+        run: go test -race -count=1 -timeout=120s -v ./internal/rootfs/
+      - name: Cost of each form of the lookup (printed, not asserted)
+        run: go test -run '^$' -bench BenchmarkForms -benchtime 100ms -count 3 -timeout=300s ./internal/rootfs/
+
   # Windows is a development/testing target: the drivers (redis, postgres,
   # memcached) and the nine middleware stores built on them compile there and
   # run on the portable goroutine-per-connection loop (celeris#937). Nothing
@@ -3260,6 +3305,16 @@ jobs:
             echo "expected no FAIL, no SKIP and every required test PASS -- a skip is not coverage"
             exit 1
           fi
+      # celeris#888: the lookup below a directory is os.Root here, and Windows
+      # has directory junctions of its own. The deterministic swap tests move a
+      # directory under a request from a hook.
+      - name: File lookup below a Root (celeris#888)
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout=300s -v ./internal/rootfs/
+          go test -count=1 -timeout=300s -v -run '^(TestFileFromDirParentSwappedBeforeOpen888|TestServeOpenFileChecksTheOpenDescriptor888)$' .
+          go test -count=1 -timeout=300s -v -run '^(TestRoot304SwapBetweenStatAndCheck888|TestRoot304SwapAfterStat888)$' ./middleware/static/
       - name: Connloss hang blocks (job summary)
         if: always() && runner.os == 'Windows'
         shell: bash
