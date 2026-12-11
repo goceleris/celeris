@@ -140,7 +140,9 @@ func NewPool[C Conn](cfg PoolConfig, dial func(ctx context.Context, workerID int
 // room on the server) or the context expires, with an error that wraps
 // ctx.Err() and the server's refusal. The pool then holds the number it has
 // open as its ceiling and tries to grow again later (ceiling.go). With none,
-// the server's error is returned.
+// the server's error is returned; when callers refused at the same moment
+// wait on the last one, it dials again alone first, a bounded number of times
+// (ceiling.go, #1637).
 func (p *Pool[C]) Acquire(ctx context.Context, workerHint int) (C, error) {
 	var zero C
 	if p.closed.Load() {

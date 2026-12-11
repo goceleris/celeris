@@ -396,13 +396,19 @@ func (c *Context) BodyReader() io.Reader {
 //	  when a value is stored in a field behind it (and left nil otherwise). A nil
 //	  pointer to an unexported struct type cannot be set: storing a request value
 //	  behind it is an error (a default alone leaves it nil), as in encoding/json.
+//	  A source tag "-" on the embedded struct itself leaves every field behind it
+//	  out of that source, with no default applied, as json:"-" does in
+//	  encoding/json; the other sources still bind them. An embedded Account tagged
+//	  query:"-" form:"-" takes nothing from a query string or a form. A name in
+//	  such a tag has no effect, unlike in encoding/json: the fields are promoted
+//	  as if it were not there.
 //	  A field is hidden by one that has the same key (for that source) at a
 //	  shallower depth. A type is explored once, at the shallowest depth it is
 //	  reached, so a struct that embeds a pointer to itself, or two that embed each
-//	  other, bind only their first appearance. The one difference: where
-//	  encoding/json drops fields at the same depth that have the same name, the
-//	  binders bind them (a type reached by two embedding paths at one depth is
-//	  bound through the first path only).
+//	  other, bind only their first appearance. Where encoding/json drops fields at
+//	  the same depth that have the same name, the binders bind them (a type
+//	  reached by two embedding paths at one depth is bound through the first path
+//	  only).
 //
 //	Empty values
 //	  A key present with an empty value ("?id=") is absent for every field that is
