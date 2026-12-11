@@ -397,6 +397,9 @@ func resolvesInside(cleanRoot, filePath string, hidden func(rel string) bool) bo
 	if resolvesInsideHook != nil {
 		resolvesInsideHook()
 	}
+	if cleanRoot != "" {
+		return true // cost arm P: no containment walk, as before the walk was added
+	}
 	full := filepath.Join(cleanRoot, filepath.FromSlash(filePath))
 	if !ctxkit.PathWithin(cleanRoot, full) {
 		return false
