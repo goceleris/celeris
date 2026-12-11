@@ -421,14 +421,18 @@ func buildPlan(t reflect.Type) *structPlan {
 		index []int
 		sf    reflect.StructField
 		depth int
+		// skip says which sources the field is left out of because an embedded
+		// struct above it is tagged `-` for that source.
+		skip [len(sourceTags)]bool
 	}
 	type embedded struct {
 		index []int
 		typ   reflect.Type
+		skip  [len(sourceTags)]bool
 	}
 	var leaves []leaf
 	visited := map[reflect.Type]bool{}
-	current := []embedded{{nil, t}}
+	current := []embedded{{typ: t}}
 	for depth := 0; len(current) > 0; depth++ {
 		var next []embedded
 		for _, e := range current {
@@ -439,20 +443,31 @@ func buildPlan(t reflect.Type) *structPlan {
 			for i := range e.typ.NumField() {
 				sf := e.typ.Field(i)
 				index := append(append(make([]int, 0, len(e.index)+1), e.index...), i)
+				skip := e.skip
 				if sf.Anonymous {
 					ft := sf.Type
 					if ft.Kind() == reflect.Pointer {
 						ft = ft.Elem()
 					}
 					if ft.Kind() == reflect.Struct {
-						next = append(next, embedded{index, ft})
+						// A `-` tag on an embedded struct leaves every field behind
+						// it out of that source, as `json:"-"` does for the body.
+						for j, tag := range sourceTags {
+							if key, _ := tagKey(sf.Tag, tag); key != "" {
+								continue
+							}
+							if _, ok := sf.Tag.Lookup(tag); ok {
+								skip[j] = true
+							}
+						}
+						next = append(next, embedded{index, ft, skip})
 						continue
 					}
 				}
 				if !sf.IsExported() {
 					continue
 				}
-				leaves = append(leaves, leaf{index, sf, depth})
+				leaves = append(leaves, leaf{index, sf, depth, skip})
 			}
 		}
 		current = next
@@ -465,6 +480,9 @@ func buildPlan(t reflect.Type) *structPlan {
 	}
 	for _, l := range leaves {
 		for i, tag := range sourceTags {
+			if l.skip[i] {
+				continue
+			}
 			if key, ok := tagKey(l.sf.Tag, tag); ok {
 				if d, seen := minDepth[i][key]; !seen || l.depth < d {
 					minDepth[i][key] = l.depth
@@ -480,6 +498,9 @@ func buildPlan(t reflect.Type) *structPlan {
 		fp := fieldPlan{index: l.index, name: l.sf.Name, typ: l.sf.Type}
 		bound := false
 		for i, tag := range sourceTags {
+			if l.skip[i] {
+				continue
+			}
 			if key, ok := tagKey(l.sf.Tag, tag); ok && minDepth[i][key] == l.depth {
 				fp.keys[i] = key
 				p.hasKey[i] = true
