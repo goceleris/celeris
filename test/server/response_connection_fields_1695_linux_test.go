@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -25,18 +23,13 @@ import (
 	"github.com/goceleris/celeris/middleware/websocket"
 )
 
-// celeris#1695, on the native engines, read off the wire.
-//
-// HTTP/2: no response header block carries a connection-specific field
-// (RFC 9113 section 8.2.2) or a field a connection value names, whoever set it.
-// The response is read with a raw framer and an HPACK decoder: Go's client
-// hides these fields.
-//
-// HTTP/1.1: a final response whose handler says Connection: close ends the
-// connection after the whole response, and no request behind it is served.
+// celeris#1695, on the native engines, read off the wire: no HTTP/2 response
+// header block carries a connection-specific field (RFC 9113 section 8.2.2) or a
+// field a connection value names, whoever set it. The response is read with a
+// raw framer and an HPACK decoder: Go's client hides these fields. The HTTP/1.1
+// upgrades, which those fields make, are unchanged.
 
-// bigBody1695 is above the size from which epoll sends a file with sendfile(2),
-// and above a socket's send buffer.
+// bigBody1695 is larger than a socket's send buffer and many DATA frames.
 const bigBody1695 = 4 << 20
 
 // forbidden1695 sets every field the HTTP/2 writer must leave out, the two it
@@ -52,10 +45,7 @@ var forbidden1695 = [][2]string{
 	{"x-kept", "yes"},
 }
 
-// routes1695 registers the routes. async adds the ones that run off the event
-// loop: with any of them the engines run the connection in async mode, where
-// epoll sends a file through the write buffer and not with sendfile(2).
-func routes1695(t *testing.T, async bool) func(*celeris.Server) {
+func routes1695(t *testing.T) func(*celeris.Server) {
 	path := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(path, bytes.Repeat([]byte("0123456789abcdef"), bigBody1695/16), 0o600); err != nil {
 		t.Fatal(err)
@@ -103,11 +93,9 @@ func routes1695(t *testing.T, async bool) func(*celeris.Server) {
 			}()
 			return <-errc
 		}
-		if async {
-			s.GET("/blob-async", blob).Async()
-			s.GET("/stream-async", stream).Async()
-			s.GET("/detached", detached).Async()
-		}
+		s.GET("/blob-async", blob).Async()
+		s.GET("/stream-async", stream).Async()
+		s.GET("/detached", detached).Async()
 		s.GET("/adapt", celeris.AdaptFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
 			w.Header().Set("Connection", "close")
@@ -317,7 +305,7 @@ func TestNoConnectionFieldOverHTTP2OnTheNativeEngines1695(t *testing.T) {
 			continue
 		}
 		t.Run(e.name, func(t *testing.T) {
-			addr := startServer421(t, e.eng, routes1695(t, true))
+			addr := startServer421(t, e.eng, routes1695(t))
 			for _, tc := range []struct {
 				path, status, body string
 			}{
@@ -367,6 +355,7 @@ func TestNoConnectionFieldOverHTTP2OnTheNativeEngines1695(t *testing.T) {
 					t.Errorf("te = %q, want \"trailers\"", te)
 				}
 			})
+			t.Run("websocket-upgrade", func(t *testing.T) { checkWebSocket1695(t, addr) })
 			for _, path := range []string{"/blob", "/stream", "/adapt"} {
 				t.Run("h2c-upgrade"+path, func(t *testing.T) {
 					head, r, err := h2Upgrade1695(addr, path)
@@ -385,140 +374,6 @@ func TestNoConnectionFieldOverHTTP2OnTheNativeEngines1695(t *testing.T) {
 			}
 		})
 	}
-}
-
-// expectClosed1695 reports whether the server has ended the connection: a
-// follow-up request gets no answer, only the end of the stream.
-func expectClosed1695(t *testing.T, conn net.Conn, br *bufio.Reader) {
-	t.Helper()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	// The write may succeed or fail: the peer may have closed already.
-	_, _ = io.WriteString(conn, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n")
-	rest, err := io.ReadAll(br)
-	if len(rest) != 0 {
-		t.Errorf("after a close response the server sent %d more bytes: %q", len(rest), rest[:min(len(rest), 200)])
-	}
-	if err != nil && !errors.Is(err, syscall.ECONNRESET) {
-		t.Errorf("the connection was not closed: %v", err)
-	}
-}
-
-func TestHandlerConnectionCloseEndsHTTP1OnTheNativeEngines1695(t *testing.T) {
-	for _, e := range engines761 {
-		if e.name == "std" {
-			continue
-		}
-		t.Run(e.name, func(t *testing.T) {
-			addr := startServer421(t, e.eng, routes1695(t, true))
-			for _, tc := range []struct {
-				method, path string
-				status, size int
-			}{
-				{"GET", "/blob", 200, 5},
-				{"GET", "/blob-async", 200, 5},
-				{"HEAD", "/blob", 200, 0},
-				{"GET", "/stream", 200, 5},
-				{"GET", "/stream-async", 200, 5},
-				{"GET", "/adapt", 200, 5},
-				{"GET", "/empty", 204, 0},
-				{"GET", "/big", 200, bigBody1695},
-				{"HEAD", "/big", 200, 0},
-			} {
-				// pipelined: the request behind it arrives in the same write
-				// and must not be answered.
-				for _, pipelined := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s%s/pipelined=%v", tc.method, tc.path, pipelined), func(t *testing.T) {
-						checkCloses1695(t, addr, tc.method, tc.path, tc.status, tc.size, pipelined)
-					})
-				}
-			}
-			// No async route: epoll sends the file with sendfile(2), and the
-			// close must wait for all of it.
-			t.Run("sendfile", func(t *testing.T) {
-				sync := startServer421(t, e.eng, routes1695(t, false))
-				for _, pipelined := range []bool{false, true} {
-					checkCloses1695(t, sync, "GET", "/big", 200, bigBody1695, pipelined)
-				}
-			})
-			t.Run("keep-alive-stays-open", func(t *testing.T) {
-				conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = conn.Close() }()
-				_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-				br := bufio.NewReader(conn)
-				for i := range 3 {
-					if _, err := io.WriteString(conn, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
-						t.Fatalf("request %d: %v", i, err)
-					}
-					resp, raw, err := readResponse1695(br, "GET")
-					if err != nil || resp.status != 200 || resp.size != 5 {
-						t.Fatalf("request %d: %v, head %q", i, err, raw)
-					}
-				}
-			})
-			t.Run("websocket-upgrade", func(t *testing.T) { checkWebSocket1695(t, addr) })
-		})
-	}
-}
-
-// checkCloses1695 sends one request whose handler says Connection: close and
-// expects the whole response, one connection line, and the end of the
-// connection. pipelined: a second request arrives in the same write and must
-// not be answered.
-func checkCloses1695(t *testing.T, addr, method, path string, status, size int, pipelined bool) {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-	req := method + " " + path + " HTTP/1.1\r\nHost: x\r\n\r\n"
-	if pipelined {
-		req += "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n"
-	}
-	if _, err := io.WriteString(conn, req); err != nil {
-		t.Fatal(err)
-	}
-	br := bufio.NewReader(conn)
-	resp, raw, err := readResponse1695(br, method)
-	if err != nil {
-		t.Fatalf("%v (head %q)", err, raw)
-	}
-	if resp.status != status || resp.size != size {
-		t.Errorf("status %d, %d body bytes, want %d and %d (head %q)", resp.status, resp.size, status, size, raw)
-	}
-	if got := connectionLines1695(raw); len(got) != 1 || got[0] != "close" {
-		t.Errorf("connection lines %q, want one \"close\" (head %q)", got, raw)
-	}
-	expectClosed1695(t, conn, br)
-}
-
-type response1695 struct{ status, size int }
-
-// readResponse1695 reads one response and returns its head as it was sent.
-func readResponse1695(br *bufio.Reader, method string) (response1695, string, error) {
-	head, err := readHead1695(br)
-	if err != nil {
-		return response1695{}, head, err
-	}
-	// The head again, with the rest of the connection behind it, for the framing.
-	both := bufio.NewReader(io.MultiReader(strings.NewReader(head), br))
-	resp, err := http.ReadResponse(both, &http.Request{Method: method})
-	if err != nil {
-		return response1695{}, head, err
-	}
-	n, err := io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	if err == nil && both.Buffered() > 0 {
-		// Bytes of a later response taken into this reader would be lost to the
-		// check that follows.
-		left, _ := both.Peek(both.Buffered())
-		err = fmt.Errorf("%d bytes behind the response: %q", len(left), left[:min(len(left), 200)])
-	}
-	return response1695{status: resp.StatusCode, size: int(n)}, head, err
 }
 
 func connectionLines1695(head string) []string {

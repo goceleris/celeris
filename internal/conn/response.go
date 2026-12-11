@@ -285,29 +285,22 @@ func mustFrameEmptyBody(status int) bool {
 	}
 }
 
-// closing reports whether the response being written with status and headers
-// ends the connection: the request said so (keepAlive already false), the
-// engine's shutdown has begun (celeris#884, celeris#885: every final response
-// written from then on says Connection: close and the connection ends after it,
-// as the engines' gate does for a request it meets, H1State.CloseAfter), or the
-// handler's own headers say Connection: close (celeris#1695, RFC 9112 section
-// 9.6, as net/http does). It is read when the head is built, so a handler that
-// was already running when Shutdown began (a sync handler holding its loop, an
-// Async-route handler on its goroutine) is covered, not just a request read
-// after it. An interim response (1xx, which includes 101 Switching Protocols of
-// an upgrade) is not final: it neither says close nor ends the connection.
-//
-// A response that closes clears keepAlive, which handleH1Request turns into the
-// end of the connection once the response has gone out. It does not read the
-// adapter of a handler that detached: that connection is closed by its owner.
-func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
+// closing reports whether the response being written with status ends the
+// connection: the request said so (keepAlive already false), or the engine's
+// shutdown has begun (celeris#884, celeris#885): every final response written
+// from then on says Connection: close and the connection ends after it, as the
+// engines' gate does for a request it meets (H1State.CloseAfter). It is read
+// when the head is built, so a handler that was already running when Shutdown
+// began (a sync handler holding its loop, an Async-route handler on its
+// goroutine) is covered, not just a request read after it. An interim response
+// (1xx, which includes 101 Switching Protocols of an upgrade) is not final: it
+// neither says close nor ends the connection. One nil test and, with the flag
+// wired, one atomic load of a word that is written once, per response.
+func (a *h1ResponseAdapter) closing(status int) bool {
 	if !a.keepAlive {
 		return true
 	}
-	if status < 200 {
-		return false
-	}
-	if sd := a.shutdown; (sd != nil && sd.Load()) || connectionLists(headers, "close") {
+	if sd := a.shutdown; sd != nil && status >= 200 && sd.Load() {
 		a.keepAlive = false
 		return true
 	}
@@ -346,7 +339,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	// per response (~40ns). The buffer grows as needed and persists
 	// across requests on the same keep-alive connection.
 	buf := a.respBuf[:0]
-	closing := a.closing(status, headers)
+	closing := a.closing(status)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
@@ -515,7 +508,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 // (non-fast) path of WriteResponse so a sendfile response is byte-for-byte
 // equivalent to the buffered response that would otherwise be emitted.
 func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, headers [][2]string, bodyLen int64) []byte {
-	closing := a.closing(status, headers)
+	closing := a.closing(status)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
@@ -1300,7 +1293,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	a.streamOpen = !a.streamNoBody
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
-	closing := a.closing(status, headers)
+	closing := a.closing(status)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}

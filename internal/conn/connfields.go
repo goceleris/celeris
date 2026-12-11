@@ -2,7 +2,8 @@ package conn
 
 import "strings"
 
-// Response fields that describe one HTTP/1.1 connection (celeris#1695).
+// Response fields that describe one HTTP/1.1 connection, which HTTP/2 must not
+// carry (celeris#1695).
 
 // connectionSpecific reports whether an HTTP/2 message must not carry the field
 // name with value: the connection-specific fields of RFC 9113 section 8.2.2,
