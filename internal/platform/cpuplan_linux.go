@@ -49,6 +49,16 @@ type CPUPlan struct {
 	// RxFree is what the rx-port rule decided (celeris#1036 item 1). Its
 	// Freed list is empty unless the rule took CPUs out of the loop set.
 	RxFree RxFree
+	// Capacity and Capacities say whether the engines weigh new connections
+	// among the loops by the capacity of each loop's CPU (internal/capweight),
+	// and by what. They do not decide a loop: CPUs, Note and the rest are the
+	// same with or without them. Capacity is CapacityNotAsked, and Capacities
+	// nil, on every host without little CPUs and for a Config.Workers set by
+	// the user; on a host with little CPUs, with Workers not set, they are
+	// the loops' CPUs capacities (the little CPUs hold no loop, so they have no
+	// weight), see [CapacityState].
+	Capacity   CapacityState
+	Capacities map[int]int
 
 	// The fields below are the NIC interrupt report (celeris#1036). Only
 	// [AnnotatePlanWithNICIRQs] sets them, after the loops are decided, and

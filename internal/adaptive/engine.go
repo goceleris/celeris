@@ -483,6 +483,14 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// with SO_REUSEPORT (see epoll/iouring createListenSocket). The only
 	// listener shape adaptive genuinely cannot serve is a non-TCP one, and
 	// reusePortAddr above rejects that at New() rather than at switch time.
+	//
+	// The caller's ReusePort turns the capacity weighting off for both
+	// sub-engines: the group may hold other processes' listeners. Read before
+	// the lines below set ReusePort for the adaptive engine's own reasons,
+	// which resource.Config.CapacityWeighted does not count.
+	if cfg.ReusePort {
+		cfg.DisableCapacityWeighting = true
+	}
 	startCfg := cfg
 	standbyCfg := cfg
 	standbyCfg.Listener = nil

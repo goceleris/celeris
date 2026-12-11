@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
@@ -514,6 +515,14 @@ func (e *Engine) Listen(ctx context.Context) error {
 	plan := planWithinMemlock(resolved.Workers, e.cfg.Resources.Workers > 0, e.cfg.Addr, e.cfg.Logger)
 	cpus := plan.CPUs
 	resolved.Workers = len(cpus)
+	// On a host with little CPUs, with Workers not set, new connections are
+	// shared by the capacity of each worker's CPU (internal/capweight): from
+	// here every listen(2) and every close of a listener of this address goes
+	// through its model of the SO_REUSEPORT group, until Listen returns. The
+	// plan is the one the memlock ceiling cut. Nil on every other host, and
+	// with ReusePort (CapacityWeighted).
+	capReg := capweight.Register(e.cfg.Addr, plan, e.cfg.CapacityWeighted(), e.cfg.Logger, "io_uring")
+	defer capReg.End()
 
 	// Probe for the highest working tier by test-creating a ring.
 	tier := e.tier
@@ -577,6 +586,8 @@ func (e *Engine) Listen(ctx context.Context) error {
 	releaseCheck()
 	// Every worker has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "io_uring", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(workers))
+	// Every worker listens: the one line on how new connections are shared.
+	capReg.Report()
 
 	// Every worker has bound its listener: only now ask the host whether it
 	// reports the bytes a peer has acknowledged (internal/tcpack). The probe
