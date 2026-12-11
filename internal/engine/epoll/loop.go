@@ -5853,7 +5853,7 @@ func (l *Loop) closeConnAfter(fd int, drained bool) {
 	// kernel lingers (celeris#1695): SHUT_WR now, the descriptor and every
 	// count kept until the peer's FIN or the bounds (endLinger). An HTTP/1
 	// conn only, not truly detached (its middleware owns the close).
-	if drained && cs.linger == lingerOwed && cs.h1State != nil && !trulyDetached && cs.h2State == nil && l.beginLinger(cs) {
+	if drained && cs.linger == lingerOwed+2 && cs.h1State != nil && !trulyDetached && cs.h2State == nil && l.beginLinger(cs) {
 		return
 	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, fd, nil)
