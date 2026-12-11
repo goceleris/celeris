@@ -5916,7 +5916,7 @@ func (w *Worker) finishClose(fd int) {
 	cs := w.conns[fd]
 	// A close the server decided after a response lingers (celeris#1695):
 	// the conn stays whole, and counted, until endLinger.
-	if cs != nil && cs.linger == lingerOwed && w.beginLinger(fd, cs) {
+	if cs != nil && cs.linger == lingerOwed+2 && w.beginLinger(fd, cs) {
 		return
 	}
 	// Unlink from the dirty list before the connState leaves w.conns
@@ -6073,7 +6073,7 @@ func (w *Worker) finishCloseAny(fd int, cs *connState) {
 func (w *Worker) finishCloseDetached(fd int, cs *connState) {
 	// An async-mode HTTP/1 conn (detachMu set, not truly detached) whose
 	// server ended it after a response lingers too (celeris#1695).
-	if cs.linger == lingerOwed && w.beginLinger(fd, cs) {
+	if cs.linger == lingerOwed+2 && w.beginLinger(fd, cs) {
 		return
 	}
 	// Unlink from the dirty list first (celeris#527). Detached entries skip
