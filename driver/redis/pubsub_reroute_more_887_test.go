@@ -6,6 +6,7 @@ package redis
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,8 +149,68 @@ func TestClusterPubSubCloseLeavesNoConnBehind887(t *testing.T) {
 			}
 			return true
 		})
+		closeStart := time.Now()
 		_ = cc.Close()
-		poll(t, "every conn closed", 5*time.Second, func() bool { return cl.liveConns() == 0 })
+		closeTook := time.Since(closeStart)
+		pollThen(t, "every conn closed", 5*time.Second, func() bool { return cl.liveConns() == 0 }, func() {
+			t.Log(closeStateReport(i, closeTook, cl, pools))
+		})
+	}
+}
+
+// The report the test above prints when a conn is left behind names every
+// node, the live conns and both pools of every client.
+func TestClusterCloseStateReportNamesNodesPoolsAndGoroutines887(t *testing.T) {
+	cl := newRPCluster(t, 3)
+	cc, err := NewClusterClient(ClusterConfig{Addrs: cl.addrs(), DialTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cc.Close() })
+	cc.mu.RLock()
+	pools := map[string]*redisPool{}
+	for addr, n := range cc.nodes {
+		pools[addr] = n.client.pool
+	}
+	cc.mu.RUnlock()
+	// A conn that holds subscriptions, as the report must show them.
+	c := &rpConn{subs: map[string]struct{}{"a": {}}, psubs: map[string]struct{}{}, ssubs: map[string]struct{}{"b": {}, "c": {}}}
+	cl.nodes[1].mu.Lock()
+	cl.nodes[1].conns[c] = struct{}{}
+	cl.nodes[1].mu.Unlock()
+	t.Cleanup(func() { cl.nodes[1].forget(c) })
+
+	rep := closeStateReport(7, 12*time.Millisecond, cl, pools)
+	for _, nd := range cl.nodes {
+		if !strings.Contains(rep, "node ") || !strings.Contains(rep, nd.addr) || !strings.Contains(rep, "client of "+nd.addr) {
+			t.Fatalf("the report does not name the node %s:\n%s", nd.addr, rep)
+		}
+	}
+	for _, want := range []string{
+		"iteration 7", "cc.Close took 12ms", "subs 1, psubs 0, ssubs 2", "accepted ",
+		"command pool open ", "pubsub pool open ", "goroutines:", "accept loops of the fake nodes",
+	} {
+		if !strings.Contains(rep, want) {
+			t.Fatalf("the report lacks %q:\n%s", want, rep)
+		}
+	}
+	// The dump is bounded, and a build that never returns does not hang the report.
+	d := goroutineDump(512)
+	if !strings.Contains(d, "goroutines") || !strings.Contains(d, "accept loops of the fake nodes") || len(d) > 512+256 {
+		t.Fatalf("goroutine dump of %d bytes for a limit of 512:\n%s", len(d), d)
+	}
+	if d := goroutineDump(rpDumpLimit); !strings.Contains(d, "driver/redis") {
+		t.Fatalf("the dump shows no goroutine of the driver:\n%.2000s", d)
+	}
+	start := time.Now()
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	got := rpGuardedFor(50*time.Millisecond, func() string { <-block; return "" })
+	if !strings.HasPrefix(got, "(not built within") || time.Since(start) > time.Second {
+		t.Fatalf("a hung piece gave %q after %v", got, time.Since(start))
+	}
+	if got := rpGuarded(func() string { panic("boom") }); !strings.Contains(got, "boom") {
+		t.Fatalf("a panicking piece gave %q", got)
 	}
 }
 

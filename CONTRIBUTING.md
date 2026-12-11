@@ -13,9 +13,9 @@ Thank you for your interest in contributing to celeris!
 
 ### Prerequisites
 
-- Go 1.27.4+ — the `go` directive in `go.mod` is the single source of truth for the floor, and
-  CI pins the same version. Quote it from there rather than restating it here, so the two
-  cannot drift apart again.
+- Go 1.27.4+ — the `go` directive in `go.mod` is the single source of truth for the floor.
+  Quote it from there rather than restating it here, so the two cannot drift apart again.
+  CI runs Go 1.27.5.
 - [Mage](https://magefile.org) build tool, at the version CI runs: `GOWORK=off go install -modfile=.github/tools/go.mod tool`,
   from the repository root. `.github/tools/go.mod` pins mage, actionlint, govulncheck and benchstat, Dependabot bumps
   them, and this installs all four. `GOWORK=off` is there because go refuses `-modfile` in workspace mode, which a local
@@ -87,11 +87,12 @@ syscalls:
 
 ```bash
 docker run --rm --platform linux/arm64 --security-opt seccomp=unconfined \
-  -v "$PWD":/src -w /src golang:1.27.4 \
+  -v "$PWD":/src -w /src golang:1.27.5 \
   go test -race ./internal/engine/epoll/... ./internal/engine/iouring/...
 ```
 
-The image tag is the `go` directive of `go.mod` (an older Go refuses the module). `mage lintLinux`
+The image tag is the Go version CI runs (a Go older than the `go` directive of `go.mod` refuses
+the module). `mage lintLinux`
 runs golangci-lint with `GOOS=linux`, which type-checks the Linux-only files without running anything.
 
 ### Benchmarking

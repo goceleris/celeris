@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -127,12 +130,19 @@ var wdRoutes = []wdRoute{
 // wdPaced is a handler that streams total bytes in chunks, and waits for the
 // connection to drain to low whenever more than high is unsent.
 func wdPaced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamResult) HandlerFunc {
+	return wdPacedTraced(r, total, chunk, high, low, res, nil)
+}
+
+// wdPacedTraced is wdPaced that also records its writes into tr (nil records
+// nothing): what the handler does is the same.
+func wdPacedTraced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamResult, tr *wdTrace) HandlerFunc {
 	return func(c *Context) error {
 		sw := c.StreamWriter()
 		done := c.Detach()
 		run := func() {
 			var out wdStreamResult
 			defer func() { done(); res <- out }()
+			defer tr.writerDone()
 			buf := make([]byte, chunk)
 			if out.err = sw.WriteHeader(200, nil); out.err != nil {
 				return
@@ -147,13 +157,18 @@ func wdPaced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamRe
 				out.sent += int64(n)
 				u := sw.Unsent()
 				out.maxUnsent = max(out.maxUnsent, u)
+				tr.written(out.sent, u)
 				if u > high {
 					out.waits++
-					if out.err = sw.WaitDrain(ctx, low); out.err != nil {
+					waitStart := time.Now()
+					out.err = sw.WaitDrain(ctx, low)
+					tr.waited(time.Since(waitStart))
+					if out.err != nil {
 						return
 					}
 				}
 			}
+			tr.writerDone()
 			out.err = sw.Close()
 		}
 		if r.goro {
@@ -167,7 +182,27 @@ func wdPaced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamRe
 
 // wdSlowGet reads the body at about 256 KiB per pause and returns its size.
 func wdSlowGet(url string, perPause int, pause time.Duration) (int64, error) {
-	cl := &http.Client{Timeout: 180 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	return wdSlowGetTraced(url, perPause, pause, nil)
+}
+
+// wdSlowGetTraced is wdSlowGet that also records its reads into tr and looks at
+// the connection's sockets at the marks of tr (nil records nothing): the
+// request and the reads are the same.
+func wdSlowGetTraced(url string, perPause int, pause time.Duration, tr *wdTrace) (int64, error) {
+	tp := &http.Transport{DisableKeepAlives: true}
+	var conn atomic.Pointer[net.Conn]
+	if tr != nil {
+		var d net.Dialer
+		tp.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := d.DialContext(ctx, network, addr)
+			if err == nil {
+				conn.Store(&c)
+			}
+			return c, err
+		}
+	}
+	defer tr.clientDone()
+	cl := &http.Client{Timeout: 180 * time.Second, Transport: tp}
 	resp, err := cl.Get(url)
 	if err != nil {
 		return 0, err
@@ -178,6 +213,18 @@ func wdSlowGet(url string, perPause int, pause time.Duration) (int64, error) {
 	for {
 		n, err := resp.Body.Read(buf)
 		got += int64(n)
+		tr.clientRead(got)
+		if tr.sockDue(got) {
+			if c := conn.Load(); c != nil {
+				look := wdSockLook(*c, got)
+				i := tr.sockSampled(look)
+				if look.err == "" {
+					// The read of /proc/net/tcp is not made on this goroutine: the
+					// client's pace is what the test measures.
+					go func() { tr.sockQueues(i, wdTCPQueues(look.srvPort, look.cliPort)) }()
+				}
+			}
+		}
 		if err != nil {
 			if err == io.EOF {
 				return got, nil
@@ -186,6 +233,88 @@ func wdSlowGet(url string, perPause int, pause time.Duration) (int64, error) {
 		}
 		time.Sleep(pause)
 	}
+}
+
+// wdSockLook reads the client socket's SO_SNDBUF and SO_RCVBUF and the ports of
+// the pair. Nothing in it waits: getsockopt on a socket that is not blocked on;
+// a failure is returned as text.
+func wdSockLook(c net.Conn, got int64) wdSockSample {
+	s := wdSockSample{got: got, snd: -1, rcv: -1}
+	sc, ok := c.(syscall.Conn)
+	if !ok {
+		s.err = fmt.Sprintf("conn %T has no raw socket", c)
+		return s
+	}
+	rc, err := sc.SyscallConn()
+	if err != nil {
+		s.err = "SyscallConn: " + err.Error()
+		return s
+	}
+	var e1, e2 error
+	if err := rc.Control(func(fd uintptr) {
+		s.snd, e1 = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+		s.rcv, e2 = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	}); err != nil {
+		s.err = "Control: " + err.Error()
+		return s
+	}
+	if e1 != nil || e2 != nil {
+		s.err = fmt.Sprintf("getsockopt: SO_SNDBUF %v, SO_RCVBUF %v", e1, e2)
+		return s
+	}
+	la, _ := c.LocalAddr().(*net.TCPAddr)
+	ra, _ := c.RemoteAddr().(*net.TCPAddr)
+	if la == nil || ra == nil {
+		s.err = "the addresses of the conn are not TCP"
+		return s
+	}
+	s.srvPort, s.cliPort = ra.Port, la.Port
+	return s
+}
+
+// wdTCPQueues is the kernel's send and receive queues of both ends of the pair
+// (a read of /proc/net/tcp, at most 4 MiB of it).
+func wdTCPQueues(serverPort, clientPort int) string {
+	return wdParseTCPQueues(wdReadProc("/proc/net/tcp", 4<<20), serverPort, clientPort)
+}
+
+// wdReadProc reads at most limit bytes of a /proc file; an error is the text.
+func wdReadProc(path string, limit int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return "(" + err.Error() + ")"
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return "(" + err.Error() + ")"
+	}
+	return string(b)
+}
+
+// wdKernelSettings is the part of a failure report that is the same for every
+// connection: the kernel's TCP buffer limits and the load.
+func wdKernelSettings() string {
+	var b strings.Builder
+	for _, p := range []string{
+		"/proc/sys/net/ipv4/tcp_wmem", "/proc/sys/net/ipv4/tcp_rmem",
+		"/proc/sys/net/core/wmem_max", "/proc/sys/net/core/rmem_max", "/proc/loadavg",
+	} {
+		fmt.Fprintf(&b, "  %s: %s\n", p, strings.TrimSpace(wdReadProc(p, 4<<10)))
+	}
+	fmt.Fprintf(&b, "  GOMAXPROCS %d, NumCPU %d\n", runtime.GOMAXPROCS(0), runtime.NumCPU())
+	return b.String()
+}
+
+// wdReportOnFailure registers, on t, the printing of tr's report when t has
+// failed by the time its cleanups run (for whatever reason); a test that
+// passes prints nothing.
+func wdReportOnFailure(t *testing.T, name string, tr *wdTrace) {
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(tr.report(name, wdKernelSettings()))
+		}
+	})
 }
 
 // wdHold dials, sends a GET for path and returns the connection, which the
