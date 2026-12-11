@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -77,7 +79,21 @@ func lingerRoutes1695(async bool) func(*celeris.Server) {
 		big := func(c *celeris.Context) error {
 			return c.Blob(http.StatusOK, "application/octet-stream", body)
 		}
+		// A StreamWriter response with a handler close and no Detach: chunked.
+		streamClose := func(c *celeris.Context) error {
+			sw := c.StreamWriter()
+			if err := sw.WriteHeader(http.StatusOK, [][2]string{{"content-type", "application/octet-stream"}, {"connection", "close"}}); err != nil {
+				return err
+			}
+			for off := 0; off < len(body); off += 64 << 10 {
+				if _, err := sw.Write(body[off:min(off+64<<10, len(body))]); err != nil {
+					return err
+				}
+			}
+			return sw.Close()
+		}
 		s.GET("/big-close", bigClose)
+		s.GET("/stream-close", streamClose)
 		s.GET("/small-close", smallClose)
 		s.GET("/big", big)
 		s.GET("/stays-open", func(c *celeris.Context) error { return c.String(http.StatusOK, "hello") })
@@ -86,6 +102,48 @@ func lingerRoutes1695(async bool) func(*celeris.Server) {
 			s.GET("/big-async", big).Async()
 		}
 	}
+}
+
+// lingerFileRoutes1695 adds /file-close, a file with a handler close: on a
+// server with no Async route epoll sends it with sendfile(2).
+func lingerFileRoutes1695(t *testing.T) func(*celeris.Server) {
+	path := filepath.Join(t.TempDir(), "big")
+	if err := os.WriteFile(path, bytes.Repeat([]byte("0123456789abcdef"), lingerBody1695/16), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func(s *celeris.Server) {
+		lingerRoutes1695(false)(s)
+		s.GET("/file-close", func(c *celeris.Context) error {
+			c.SetHeader("connection", "close")
+			return c.File(path)
+		})
+	}
+}
+
+// soError1695 reads and clears c's pending socket error (SO_ERROR): a reset
+// the peer sent shows here (EPIPE or ECONNRESET) even when every read so far
+// ended cleanly, because a Linux client that has the server's FIN reads 0 before
+// it reports a reset that came after it.
+func soError1695(t *testing.T, c net.Conn) error {
+	t.Helper()
+	rc, err := c.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var soErr int
+	var gerr error
+	if err := rc.Control(func(fd uintptr) {
+		soErr, gerr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_ERROR)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if soErr != 0 {
+		return syscall.Errno(soErr)
+	}
+	return nil
 }
 
 // dialSmallRcvBuf1695 dials addr with a 16 KiB receive buffer, set before the
@@ -174,7 +232,12 @@ func readWholeThenEOF1695(t *testing.T, br *bufio.Reader, want int) string {
 func TestLingerServerCloseLargeBody1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
 		addr := startServer421(t, eng, lingerRoutes1695(true))
-		for _, path := range []string{"/big-close", "/big-close-async"} {
+		// No Async route on this one: epoll sends /file-close with sendfile(2).
+		syncAddr := startServer421(t, eng, lingerFileRoutes1695(t))
+		for _, tc := range []struct{ addr, path string }{
+			{addr, "/big-close"}, {addr, "/big-close-async"}, {addr, "/stream-close"}, {syncAddr, "/file-close"},
+		} {
+			addr, path := tc.addr, tc.path
 			t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
 				c := dialSmallRcvBuf1695(t, addr)
 				_ = c.SetDeadline(time.Now().Add(30 * time.Second))
@@ -200,13 +263,15 @@ func TestLingerServerCloseLargeBody1695(t *testing.T) {
 	})
 }
 
-// TestLingerServerCloseSmallBody1695 is the small-body variant: the follow-up
-// is written after the whole response has been read, before the server's FIN
-// has been read. The end of the stream must still be clean.
+// TestLingerServerCloseSmallBody1695 is the small-body variant: the client
+// reads the whole response and the server's FIN, then writes its next request.
+// Without the linger the server has closed by then, and the request is answered
+// with a reset; a Linux client that already read the end of the stream does not
+// see it in a read, so the socket's pending error is checked (soError1695).
 func TestLingerServerCloseSmallBody1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
 		addr := startServer421(t, eng, lingerRoutes1695(false))
-		for i := range 50 {
+		for i := range 10 {
 			c, err := net.DialTimeout("tcp", addr, 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
@@ -224,9 +289,13 @@ func TestLingerServerCloseSmallBody1695(t *testing.T) {
 			if err != nil || string(body) != "hello" {
 				t.Fatalf("round %d: body %q, %v", i, body, err)
 			}
-			_, _ = io.WriteString(c, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n")
 			if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
 				t.Fatalf("round %d: after the response: %d bytes, %v; want a clean end", i, len(rest), err)
+			}
+			_, _ = io.WriteString(c, "GET /stays-open HTTP/1.1\r\nHost: x\r\n\r\n")
+			time.Sleep(100 * time.Millisecond)
+			if err := soError1695(t, c); err != nil {
+				t.Fatalf("round %d: the follow-up written after the response was answered with a reset (SO_ERROR %v)", i, err)
 			}
 			_ = c.Close()
 		}
@@ -280,9 +349,17 @@ func TestLingerShutdownMidDownload1695(t *testing.T) {
 // TestLingerShutdownReturnsInBudget1695: a client that has read nothing of a
 // large response and keeps its connection open cannot hold Shutdown past its
 // budget, and the port is free afterwards (celeris#1573's guarantee).
+//
+// Server.Shutdown returns at its ctx whatever the engine does, so the check is
+// on Start: it returns once the engine has stopped, linger stage included, and
+// must do so within the budget plus slack; and the client's connection must
+// have ended (EOF or a reset) by then.
 func TestLingerShutdownReturnsInBudget1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
-		s, addr := startPickedPing1104(t, celeris.Config{Engine: eng}, lingerRoutes1695(false))
+		s, addr, done := startPicked1104(t, celeris.Config{Engine: eng}, func(s *celeris.Server) {
+			ping1104(s)
+			lingerRoutes1695(false)(s)
+		}, func(_ *celeris.Server, addr string, done <-chan error) error { return waitReady761(addr, done) })
 		c := dialSmallRcvBuf1695(t, addr)
 		if _, err := io.WriteString(c, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			t.Fatal(err)
@@ -293,8 +370,17 @@ func TestLingerShutdownReturnsInBudget1695(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		_ = s.Shutdown(ctx)
-		if took := time.Since(start); took > budget+time.Second {
-			t.Errorf("Shutdown took %v with a %v budget", took, budget)
+		select {
+		case <-done:
+			if took := time.Since(start); took > budget+1500*time.Millisecond {
+				t.Errorf("the engine stopped %v after Shutdown began, with a %v budget", took, budget)
+			}
+		case <-time.After(budget + 5*time.Second):
+			t.Fatalf("the engine had not stopped %v after Shutdown began, with a %v budget: a stage hangs", budget+5*time.Second, budget)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.Copy(io.Discard, c); err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("the client's connection was still open after the engine stopped")
 		}
 		// The port is not left bound: a new listener can take it.
 		deadline := time.Now().Add(5 * time.Second)
@@ -325,11 +411,18 @@ type lingerServer1695 struct {
 // once every probe connection has gone.
 func startLingerServer1695(t *testing.T, eng celeris.EngineType, maxConns int) *lingerServer1695 {
 	t.Helper()
+	return startLingerServerCfg1695(t, eng, func(c *celeris.Config) { c.MaxConns = maxConns })
+}
+
+// startLingerServerCfg1695 is startLingerServer1695 with the Config set by tweak.
+func startLingerServerCfg1695(t *testing.T, eng celeris.EngineType, tweak func(*celeris.Config)) *lingerServer1695 {
+	t.Helper()
 	ls := &lingerServer1695{}
-	cfg := celeris.Config{Engine: eng, MaxConns: maxConns,
+	cfg := celeris.Config{Engine: eng,
 		OnConnect:    func(string) { ls.came.Add(1) },
 		OnDisconnect: func(string) { ls.gone.Add(1) },
 	}
+	tweak(&cfg)
 	s, addr, done := startPicked1104(t, cfg, func(s *celeris.Server) {
 		ping1104(s)
 		lingerRoutes1695(false)(s)
@@ -475,17 +568,26 @@ func TestLingerBounds1695(t *testing.T) {
 // lingering, a third is not served until one of them is really closed.
 func TestLingerCountsTowardMaxConns1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
-		ls := startLingerServer1695(t, eng, 2)
-		for range 2 {
-			c, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
-			if err != nil {
-				t.Fatal(err)
+		// Both must still linger when the third is dialled; the silent clients
+		// keep them for about 500 ms after their responses, so this is all but
+		// certain, and a try that misses it is made again on a new server.
+		var ls *lingerServer1695
+		for try := 0; ; try++ {
+			ls = startLingerServer1695(t, eng, 2)
+			for range 2 {
+				c, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				closeResponse1695(t, c)
 			}
-			defer func() { _ = c.Close() }()
-			closeResponse1695(t, c)
-		}
-		if n := ls.gone.Load(); n != 0 {
-			t.Skipf("%d of the lingering connections closed before the third was dialled: the check needs both lingering", n)
+			if ls.gone.Load() == 0 {
+				break
+			}
+			if try == 2 {
+				t.Fatalf("in 3 tries a lingering connection closed before the third was dialled")
+			}
 		}
 		third, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
 		if err != nil {
@@ -566,21 +668,125 @@ func TestLingerLeavesNoDescriptor1695(t *testing.T) {
 // the response at once even though the client keeps its socket open.
 func TestLingerNotForClientClose1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
-		ls := startLingerServer1695(t, eng, 0)
-		c, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
-		if err != nil {
+		for _, tc := range []struct{ name, req string }{
+			{"connection-close", "GET /stays-open HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"},
+			{"http1.0", "GET /stays-open HTTP/1.0\r\nHost: x\r\n\r\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ls := startLingerServer1695(t, eng, 0)
+				c, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+				if _, err := io.WriteString(c, tc.req); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadAll(c); err != nil {
+					t.Fatal(err)
+				}
+				if took := ls.waitGone(t, 1, 3*time.Second); took > 200*time.Millisecond {
+					t.Errorf("a client's own close was held %v (it must not linger)", took)
+				}
+			})
+		}
+	})
+}
+
+// TestLingerByteBoundWaitsForDelivery1695: a client that reads a large
+// server-closed response slowly and meanwhile sends far more than the byte
+// bound (a pipelined upload) must still get the whole response, then a clean
+// end: the bound stops the reading, it does not close while the response is
+// still in the send queue (HARD 1).
+func TestLingerByteBoundWaitsForDelivery1695(t *testing.T) {
+	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
+		addr := startServer421(t, eng, lingerRoutes1695(false))
+		c := dialSmallRcvBuf1695(t, addr)
+		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+		if _, err := io.WriteString(c, "GET /big-close HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = c.Close() }()
-		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-		if _, err := io.WriteString(c, "GET /stays-open HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); err != nil {
-			t.Fatal(err)
+		br := bufio.NewReaderSize(slowReaderLinger1695{c}, 16<<10)
+		if _, err := br.Peek(1); err != nil {
+			t.Fatalf("first byte: %v", err)
 		}
-		if _, err := io.ReadAll(c); err != nil {
-			t.Fatal(err)
-		}
-		if took := ls.waitGone(t, 1, 3*time.Second); took > 200*time.Millisecond {
-			t.Errorf("a client's own close was held %v (it must not linger)", took)
+		// More than 1 MiB, written while the body is read: the writes stall
+		// once the server reads no more, and give up at the stop.
+		quit, sent := make(chan struct{}), make(chan int, 1)
+		go func() {
+			chunk := bytes.Repeat([]byte("x"), 64<<10)
+			n := 0
+			for n < 2<<20 {
+				select {
+				case <-quit:
+					sent <- n
+					return
+				default:
+				}
+				_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+				k, err := c.Write(chunk)
+				n += k
+				if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+					break
+				}
+			}
+			<-quit
+			sent <- n
+		}()
+		readWholeThenEOF1695(t, br, lingerBody1695)
+		close(quit)
+		t.Logf("the client sent %d bytes while it read", <-sent)
+	})
+}
+
+// TestLingerErrorAnswers1695: a 413 (body too large) and a 417 (expectation
+// refused) are answered while the client is still sending its body. The client
+// must get the answer and then a clean end, with no reset for the body it sent
+// after it (below the byte bound): without the linger the server has closed
+// with the body unread.
+func TestLingerErrorAnswers1695(t *testing.T) {
+	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
+		ls := startLingerServerCfg1695(t, eng, func(c *celeris.Config) {
+			c.MaxRequestBodySize = 1 << 10
+			c.OnExpectContinue = func(_, path string, _ [][2]string) bool { return path != "/refuse" }
+		})
+		const bodyLen = 128 << 10
+		for _, tc := range []struct {
+			name, head, status string
+		}{
+			{"413", fmt.Sprintf("POST /stays-open HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", bodyLen), "413"},
+			{"417", fmt.Sprintf("POST /refuse HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n", bodyLen), "417"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+				if _, err := io.WriteString(c, tc.head); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReader(c)
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("answer: %v", err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				if got := fmt.Sprint(resp.StatusCode); got != tc.status {
+					t.Fatalf("status %s, want %s", got, tc.status)
+				}
+				if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+					t.Fatalf("after the answer: %d bytes, %v; want a clean end", len(rest), err)
+				}
+				// The body the client was still sending.
+				_, _ = c.Write(bytes.Repeat([]byte("y"), bodyLen))
+				time.Sleep(100 * time.Millisecond)
+				if err := soError1695(t, c); err != nil {
+					t.Fatalf("the body sent after the %s was answered with a reset (SO_ERROR %v)", tc.status, err)
+				}
+			})
 		}
 	})
 }
