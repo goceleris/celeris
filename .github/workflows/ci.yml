@@ -3166,7 +3166,9 @@ jobs:
   # says little: each runs 200 times here, under the race detector. The tally
   # needs every one of the 200 runs of all seven to PASS and no SKIP line (a
   # skip is not coverage). The last step prints the cost of each form of the
-  # lookup on this runner; it asserts nothing.
+  # lookup on this runner, and of whole requests with the Root as a directory,
+  # as a symlink and with a symlink below it, at depths 1, 3 and 5; it asserts
+  # nothing.
   static-root-swap:
     name: Static root swaps, 200 runs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -3209,8 +3211,10 @@ jobs:
           go test -race -count=1 -timeout=120s -v ./internal/rootfs/
           go test -race -count=1 -timeout=120s -v -run '^TestInRootLinkGoesThroughOSRoot' ./middleware/static/ 2>&1 | tee route.log
           grep -qE '^--- PASS: TestInRootLinkGoesThroughOSRoot(Linux|Darwin)888 ' route.log
-      - name: Cost of each form of the lookup (printed, not asserted)
-        run: go test -run '^$' -bench BenchmarkForms -benchtime 100ms -count 3 -timeout=300s ./internal/rootfs/
+      - name: Cost of each form of the lookup, and of whole requests (printed, not asserted)
+        run: |
+          go test -run '^$' -bench BenchmarkForms -benchtime 100ms -count 3 -timeout=300s ./internal/rootfs/
+          go test -run '^$' -bench BenchmarkStaticRootDepth888 -benchtime 100ms -benchmem -count 3 -timeout=300s ./middleware/static/
 
   # Windows is a development/testing target: the drivers (redis, postgres,
   # memcached) and the nine middleware stores built on them compile there and

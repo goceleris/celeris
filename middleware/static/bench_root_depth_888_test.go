@@ -14,11 +14,13 @@ import (
 // Root (the file included):
 //
 //   - root-dir: no symlink anywhere, the single-call lookup;
-//   - root-symlink: the Root is a symlink (current -> release);
+//   - root-symlink: the Root is a symlink (current -> release), looked up
+//     beneath a handle of it;
 //   - in-root-link-relative and -absolute: the first element of the path is a
-//     symlink that stays inside the Root (at depth 1 it is the file).
+//     symlink that stays inside the Root (at depth 1 it is the file), which
+//     goes through os.Root.
 //
-// The last three go through os.Root where the plain one does not. Only the
+// Only the
 // public API and helpers older than this change are used, so the same file
 // runs against the code before it.
 func BenchmarkStaticRootDepth888(b *testing.B) {

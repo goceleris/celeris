@@ -12,9 +12,10 @@ import (
 // elements below it (the file included). "by-name" is what was done before:
 // it can be redirected by a symlink put in the path while it runs. "os.Root" is
 // the standard library's lookup that cannot. "lookup" is Stat or Open: one call
-// on Linux and macOS, os.Root elsewhere. "lookup-in-root-link" is the same for
-// a path whose first element is a symlink that stays inside, which costs the
-// refused single call and then os.Root.
+// on Linux and macOS, os.Root elsewhere. "lookup-linked-base" is the same below
+// a base that is a symlink (current -> release): the refused call, an open of the
+// base, and the call beneath it. "lookup-in-root-link" is for a path whose first
+// element is a symlink that stays inside, which ends in os.Root.
 func BenchmarkForms(b *testing.B) {
 	for _, depth := range []int{1, 3, 5} {
 		dir, err := filepath.EvalSymlinks(b.TempDir())
@@ -35,6 +36,8 @@ func BenchmarkForms(b *testing.B) {
 		}
 		first, _, _ := strings.Cut(linked, "/")
 		linkErr := os.Symlink(target, filepath.Join(dir, first))
+		current := dir + "-current"
+		baseErr := os.Symlink(dir, current)
 		run := func(op string, fn func() error) {
 			b.Run(fmt.Sprintf("%s/depth%d", op, depth), func(b *testing.B) {
 				b.ReportAllocs()
@@ -80,6 +83,10 @@ func BenchmarkForms(b *testing.B) {
 		run("open/by-name", func() error { return closing(os.OpenFile(full, openFlags, 0)) })
 		run("open/os.Root", func() error { return closing(rootOpen(dir, name)) })
 		run("open/lookup", func() error { return closing(Open(dir, name, name)) })
+		if baseErr == nil {
+			run("stat/lookup-linked-base", func() error { _, err := Stat(current, name, name); return err })
+			run("open/lookup-linked-base", func() error { return closing(Open(current, name, name)) })
+		}
 		if linkErr == nil {
 			run("stat/lookup-in-root-link", func() error { _, err := Stat(dir, linked, name); return err })
 			run("open/lookup-in-root-link", func() error { return closing(Open(dir, linked, name)) })
