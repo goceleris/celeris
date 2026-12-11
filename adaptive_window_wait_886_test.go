@@ -3,6 +3,9 @@ package celeris
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,16 +47,28 @@ type run886 struct {
 }
 
 const (
-	hold886 = 50 * time.Millisecond // how long the client withholds window
+	hold886 = 50 * time.Millisecond // how long the client waits before it grants window, resets or closes
 	body886 = 100_000
 )
 
-// windowRun886 opens a connection whose client grants no stream window, fills
-// the connection's outbound budget with one response, then asks for path, whose
-// handler sleeps own and writes body886 bytes: through Context.Blob, or, with
-// streamed, through a StreamWriter. The client grants the window hold886 after
-// the write began. It returns once the run has been classified.
-func windowRun886(t *testing.T, path string, streamed bool, own, writeTimeout time.Duration) (*router, run886) {
+// ending886 is how the handler's wait for window ends. In all but the first the
+// client never sends a WINDOW_UPDATE, for the stream or for the connection.
+type ending886 int
+
+const (
+	granted886     ending886 = iota // the client grants the window after hold886
+	timedOut886                     // the client does nothing: the server's WriteTimeout resets the stream
+	clientReset886                  // the client sends RST_STREAM after hold886
+	connClosed886                   // the connection closes after hold886
+)
+
+// windowRun886 opens a connection whose client sets its stream window to 0
+// (SETTINGS_INITIAL_WINDOW_SIZE), fills the connection's outbound budget with
+// one response, then asks for path, whose handler sleeps own and writes body886
+// bytes: through Context.Blob, or, with streamed, through a StreamWriter. The
+// write waits for window until end. It returns once the run has been
+// classified, having checked that the run went as end says.
+func windowRun886(t *testing.T, path string, streamed bool, own, writeTimeout time.Duration, end ending886) (*router, run886) {
 	t.Helper()
 	entered := make(chan struct{}, 1)
 	ran := make(chan run886, 1)
@@ -88,15 +103,17 @@ func windowRun886(t *testing.T, path string, streamed bool, own, writeTimeout ti
 	ra := &routerAdapter{server: s}
 	ra.buildUnmatchedChains()
 	h := &served886{routerAdapter: ra, served: make(chan uint32, 4)}
-	discard := func([]byte) {}
-	st := conn.NewH2State(h, conn.H2Config{WriteTimeout: writeTimeout}, discard, nil)
+	var mu sync.Mutex
+	var wire bytes.Buffer // what the server sent
+	write := func(b []byte) { mu.Lock(); wire.Write(b); mu.Unlock() }
+	st := conn.NewH2State(h, conn.H2Config{WriteTimeout: writeTimeout}, write, nil)
 	t.Cleanup(func() { conn.CloseH2(st) })
 	send := func(in []byte) {
 		t.Helper()
-		if err := conn.ProcessH2(context.Background(), in, st, h, discard, conn.H2Config{}); err != nil {
+		if err := conn.ProcessH2(context.Background(), in, st, h, write, conn.H2Config{}); err != nil {
 			t.Fatal(err)
 		}
-		st.DrainWriteQueue(discard)
+		st.DrainWriteQueue(write)
 	}
 	get := func(id uint32, p string) {
 		t.Helper()
@@ -130,27 +147,66 @@ func windowRun886(t *testing.T, path string, streamed bool, own, writeTimeout ti
 	case <-time.After(10 * time.Second):
 		t.Fatal("the handler under test did not start")
 	}
-	time.Sleep(hold886)
-	send(lateFrames(t, func(fr *http2.Framer, _ *hpack.Encoder, _ *bytes.Buffer) {
-		_ = fr.WriteWindowUpdate(3, 2*body886)
-		_ = fr.WriteWindowUpdate(0, 2*body886)
-	}))
+	if end != timedOut886 {
+		time.Sleep(hold886)
+	}
+	switch end {
+	case granted886:
+		send(lateFrames(t, func(fr *http2.Framer, _ *hpack.Encoder, _ *bytes.Buffer) {
+			_ = fr.WriteWindowUpdate(3, 2*body886)
+			_ = fr.WriteWindowUpdate(0, 2*body886)
+		}))
+	case clientReset886:
+		send(lateFrames(t, func(fr *http2.Framer, _ *hpack.Encoder, _ *bytes.Buffer) {
+			_ = fr.WriteRSTStream(3, http2.ErrCodeCancel)
+		}))
+	case connClosed886:
+		conn.CloseH2(st)
+	}
 	var r run886
 	select {
 	case r = <-ran:
 	case <-time.After(10 * time.Second):
-		t.Fatal("the handler under test did not return after the window was granted")
+		t.Fatal("the handler under test did not return: its write is still waiting")
 	}
 	served(3)
-	st.DrainWriteQueue(discard)
+	st.DrainWriteQueue(write)
 	if !r.onPool {
 		t.Fatal("the handler ran on the event loop, not on the worker pool: the test did not set up a write that waits")
 	}
-	if r.err != nil {
-		t.Fatalf("the write failed: %v", r.err)
-	}
 	if r.wrote < hold886/2 {
 		t.Fatalf("the write took %v: it did not wait for the window", r.wrote)
+	}
+	mu.Lock()
+	sent := append([]byte(nil), wire.Bytes()...)
+	mu.Unlock()
+	data, reset := 0, false
+	for _, f := range lateParse(t, sent) {
+		if f.stream != 3 {
+			continue
+		}
+		data += len(f.data)
+		reset = reset || f.typ == http2.FrameRSTStream
+	}
+	switch end {
+	case granted886:
+		if r.err != nil || data != body886 {
+			t.Fatalf("the write returned %v and %d of %d body bytes were sent, want all of them", r.err, data, body886)
+		}
+		return s.router, r
+	case timedOut886:
+		if !errors.Is(r.err, os.ErrDeadlineExceeded) || !reset {
+			t.Fatalf("the write returned %v, RST_STREAM sent %v; want the WriteTimeout reset", r.err, reset)
+		}
+	default:
+		// A whole response whose stream the client gave up returns nil, a
+		// StreamWriter's Write the stream's context error.
+		if streamed && r.err == nil {
+			t.Fatal("the StreamWriter's write returned nil on a stream that is gone")
+		}
+	}
+	if data != 0 {
+		t.Fatalf("%d body bytes were sent to a client that granted no window", data)
 	}
 	return s.router, r
 }
@@ -179,7 +235,7 @@ func TestWindowWaitDoesNotPromote886(t *testing.T) {
 			// can spend on scheduling alone: only a promotion on every attempt
 			// fails.
 			for attempt := 1; ; attempt++ {
-				rt, r := windowRun886(t, tc.path, tc.streamed, 0, tc.writeTimeout)
+				rt, r := windowRun886(t, tc.path, tc.streamed, 0, tc.writeTimeout, granted886)
 				if !rt.isPromoted(tc.key) {
 					if rt.routeAsync("GET", tc.path) {
 						t.Errorf("routeAsync(GET %s) = true, want false", tc.path)
@@ -188,6 +244,51 @@ func TestWindowWaitDoesNotPromote886(t *testing.T) {
 				}
 				if attempt == 5 {
 					t.Fatalf("promoted on each of %d attempts: the %v the write waited for the client's window counted as the handler's own time", attempt, r.wrote)
+				}
+				t.Logf("attempt %d: promoted (write waited %v); retrying", attempt, r.wrote)
+			}
+		})
+	}
+}
+
+// TestNeverGrantingClientDoesNotPromote886: a client can withhold window on
+// purpose. It sets its stream window to 0 and never sends a WINDOW_UPDATE, so
+// the write ends only when the server's WriteTimeout resets the stream, or when
+// the client resets it or its connection closes, which is all that ends it
+// without a WriteTimeout. None of these promotes the route, or the unmatched
+// chain.
+func TestNeverGrantingClientDoesNotPromote886(t *testing.T) {
+	const short, long = 300 * time.Millisecond, 5 * time.Second
+	for _, tc := range []struct {
+		name         string
+		path, key    string
+		streamed     bool
+		writeTimeout time.Duration
+		end          ending886
+	}{
+		{"write-timeout/route/whole", "/dl", "/dl", false, short, timedOut886},
+		{"write-timeout/route/streamwriter", "/dl", "/dl", true, short, timedOut886},
+		{"write-timeout/unmatched/whole", "/nope", unmatchedAdaptiveKey, false, short, timedOut886},
+		{"client-reset/route/whole", "/dl", "/dl", false, long, clientReset886},
+		{"client-reset/route/streamwriter", "/dl", "/dl", true, long, clientReset886},
+		{"client-reset/unmatched/whole", "/nope", unmatchedAdaptiveKey, false, long, clientReset886},
+		{"client-reset/route/whole/no-write-timeout", "/dl", "/dl", false, 0, clientReset886},
+		{"client-reset/route/streamwriter/no-write-timeout", "/dl", "/dl", true, 0, clientReset886},
+		{"conn-close/route/whole/no-write-timeout", "/dl", "/dl", false, 0, connClosed886},
+		{"conn-close/route/streamwriter/no-write-timeout", "/dl", "/dl", true, 0, connClosed886},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Retried as in TestWindowWaitDoesNotPromote886.
+			for attempt := 1; ; attempt++ {
+				rt, r := windowRun886(t, tc.path, tc.streamed, 0, tc.writeTimeout, tc.end)
+				if !rt.isPromoted(tc.key) {
+					if rt.routeAsync("GET", tc.path) {
+						t.Errorf("routeAsync(GET %s) = true, want false", tc.path)
+					}
+					return
+				}
+				if attempt == 5 {
+					t.Fatalf("promoted on each of %d attempts: the %v the write waited for window that never came counted as the handler's own time", attempt, r.wrote)
 				}
 				t.Logf("attempt %d: promoted (write waited %v); retrying", attempt, r.wrote)
 			}
@@ -209,7 +310,7 @@ func TestOwnBlockingStillPromotesWithWindowWait886(t *testing.T) {
 		{"unmatched/whole", "/nope", unmatchedAdaptiveKey, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt, _ := windowRun886(t, tc.path, tc.streamed, 10*time.Millisecond, 5*time.Second)
+			rt, _ := windowRun886(t, tc.path, tc.streamed, 10*time.Millisecond, 5*time.Second, granted886)
 			if !rt.isPromoted(tc.key) {
 				t.Error("not promoted after a run that blocked 10 ms on its own")
 			}
