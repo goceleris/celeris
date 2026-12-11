@@ -410,6 +410,12 @@ var handOverClosedHook atomic.Pointer[func(addr string)]
 
 // Listen starts the io_uring engine and blocks until context is canceled.
 func (e *Engine) Listen(ctx context.Context) error {
+	// celeris#1682: this engine binds sockets of its own, so it cannot serve a listener
+	// that wraps what it does with a connection (TLS, a connection limit, PROXY protocol).
+	if err := portcheck.RefuseUnsupportedListener("io_uring", e.cfg.Listener); err != nil {
+		return err
+	}
+
 	// If a listener was provided (StartWithListener), use its bound address
 	// and close the Go-managed listener so our raw sockets can bind with
 	// SO_REUSEPORT. Log the ownership transfer so users see it.

@@ -18,6 +18,7 @@ import (
 	"github.com/goceleris/celeris/internal/engine/iouring"
 	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -645,6 +646,13 @@ func (e *Engine) Listen(ctx context.Context) error {
 	defer e.releasePortHold()
 	if e.refused != nil {
 		return e.refused
+	}
+
+	// celeris#1682: both sub-engines bind sockets of their own, so a listener that wraps
+	// what it does with a connection (TLS, a connection limit, PROXY protocol) is refused
+	// here rather than handed on and served without it.
+	if err := portcheck.RefuseUnsupportedListener("adaptive", e.cfg.Listener); err != nil {
+		return err
 	}
 
 	innerCtx, innerCancel := context.WithCancel(ctx)
