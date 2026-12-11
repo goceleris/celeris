@@ -308,8 +308,9 @@ func TestRoot304RootRepointed888(t *testing.T) {
 }
 
 // A directory that can be searched but not listed (mode 0111) serves its files,
-// through a symlink too. A conditional request there is a 304 on Linux and
-// macOS; elsewhere os.Root needs to read the directory.
+// through a symlink too, and below a Root that is itself a symlink. A
+// conditional request there is a 304 on Linux and macOS; elsewhere os.Root needs
+// to read the directory.
 func TestRootSearchOnlyDirectory888(t *testing.T) {
 	r := newRoot888(t)
 	r.write(t, filepath.Join(r.root, "a", "b", "f.txt"), []byte(insideBytes888), insideTime888)
@@ -332,15 +333,21 @@ func TestRootSearchOnlyDirectory888(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mw := New(Config{Root: root})
-	for _, p := range paths {
-		rec, err := get888(t, mw, p)
-		if err != nil || rec.StatusCode != 200 || string(rec.Body) != insideBytes888 {
-			t.Errorf("%s: status %d body %q err %v, want 200 and the file", p, rec.StatusCode, rec.Body, err)
-		}
-		rec, err = get888(t, mw, p, "if-none-match", weakETag(insideTime888, int64(len(insideBytes888))))
-		if err != nil || rec.StatusCode != 304 {
-			t.Errorf("%s, conditional: status %d err %v, want 304", p, rec.StatusCode, err)
+	current := root + "-current"
+	if err := os.Symlink(root, current); err != nil {
+		t.Skipf("symlinks are not available here: %v", err)
+	}
+	for _, served := range []string{root, current} {
+		mw := New(Config{Root: served})
+		for _, p := range paths {
+			rec, err := get888(t, mw, p)
+			if err != nil || rec.StatusCode != 200 || string(rec.Body) != insideBytes888 {
+				t.Errorf("Root %s, %s: status %d body %q err %v, want 200 and the file", filepath.Base(served), p, rec.StatusCode, rec.Body, err)
+			}
+			rec, err = get888(t, mw, p, "if-none-match", weakETag(insideTime888, int64(len(insideBytes888))))
+			if err != nil || rec.StatusCode != 304 {
+				t.Errorf("Root %s, %s, conditional: status %d err %v, want 304", filepath.Base(served), p, rec.StatusCode, err)
+			}
 		}
 	}
 }
