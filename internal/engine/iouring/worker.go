@@ -4173,7 +4173,7 @@ func (w *Worker) handleRecv(c *completionEntry, fd int, now int64) {
 		cs.lastRecvCQE = now
 	}
 	if cs == nil || cs.closing {
-		if cs != nil && cs.linger == lingerActive {
+		if cs != nil && cs.linger >= lingerActive {
 			// A lingering close (celeris#1695): its recv is read and
 			// discarded, and its FIN ends the linger.
 			w.lingerRecv(c, fd, cs)
@@ -5359,7 +5359,7 @@ func (w *Worker) closeConn(fd int) {
 	if cs == nil {
 		return
 	}
-	if cs.linger == lingerActive {
+	if cs.linger >= lingerActive {
 		// The second close of a lingering conn is its real one (celeris#1695):
 		// its protocol state was torn down when the linger began.
 		w.endLinger(fd, cs)
@@ -8349,7 +8349,7 @@ func (w *Worker) checkTimeouts() {
 			w.rescueHold(cs)
 		}
 		if cs.closing {
-			if cs.linger == lingerActive {
+			if cs.linger >= lingerActive {
 				w.sweepLinger(fd, cs, now) // a lingering close's own look (celeris#1695)
 				continue
 			}
@@ -8960,6 +8960,11 @@ func (w *Worker) shutdown() {
 		// resolve the number once it is free (celeris#685).
 		if !cs.fixedFile {
 			closeFD(fd)
+		}
+		if cs.linger == lingerActive && w.cfg.OnDisconnect != nil {
+			// Closed by the server before the shutdown and lingering since
+			// (celeris#1695): its close would have told OnDisconnect.
+			w.cfg.OnDisconnect(cs.remoteAddr)
 		}
 		if w.limiter != nil {
 			// The slot of Config.MaxConns. At the end of the engine this is

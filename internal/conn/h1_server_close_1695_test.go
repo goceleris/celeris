@@ -97,6 +97,12 @@ func TestH1ServerCloseVerdict1695(t *testing.T) {
 		return s.ResponseWriter.(stream.Streamer).WriteHeader(s, 200, [][2]string{{"content-length", "10"}})
 	})
 	failing := funcHandler884(func(context.Context, *stream.Stream) error { return errors.New("boom") })
+	failingStream := funcHandler884(func(_ context.Context, s *stream.Stream) error {
+		if err := s.ResponseWriter.(stream.Streamer).WriteHeader(s, 200, [][2]string{{"content-length", "10"}}); err != nil {
+			return err
+		}
+		return errors.New("boom mid-stream")
+	})
 
 	for _, tc := range []struct {
 		name     string
@@ -118,6 +124,8 @@ func TestH1ServerCloseVerdict1695(t *testing.T) {
 		{"client close and handler close", respond(closeHdr), "GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", nil, false, true},
 		{"HTTP/1.0", respond(), "GET /x HTTP/1.0\r\nHost: a\r\n\r\n", nil, false, true},
 		{"stream cut", cut, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", nil, false, true},
+		{"handler error mid-stream after close after", failingStream, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", func(s *H1State) { s.CloseAfter = true }, false, false},
+		{"stream cut after close after", cut, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", func(s *H1State) { s.CloseAfter = true }, false, true},
 		{"500 after a handler error", failing, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", nil, true, false},
 		{"400", respond(), "GET /x HTTP/1.1\r\nHost: a\r\nContent-Length: zz\r\n\r\n", nil, true, false},
 		{"413", respond(), "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n", func(s *H1State) { s.MaxRequestBodySize = 10 }, true, false},

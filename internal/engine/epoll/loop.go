@@ -6046,14 +6046,14 @@ func (l *Loop) shutdown() {
 	// them, as io_uring does before its shutdown (celeris#595). Closing at
 	// once cut off the tail of any response larger than the socket buffers
 	// to a client that reads more slowly than the loop shuts down.
-	l.drainSends()
+	drainStart := l.drainSends()
 
 	// Phase 2c (celeris#1695): every HTTP/1 conn the shutdown closes, and every
 	// one already lingering, lingers together, within what is left of the
 	// budget: SHUT_WR, then the peers' FINs, read and discarded, so that
 	// phase 3's close(2) finds no unread byte and sends no reset that would
 	// destroy a response still in the send queue.
-	l.lingerAtShutdown()
+	l.lingerAtShutdown(drainStart)
 
 	// Phase 3: now that the async dispatch goroutines have exited (phase 2),
 	// close the fds and release the connState back to the pool. The pool
@@ -6078,10 +6078,15 @@ func (l *Loop) shutdown() {
 		l.driverMu.Lock()
 		l.conns[fd] = nil
 		l.driverMu.Unlock()
-		if cs.linger == lingerActive {
+		if cs.linger >= lingerActive {
 			l.lingerDiscard(cs) // what came since phase 2c, within the byte bound
 		}
 		_ = unix.Close(fd)
+		if cs.linger == lingerActive && l.cfg.OnDisconnect != nil {
+			// Closed by the server before the shutdown and lingering since
+			// (celeris#1695): its close would have told OnDisconnect.
+			l.cfg.OnDisconnect(cs.remoteAddr)
+		}
 		if l.limiter != nil {
 			// The slot of Config.MaxConns. At the end of the engine this is
 			// moot; for a loop that stops alone (a listener re-create failure)
@@ -6266,8 +6271,8 @@ func (l *Loop) closeListenerNow() {
 // detached conn's middleware finds detachClosed set by phase 1 and writes
 // nothing more. detachMu is still taken around each flush, as every flush
 // site does.
-func (l *Loop) drainSends() {
-	start := time.Now()
+func (l *Loop) drainSends() (start time.Time) {
+	start = time.Now()
 	var fds []unix.PollFd
 	for {
 		fds = fds[:0]

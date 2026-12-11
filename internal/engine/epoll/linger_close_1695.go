@@ -28,6 +28,10 @@ const (
 	lingerNone   uint8 = iota
 	lingerOwed         // the verdict ends the conn after its response: linger once it has drained
 	lingerActive       // SHUT_WR sent; the conn is read and discarded until endLinger
+	// lingerAtStop: half-closed by the shutdown's linger stage, which phase 3
+	// closes; lingerActive conns still lingering there began before the
+	// shutdown and are told to OnDisconnect as their close would have told it.
+	lingerAtStop
 )
 
 // lingerTime is how long a lingering conn is kept once the peer has
@@ -97,8 +101,14 @@ func (l *Loop) beginLinger(cs *connState) bool {
 
 // lingerStep is one look at a lingering conn, by the sweep and by the
 // shutdown's linger stage: it discards what the peer sent, and reports
-// whether the linger is over (the peer's FIN, an error, the byte bound, the
-// time bound) and, if not, when the next look is due.
+// whether the linger is over (the peer's FIN, an error, the byte bound once
+// the response is delivered, the time bound) and, if not, when the next look
+// is due.
+//
+// The byte bound never cuts a response still being delivered (HARD 1): once
+// lingerMaxBytes are discarded the conn is read no more (the client's window
+// closes and its writes stall), and it is closed at once only when the send
+// queue is empty; until then the closing drain's bound governs it.
 //
 // While the send queue holds bytes (TIOCOUTQ: unsent and unacknowledged,
 // counting the FIN) the response is still being delivered, and the bound is
@@ -114,6 +124,9 @@ func (l *Loop) lingerStep(cs *connState, now int64) (done bool, next int64) {
 		return true, 0
 	}
 	if q == 0 {
+		if cs.closePending >= lingerMaxBytes {
+			return true, 0 // delivered, and the client sent its fill
+		}
 		if cs.drainDeadline == 0 {
 			cs.drainDeadline = now + int64(lingerTime)
 		}
@@ -137,8 +150,9 @@ func (l *Loop) lingerStep(cs *connState, now int64) (done bool, next int64) {
 
 // lingerDiscard reads and discards what the peer of a lingering conn has sent,
 // into the conn's own read buffer (no request is parsed on it any more), until
-// the socket has nothing more. It reports whether the linger is over: the
-// peer's FIN (a read of 0), a read error, or lingerMaxBytes discarded.
+// the socket has nothing more or lingerMaxBytes have been discarded in all,
+// after which it reads nothing (lingerStep decides on that). It reports whether
+// the linger is over: the peer's FIN (a read of 0) or a read error.
 func (l *Loop) lingerDiscard(cs *connState) (over bool) {
 	buf := cs.buf
 	if len(buf) == 0 {
@@ -146,7 +160,7 @@ func (l *Loop) lingerDiscard(cs *connState) (over bool) {
 	}
 	for {
 		if cs.closePending >= lingerMaxBytes {
-			return true
+			return false
 		}
 		n, err := unix.Read(cs.fd, buf[:min(len(buf), lingerMaxBytes-cs.closePending)])
 		switch {
@@ -190,7 +204,7 @@ func (l *Loop) endLinger(cs *connState) {
 // per conn, so the stage adds nothing past the budget. Phase 3 then closes
 // them, after one more discard. Loop thread, after phase 2: no dispatch
 // goroutine is left.
-func (l *Loop) lingerAtShutdown() {
+func (l *Loop) lingerAtShutdown(drainStart time.Time) {
 	if !lingerOn {
 		return
 	}
@@ -209,7 +223,7 @@ func (l *Loop) lingerAtShutdown() {
 			if unix.Shutdown(cs.fd, unix.SHUT_WR) != nil {
 				continue
 			}
-			cs.linger = lingerActive
+			cs.linger = lingerAtStop
 			cs.drainDeadline = 0
 			cs.closePending = 0
 			if cs.closeSince == 0 {
@@ -220,7 +234,7 @@ func (l *Loop) lingerAtShutdown() {
 		}
 		held = append(held, cs)
 	}
-	end, bounded := l.lingerShutdownEnd(start)
+	end, bounded := l.lingerShutdownEnd(start, drainStart)
 	var fds []unix.PollFd
 	for len(held) > 0 {
 		now = mono.Now()
@@ -254,7 +268,11 @@ func (l *Loop) lingerAtShutdown() {
 		wait = max(min(wait, shutdownSendDrainPoll), time.Millisecond)
 		fds = fds[:0]
 		for _, cs := range held {
-			fds = append(fds, unix.PollFd{Fd: int32(cs.fd), Events: unix.POLLIN | unix.POLLRDHUP})
+			ev := int16(unix.POLLIN | unix.POLLRDHUP)
+			if cs.closePending >= lingerMaxBytes {
+				ev = unix.POLLRDHUP // read no more: its unread bytes would wake the poll at once
+			}
+			fds = append(fds, unix.PollFd{Fd: int32(cs.fd), Events: ev})
 		}
 		if _, err := unix.Poll(fds, int(wait/time.Millisecond)); err != nil && err != unix.EINTR {
 			return
@@ -264,14 +282,15 @@ func (l *Loop) lingerAtShutdown() {
 
 // lingerShutdownEnd is when the shutdown's linger stage must end, begun at
 // start: what is left of the budget the last Engine.Shutdown handed over
-// (drainBudget), its ctx's deadline, capped by WriteTimeout when that is set,
-// as the send drain is (sendDrainWait). A budget already spent or cancelled
+// (drainBudget), its ctx's deadline, capped by WriteTimeout from drainStart,
+// the start of the send drain, when that is set: the cap the send drain has
+// (sendDrainWait), not a second one. A budget already spent or cancelled
 // (the send drain used it) leaves nothing: Shutdown must still return at its
 // ShutdownTimeout (celeris#1573). With no budget handed over (a loop that
 // stops alone) the stage gets lingerTime. bounded false: a live budget with no
 // deadline, which the stage waits on until it is done (lingerBudgetDone), each
 // conn still ending by its own bounds.
-func (l *Loop) lingerShutdownEnd(start time.Time) (end time.Time, bounded bool) {
+func (l *Loop) lingerShutdownEnd(start, drainStart time.Time) (end time.Time, bounded bool) {
 	if l.drainBudget == nil {
 		return start.Add(lingerTime), true
 	}
@@ -283,8 +302,8 @@ func (l *Loop) lingerShutdownEnd(start time.Time) (end time.Time, bounded bool) 
 		return start, true
 	}
 	ext, ok := (*p).Deadline()
-	if wt := l.cfg.WriteTimeout; wt > 0 && (!ok || start.Add(wt).Before(ext)) {
-		ext, ok = start.Add(wt), true
+	if wt := l.cfg.WriteTimeout; wt > 0 && (!ok || drainStart.Add(wt).Before(ext)) {
+		ext, ok = drainStart.Add(wt), true
 	}
 	return ext, ok
 }

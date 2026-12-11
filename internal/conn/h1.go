@@ -1562,6 +1562,7 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 		// handler's response belongs to its goroutine (read the adapter only
 		// after the Detached check).
 		if !state.Detached.Load() && rw.streamBegun && !rw.streamInterim {
+			state.serverClose = false // a cut stream: nothing whole to deliver (CloseAfter may have set it)
 			return err
 		}
 		state.answerErrorAndEnd(write, 500, "Internal Server Error")
@@ -1595,8 +1596,10 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 			}
 		case rw.streamOpen && (rw.streamBroken || !rw.streamComplete() || rw.Close(s) != nil):
 			// Closed without the last chunk, or the engine refused it: the
-			// response is cut.
+			// response is cut, and there is nothing whole to linger for
+			// (CloseAfter may have set serverClose).
 			err = errConnectionClose
+			state.serverClose = false
 		}
 		// A request-scoped response is over: do not keep a large chunk's
 		// scratch for the rest of a keep-alive connection.

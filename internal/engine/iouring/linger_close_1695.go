@@ -33,8 +33,9 @@ import (
 const (
 	lingerNone   uint8 = iota
 	lingerOwed         // the verdict ends the conn after its response: linger at its close
-	lingerActive       // SHUT_WR sent; read and discarded until endLinger
 	lingerDone         // endLinger ran: the close is the real one
+	lingerActive       // SHUT_WR sent; read and discarded until endLinger (lingering: linger >= lingerActive)
+	lingerAtStop       // as lingerActive, begun by the shutdown's linger stage (Worker.shutdown tells OnDisconnect only for lingerActive)
 )
 
 // lingerTimeNanos is how long a lingering conn is kept once the peer has
@@ -112,23 +113,44 @@ func (w *Worker) beginLinger(fd int, cs *connState) bool {
 // lingerRecv is handleRecv for a lingering conn: the provided buffer goes back
 // at once, the bytes are counted and dropped, and a terminal recv is armed
 // again. The client's FIN (0), an error, or the byte bound ends the linger.
+//
+// The byte bound never cuts a response still being delivered (HARD 1): at
+// lingerMaxBytes the conn is read no more (no recv re-armed; a multishot one
+// is cancelled, and its -ECANCELED is not an end), so the client's window
+// closes and its writes stall, and it is closed at once only when its send
+// queue is empty; until then sweepLinger's delivery bound governs it.
 func (w *Worker) lingerRecv(c *completionEntry, fd int, cs *connState) {
 	if cqeHasBuffer(c.Flags) && w.bufRing != nil {
 		w.bufRing.PushBuffer(cqeBufferID(c.Flags))
 		w.hasBufReturns = true
 	}
+	full := cs.lingerBytes >= lingerMaxBytes
 	if c.Res <= 0 {
 		if c.Res == -105 && w.bufRing != nil { // ENOBUFS: the multishot recv ended for want of buffers
+			// The buffers go back at the end of this pass; the sweep's next
+			// look arms the recv again (no re-arm here, which an empty ring
+			// would answer with ENOBUFS at once).
 			w.bufRing.PublishBuffers()
-			_ = w.prepareRecv(cs, cs.buf)
 			return
+		}
+		if full && c.Res == -int32(unix.ECANCELED) {
+			return // the cancel of a full linger's recv
 		}
 		w.endLinger(fd, cs)
 		return
 	}
+	if full {
+		return // a multishot completion behind the cancel
+	}
 	cs.lingerBytes += uint32(min(c.Res, lingerMaxBytes))
 	if cs.lingerBytes >= lingerMaxBytes {
-		w.endLinger(fd, cs)
+		if !cs.fixedFile && !socketOwesOutput(fd) {
+			w.endLinger(fd, cs) // delivered, and the client sent its fill
+			return
+		}
+		if cs.recvArmed {
+			_ = w.cancelRecvOp(fd, cs) // multishot: read no more
+		}
 		return
 	}
 	if !cs.recvArmed {
@@ -144,8 +166,16 @@ func (w *Worker) lingerRecv(c *completionEntry, fd int, cs *connState) {
 // that moment. A fixed file cannot be asked (no descriptor): it gets the
 // closing drain's bound from the start of its linger. Each look lowers the
 // next one itself (dueAt).
+//
+// A fixed file is the exception: it has no descriptor of its own, so neither
+// TIOCOUTQ nor TCP_INFO can be asked (io_uring's SOCKET_URING_OP_SIOCOUTQ
+// command needs kernel 6.7 and no tier probes it), and its linger is bounded
+// by the client's FIN, the byte bound, or max(5 s, WriteTimeout) from its
+// start. A delivery longer than that, to a client that keeps sending, can
+// still be reset; a silent client holds the conn that long. Fixed files are
+// opt-in (CELERIS_IOURING_FIXED_FILES=1).
 func (w *Worker) sweepLinger(fd int, cs *connState, now int64) {
-	if !cs.recvArmed {
+	if !cs.recvArmed && cs.lingerBytes < lingerMaxBytes {
 		_ = w.prepareRecv(cs, cs.buf)
 	}
 	bound := w.closingDrainBound()
@@ -163,6 +193,10 @@ func (w *Worker) sweepLinger(fd int, cs *connState, now int64) {
 		return
 	}
 	if q == 0 {
+		if cs.lingerBytes >= lingerMaxBytes {
+			w.endLinger(fd, cs) // delivered, and the client sent its fill
+			return
+		}
 		if cs.lingerDue == 0 {
 			cs.lingerDue = now + lingerTimeNanos
 		}
@@ -230,7 +264,7 @@ func (w *Worker) lingerAtShutdown() (over bool) {
 		if cs == nil {
 			continue
 		}
-		if cs.linger == lingerActive {
+		if cs.linger >= lingerActive {
 			active = true
 			continue
 		}
@@ -246,6 +280,7 @@ func (w *Worker) lingerAtShutdown() (over bool) {
 		cs.linger = lingerOwed
 		w.closeConn(fd)
 		if w.conns[fd] == cs && cs.linger == lingerActive {
+			cs.linger = lingerAtStop
 			active = true
 		}
 	}
