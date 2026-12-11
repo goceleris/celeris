@@ -301,7 +301,11 @@ func serveOS(c *celeris.Context, cleanRoot, filePath, index string, browse, spa 
 			if !ok {
 				return c.Next()
 			}
-			err = serveDirListingOS(c, resolvedRoot, rel, hidden != nil)
+			requested, ok := ctxkit.RelWithin(cleanRoot, fullPath)
+			if !ok {
+				requested = rel
+			}
+			err = serveDirListingOS(c, resolvedRoot, requested, rel, hidden != nil)
 			if errors.Is(err, rootfs.ErrChanged) {
 				return c.Next()
 			}
@@ -341,8 +345,11 @@ func serveOS(c *celeris.Context, cleanRoot, filePath, index string, browse, spa 
 // lookup stats fullPath. For a conditional request it first asks for a stat that
 // cannot leave cleanRoot (rootfs.Quick: no symlink below the root on the way);
 // contained says that the result is that one, so a 304 may be answered from it.
-// Otherwise it is os.Stat, which follows symlinks wherever they lead: it
-// decides what is there, and its result is never put in a 304.
+// Otherwise it is os.Stat, which follows symlinks wherever they lead. That
+// result only says what is there (a file, a directory, nothing) and so which
+// way the request goes: it is never put in a 304, and no byte is read by it.
+// A 304 then takes its validators from resolvesInside, and a body from
+// FileFromDir, both of which look the file up through rootfs.
 func lookup(conditional bool, cleanRoot, fullPath string) (info rootfs.Info, contained bool, err error) {
 	if conditional && ctxkit.PathWithin(cleanRoot, fullPath) {
 		if name, ok := ctxkit.RelWithin(cleanRoot, fullPath); ok {
@@ -427,9 +434,10 @@ func serveOSFile(c *celeris.Context, cleanRoot, filePath, contentType, encoding,
 // names a place inside cleanRoot once its symlinks are resolved: the check
 // Context.FileFromDir makes before it opens a file, ahead of a 304 that is
 // answered without opening it. When it does, info is of the file at that place,
-// taken after the check by a lookup that cannot leave the root (rootfs.Stat).
-// serveOSFile calls it when lookup had no single-call answer: a symlink on the
-// way, or a platform without that call.
+// taken after the check by a lookup that cannot leave the root (rootfs.Stat,
+// which goes through os.Root for a path with a symlink in it). serveOSFile
+// calls it when lookup had no single-call answer: a symlink on the way, or a
+// platform without that call.
 //
 // The common path has no symlink, and one Lstat per path element below the
 // root settles that (the root's own path is not looked at: a symlinked root
@@ -465,11 +473,13 @@ func resolvesInside(cleanRoot, filePath string, hidden func(rel string) bool) (i
 		}
 		off = end
 	}
+	requested, ok := ctxkit.RelWithin(cleanRoot, full)
+	if !ok {
+		return rootfs.Info{}, false
+	}
 	if linkFree && len(full) > start {
-		if name, ok := ctxkit.RelWithin(cleanRoot, full); ok {
-			info, err := rootfs.Stat(cleanRoot, name)
-			return info, err == nil
-		}
+		info, err := rootfs.Stat(cleanRoot, requested, requested)
+		return info, err == nil
 	}
 	resolved, err := filepath.EvalSymlinks(full)
 	if err != nil {
@@ -491,14 +501,12 @@ func resolvesInside(cleanRoot, filePath string, hidden func(rel string) bool) (i
 		return rootfs.Info{}, false
 	}
 	if rel == "" {
-		// the root itself: its path is the operator's
-		fi, err := os.Stat(resolved)
-		if err != nil {
-			return rootfs.Info{}, false
-		}
-		return rootfs.InfoOf(fi), true
+		// the path leads to the root itself
+		dir, name := rootfs.Split(resolved)
+		info, err = rootfs.Stat(dir, name, name)
+		return info, err == nil
 	}
-	info, err = rootfs.Stat(resolvedRoot, rel)
+	info, err = rootfs.Stat(resolvedRoot, requested, rel)
 	return info, err == nil
 }
 
@@ -978,8 +986,8 @@ func etagMatch(inm, etag string) bool {
 }
 
 // serveDirListingOS renders a directory listing for an OS path.
-func serveDirListingOS(c *celeris.Context, resolvedRoot, rel string, hide bool) error {
-	entries, err := readDirBelow(resolvedRoot, rel)
+func serveDirListingOS(c *celeris.Context, resolvedRoot, requested, rel string, hide bool) error {
+	entries, err := readDirBelow(resolvedRoot, requested, rel)
 	if err != nil {
 		return err
 	}
@@ -989,18 +997,10 @@ func serveDirListingOS(c *celeris.Context, resolvedRoot, rel string, hide bool) 
 	return c.HTML(200, renderListing(c.Path(), entries))
 }
 
-// readDirBelow is os.ReadDir of the directory rel below root, opened by a
-// lookup that cannot leave root.
-func readDirBelow(root, rel string) ([]fs.DirEntry, error) {
-	var (
-		f   *os.File
-		err error
-	)
-	if rel == "" {
-		f, err = os.Open(root)
-	} else {
-		f, err = rootfs.Open(root, rel)
-	}
+// readDirBelow is os.ReadDir of a directory below root, opened by a lookup that
+// cannot leave root. requested and resolved are rootfs.Open's.
+func readDirBelow(root, requested, resolved string) ([]fs.DirEntry, error) {
+	f, err := rootfs.Open(root, requested, resolved)
 	if err != nil {
 		return nil, err
 	}

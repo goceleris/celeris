@@ -1060,29 +1060,31 @@ func (c *Context) serveFile(filePath, contentType string, onOpen func(modTime ti
 	if info, err := os.Stat(filePath); err == nil && notServable(info) {
 		return errNotRegular()
 	}
-	return c.serveOpenFile("", filePath, filePath, contentType, onOpen)
+	return c.serveOpenFile("", filePath, filePath, filePath, contentType, onOpen)
 }
 
 // openForServe opens the file serveOpenFile serves: without blocking where the
 // platform has O_NONBLOCK, so that a FIFO swapped in for a regular file after the
 // stat does not wait in open(2) for a writer (the check on the open descriptor
-// then refuses it). With a base, name is a path below it and is opened by a
-// lookup that cannot leave base (rootfs.Open, celeris#888); without one, name
-// is the path the caller of File gave. A variable so that a test can change
-// what is under a path that was just checked.
-var openForServe = func(base, name string) (*os.File, error) {
+// then refuses it). With a base, the file is below it and is opened by a lookup
+// that cannot leave base (rootfs.Open, celeris#888): requested is its path as
+// asked for and resolved the same with its symlinks resolved. Without a base,
+// resolved is the path the caller of File gave. A variable so that a test can
+// change what is under a path that was just checked.
+var openForServe = func(base, requested, resolved string) (*os.File, error) {
 	if base == "" {
-		return openNonblock(name)
+		return openNonblock(resolved)
 	}
-	return rootfs.Open(base, name)
+	return rootfs.Open(base, requested, resolved)
 }
 
 // serveOpenFile is serveFile for a path that was just stat-ed as a regular file
 // or a directory (fileFromDir): it checks the open descriptor again, which is
-// what is read, and bounds the buffered read. base and name are openForServe's;
-// filePath is the whole path, whose extension gives the content type.
-func (c *Context) serveOpenFile(base, name, filePath, contentType string, onOpen func(modTime time.Time, size int64)) error {
-	f, err := openForServe(base, name)
+// what is read, and bounds the buffered read. base, requested and resolved are
+// openForServe's; filePath is the whole path, whose extension gives the content
+// type.
+func (c *Context) serveOpenFile(base, requested, resolved, filePath, contentType string, onOpen func(modTime time.Time, size int64)) error {
+	f, err := openForServe(base, requested, resolved)
 	if err != nil {
 		return err
 	}
@@ -1309,13 +1311,18 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 		return errNotRegular()
 	}
 	// The checks above are by name, and the tree can change after them. The
-	// open is the one that holds: it looks rel up below resolvedBase and cannot
-	// leave it. rel is empty when baseDir names the file itself.
-	base, name := resolvedBase, rel
-	if rel == "" {
-		base, name = "", resolved
+	// open is the one that holds: it looks the file up below resolvedBase and
+	// cannot leave it. rel is empty when baseDir names the file itself.
+	openBase, name := resolvedBase, rel
+	requested, ok := ctxkit.RelWithin(base, abs)
+	if !ok {
+		requested = rel
 	}
-	err = c.serveOpenFile(base, name, resolved, contentType, onOpen)
+	if rel == "" {
+		openBase, name = rootfs.Split(resolved)
+		requested = name
+	}
+	err = c.serveOpenFile(openBase, requested, name, resolved, contentType, onOpen)
 	if errors.Is(err, rootfs.ErrChanged) {
 		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrEscapes)
 	}

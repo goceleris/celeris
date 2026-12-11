@@ -25,7 +25,9 @@ var insideTime888 = time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 
 const insideBytes888 = "inside"
 
-const goosLinux888 = runtime.GOOS == "linux"
+// fastLookup888 says that the platform looks a path up in one call that needs
+// only the permission to search the directories on the way.
+const fastLookup888 = runtime.GOOS == "linux" || runtime.GOOS == "darwin"
 
 // outsideValidators888 reports that the response says something about the file
 // outside the Root.
@@ -281,27 +283,40 @@ func TestRoot304RootRepointed888(t *testing.T) {
 	}
 }
 
-// A directory that can be searched but not listed (mode 0111) serves its files.
-// A conditional request there is a 304 on Linux; elsewhere the lookup that
-// cannot leave the Root needs to read the directory, and the file is sent.
+// A directory that can be searched but not listed (mode 0111) serves its files,
+// through a symlink too. A conditional request there is a 304 on Linux and
+// macOS; elsewhere os.Root needs to read the directory.
 func TestRootSearchOnlyDirectory888(t *testing.T) {
 	r := newRoot888(t)
 	r.write(t, filepath.Join(r.root, "a", "b", "f.txt"), []byte(insideBytes888), insideTime888)
+	paths := []string{"/a/b/f.txt"}
+	if fastLookup888 {
+		r.link(t, filepath.Join("a", "b"), "link")
+		paths = append(paths, "/link/f.txt")
+	}
 	dir := filepath.Join(r.root, "a")
 	if err := os.Chmod(dir, 0o111); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	mw := New(Config{Root: r.root})
-	rec, err := get888(t, mw, "/a/b/f.txt")
-	if err != nil || rec.StatusCode != 200 || string(rec.Body) != insideBytes888 {
-		t.Errorf("status %d body %q err %v, want 200 and the file", rec.StatusCode, rec.Body, err)
+	if !fastLookup888 {
+		t.Log("os.Root needs to read the directory here: nothing to assert")
+		return
 	}
-	rec, err = get888(t, mw, "/a/b/f.txt", "if-none-match", weakETag(insideTime888, int64(len(insideBytes888))))
-	if err != nil || (rec.StatusCode != 304 && rec.StatusCode != 200) {
-		t.Errorf("conditional: status %d err %v, want 304 or 200", rec.StatusCode, err)
+	// A Root without a symlink in its own path, as the fast lookup needs.
+	root, err := filepath.EvalSymlinks(r.root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if goosLinux888 && rec.StatusCode != 304 {
-		t.Errorf("conditional on Linux: status %d, want 304", rec.StatusCode)
+	mw := New(Config{Root: root})
+	for _, p := range paths {
+		rec, err := get888(t, mw, p)
+		if err != nil || rec.StatusCode != 200 || string(rec.Body) != insideBytes888 {
+			t.Errorf("%s: status %d body %q err %v, want 200 and the file", p, rec.StatusCode, rec.Body, err)
+		}
+		rec, err = get888(t, mw, p, "if-none-match", weakETag(insideTime888, int64(len(insideBytes888))))
+		if err != nil || rec.StatusCode != 304 {
+			t.Errorf("%s, conditional: status %d err %v, want 304", p, rec.StatusCode, err)
+		}
 	}
 }

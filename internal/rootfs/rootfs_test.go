@@ -58,10 +58,49 @@ type form struct {
 }
 
 // forms are Open and Stat as built for this platform, and the os.Root form on
-// its own, which is also what Linux uses where openat2 is not available.
+// its own, which is what they use for whatever the single call does not answer.
 var forms = []form{
-	{"lookup", Open, Stat},
+	{
+		"lookup",
+		func(dir, name string) (*os.File, error) { return Open(dir, name, name) },
+		func(dir, name string) (Info, error) { return Stat(dir, name, name) },
+	},
 	{"os.Root", rootOpen, rootStat},
+}
+
+// A symlink that stays inside is served, relative or absolute, and not by the
+// single call: it refuses every symlink, and os.Root is then given the resolved
+// name, which holds none.
+func TestSymlinksInsideAreServedByOSRoot(t *testing.T) {
+	root, _ := tree(t)
+	symlink(t, "b", filepath.Join(root, "a", "rel-dir"))
+	symlink(t, filepath.Join(root, "a", "b"), filepath.Join(root, "abs-dir"))
+	symlink(t, "f.txt", filepath.Join(root, "a", "b", "rel-file"))
+	symlink(t, filepath.Join(root, "f.txt"), filepath.Join(root, "a", "b", "abs-file"))
+	for _, c := range []struct{ requested, resolved string }{
+		{"a/rel-dir/f.txt", "a/b/f.txt"},
+		{"abs-dir/f.txt", "a/b/f.txt"},
+		{"a/b/rel-file", "a/b/f.txt"},
+		{"a/b/abs-file", "f.txt"},
+	} {
+		if f, answered, err := fastOpen(root, c.requested); answered {
+			t.Errorf("fastOpen(%s) answered (%v, %v) for a path with a symlink", c.requested, f, err)
+		}
+		if info, answered, err := fastStat(root, c.requested); answered {
+			t.Errorf("fastStat(%s) answered (%+v, %v) for a path with a symlink", c.requested, info, err)
+		}
+		if got, err := content(Open(root, c.requested, c.resolved)); err != nil || got != "inside" {
+			t.Errorf("Open(%s) = %q, %v", c.requested, got, err)
+		}
+		if info, err := Stat(root, c.requested, c.resolved); err != nil || info.Size != 6 || !info.Mode.IsRegular() {
+			t.Errorf("Stat(%s) = %+v, %v", c.requested, info, err)
+		}
+	}
+	// os.Root refuses an absolute symlink wherever it points, which is why it is
+	// given the resolved name.
+	if _, err := rootStat(root, "abs-dir/f.txt"); !errors.Is(err, ErrChanged) {
+		t.Errorf("os.Root through an absolute symlink: %v, want ErrChanged", err)
+	}
 }
 
 func TestPlainFilesAreFound(t *testing.T) {
@@ -124,10 +163,14 @@ func TestQuick(t *testing.T) {
 	symlink(t, filepath.Join(outside, "f.txt"), filepath.Join(root, "link-out"))
 	symlink(t, outside, filepath.Join(root, "dir-out"))
 	symlink(t, "b", filepath.Join(root, "a", "link-b"))
+	// the last element of a deep name: the macOS fstatat returns such a link
+	// itself instead of failing
+	symlink(t, "f.txt", filepath.Join(root, "a", "b", "last-in"))
+	symlink(t, filepath.Join(outside, "f.txt"), filepath.Join(root, "a", "b", "last-out"))
 	quick := func(name string) (Info, bool, error) {
 		return Quick(filepath.Join(root, filepath.FromSlash(name)), root, name)
 	}
-	for _, name := range []string{"link-in", "link-out", "dir-out/f.txt", "dir-out/no", "a/link-b/f.txt"} {
+	for _, name := range []string{"link-in", "link-out", "dir-out/f.txt", "dir-out/no", "a/link-b/f.txt", "a/b/last-in", "a/b/last-out"} {
 		if info, ok, err := quick(name); ok {
 			t.Errorf("Quick(%s) answered %+v, %v for a path with a symlink", name, info, err)
 		}
@@ -138,10 +181,9 @@ func TestQuick(t *testing.T) {
 	if _, ok, err := quick("no"); !ok || !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Quick of a missing element = %v, %v", ok, err)
 	}
-	// More than one element has a single-call form on Linux only, and only
-	// where openat2 is available.
+	// More than one element needs the single-call lookup: Linux and macOS.
 	info, ok, err := quick("a/b/f.txt")
-	if hasQuickDeep() {
+	if hasFast() {
 		if !ok || err != nil || info.Size != 6 {
 			t.Errorf("Quick of three elements = %+v, %v, %v", info, ok, err)
 		}

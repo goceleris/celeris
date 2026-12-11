@@ -1,5 +1,5 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package rootfs
 
-func hasQuickDeep() bool { return false }
+func hasFast() bool { return false }

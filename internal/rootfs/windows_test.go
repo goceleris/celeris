@@ -23,16 +23,16 @@ func TestJunctions(t *testing.T) {
 	}
 	junction(filepath.Join(root, "in"), filepath.Join(root, "a"))
 	junction(filepath.Join(root, "out"), outside)
-	if got, err := content(Open(root, "in/b/f.txt")); err != nil || got != "inside" {
+	if got, err := content(Open(root, "in/b/f.txt", "in/b/f.txt")); err != nil || got != "inside" {
 		t.Errorf("Open through a junction inside = %q, %v", got, err)
 	}
-	if info, err := Stat(root, "in/b/f.txt"); err != nil || info.Size != 6 {
+	if info, err := Stat(root, "in/b/f.txt", "in/b/f.txt"); err != nil || info.Size != 6 {
 		t.Errorf("Stat through a junction inside = %+v, %v", info, err)
 	}
-	if got, err := content(Open(root, "out/f.txt")); err == nil {
+	if got, err := content(Open(root, "out/f.txt", "out/f.txt")); err == nil {
 		t.Errorf("Open through a junction out of the directory = %q", got)
 	}
-	if info, err := Stat(root, "out/f.txt"); err == nil {
+	if info, err := Stat(root, "out/f.txt", "out/f.txt"); err == nil {
 		t.Errorf("Stat through a junction out of the directory = %+v", info)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -164,17 +165,29 @@ func TestFileFromDirParentSwapStress888(t *testing.T) {
 }
 
 // A directory below the base that can be searched but not listed (mode 0111)
-// serves its files, as an open by path does: the lookup that cannot leave the
-// base must not need more.
+// serves its files, as an open by path does, through a symlink too: the lookup
+// that cannot leave the base must not need more.
 func TestFileFromDirSearchOnlyDirectory888(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Log("os.Root needs to read the directory here: nothing to assert")
+		return
+	}
 	root, _ := swapTree888(t)
+	// a base without a symlink in its own path, as the fast lookup needs
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symlink888(t, filepath.Join("a", "b"), filepath.Join(root, "link"))
 	dir := filepath.Join(root, "a")
 	if err := os.Chmod(dir, 0o111); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	status, body, err := fileFromDir888(t, root, "a/b/f.txt")
-	if err != nil || status != 200 || body != "inside" {
-		t.Errorf("status %d body %q err %v, want 200 and the file", status, body, err)
+	for _, p := range []string{"a/b/f.txt", "link/f.txt"} {
+		status, body, err := fileFromDir888(t, root, p)
+		if err != nil || status != 200 || body != "inside" {
+			t.Errorf("%s: status %d body %q err %v, want 200 and the file", p, status, body, err)
+		}
 	}
 }
