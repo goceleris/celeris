@@ -321,7 +321,19 @@ func TestLingerShutdownMidDownload1695(t *testing.T) {
 				if _, err := io.WriteString(c, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 					t.Fatal(err)
 				}
-				br := bufio.NewReaderSize(slowReaderLinger1695{c}, 16<<10)
+				// io_uring's send drain holds the worker until its floor
+				// (shutdownSendDrainNanos, 250 ms, while a request the client sent is
+				// unread in the kernel: sendDrainDone, shutdown_gate_884.go) and ends
+				// the descriptors' owed ops (up to 250 ms more: endOwedOpsAtShutdown,
+				// fd_lifetime.go) before it closes. At the other cells' pace the
+				// client has read the whole body by then, so a close without the
+				// linger cuts nothing. Its client reads more slowly (about 2 s for the
+				// body), so the response is still being delivered at that close.
+				pause := time.Millisecond
+				if eng == celeris.IOUring {
+					pause = 8 * time.Millisecond
+				}
+				br := bufio.NewReaderSize(pacedReader1695{c, pause}, 16<<10)
 				if _, err := br.Peek(1); err != nil {
 					t.Fatalf("first byte: %v", err)
 				}
