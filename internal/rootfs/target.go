@@ -1,6 +1,10 @@
 package rootfs
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/goceleris/celeris/internal/ctxkit"
+)
 
 // linkedPath reads what readlink(2) said of a descriptor's entry in /proc, into
 // a buffer of size bytes. It is a path to judge a file by only when it is whole,
@@ -19,11 +23,13 @@ func linkedPath(link []byte, size int) (string, bool) {
 }
 
 // allowed asks hidden about the part of target below the directory root names.
-// Both are paths with no symlink. hidden judges a path element by element, so a
-// target with no hidden element at all has none below root either, and root is
-// asked for only when there is one somewhere.
+// Both are paths with no symlink. A hidden rule hides at most what
+// ctxkit.HiddenPath does (the static middleware's excepts its Index name), so a
+// target with no hidden element at all is allowed without asking for root. The
+// rule itself is only ever asked about the part below root: on a whole path an
+// exception could match elements that belong to root's own name.
 func allowed(target string, root func() (string, bool), hidden func(rel string) bool) bool {
-	if hidden == nil || !hidden(target[1:]) {
+	if hidden == nil || !ctxkit.HiddenPath(target[1:]) {
 		return true
 	}
 	r, ok := root()

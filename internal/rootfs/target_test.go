@@ -56,6 +56,21 @@ func TestAllowed(t *testing.T) {
 			t.Errorf("allowed(%q below %q) = %v (root asked %v), want %v (%v)", c.target, c.root, got, asked, c.want, c.asksRoot)
 		}
 	}
+	// A rule with an exception, as the static middleware's for an Index with a
+	// directory in it: on the whole path the exception matches across root's own
+	// name; below root it does not, and the file is hidden.
+	exceptIndex := func(rel string) bool {
+		if rel == "d/.index.html" || strings.HasSuffix(rel, "/d/.index.html") {
+			rel = strings.TrimSuffix(rel, "d/.index.html")
+		}
+		return ctxkit.HiddenPath(rel)
+	}
+	if allowed("/srv/x/d/.index.html", func() (string, bool) { return "/srv/x/d", true }, exceptIndex) {
+		t.Error("a dot file below root that only the whole path's exception allows: want it refused")
+	}
+	if !allowed("/srv/x/d/.index.html", func() (string, bool) { return "/srv/x", true }, exceptIndex) {
+		t.Error("the excepted Index below root: want it allowed")
+	}
 	unknown := func() (string, bool) { return "", false }
 	if allowed("/srv/.x/a", unknown, ctxkit.HiddenPath) {
 		t.Error("a hidden element and no root to compare with: want it refused")
