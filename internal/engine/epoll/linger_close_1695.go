@@ -88,7 +88,11 @@ func (l *Loop) beginLinger(cs *connState) bool {
 		cs.closeSince = now
 		cs.closeAckedKnown = false
 		cs.closeSampled = 0
-		l.lowerNextDue(now + lingerPollNanos)
+		// The first look at the stamp, as markClosing asks for a closing
+		// drain's (the sweep's start-of-clock rule, celeris#1430): one walk at
+		// the next tick, at most a sweepFloor on; lingerStep then dates the
+		// conn's later looks itself.
+		l.lowerNextDue(cs.closeSince)
 	}
 	// Reused while lingering (both idle on a closing HTTP/1 conn):
 	// drainDeadline is when lingerTime ends once the send queue is empty,

@@ -130,7 +130,7 @@ var startSites1430 = []startSite1430{
 	{fn: "noteClosingAcked", field: "closeSince", kind: "sweep",
 		why: "in the sweep: the peer's acknowledged bytes restart the drain at the look"},
 	{fn: "beginLinger", field: "closeSince", kind: "hook", dues: []string{"lowerNextDue"},
-		why: "a lingering close (celeris#1695) with no drain clock yet: its delivery is dated from here, and its first look is owed lingerPoll on"},
+		why: "a lingering close (celeris#1695) with no drain clock yet: its delivery is dated from here, and its first look is owed at the stamp, as markClosing's"},
 	{fn: "lingerAtShutdown", field: "closeSince", kind: "sweep",
 		why: "the shutdown's linger stage (celeris#1695), after the run loop: no sweep runs any more, and the stage's own poll loop looks at the conn (lingerStep)"},
 	{fn: "detachedStalled", field: "closeSince", kind: "pinned",
