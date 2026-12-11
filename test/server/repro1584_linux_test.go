@@ -120,7 +120,9 @@ func repro1584Attempt(t *testing.T, shared bool) repro1584Result {
 		portGuard1584 = false
 		defer func() { listenForStart1104, portGuard1584 = old, oldGuard }()
 	}
-	a := startRig1208(t, celeris.Config{Engine: celeris.IOUring, DisableDeferAccept: true}, routes1208)
+	// The shared arm needs ReusePort: since celeris#1606 a start on a port another socket
+	// already holds is refused unless the config asks for SO_REUSEPORT.
+	a := startRig1208(t, celeris.Config{Engine: celeris.IOUring, DisableDeferAccept: true, ReusePort: shared}, routes1208)
 	if shared {
 		if a.addr != b.addr {
 			t.Fatalf("shared arm: A is on %s, B on %s", a.addr, b.addr)
