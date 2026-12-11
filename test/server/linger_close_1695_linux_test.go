@@ -203,15 +203,14 @@ func keepSending1695(c net.Conn) (stop func()) {
 // readWholeThenEOF1695 reads one response from br and then the end of the
 // stream: it fails t unless the response is whole (status 200, want bytes of
 // body) and the stream then ends cleanly. A reset (ECONNRESET), anywhere, is a
-// failure. It returns the response's head.
-func readWholeThenEOF1695(t *testing.T, br *bufio.Reader, want int) string {
+// failure. It reports whether the response said Connection: close
+// (http.ReadResponse takes that token out of the header into resp.Close).
+func readWholeThenEOF1695(t *testing.T, br *bufio.Reader, want int) (saidClose bool) {
 	t.Helper()
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		t.Fatalf("response head: %v", err)
 	}
-	var head strings.Builder
-	_ = resp.Header.Write(&head)
 	n, err := io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if err != nil || resp.StatusCode != http.StatusOK || n != int64(want) {
@@ -223,7 +222,7 @@ func readWholeThenEOF1695(t *testing.T, br *bufio.Reader, want int) string {
 	if err != nil {
 		t.Fatalf("after the whole response the stream ended with %v, want a clean end (%d more bytes)", err, len(rest))
 	}
-	return head.String()
+	return resp.Close
 }
 
 // TestLingerServerCloseLargeBody1695 is the repro of the review of #1697,
@@ -255,10 +254,10 @@ func TestLingerServerCloseLargeBody1695(t *testing.T) {
 					t.Fatalf("follow-up write: %v", err)
 				}
 				stop := keepSending1695(c)
-				head := readWholeThenEOF1695(t, br, lingerBody1695)
+				saidClose := readWholeThenEOF1695(t, br, lingerBody1695)
 				stop()
-				if !strings.Contains(strings.ToLower(head), "connection: close") {
-					t.Errorf("the head does not say connection: close: %q", head)
+				if !saidClose {
+					t.Errorf("the response does not say Connection: close")
 				}
 			})
 		}
@@ -313,7 +312,10 @@ func TestLingerShutdownMidDownload1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
 		for _, path := range []string{"/big", "/big-async"} {
 			t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
-				s, addr := startPickedPing1104(t, celeris.Config{Engine: eng}, lingerRoutes1695(true))
+				s, addr := startPickedPing1104(t, celeris.Config{Engine: eng}, func(s *celeris.Server) {
+					ping1104(s) // the readiness probe's route
+					lingerRoutes1695(true)(s)
+				})
 				c := dialSmallRcvBuf1695(t, addr)
 				_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 				if _, err := io.WriteString(c, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
@@ -782,12 +784,14 @@ func TestLingerErrorAnswers1695(t *testing.T) {
 			c.MaxRequestBodySize = 1 << 10
 			c.OnExpectContinue = func(_, path string, _ [][2]string) bool { return path != "/refuse" }
 		})
-		const bodyLen = 128 << 10
+		// The 413: a body over the 1 KiB limit. The 417: a body under it, so the
+		// limit does not answer first and the expectation is what is refused.
 		for _, tc := range []struct {
 			name, head, status string
+			bodyLen            int
 		}{
-			{"413", fmt.Sprintf("POST /stays-open HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", bodyLen), "413"},
-			{"417", fmt.Sprintf("POST /refuse HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n", bodyLen), "417"},
+			{"413", fmt.Sprintf("POST /stays-open HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", 128<<10), "413", 128 << 10},
+			{"417", fmt.Sprintf("POST /refuse HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n", 512), "417", 512},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				c, err := net.DialTimeout("tcp", ls.addr, 5*time.Second)
@@ -812,7 +816,7 @@ func TestLingerErrorAnswers1695(t *testing.T) {
 					t.Fatalf("after the answer: %d bytes, %v; want a clean end", len(rest), err)
 				}
 				// The body the client was still sending.
-				_, _ = c.Write(bytes.Repeat([]byte("y"), bodyLen))
+				_, _ = c.Write(bytes.Repeat([]byte("y"), tc.bodyLen))
 				time.Sleep(100 * time.Millisecond)
 				if err := soError1695(t, c); err != nil {
 					t.Fatalf("the body sent after the %s was answered with a reset (SO_ERROR %v)", tc.status, err)
