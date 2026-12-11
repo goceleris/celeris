@@ -360,6 +360,27 @@ func tagKey(tag reflect.StructTag, name string) (string, bool) {
 // sourceTags are the tags the binders read, in the order BindAll applies them.
 var sourceTags = [...]string{"param", "query", "header", "form"}
 
+// sourceSet is a set of the sources in sourceTags: bit i is sourceTags[i].
+type sourceSet uint8
+
+const everySource sourceSet = 1<<len(sourceTags) - 1
+
+func (s sourceSet) has(i int) bool { return s&(1<<i) != 0 }
+
+// excludedSources returns the sources a tag excludes with the name "-". It is
+// asked about an embedded struct, where "-" leaves out every field behind it;
+// tagKey, which reads a field's own tag, cannot tell "-" from no tag at all,
+// and an embedded struct with no tag is bound.
+func excludedSources(tag reflect.StructTag) sourceSet {
+	var out sourceSet
+	for i, name := range sourceTags {
+		if key, _, _ := strings.Cut(tag.Get(name), ","); key == "-" {
+			out |= 1 << i
+		}
+	}
+	return out
+}
+
 func sourceIndex(tagName string) int {
 	for i, t := range sourceTags {
 		if t == tagName {
@@ -411,6 +432,10 @@ func planFor(t reflect.Type) *structPlan {
 // itself, or two that embed each other) ends and a type reached by two
 // paths at one depth is bound through the first. The promoted fields of an
 // unexported embedded struct are included (only exported fields are bound).
+// An embedded struct tagged "-" for a source gives that source nothing, from
+// any depth behind it (celeris#1683). "Explored once" is therefore per source:
+// a type reached first through such a tag is explored again, for the sources
+// the first path left out, when another path reaches it.
 // Where a wire key is given by fields at different depths, the shallowest wins
 // and the deeper ones are hidden for that source, as in Go's promotion rules and
 // in encoding/json. Unlike encoding/json, fields at the same depth with the same
@@ -421,21 +446,29 @@ func buildPlan(t reflect.Type) *structPlan {
 		index []int
 		sf    reflect.StructField
 		depth int
+		from  sourceSet // the sources that reach the field by this path
 	}
 	type embedded struct {
 		index []int
 		typ   reflect.Type
+		from  sourceSet
 	}
 	var leaves []leaf
-	visited := map[reflect.Type]bool{}
-	current := []embedded{{nil, t}}
+	// visited holds, for each type explored, the sources it has been
+	// explored for.
+	visited := map[reflect.Type]sourceSet{}
+	current := []embedded{{nil, t, everySource}}
 	for depth := 0; len(current) > 0; depth++ {
 		var next []embedded
 		for _, e := range current {
-			if visited[e.typ] {
+			done, explored := visited[e.typ]
+			from := e.from &^ done
+			// A type that no source reaches is still explored once: its
+			// fields count for the body decoders (hasBody).
+			if explored && from == 0 {
 				continue
 			}
-			visited[e.typ] = true
+			visited[e.typ] = done | from
 			for i := range e.typ.NumField() {
 				sf := e.typ.Field(i)
 				index := append(append(make([]int, 0, len(e.index)+1), e.index...), i)
@@ -445,14 +478,14 @@ func buildPlan(t reflect.Type) *structPlan {
 						ft = ft.Elem()
 					}
 					if ft.Kind() == reflect.Struct {
-						next = append(next, embedded{index, ft})
+						next = append(next, embedded{index, ft, from &^ excludedSources(sf.Tag)})
 						continue
 					}
 				}
 				if !sf.IsExported() {
 					continue
 				}
-				leaves = append(leaves, leaf{index, sf, depth})
+				leaves = append(leaves, leaf{index, sf, depth, from})
 			}
 		}
 		current = next
@@ -465,7 +498,7 @@ func buildPlan(t reflect.Type) *structPlan {
 	}
 	for _, l := range leaves {
 		for i, tag := range sourceTags {
-			if key, ok := tagKey(l.sf.Tag, tag); ok {
+			if key, ok := tagKey(l.sf.Tag, tag); ok && l.from.has(i) {
 				if d, seen := minDepth[i][key]; !seen || l.depth < d {
 					minDepth[i][key] = l.depth
 				}
@@ -480,7 +513,7 @@ func buildPlan(t reflect.Type) *structPlan {
 		fp := fieldPlan{index: l.index, name: l.sf.Name, typ: l.sf.Type}
 		bound := false
 		for i, tag := range sourceTags {
-			if key, ok := tagKey(l.sf.Tag, tag); ok && minDepth[i][key] == l.depth {
+			if key, ok := tagKey(l.sf.Tag, tag); ok && l.from.has(i) && minDepth[i][key] == l.depth {
 				fp.keys[i] = key
 				p.hasKey[i] = true
 				bound = true

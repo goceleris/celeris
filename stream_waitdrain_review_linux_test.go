@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,9 +29,11 @@ func TestWaitDrainNativeAsyncModeInlineRoutePaced(t *testing.T) {
 		t.Run(e.String(), func(t *testing.T) {
 			res := make(chan wdStreamResult, 1)
 			guard := make(chan wdProbe, 1)
+			tr := newWdTrace(32 << 20)
+			wdReportOnFailure(t, e.String(), tr)
 			addr, _ := wdStartNative(t, e, Config{}, func(s *Server) {
 				s.GET("/async", func(c *Context) error { return c.String(200, "ok") }).Async()
-				paced := wdPaced(wdRoute{goro: true}, 32<<20, 64<<10, 2<<20, 256<<10, res)
+				paced := wdPacedTraced(wdRoute{goro: true}, 32<<20, 64<<10, 2<<20, 256<<10, res, tr)
 				s.GET("/x", func(c *Context) error {
 					return paced(c)
 				})
@@ -46,7 +49,7 @@ func TestWaitDrainNativeAsyncModeInlineRoutePaced(t *testing.T) {
 					return sw.Close()
 				})
 			})
-			got, err := wdSlowGet("http://"+addr+"/x", 256<<10, 2*time.Millisecond)
+			got, err := wdSlowGetTraced("http://"+addr+"/x", 256<<10, 2*time.Millisecond, tr)
 			out := wdWait(t, res, 60*time.Second, "writer")
 			if err != nil || got != 32<<20 || out.err != nil {
 				t.Fatalf("got %d (err %v), writer err %v", got, err, out.err)
@@ -217,5 +220,49 @@ func TestWaitDrainNativeHTTP2Rows(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// The look at the sockets that the paced test prints on a failure works on a
+// real connection pair: both buffer sizes are read, and the kernel's rows of
+// both ends are found.
+func TestWdSockLookReadsBuffersAndQueuesOfAPair(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	acc := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			acc <- nil
+			return
+		}
+		acc <- c
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if s := wdWait(t, acc, 10*time.Second, "accept"); s != nil {
+		defer func() { _ = s.Close() }()
+	}
+	s := wdSockLook(c, 123)
+	if s.err != "" || s.snd <= 0 || s.rcv <= 0 || s.got != 123 || s.srvPort != ln.Addr().(*net.TCPAddr).Port || s.cliPort == 0 {
+		t.Fatalf("look = %+v, want both buffer sizes and the ports of the pair", s)
+	}
+	q := wdTCPQueues(s.srvPort, s.cliPort)
+	if q == "" {
+		t.Fatal("no kernel queues text")
+	}
+	t.Logf("client SO_SNDBUF %d, SO_RCVBUF %d; kernel queues %s", s.snd, s.rcv, q)
+	_ = c.Close()
+	if s := wdSockLook(c, 1); s.err == "" && s.snd >= 0 {
+		t.Fatalf("a closed conn was read: %+v", s)
+	}
+	if k := wdKernelSettings(); !strings.Contains(k, "tcp_wmem") || !strings.Contains(k, "GOMAXPROCS") {
+		t.Fatalf("kernel settings = %q", k)
 	}
 }
