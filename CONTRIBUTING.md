@@ -87,11 +87,12 @@ syscalls:
 
 ```bash
 docker run --rm --platform linux/arm64 --security-opt seccomp=unconfined \
-  -v "$PWD":/src -w /src golang:1.27.4 \
+  -v "$PWD":/src -w /src golang:1.27.5 \
   go test -race ./internal/engine/epoll/... ./internal/engine/iouring/...
 ```
 
-The image tag is the `go` directive of `go.mod` (an older Go refuses the module). `mage lintLinux`
+The image tag is the Go version CI runs (a Go older than the `go` directive of `go.mod` refuses
+the module). `mage lintLinux`
 runs golangci-lint with `GOOS=linux`, which type-checks the Linux-only files without running anything.
 
 ### Benchmarking
