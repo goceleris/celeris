@@ -130,6 +130,15 @@ func TestH1ServerCloseVerdict1695(t *testing.T) {
 		{"400", respond(), "GET /x HTTP/1.1\r\nHost: a\r\nContent-Length: zz\r\n\r\n", nil, true, false},
 		{"413", respond(), "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n", func(s *H1State) { s.MaxRequestBodySize = 10 }, true, false},
 		{"keep-alive", respond(), "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", nil, false, false},
+		// io_uring's fixed-file mode (celeris#1699): a handler's close keeps the
+		// connection; the shutdown still ends it, as the server's close.
+		{"handler close, fixed-file mode", respond(closeHdr), "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", func(s *H1State) { s.HandlerCloseStays = true }, false, false},
+		{"shutdown, fixed-file mode", respond(closeHdr), "GET /x HTTP/1.1\r\nHost: a\r\n\r\n", func(s *H1State) {
+			s.HandlerCloseStays = true
+			var f atomic.Bool
+			f.Store(true)
+			s.Shutdown = &f
+		}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := NewH1State()
@@ -141,7 +150,7 @@ func TestH1ServerCloseVerdict1695(t *testing.T) {
 			if got := errors.Is(err, errConnectionClose); got != tc.closeErr {
 				t.Errorf("err %v: errors.Is(errConnectionClose) = %v, want %v", err, got, tc.closeErr)
 			}
-			if tc.name == "keep-alive" && err != nil {
+			if (tc.name == "keep-alive" || tc.name == "handler close, fixed-file mode") && err != nil {
 				t.Errorf("err %v, want nil", err)
 			}
 			if got := st.EndedByServer(); got != tc.server {
@@ -155,6 +164,42 @@ func TestH1ServerCloseVerdict1695(t *testing.T) {
 			CloseH1(st)
 			if st.EndedByServer() {
 				t.Error("CloseH1 left EndedByServer set")
+			}
+		})
+	}
+}
+
+// TestH1HandlerCloseStaysInFixedFileMode1695: with HandlerCloseStays (io_uring's
+// fixed-file mode, celeris#1699) a handler's Connection: close is sent as the
+// handler wrote it and does not end the connection, on every head builder.
+func TestH1HandlerCloseStaysInFixedFileMode1695(t *testing.T) {
+	headers := [][2]string{{"content-type", "text/x"}, {"Connection", "close"}}
+	for name, write := range map[string]func(*h1ResponseAdapter) []byte{
+		"WriteResponse": func(a *h1ResponseAdapter) []byte {
+			var out []byte
+			a.write = func(b []byte) { out = append(out, b...) }
+			_ = a.WriteResponse(nil, 200, headers, []byte("hello"))
+			return out
+		},
+		"WriteHeader": func(a *h1ResponseAdapter) []byte {
+			var out []byte
+			a.write = func(b []byte) { out = append(out, b...) }
+			_ = a.WriteHeader(nil, 200, headers)
+			return out
+		},
+		"appendFileResponseHead": func(a *h1ResponseAdapter) []byte {
+			return a.appendFileResponseHead(nil, 200, headers, 5)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &h1ResponseAdapter{keepAlive: true, handlerCloseStays: true}
+			out := string(write(a))
+			if !a.keepAlive {
+				t.Errorf("keepAlive cleared: the handler's close ended the connection")
+			}
+			head, _, _ := strings.Cut(out, "\r\n\r\n")
+			if !strings.Contains(strings.ToLower(head), "\r\nconnection: close") {
+				t.Errorf("the handler's Connection header is not sent: %q", head)
 			}
 		})
 	}

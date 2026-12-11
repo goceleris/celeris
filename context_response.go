@@ -1810,7 +1810,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 //
 // There, a response that is not detached and says Connection: close ends its
 // connection once it has been sent. The connection of a detached stream is
-// closed by its owner, not by that header (celeris#1696).
+// closed by its owner, not by that header (celeris#1696). In io_uring's
+// unsupported fixed-files mode the header does not end the connection
+// (celeris#1699).
 //
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the

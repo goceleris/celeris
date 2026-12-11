@@ -171,9 +171,13 @@ func (w *Worker) lingerRecv(c *completionEntry, fd int, cs *connState) {
 // TIOCOUTQ nor TCP_INFO can be asked (io_uring's SOCKET_URING_OP_SIOCOUTQ
 // command needs kernel 6.7 and no tier probes it), and its linger is bounded
 // by the client's FIN, the byte bound, or max(5 s, WriteTimeout) from its
-// start. A delivery longer than that, to a client that keeps sending, can
-// still be reset; a silent client holds the conn that long. Fixed files are
-// opt-in (CELERIS_IOURING_FIXED_FILES=1).
+// start. Fixed files are opt-in and unsupported
+// (CELERIS_IOURING_FIXED_FILES=1). There a handler's Connection: close does
+// not end the connection at all (conn.H1State.HandlerCloseStays, as before
+// celeris#1695), so the handler-close case adds no truncation; what lingers
+// with this bound is the shutdown's close, the error answers and CloseAfter,
+// each of which closed at once before, and Shutdown still ends by its
+// ShutdownTimeout. A delivery-measured linger for fixed files is celeris#1699.
 func (w *Worker) sweepLinger(fd int, cs *connState, now int64) {
 	if !cs.recvArmed && cs.lingerBytes < lingerMaxBytes {
 		_ = w.prepareRecv(cs, cs.buf)

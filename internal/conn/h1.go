@@ -416,6 +416,18 @@ type H1State struct {
 	// runs ProcessH1 (the loop thread for a conn the loop parses).
 	CloseAfter bool
 
+	// HandlerCloseStays, set by an engine before the first request, keeps a
+	// handler's own Connection: close from ending the connection: the response
+	// is sent with the handler's header, as before celeris#1695, and the
+	// connection stays open for the client to close. io_uring sets it for a
+	// fixed-file conn (CELERIS_IOURING_FIXED_FILES=1), whose lingering close
+	// cannot measure delivery (no descriptor for TIOCOUTQ): ending it there
+	// would add a truncation the engine did not have. A delivery-measured
+	// linger for fixed files is celeris#1699. Shutdown and the request's own
+	// close still end the connection. Declared beside CloseAfter, in its
+	// padding.
+	HandlerCloseStays bool
+
 	// Shutdown, set by the native engines (epoll, io_uring) to their flag of a
 	// shutdown that has begun (celeris#884, celeris#885), is CloseAfter's
 	// engine-wide twin: once it is up, every final HTTP/1 response (status 200
@@ -1540,6 +1552,7 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 		rw.write = write
 		rw.hijackFn = state.HijackFn
 		rw.shutdown = state.Shutdown
+		rw.handlerCloseStays = state.HandlerCloseStays
 	}
 	rw.keepAlive = req.KeepAlive
 	rw.isHEAD = req.Method == "HEAD"

@@ -2835,13 +2835,14 @@ jobs:
         run: |
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
-          repros='TestLingerServerCloseLargeBody1695 TestLingerServerCloseSmallBody1695 TestLingerShutdownMidDownload1695 TestLingerByteBoundWaitsForDelivery1695 TestLingerErrorAnswers1695'
+          repros=(TestLingerServerCloseLargeBody1695 TestLingerServerCloseSmallBody1695 TestLingerShutdownMidDownload1695 TestLingerByteBoundWaitsForDelivery1695 TestLingerErrorAnswers1695)
+          run=$(IFS='|'; echo "${repros[*]}")
           # No -v: a failing test's messages follow its FAIL line, indented under it.
-          if go test -tags celeris_nolinger -count=1 -timeout=600s -run "^($(echo $repros | tr ' ' '|'))\$" ./test/server/ > control.log 2>&1; then
+          if go test -tags celeris_nolinger -count=1 -timeout=600s -run "^(${run})\$" ./test/server/ > control.log 2>&1; then
             echo "the repro tests passed with the linger switched off: they do not see the truncation"
             exit 1
           fi
-          cat control.log | head -400
+          head -400 control.log
           cat > check.awk <<'AWK'
           function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
           {
@@ -2853,9 +2854,10 @@ jobs:
           END { print (!seen ? "missing" : (found ? "ok" : "noreason")) }
           AWK
           bad=0
-          for t in $repros; do
+          for t in "${repros[@]}"; do
             for e in epoll io_uring adaptive; do
-              got=$(awk -v name="$t/$e" -v reason='body bytes|stream ended with|answered with a reset' -f check.awk control.log)
+              # A cut by a reset only: a timeout, or a clean end, is no reason.
+              got=$(awk -v name="$t/$e" -v reason='(body bytes, then|stream ended with) .*(connection reset|broken pipe)|answered with a reset' -f check.awk control.log)
               echo "control: $t/$e: $got"
               if [ "$got" != ok ]; then bad=1; fi
             done

@@ -1175,8 +1175,13 @@ func (l *Loop) onPeerHalfClose(fd int) {
 	}
 	cs := l.conns[fd]
 	if cs != nil && cs.linger == lingerActive {
-		// The peer's FIN ends a lingering close (celeris#1695).
-		l.endLinger(cs)
+		// The peer's FIN ends a lingering close (celeris#1695), unless the
+		// conn has stopped reading at the byte bound with its response still
+		// queued: its unread bytes would make the close a reset that cuts the
+		// response. lingerStep ends it once delivered, or by the clock.
+		if !lingerHolds(cs) {
+			l.endLinger(cs)
+		}
 		return
 	}
 	if cs == nil || cs.detachClosed || cs.asyncClosed.Load() {
@@ -5640,8 +5645,12 @@ func (l *Loop) closeConnAfter(fd int, drained bool) {
 	}
 	if cs.linger == lingerActive {
 		// The second close of a lingering conn is its real one (celeris#1695):
-		// its protocol state was torn down when the linger began.
-		l.endLinger(cs)
+		// its protocol state was torn down when the linger began. Not while it
+		// holds (lingerHolds: the EPOLLHUP of a peer's FIN after the byte
+		// bound, with the response still queued); lingerStep ends it.
+		if !lingerHolds(cs) {
+			l.endLinger(cs)
+		}
 		return
 	}
 	detached := cs.detachMu != nil

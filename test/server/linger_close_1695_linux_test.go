@@ -215,7 +215,9 @@ func readWholeThenEOF1695(t *testing.T, br *bufio.Reader, want int) string {
 	n, err := io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if err != nil || resp.StatusCode != http.StatusOK || n != int64(want) {
-		t.Fatalf("status %d, %d of %d body bytes, then %v (a reset is the truncation the linger prevents)", resp.StatusCode, n, want, err)
+		// The message names the error as it is: the CI control step tells a cut
+		// by a reset ("connection reset", "broken pipe") from any other.
+		t.Fatalf("status %d, %d of %d body bytes, then %v", resp.StatusCode, n, want, err)
 	}
 	rest, err := io.ReadAll(br)
 	if err != nil {
@@ -702,42 +704,71 @@ func TestLingerNotForClientClose1695(t *testing.T) {
 func TestLingerByteBoundWaitsForDelivery1695(t *testing.T) {
 	lingerEngineRun1695(t, func(t *testing.T, eng celeris.EngineType) {
 		addr := startServer421(t, eng, lingerRoutes1695(false))
-		c := dialSmallRcvBuf1695(t, addr)
-		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
-		if _, err := io.WriteString(c, "GET /big-close HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
-			t.Fatal(err)
-		}
-		br := bufio.NewReaderSize(slowReaderLinger1695{c}, 16<<10)
-		if _, err := br.Peek(1); err != nil {
-			t.Fatalf("first byte: %v", err)
-		}
-		// More than 1 MiB, written while the body is read: the writes stall
-		// once the server reads no more, and give up at the stop.
-		quit, sent := make(chan struct{}), make(chan int, 1)
-		go func() {
-			chunk := bytes.Repeat([]byte("x"), 64<<10)
-			n := 0
-			for n < 2<<20 {
-				select {
-				case <-quit:
+		// flood: more than 1 MiB, written while the body is read; the writes
+		// stall once the server reads no more, and give up at the stop.
+		// half-close: a little more than the byte bound, then the client's FIN
+		// (shutdown of its write side) while the body is still being read
+		// slowly: the FIN must not end the linger while the response is queued.
+		for _, tc := range []struct {
+			name     string
+			total    int
+			halfDone bool
+			pause    time.Duration
+		}{
+			{"flood", 2 << 20, false, time.Millisecond},
+			{"half-close", 256<<10 + 32<<10, true, 5 * time.Millisecond},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := dialSmallRcvBuf1695(t, addr)
+				_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+				if _, err := io.WriteString(c, "GET /big-close HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				br := bufio.NewReaderSize(pacedReader1695{c, tc.pause}, 16<<10)
+				if _, err := br.Peek(1); err != nil {
+					t.Fatalf("first byte: %v", err)
+				}
+				quit, sent := make(chan struct{}), make(chan int, 1)
+				go func() {
+					chunk := bytes.Repeat([]byte("x"), 32<<10)
+					n := 0
+					for n < tc.total {
+						select {
+						case <-quit:
+							sent <- n
+							return
+						default:
+						}
+						_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+						k, err := c.Write(chunk[:min(len(chunk), tc.total-n)])
+						n += k
+						if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+							break
+						}
+					}
+					if tc.halfDone && n >= tc.total {
+						_ = c.CloseWrite()
+					}
+					<-quit
 					sent <- n
-					return
-				default:
-				}
-				_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-				k, err := c.Write(chunk)
-				n += k
-				if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-					break
-				}
-			}
-			<-quit
-			sent <- n
-		}()
-		readWholeThenEOF1695(t, br, lingerBody1695)
-		close(quit)
-		t.Logf("the client sent %d bytes while it read", <-sent)
+				}()
+				readWholeThenEOF1695(t, br, lingerBody1695)
+				close(quit)
+				t.Logf("the client sent %d bytes while it read", <-sent)
+			})
+		}
 	})
+}
+
+// pacedReader1695 is slowReaderLinger1695 with its pause given.
+type pacedReader1695 struct {
+	c     net.Conn
+	pause time.Duration
+}
+
+func (r pacedReader1695) Read(p []byte) (int, error) {
+	time.Sleep(r.pause)
+	return r.c.Read(p[:min(len(p), 16<<10)])
 }
 
 // TestLingerErrorAnswers1695: a 413 (body too large) and a 417 (expectation

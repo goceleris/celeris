@@ -3575,6 +3575,9 @@ func (w *Worker) initProtocol(cs *connState) {
 		// close-after, as the conns the gate has met are (celeris#1104).
 		cs.h1State.CloseAfter = w.refuseRecv
 		cs.h1State.Shutdown = w.shutdownBegun
+		// Fixed-file mode: a handler's Connection: close keeps the conn open
+		// (celeris#1695; the delivery-measured linger it needs is celeris#1699).
+		cs.h1State.HandlerCloseStays = cs.fixedFile
 		cs.h1State.RemoteAddr = cs.remoteAddr
 		cs.h1State.MaxRequestBodySize = w.cfg.MaxRequestBodySize
 		cs.h1State.OnExpectContinue = w.cfg.OnExpectContinue

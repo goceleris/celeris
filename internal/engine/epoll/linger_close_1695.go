@@ -148,6 +148,20 @@ func (l *Loop) lingerStep(cs *connState, now int64) (done bool, next int64) {
 	return false, now + lingerPollNanos
 }
 
+// lingerHolds reports whether a lingering conn must not be closed on an event
+// (the peer's FIN, a hang-up): it has stopped reading at the byte bound, so
+// bytes may be unread, and its send queue still holds the response, which a
+// close with bytes unread would reset. The sweep's lingerStep ends such a conn
+// once the queue is empty, or by the closing drain's clock. An ioctl that fails
+// says no: the socket is gone. Cold: called on those events only.
+func lingerHolds(cs *connState) bool {
+	if cs.closePending < lingerMaxBytes {
+		return false
+	}
+	q, err := unix.IoctlGetInt(cs.fd, unix.TIOCOUTQ)
+	return err == nil && q > 0
+}
+
 // lingerDiscard reads and discards what the peer of a lingering conn has sent,
 // into the conn's own read buffer (no request is parsed on it any more), until
 // the socket has nothing more or lingerMaxBytes have been discarded in all,
@@ -268,12 +282,15 @@ func (l *Loop) lingerAtShutdown(drainStart time.Time) {
 		wait = max(min(wait, shutdownSendDrainPoll), time.Millisecond)
 		fds = fds[:0]
 		for _, cs := range held {
-			ev := int16(unix.POLLIN | unix.POLLRDHUP)
 			if cs.closePending >= lingerMaxBytes {
-				ev = unix.POLLRDHUP // read no more: its unread bytes would wake the poll at once
+				// Read no more: its unread bytes, and a FIN behind them, would
+				// wake the poll at once and spin it. It is looked at at its next
+				// look (wait), which lingerStep returned.
+				continue
 			}
-			fds = append(fds, unix.PollFd{Fd: int32(cs.fd), Events: ev})
+			fds = append(fds, unix.PollFd{Fd: int32(cs.fd), Events: unix.POLLIN | unix.POLLRDHUP})
 		}
+		// With no fd the poll is a sleep until the next look.
 		if _, err := unix.Poll(fds, int(wait/time.Millisecond)); err != nil && err != unix.EINTR {
 			return
 		}

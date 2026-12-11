@@ -190,6 +190,11 @@ type h1ResponseAdapter struct {
 	werr      error
 	keepAlive bool
 	isHEAD    bool
+	// handlerCloseStays: a handler's Connection: close does not end the
+	// connection (H1State.HandlerCloseStays, io_uring's fixed-file mode,
+	// celeris#1695/#1699). Read only when the header scan says close. In the
+	// padding before shutdown.
+	handlerCloseStays bool
 	// shutdown is H1State.Shutdown, wired once with the write hook: a final
 	// response (status 200 and up) written while it is up says
 	// Connection: close and clears keepAlive, which handleH1Request turns into
@@ -307,7 +312,7 @@ func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if status < 200 {
 		return false
 	}
-	if sd := a.shutdown; (sd != nil && sd.Load()) || h1HeadersSayClose(headers) {
+	if sd := a.shutdown; (sd != nil && sd.Load()) || (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
 		a.keepAlive = false
 		return true
 	}
