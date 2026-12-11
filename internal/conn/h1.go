@@ -1546,9 +1546,10 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 		}
 		return err
 	}
-	// A response written once the engine's shutdown had begun said
-	// Connection: close and cleared rw.keepAlive (closing): the connection ends
-	// after it, whatever the request asked for. This is the decision CloseAfter
+	// A response written once the engine's shutdown had begun, or one whose
+	// handler set Connection: close (celeris#1695), said Connection: close and
+	// cleared rw.keepAlive (closing): the connection ends after it, whatever the
+	// request asked for. For the shutdown this is the decision CloseAfter
 	// makes at the start of a request, taken where the response is written, for
 	// the handler that was already running when Shutdown began. ProcessH1 reads
 	// req.KeepAlive after every handler (errConnectionClose), and drops the
