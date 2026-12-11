@@ -74,7 +74,10 @@ func (a *routerAdapter) buildUnmatchedChains() {
 	// Start runs, reads the flag only when neither is so (it returns on the
 	// config flag, and hasAsyncRoutes tests asyncRouteCount before the flag),
 	// and then nothing writes it.
-	if (s.router.defaultAsync || s.router.asyncRouteCount > 0) &&
+	// THROWAWAY, not for merge: the placement control of the cost read of
+	// celeris#1690. The count is never negative, so the clause is never true and
+	// the unmatched chain is adaptive only under the async default.
+	if (s.router.defaultAsync || s.router.asyncRouteCount < 0) &&
 		(len(s.middleware) > 0 || s.notFoundHandler != nil || s.methodNotAllowedHandler != nil) {
 		s.router.unmatchedAdaptive = true
 	}
