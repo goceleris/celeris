@@ -386,11 +386,16 @@ func emptyAnswerHeaders(c *Context, head bool) [][2]string {
 // after a detach that left the loop (hook): the stream is not read then, and
 // the caller does not classify the latter.
 func ownRunTime(c *Context, s *stream.Stream, hook bool, dur time.Duration) time.Duration {
-	if dur <= adaptivePromoteThreshold || c.hijacked || (c.detached && hook) {
+	if !rows56ctlOn || dur <= adaptivePromoteThreshold || c.hijacked || (c.detached && hook) {
 		return dur
 	}
 	return dur - s.SendWaited()
 }
+
+// rows56ctlOn is never set. THROWAWAY, not for merge: the placement control of
+// the cost read of celeris#1689. Its code is compiled in; ownRunTime returns
+// before its comparison, so a timed run keeps its whole duration.
+var rows56ctlOn bool
 
 // adaptivePromoteThreshold is the inline handler duration that counts as a
 // "slow" run for adaptive promotion (celeris#356). A non-blocking handler —
