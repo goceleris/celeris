@@ -40,13 +40,13 @@ func createEngine(cfg resource.Config, handler stream.Handler, cpuMon cpumon.Mon
 }
 
 // checkNativeListener refuses a listener that the epoll, io_uring and adaptive
-// engines cannot serve as given (celeris#1682). Those engines take only the
-// listener's address, close it and bind TCP sockets of their own; they never
-// call its Accept. Whatever another listener type does with a connection would
-// be dropped without an error, so that the port of a tls.NewListener would be
-// served without TLS. The check is for *net.TCPListener exactly: a type that
-// embeds one is refused too, since an Accept of its own would never run. A nil
-// ln means no listener was supplied.
+// engines cannot serve as given (celeris#1682). Those engines serve the raw TCP
+// socket only: they take the listener's address, close it and bind sockets of
+// their own, and never call its Accept. Whatever another listener type does
+// with a connection would be dropped without an error, so that the port of a
+// tls.NewListener would be served without TLS. The check is for
+// *net.TCPListener exactly: a type that embeds one is refused too, since an
+// Accept of its own would never run. A nil ln means no listener was supplied.
 func checkNativeListener(e engine.EngineType, ln net.Listener) error {
 	if ln == nil {
 		return nil
@@ -54,9 +54,8 @@ func checkNativeListener(e engine.EngineType, ln net.Listener) error {
 	if _, ok := ln.(*net.TCPListener); ok {
 		return nil
 	}
-	return fmt.Errorf("celeris: the %s engine cannot serve a listener of type %T: it needs a TCP listener "+
-		"of type *net.TCPListener, as net.Listen returns, because it takes only the listener's address "+
-		"and binds sockets of its own, so TLS or anything else this listener does with a connection "+
-		"would be lost; use Config.Engine: celeris.Std to serve this listener, or terminate TLS in "+
-		"front of the server", e, ln)
+	return fmt.Errorf("celeris: the %s engine cannot serve a listener of type %T: it serves the raw TCP "+
+		"socket only, so TLS or anything else this listener does with a connection would be dropped; "+
+		"use Config.Engine: celeris.Std to serve this listener, or pass a *net.TCPListener, as "+
+		"net.Listen returns, and terminate TLS in front of the server", e, ln)
 }

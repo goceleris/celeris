@@ -1330,9 +1330,10 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // Which listeners: the std engine serves any [net.Listener], wrappers
 // included, so a listener from [crypto/tls.NewListener] gives HTTPS. The
 // epoll, io_uring and adaptive engines (adaptive is the default on Linux)
-// accept only a *[net.TCPListener], the type [net.Listen] returns for TCP:
-// they take its address and never call its Accept. Any other type (a TLS
-// listener, a connection limit or PROXY protocol wrapper, a type that embeds
+// serve the raw TCP socket only, and accept only a *[net.TCPListener], the
+// type [net.Listen] and [net.FileListener] return for TCP: they take its
+// address and never call its Accept. Any other type (a TLS listener, a
+// connection limit or PROXY protocol wrapper, a type that embeds
 // *net.TCPListener, a unix socket) is refused before the server starts, with
 // an error that names the type, and the listener is closed. Socket options set
 // on a *net.TCPListener are not carried over to the engine's own sockets.
