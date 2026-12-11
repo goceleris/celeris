@@ -452,17 +452,52 @@ func (s *H1State) CurrentRoute() (method, path string) {
 	return s.req.Method, s.req.Path
 }
 
-// UpdateWriteFn replaces the response adapter's write function. Called by
-// OnDetach to route StreamWriter writes through the mutex-guarded writeFn.
+// UpdateWriteFn is HoldStream, SwitchStreamHooks (keeping the query) and
+// ReleaseStream in one call, for tests: the engines' OnDetach takes the three
+// steps itself.
 func (s *H1State) UpdateWriteFn(fn func([]byte)) {
-	s.rw.write = fn
-	// The stream is detached from here on: its writer lives as long as the
-	// connection, so it keeps a small chunk scratch at most (a broadcast of one
-	// large event must not pin a large buffer on every connection).
-	s.rw.scratchDetached = true
-	if cap(s.rw.chunkBuf) > chunkScratchKeep {
-		s.rw.chunkBuf = nil
-	}
+	s.rw.holdStream()
+	s.rw.switchStream(fn, s.rw.writeErr) // read under the hold
+	s.rw.releaseStream(true)
+}
+
+// HoldStream is the first of the three steps an engine's OnDetach takes on the
+// response adapter (HoldStream, SwitchStreamHooks, ReleaseStream), so that a
+// goroutine that took the StreamWriter and was already inside WriteHeader,
+// Write, Flush or Close when the handler called Detach is ordered against it
+// (#1577). From the call on, no new StreamWriter call starts on the pre-Detach
+// side (a call that arrives waits), and it returns once the calls already inside
+// have left. From then on nothing reads the connection's state through the pre-Detach
+// write hook or query, so the hook may change it. The wait ends because what a
+// call holds it off for cannot park: before Detach a call runs the adapter's own
+// code, the engine's write hook (an append to the send buffer; on epoll also a
+// read of a staged sendfile's file) and the engine's non-detached query (a few
+// loads); no lock, channel or socket call is on that path.
+func (s *H1State) HoldStream() {
+	s.rw.holdStream()
+}
+
+// SwitchStreamHooks installs write, the detached write hook, and q, the detached
+// write-error query, with the chunk scratch trimmed, in one step. It is for a
+// holder of HoldStream (the roll-back of a Detach that panicked calls it to put
+// the old hook and query back).
+func (s *H1State) SwitchStreamHooks(write func([]byte), q WriteErrQuery) {
+	s.rw.switchStream(write, q)
+}
+
+// ReleaseStream ends HoldStream: detached true lets the calls go on, and every
+// later one, on the hook SwitchStreamHooks installed, with neither a count nor a
+// wait; false (a Detach that panicked and was rolled back) opens the pre-Detach
+// side again.
+func (s *H1State) ReleaseStream(detached bool) {
+	s.rw.releaseStream(detached)
+}
+
+// SwapStreamHooks is HoldStream, SwitchStreamHooks and ReleaseStream in one call.
+func (s *H1State) SwapStreamHooks(write func([]byte), q WriteErrQuery, detached bool) {
+	s.rw.holdStream()
+	s.rw.switchStream(write, q)
+	s.rw.releaseStream(detached)
 }
 
 // WriteErrQuery is the engine's write-error query for an HTTP/1 streaming
@@ -486,8 +521,10 @@ type WriteErrQuery interface {
 // HTTP/2 writer). WriteHeader, Write and Close ask it with the size of what
 // they are about to stage, before they stage it, and every call asks it again
 // after the hook; the call returns what it reports and the adapter drops the
-// rest of that response's writes. Detach swaps in
-// the detached query with the write hook (UpdateWriteFn). nil removes it.
+// rest of that response's writes. nil removes it. It is for the engine's setup of
+// a connection, before a handler runs: Detach switches the query with the write
+// hook, under a hold that excludes a StreamWriter call in flight
+// (HoldStream, SwitchStreamHooks).
 func (s *H1State) SetWriteErrQuery(q WriteErrQuery) {
 	s.rw.writeErr = q
 }
@@ -1472,7 +1509,10 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 	// across requests on the same connection (write is the engine's
 	// per-conn writeFn closure, hijackFn is set once at initProtocol), so
 	// wire them on the first request and skip the re-assignment after.
-	// UpdateWriteFn handles the rare detach swap if it happens.
+	// Detach's switch (H1State.SwitchStreamHooks) replaces write when a
+	// handler detaches. The stream gate is not reset here: it is the
+	// connection's, and after a rolled-back Detach it holds only the counts of
+	// calls in flight, which those calls give back.
 	rw := &state.rw
 	if rw.write == nil {
 		rw.write = write
