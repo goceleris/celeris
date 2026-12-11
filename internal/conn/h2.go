@@ -336,8 +336,11 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	// The common block has no such field, and then no field is looked at
 	// again. A field a connection value names is only possible with one.
 	filter := false
+	// THROWAWAY, not for merge: the placement control of the cost read of
+	// celeris#1697. A field name is never empty, so connectionSpecific is
+	// compiled in and never called, and filter stays false.
 	for _, h := range headers {
-		if connectionSpecific(h[0], h[1]) {
+		if len(h[0]) == 0 && connectionSpecific(h[0], h[1]) {
 			filter = true
 			break
 		}
