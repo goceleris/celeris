@@ -1,0 +1,47 @@
+name: mut1704-20261212
+# THROWAWAY (12 Dec 2026, the lead; coordinator msg_f6d9c53ce76b point 1): the two #1704 tests on the fix head (must PASS) and on the fix head with ONLY readOnWhatTheDrainTook made a no-op (must FAIL behaviourally). Never merged.
+on:
+  push:
+    branches: [ab/mut1704-20261212]
+permissions:
+  contents: read
+jobs:
+  mutant:
+    name: mutant (logic off)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: the two tests, race, the CI step's memlock (no prlimit), 3 runs
+        shell: bash
+        run: |
+          set +e
+          git log -1 --format='head %h %s'; grep -n 'mutant1704' internal/engine/iouring/shutdown_drain_1589.go
+          echo "memlock (KiB): $(ulimit -l)"
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=3 -timeout=600s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ 2>&1 | tee /tmp/mut.log | grep -E '^(=== RUN|--- (PASS|FAIL|SKIP)|\s+--- |FAIL|ok|PASS)|shutdown_linger_accept_1589|panic' | cut -c1-300
+          echo "TALLY mutant: PASS=$(grep -cE '^--- PASS' /tmp/mut.log) FAIL=$(grep -cE '^--- FAIL' /tmp/mut.log) SKIP=$(grep -cE -- '--- SKIP' /tmp/mut.log)"
+  fixhead:
+    name: fix head c0519c9a (logic on)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: c0519c9afe4f5adac372b901db0a403f3e58a0c8
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: the two tests, race, the CI step's memlock (no prlimit), 3 runs
+        shell: bash
+        run: |
+          set +e
+          git log -1 --format='head %h %s'
+          echo "memlock (KiB): $(ulimit -l)"
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=3 -timeout=600s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ 2>&1 | tee /tmp/fix.log | grep -E '^(=== RUN|--- (PASS|FAIL|SKIP)|\s+--- |FAIL|ok|PASS)|shutdown_linger_accept_1589|panic' | cut -c1-300
+          echo "TALLY fix: PASS=$(grep -cE '^--- PASS' /tmp/fix.log) FAIL=$(grep -cE '^--- FAIL' /tmp/fix.log) SKIP=$(grep -cE -- '--- SKIP' /tmp/fix.log)"
