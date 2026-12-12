@@ -92,6 +92,13 @@ func (l *Loop) endH1Verdict(cs *connState, err error) {
 	if cs.h1State != nil && cs.h1State.OnError != nil {
 		cs.h1State.OnError(err)
 	}
+	// A close the server decided after a response it queued (the handler's
+	// Connection: close, the shutdown, an error answer) lingers once that
+	// response has gone to the kernel (celeris#1695); a lost response
+	// (writeRefused) does not.
+	if h := cs.h1State; h != nil && h.EndedByServer() && !cs.writeRefused {
+		cs.linger = lingerOwed
+	}
 	if mu := cs.detachMu; mu != nil {
 		mu.Unlock()
 	}

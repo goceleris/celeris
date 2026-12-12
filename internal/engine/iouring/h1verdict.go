@@ -97,9 +97,31 @@ func (w *Worker) endH1Verdict(cs *connState, fd int, err error) {
 		if cs.h1State != nil && cs.h1State.OnError != nil {
 			cs.h1State.OnError(err)
 		}
+		if h := cs.h1State; h != nil && h.EndedByServer() && !cs.writeRefused {
+			cs.linger = lingerOwed // celeris#1695
+		}
 		mu.Unlock()
 	} else {
 		_ = w.flushSend(cs)
+		if h := cs.h1State; h != nil && h.EndedByServer() && !cs.writeRefused {
+			cs.linger = lingerOwed // celeris#1695
+		}
 	}
 	w.closeConn(fd)
+}
+
+// noteServerClose is the dispatch goroutine's verdict, read on the worker when
+// the goroutine hands back a conn it ended (asyncClosed): a close the server
+// decided after a response lingers (celeris#1695). The flag and writeRefused
+// are the goroutine's, written under detachMu, so they are read under it; a
+// lock still held (a guarded write) leaves the close as it was.
+func (w *Worker) noteServerClose(cs *connState) {
+	mu := cs.detachMu
+	if mu == nil || !mu.TryLock() {
+		return
+	}
+	if h := cs.h1State; h != nil && h.EndedByServer() && !cs.writeRefused {
+		cs.linger = lingerOwed
+	}
+	mu.Unlock()
 }
