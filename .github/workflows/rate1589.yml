@@ -1,0 +1,68 @@
+name: rate1589-20261212
+# THROWAWAY (12 Dec 2026, the lead; coordinator msg_bf8d0f0a3a3a): rate of the #1589 restart loss on io_uring,
+# main 31f74b49 (with #1698) against fa84ca09 (its parent), interleaved in one job, same runner.
+# Never merged; the branch ab/rate1589-20261212 is deleted by nobody (nothing is removed without the owner).
+on:
+  push:
+    branches: [ab/rate1589-20261212]
+permissions:
+  contents: read
+jobs:
+  rate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: build both test binaries (race, as the CI step)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add /tmp/with 31f74b490e4de8d7510d2a0debd81bb782cfc992
+          git worktree add /tmp/without fa84ca09c98ee67106c0fa066fa2a39fb75445f6
+          for s in with without; do
+            ( cd /tmp/$s && go test -race -c -o /tmp/$s.test . && git log -1 --format="$s: %h %s" )
+          done
+      - name: interleaved runs of TestNativeRestartWithReusePort1589/io_uring
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+          CELERIS_1589_RESTART_ROUNDS: "5"
+          PAIRS: "40"
+        run: |
+          set -uo pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l); kernel $(uname -r)"
+          one() { # side index
+            side=$1; i=$2
+            ( cd /tmp/$side && timeout 300 /tmp/$side.test -test.run '^TestNativeRestartWithReusePort1589$/^io_uring$' -test.count=1 -test.v -test.timeout=280s ) > /tmp/run-$side-$i.log 2>&1
+            rc=$?
+            fm=$(grep -cE -- '--- FAIL: TestNativeRestartWithReusePort1589/io_uring/main' /tmp/run-$side-$i.log || true)
+            fb=$(grep -cE -- '--- FAIL: TestNativeRestartWithReusePort1589/io_uring/both' /tmp/run-$side-$i.log || true)
+            sk=$(grep -cE -- '--- SKIP' /tmp/run-$side-$i.log || true)
+            lost=$(grep -E 'restart TOTAL: engine=io_uring' /tmp/run-$side-$i.log | grep -oE 'new_lost=[0-9]+' | tr '\n' ' ')
+            echo "RESULT shard=${{ matrix.shard }} side=$side i=$i rc=$rc fail_main=$fm fail_both=$fb skip=$sk $lost"
+            if [ "$rc" != 0 ]; then grep -E 'restart_1589_linux_test.go:(434|458|470)|FAIL|panic' /tmp/run-$side-$i.log | cut -c1-700 | head -20; fi
+          }
+          for i in $(seq 1 "$PAIRS"); do
+            if [ $((i % 2)) = 1 ]; then one with $i; one without $i; else one without $i; one with $i; fi
+          done > /tmp/results.txt 2>&1
+          cat /tmp/results.txt
+          for side in with without; do
+            n=$(grep -c "side=$side " /tmp/results.txt || true)
+            bad=$(grep "side=$side " /tmp/results.txt | grep -cvE 'rc=0 fail_main=0 fail_both=0' || true)
+            badboth=$(grep "side=$side " /tmp/results.txt | grep -cvE 'fail_both=0' || true)
+            badmain=$(grep "side=$side " /tmp/results.txt | grep -cvE 'fail_main=0' || true)
+            echo "SUMMARY shard=${{ matrix.shard }} side=$side runs=$n failing_runs=$bad io_uring/both_fail=$badboth io_uring/main_fail=$badmain"
+            echo "SUMMARY shard=${{ matrix.shard }} side=$side runs=$n failing_runs=$bad both_fail=$badboth main_fail=$badmain" >> "$GITHUB_STEP_SUMMARY"
+          done
