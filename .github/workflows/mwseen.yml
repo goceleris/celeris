@@ -1,0 +1,256 @@
+# Throwaway: runs the sentence "middleware added with Server.Use runs for every
+# request, including one that matches no route: a 404, a 405 and the automatic
+# OPTIONS answer" on main and, for contrast, on v1.5.11. Push-triggered on the
+# throwaway branch only; never merged. The test file is written out below, so
+# the branch is main plus this one file.
+name: mwseen
+
+on:
+  push:
+    branches: [ab/mwseen-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  mwseen:
+    name: mwseen ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main-bb0ca9d2
+            sha: bb0ca9d2398dd922623c3b5d35236f339379a2d4
+          - name: tag-1ff8feb4
+            sha: 1ff8feb48f3b7780ed3fb5bfb994cd587509b075
+    steps:
+      - name: Checkout the ref under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+
+      - name: Write the test file into the tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > mwseen_linux_test.go <<'MWSEEN_EOF'
+          //go:build linux
+
+          package celeris_test
+
+          import (
+          	"context"
+          	"errors"
+          	"fmt"
+          	"io"
+          	"net"
+          	"net/http"
+          	"strings"
+          	"sync"
+          	"syscall"
+          	"testing"
+          	"time"
+
+          	"github.com/goceleris/celeris"
+          )
+
+          // TestGlobalMiddlewareSeesUnmatched runs the sentence "middleware added with
+          // Server.Use runs for every request, including one that matches no route: a
+          // 404, a 405 and the automatic OPTIONS answer". One counting middleware (it
+          // stands for any auth, rate-limit, logging or metrics middleware) records the
+          // method, the path and, after c.Next(), the response status of every request
+          // it sees. Four requests are sent with a plain net/http client: GET /nope
+          // (no route), POST /ping (a route exists for GET only), OPTIONS /ping (the
+          // automatic OPTIONS answer) and, for contrast, GET /ping. It runs on each
+          // engine that starts here (epoll and std) and prints what it saw. It fails
+          // only when the setup does not work, never on what the middleware saw.
+          func TestGlobalMiddlewareSeesUnmatched(t *testing.T) {
+          	for _, e := range []struct {
+          		name string
+          		typ  celeris.EngineType
+          	}{
+          		{"epoll", celeris.Epoll},
+          		{"std", celeris.Std},
+          	} {
+          		t.Run(e.name, func(t *testing.T) { mwSeenOnce(t, e.name, e.typ) })
+          	}
+          }
+
+          type mwRecord struct {
+          	method, path string
+          	status       int
+          	err          string
+          }
+
+          func (r mwRecord) String() string {
+          	if r.err != "" {
+          		return fmt.Sprintf("{%s %s %d err=%s}", r.method, r.path, r.status, r.err)
+          	}
+          	return fmt.Sprintf("{%s %s %d}", r.method, r.path, r.status)
+          }
+
+          // mwDialRetry dials addr, retrying on connection refused for up to 3 s. The
+          // native engines close the listener they are given and rebind it with
+          // SO_REUSEPORT, so for a moment after start nothing listens on the address.
+          func mwDialRetry(addr string) (net.Conn, error) {
+          	deadline := time.Now().Add(3 * time.Second)
+          	for {
+          		nc, err := net.DialTimeout("tcp", addr, 3*time.Second)
+          		if err == nil {
+          			return nc, nil
+          		}
+          		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+          			return nil, err
+          		}
+          		time.Sleep(20 * time.Millisecond)
+          	}
+          }
+
+          func mwSeenOnce(t *testing.T, name string, typ celeris.EngineType) {
+          	var (
+          		mu  sync.Mutex
+          		rec []mwRecord
+          	)
+          	s := celeris.New(celeris.Config{Engine: typ, Workers: 2})
+          	s.Use(func(c *celeris.Context) error {
+          		r := mwRecord{method: c.Method(), path: c.Path()}
+          		err := c.Next()
+          		r.status = c.StatusCode()
+          		if err != nil {
+          			r.err = err.Error()
+          		}
+          		mu.Lock()
+          		rec = append(rec, r)
+          		mu.Unlock()
+          		return err
+          	})
+          	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "pong") })
+
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		t.Fatalf("%s: listen: %v", name, err)
+          	}
+          	addr := ln.Addr().String()
+          	serveErr := make(chan error, 1)
+          	go func() { serveErr <- s.StartWithListener(ln) }()
+          	defer func() {
+          		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+          		defer cancel()
+          		if err := s.Shutdown(ctx); err != nil {
+          			t.Logf("%s: shutdown: %v", name, err)
+          		}
+          		select {
+          		case err := <-serveErr:
+          			t.Logf("%s: Start returned: %v", name, err)
+          		case <-time.After(10 * time.Second):
+          			t.Logf("%s: observation: Start did not return within 10 s of Shutdown", name)
+          		}
+          	}()
+
+          	client := &http.Client{
+          		Timeout: 5 * time.Second,
+          		Transport: &http.Transport{
+          			DisableKeepAlives: true,
+          			DialContext: func(_ context.Context, _, a string) (net.Conn, error) {
+          				return mwDialRetry(a)
+          			},
+          		},
+          	}
+          	base := "http://" + addr
+
+          	// Readiness: GET /ping answers 200 pong (a fresh connection each try).
+          	ready := false
+          	var last error
+          	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+          		resp, err := client.Get(base + "/ping")
+          		if err != nil {
+          			last = err
+          			continue
+          		}
+          		b, _ := io.ReadAll(resp.Body)
+          		_ = resp.Body.Close()
+          		if resp.StatusCode == 200 && string(b) == "pong" {
+          			ready = true
+          			break
+          		}
+          		last = fmt.Errorf("probe answered %d %q", resp.StatusCode, b)
+          	}
+          	if !ready {
+          		t.Fatalf("%s: not ready after 10 s: %v", name, last)
+          	}
+          	mu.Lock()
+          	rec = nil // the probes are not part of the answer
+          	mu.Unlock()
+
+          	do := func(method, path string) (int, http.Header) {
+          		req, err := http.NewRequest(method, base+path, nil)
+          		if err != nil {
+          			t.Fatalf("%s: %s %s: %v", name, method, path, err)
+          		}
+          		resp, err := client.Do(req)
+          		if err != nil {
+          			t.Fatalf("%s: %s %s: %v", name, method, path, err)
+          		}
+          		_, _ = io.Copy(io.Discard, resp.Body)
+          		_ = resp.Body.Close()
+          		return resp.StatusCode, resp.Header
+          	}
+          	c404, _ := do("GET", "/nope")
+          	c405, h405 := do("POST", "/ping")
+          	cOpt, hOpt := do("OPTIONS", "/ping")
+          	cOK, _ := do("GET", "/ping")
+
+          	time.Sleep(200 * time.Millisecond)
+          	mu.Lock()
+          	got := append([]mwRecord(nil), rec...)
+          	mu.Unlock()
+          	seen := func(method, path string) bool {
+          		for _, r := range got {
+          			if r.method == method && r.path == path {
+          				return true
+          			}
+          		}
+          		return false
+          	}
+          	t.Logf("MWSEEN %s: 404 seen=%v status=%d | 405 seen=%v status=%d | OPTIONS seen=%v status=%d | matched seen=%v",
+          		name, seen("GET", "/nope"), c404, seen("POST", "/ping"), c405, seen("OPTIONS", "/ping"), cOpt, seen("GET", "/ping"))
+          	parts := make([]string, len(got))
+          	for i, r := range got {
+          		parts[i] = r.String()
+          	}
+          	t.Logf("MWSEEN-DETAIL %s: [%s]", name, strings.Join(parts, ", "))
+          	t.Logf("MWSEEN-HDR %s: 405 Allow=%q | OPTIONS Allow=%q | matched status=%d", name, h405.Get("Allow"), hOpt.Get("Allow"), cOK)
+          }
+          MWSEEN_EOF
+          echo "ref under test: ${{ matrix.name }} $(git rev-parse HEAD)"
+          uname -a
+          echo "nproc: $(nproc)"
+          go version
+
+      - name: TestGlobalMiddlewareSeesUnmatched (epoll and std)
+        shell: bash
+        run: |
+          set +e
+          unset CELERIS_REQUIRE_IOURING_WORKERS
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "kernel: $(uname -r)"
+          go test -race=false -count=1 -timeout=5m -run '^TestGlobalMiddlewareSeesUnmatched$' -v . 2>&1 | tee /tmp/mwseen.log
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### mwseen ${{ matrix.name }} ${{ matrix.sha }}"
+            echo "kernel $(uname -r), go test exit $rc"
+            echo '```'
+            grep -E 'MWSEEN|observation|^(---|===|ok|FAIL|PASS)' /tmp/mwseen.log | grep -v '=== RUN' || echo "no matching line"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
