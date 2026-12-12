@@ -234,7 +234,10 @@ func (s *Server) Pre(middleware ...HandlerFunc) *Server {
 
 // Handle registers a handler for the given HTTP method and path pattern.
 // Use this for non-standard methods (e.g., WebDAV PROPFIND) or when the
-// method is determined at runtime.
+// method is determined at runtime. It panics when the pattern has a repeated
+// slash or a catch-all that is not a whole last segment, or a parameter at a
+// position where a route of the same method has one under another name; see the
+// Routing section of the package documentation.
 func (s *Server) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return s.handle(method, path, handlers...)
 }
@@ -291,8 +294,13 @@ func (s *Server) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods (see
+// [Server.Handle]) panics before any method is registered.
 func (s *Server) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		s.router.checkRoute(method, path)
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = s.handle(method, path, handlers...)
@@ -364,6 +372,9 @@ func (s *Server) OnShutdown(fn func(ctx context.Context)) *Server {
 // not served, and a path to one, or to a symlink that leads to one, is a 404
 // whether or not it exists; the exact segment ".well-known" is served. There is
 // no opt-out here: use middleware/static with Dotfiles: static.DotfilesAllow.
+// A request for a directory (the prefix itself, "/assets/", included) is a 404,
+// whether or not it holds an index.html: Static serves no index file and no
+// listing, which middleware/static does (Config.Index, Config.Browse).
 //
 //	s.Static("/assets", "./public")
 func (s *Server) Static(prefix, root string) *Route {
@@ -1387,10 +1398,25 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // This enables zero-downtime restarts via socket inheritance (e.g., passing
 // the listener FD to a child process via environment variable).
 //
+// Which listeners: the std engine serves any [net.Listener], wrappers
+// included, so a listener from [crypto/tls.NewListener] gives HTTPS. The
+// epoll, io_uring and adaptive engines (adaptive is the default on Linux)
+// serve the raw TCP socket only, and accept only a *[net.TCPListener], the
+// type [net.Listen] and [net.FileListener] return for TCP: they take its
+// address and never call its Accept. Any other type (a TLS listener, a
+// connection limit or PROXY protocol wrapper, a type that embeds
+// *net.TCPListener, a unix socket) is refused before the server starts, with
+// an error that names the type, and the listener is closed. Socket options set
+// on a *net.TCPListener are not carried over to the engine's own sockets.
+//
 // Listener ownership: on the std engine, the supplied listener is used
 // directly. On the native engines (epoll, io_uring), the address is
 // extracted from ln and the listener is closed so the engine workers can
 // rebind their own SO_REUSEPORT sockets bound to the same (host, port).
+// On epoll, io_uring and adaptive the given listener is closed and the engine
+// binds its own sockets, so for a moment the port is unbound and another
+// socket can take it; [Config.Addr] avoids this, since the engine then holds
+// its own port with no such moment.
 // In both cases, the caller must not Accept on or close the supplied
 // listener after calling this function. If the server fails to start before
 // its engine runs (a configuration error or an engine that cannot be
@@ -1400,9 +1426,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 //
 // On the adaptive engine (the default on Linux) the listener goes to whichever
 // sub-engine starts, and a later switch binds the second sub-engine to that
-// same address; ln must therefore be a TCP listener, and the server keeps
-// serving on ln's port across the switch. [Config.Addr] is ignored in favour
-// of ln's address.
+// same address, so the server keeps serving on ln's port across the switch.
+// [Config.Addr] is ignored in favour of ln's address.
 //
 // On the native engines the address is checked after ln is closed, as for
 // [Server.Start]: when another socket still listens on it, the start fails

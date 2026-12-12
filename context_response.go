@@ -1244,7 +1244,7 @@ func (c *Context) serveStaticFile(root, tail string) error {
 		return NewHTTPError(404, "Not Found")
 	}
 	err := c.fileFromDir(root, tail, "", nil, ctxkit.HiddenPath)
-	if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) ||
+	if errors.Is(err, ctxkit.ErrHidden) || errors.Is(err, ctxkit.ErrNotRegular) || errors.Is(err, ctxkit.ErrEscapes) || errors.Is(err, ctxkit.ErrIsDir) ||
 		errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		// a path to a hidden file is a 404 whether or not it exists, and so is a
 		// file that is not there (the raw lstat error was a 500)
@@ -1294,7 +1294,7 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 		return err
 	}
 	if info.IsDir() {
-		return NewHTTPError(400, "invalid file path")
+		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrIsDir)
 	}
 	if !info.Mode().IsRegular() {
 		return errNotRegular()
@@ -1808,6 +1808,12 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // to a [StreamWriter] after Detach: a write that is in flight while Detach runs
 // races with the engine's switch of the write path (celeris#1577).
 //
+// There, a response that is not detached and says Connection: close ends its
+// connection once it has been sent. The connection of a detached stream is
+// closed by its owner, not by that header (celeris#1696). In io_uring's
+// unsupported fixed-files mode the header does not end the connection
+// (celeris#1699).
+//
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the
 // pool until done is called. The connection is the caller's by then, so no
@@ -1900,6 +1906,9 @@ func (c *Context) Detach() (done func()) {
 		// OnDetach, which std leaves nil: EngineSupportsAsyncDetach reads it.
 		if dn, ok := c.stream.ResponseWriter.(stream.DetachNotifier); ok {
 			dn.StreamDetached()
+		} else if dn, ok := c.stream.ResponseWriter.(stream.DetachOnNotifier); ok {
+			// ToHandler's writer (celeris#1615).
+			dn.StreamDetachedOn(c.stream)
 		}
 	}
 	ch := make(chan struct{})

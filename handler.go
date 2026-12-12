@@ -3,7 +3,6 @@ package celeris
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/validation"
 )
 
@@ -544,7 +544,7 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 	// and path are views of the connection's receive buffer, which the engine
 	// reuses for the next request (celeris#732).
 	a.server.logger().Error("handler panic recovered",
-		"error", fmt.Sprint(r),
+		"error", safefmt.Sprint(r),
 		"method", strings.Clone(c.method),
 		"path", strings.Clone(c.path),
 		"stack", string(debug.Stack()),

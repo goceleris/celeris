@@ -182,7 +182,9 @@ func (l *Loop) closeIdleH1(first bool, now int64) int {
 	closed := 0
 	for i := len(l.liveConns) - 1; i >= 0; i-- {
 		cs := l.liveConns[i]
-		if cs.hijacked.Load() {
+		if cs.hijacked.Load() || cs.linger == lingerActive {
+			// A lingering conn (celeris#1695) ends by its own bounds, or in
+			// the shutdown's linger stage.
 			continue
 		}
 		// A conn a dispatch goroutine owns (asyncPromoted: every conn that ever served

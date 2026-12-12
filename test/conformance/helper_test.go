@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 )
@@ -49,25 +51,15 @@ type addrGetter interface {
 	Addr() net.Addr
 }
 
-// freePort returns a free TCP port by briefly listening on :0.
-func freePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
-}
-
 // startEngine creates, starts, and returns a running engine with its address.
 func startEngine(t *testing.T, ef EngineFactory, proto engine.Protocol) (addr string, cleanup func()) {
 	t.Helper()
 
-	port := freePort(t)
+	// Port 0: the engine picks the port and holds it until its loops bind
+	// it. A port picked here and closed could be taken by another server
+	// first, and the engine's start refused (celeris#1653).
 	cfg := resource.Config{
-		Addr:     fmt.Sprintf("127.0.0.1:%d", port),
+		Addr:     "127.0.0.1:0",
 		Engine:   ef.Type,
 		Protocol: proto,
 		Resources: resource.Resources{
@@ -97,6 +89,10 @@ func startEngine(t *testing.T, ef EngineFactory, proto engine.Protocol) (addr st
 			case err := <-errCh:
 				cancel()
 				if err != nil {
+					// A refused address is not an engine this host cannot run.
+					if errors.Is(err, portcheck.ErrAddrInUse) {
+						t.Fatalf("engine Listen: %v", err)
+					}
 					t.Skipf("engine failed to start (skipping): %v", err)
 				}
 				t.Fatal("engine Listen returned nil without setting addr")
@@ -115,7 +111,7 @@ func startEngine(t *testing.T, ef EngineFactory, proto engine.Protocol) (addr st
 	// Readiness probe: verify the engine can actually serve a request.
 	// On resource-constrained CI runners io_uring may bind successfully
 	// but fail to process completions, causing every subtest to timeout.
-	addr = fmt.Sprintf("127.0.0.1:%d", port)
+	addr = engineAddr.String()
 	probeClient := clientForProto(proto)
 	probeClient.Timeout = 2 * time.Second
 	resp, probeErr := probeClient.Get("http://" + addr + "/healthz")

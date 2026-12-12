@@ -17,6 +17,7 @@ import (
 	"github.com/goceleris/celeris/internal/mono"
 	h1 "github.com/goceleris/celeris/internal/protocol/h1"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/validation"
 )
 
@@ -133,6 +134,57 @@ func (s *H1State) ArmHeaderDeadlineAt(notAfter int64) {
 // Pre-allocated to avoid per-request fmt.Errorf allocation.
 var errConnectionClose = errors.New("connection close requested")
 
+// errServerClose is the verdict of a request whose client asked to keep the
+// connection and whose response the server ended it with: the handler said
+// Connection: close (celeris#1695), the engine's shutdown had begun
+// (Shutdown), or the engine's gate marked the conn (CloseAfter). It is an
+// errConnectionClose (errors.Is), told apart only by IsServerClose, so that an
+// engine lingers on the close (celeris#1695): the client may already have sent
+// its next request, and a close with those bytes unread is a reset that can
+// destroy the response still in flight.
+var errServerClose = fmt.Errorf("connection ended by the server after its response: %w", errConnectionClose)
+
+// IsServerClose reports whether err, a verdict of ProcessH1 or
+// DispatchBufferedBody, is the server's own close after a complete response
+// (errServerClose). A client's close (Connection: close, HTTP/1.0 without
+// keep-alive) is not.
+func IsServerClose(err error) bool { return err == errServerClose }
+
+// closeVerdict is the verdict of a request that ends the connection
+// (req.KeepAlive false): errServerClose when the server decided it, else the
+// client's errConnectionClose. Read on the close path only.
+func (s *H1State) closeVerdict() error {
+	if s.serverClose {
+		return errServerClose
+	}
+	return errConnectionClose
+}
+
+// answerErrorAndEnd writes the error response that ends the connection (400,
+// 413, the 500 after a handler error) and records that the server ends the
+// connection after a response it queued (EndedByServer). Cold: error paths only.
+func (s *H1State) answerErrorAndEnd(write func([]byte), status int, message string) {
+	s.serverClose = true
+	writeErrorResponse(write, status, message)
+}
+
+// answerAndEnd is answerErrorAndEnd for a response already built (the 417).
+func (s *H1State) answerAndEnd(write func([]byte), resp []byte) {
+	s.serverClose = true
+	write(resp)
+}
+
+// EndedByServer reports whether the connection is ending after a final
+// response the server queued and chose to end it with (celeris#1695): the
+// verdict errServerClose, or an error answer (400, 413, 417, the 500 after a
+// handler error). The engines linger on such a close: they send the whole
+// response, half-close, and read and discard what the client still sends,
+// bounded, before they close. A client's close, a close with no response
+// (a read error, a header timeout), a stream cut short and a detached
+// connection are not. Read by the engine once ProcessH1 (or the dispatch
+// goroutine that ran it) has returned its verdict, before CloseH1.
+func (s *H1State) EndedByServer() bool { return s.serverClose }
+
 // continue100Response is sent when the client sends "Expect: 100-continue"
 // to signal that the server is willing to accept the request body.
 var continue100Response = []byte("HTTP/1.1 100 Continue\r\n\r\n")
@@ -165,7 +217,14 @@ type H1State struct {
 	// (AtRequestBoundary) uses it to refuse a conn whose buffer holds a
 	// half-received chunked body.
 	chunkedInProgress bool
-	chunkHeadLen      int
+	// serverClose: the connection ends after a final response the server
+	// queued and chose to end it with (EndedByServer, celeris#1695). Set on the
+	// closing paths only (never per request): once set the connection ends.
+	// Written by the goroutine that runs ProcessH1; reset by CloseH1. Declared
+	// beside chunkedInProgress, in the padding before chunkHeadLen, so that
+	// H1State stays in its size class (TestH1StateStaysInItsSizeClass).
+	serverClose  bool
+	chunkHeadLen int
 	// chunkExcess is the non-data framing of the chunked request in flight
 	// beyond what its data pays for, as net/http counts it (celeris#889): each
 	// chunk adds its size line and the CRLF after its data, takes off 16 plus
@@ -356,6 +415,18 @@ type H1State struct {
 	// connection that is about to be closed. Set and read on the goroutine that
 	// runs ProcessH1 (the loop thread for a conn the loop parses).
 	CloseAfter bool
+
+	// HandlerCloseStays, set by an engine before the first request, keeps a
+	// handler's own Connection: close from ending the connection: the response
+	// is sent with the handler's header, as before celeris#1695, and the
+	// connection stays open for the client to close. io_uring sets it for a
+	// fixed-file conn (CELERIS_IOURING_FIXED_FILES=1), whose lingering close
+	// cannot measure delivery (no descriptor for TIOCOUTQ): ending it there
+	// would add a truncation the engine did not have. A delivery-measured
+	// linger for fixed files is celeris#1699. Shutdown and the request's own
+	// close still end the connection. Declared beside CloseAfter, in its
+	// padding.
+	HandlerCloseStays bool
 
 	// Shutdown, set by the native engines (epoll, io_uring) to their flag of a
 	// shutdown that has begun (celeris#884, celeris#885), is CloseAfter's
@@ -563,7 +634,7 @@ func (s *H1State) DispatchBufferedBody(ctx context.Context, handler stream.Handl
 	s.parser.Reset(s.buffer.Bytes())
 	s.req.Reset()
 	if _, err := s.parser.ParseRequest(&s.req); err != nil {
-		writeErrorResponse(write, 400, "Bad Request")
+		s.answerErrorAndEnd(write, 400, "Bad Request")
 		return nil, err
 	}
 	s.buffer.Reset()
@@ -583,7 +654,7 @@ func (s *H1State) DispatchBufferedBody(ctx context.Context, handler stream.Handl
 		return nil, nil
 	}
 	if !s.req.KeepAlive {
-		return nil, errConnectionClose
+		return nil, s.closeVerdict()
 	}
 	return rest, nil
 }
@@ -628,6 +699,7 @@ func CloseH1(state *H1State) {
 	state.chunkedInProgress = false
 	state.chunkExcess = 0
 	state.chunkAliased = false
+	state.serverClose = false
 }
 
 // ProcessH1 processes incoming H1 data, parsing requests and calling the handler.
@@ -710,7 +782,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 		state.parser.Reset(state.buffer.Bytes())
 		state.req.Reset()
 		if _, err := state.parser.ParseRequest(&state.req); err != nil {
-			writeErrorResponse(write, 400, "Bad Request")
+			state.answerErrorAndEnd(write, 400, "Bad Request")
 			return err
 		}
 		// Headers complete (this is a re-parse from buffer, so the
@@ -733,7 +805,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 			return nil
 		}
 		if !state.req.KeepAlive {
-			return errConnectionClose
+			return state.closeVerdict()
 		}
 		if len(rest) == 0 {
 			return nil
@@ -764,7 +836,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 		state.parser.Reset(state.buffer.Bytes()[:head])
 		state.req.Reset()
 		if n, err := state.parser.ParseRequest(&state.req); err != nil || n != head {
-			writeErrorResponse(write, 400, "Bad Request")
+			state.answerErrorAndEnd(write, 400, "Bad Request")
 			if err == nil {
 				err = errChunkedHeadChanged
 			}
@@ -787,7 +859,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 			return nil
 		}
 		if !state.req.KeepAlive {
-			return errConnectionClose
+			return state.closeVerdict()
 		}
 		if state.buffer.Len() > 0 {
 			// Entry did not arm the header deadline (a body was in progress):
@@ -807,7 +879,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 			state.req.Reset()
 			consumed, err := state.parser.ParseRequest(&state.req)
 			if err != nil {
-				writeErrorResponse(write, 400, "Bad Request")
+				state.answerErrorAndEnd(write, 400, "Bad Request")
 				return err
 			}
 			if consumed == 0 {
@@ -846,7 +918,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 			if bodyNeeded > 0 || bodyNeeded == -1 {
 				if bodyNeeded > 0 {
 					if limit := state.maxBodySize(); limit > 0 && bodyNeeded > limit {
-						writeErrorResponse(write, 413, "Request body too large")
+						state.answerErrorAndEnd(write, 413, "Request body too large")
 						return fmt.Errorf("content-length %d exceeds %d byte limit", bodyNeeded, limit)
 					}
 				}
@@ -855,7 +927,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 				// and ran OnExpectContinue twice.
 				if state.req.ExpectContinue && bodyNeeded > 0 {
 					if state.OnExpectContinue != nil && !state.safeExpectContinue(state.req.Method, state.req.Path, expectHeaders(&state.req)) {
-						write(expectation417Response)
+						state.answerAndEnd(write, expectation417Response)
 						// Close connection after rejection to prevent request
 						// smuggling: body bytes already in the buffer would
 						// otherwise be parsed as a new request.
@@ -889,7 +961,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 							return nil
 						}
 						if !state.req.KeepAlive {
-							return errConnectionClose
+							return state.closeVerdict()
 						}
 						offset = bodyEnd
 						continue
@@ -939,7 +1011,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 				return nil
 			}
 			if !state.req.KeepAlive {
-				return errConnectionClose
+				return state.closeVerdict()
 			}
 			offset += consumed
 		}
@@ -953,7 +1025,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 		state.req.Reset()
 		consumed, err := state.parser.ParseRequest(&state.req)
 		if err != nil {
-			writeErrorResponse(write, 400, "Bad Request")
+			state.answerErrorAndEnd(write, 400, "Bad Request")
 			return err
 		}
 		if consumed == 0 {
@@ -986,14 +1058,14 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 		// that is about to be refused.
 		if bodyNeeded > 0 {
 			if limit := state.maxBodySize(); limit > 0 && bodyNeeded > limit {
-				writeErrorResponse(write, 413, "Request body too large")
+				state.answerErrorAndEnd(write, 413, "Request body too large")
 				return fmt.Errorf("content-length %d exceeds %d byte limit", bodyNeeded, limit)
 			}
 		}
 
 		if state.req.ExpectContinue && (bodyNeeded > 0 || bodyNeeded == -1) {
 			if state.OnExpectContinue != nil && !state.safeExpectContinue(state.req.Method, state.req.Path, expectHeaders(&state.req)) {
-				write(expectation417Response)
+				state.answerAndEnd(write, expectation417Response)
 				// Close connection after rejection to prevent request
 				// smuggling: body bytes already in the buffer would
 				// otherwise be parsed as a new request.
@@ -1073,7 +1145,7 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 			return nil // see fast-path comment above
 		}
 		if !state.req.KeepAlive {
-			return errConnectionClose
+			return state.closeVerdict()
 		}
 	}
 	return nil
@@ -1152,7 +1224,7 @@ func (s *H1State) scanChunked(write func([]byte)) (done bool, end int, err error
 		chunk, n, cerr := s.parser.ParseChunkedBody()
 		if cerr != nil {
 			s.abortChunked()
-			writeErrorResponse(write, 400, "Invalid chunked encoding")
+			s.answerErrorAndEnd(write, 400, "Invalid chunked encoding")
 			return false, 0, cerr
 		}
 		if n == 0 {
@@ -1177,7 +1249,7 @@ func (s *H1State) scanChunked(write func([]byte)) (done bool, end int, err error
 		// refused when its last chunk arrived.
 		if limit > 0 && int64(len(chunk)) > limit-int64(len(s.chunkBuf))-int64(len(first)) {
 			s.abortChunked()
-			writeErrorResponse(write, 413, "Request body too large")
+			s.answerErrorAndEnd(write, 413, "Request body too large")
 			return false, 0, fmt.Errorf("chunked body exceeds %d byte limit", limit)
 		}
 		// Framing bound, net/http's: the size line and the CRLF after the
@@ -1186,7 +1258,7 @@ func (s *H1State) scanChunked(write func([]byte)) (done bool, end int, err error
 		s.chunkExcess = max(s.chunkExcess+int64(n-len(chunk)-2)-16-2*int64(len(chunk)), 0)
 		if s.chunkExcess > maxChunkExcess {
 			s.abortChunked()
-			writeErrorResponse(write, 400, "Invalid chunked encoding")
+			s.answerErrorAndEnd(write, 400, "Invalid chunked encoding")
 			return false, 0, errChunkedFramingExcess
 		}
 		if len(s.chunkBuf) == 0 && first == nil {
@@ -1282,7 +1354,7 @@ func (s *H1State) reserveBuffer(n int) {
 func (s *H1State) checkPartialChunk(rest []byte, limit int64, write func([]byte)) error {
 	size, hdr, err := h1.PeekChunk(rest)
 	if err != nil {
-		writeErrorResponse(write, 400, "Invalid chunked encoding")
+		s.answerErrorAndEnd(write, 400, "Invalid chunked encoding")
 		return err
 	}
 	if hdr == 0 {
@@ -1291,7 +1363,7 @@ func (s *H1State) checkPartialChunk(rest []byte, limit int64, write func([]byte)
 	if size == 0 {
 		// The terminating chunk, waiting for the end of its trailer.
 		if len(rest)-hdr > h1.MaxHeaderSize+4 {
-			writeErrorResponse(write, 400, "Invalid chunked encoding")
+			s.answerErrorAndEnd(write, 400, "Invalid chunked encoding")
 			return errChunkedTrailerTooLarge
 		}
 		return nil
@@ -1300,7 +1372,7 @@ func (s *H1State) checkPartialChunk(rest []byte, limit int64, write func([]byte)
 		// Compared as size > limit-decoded, not decoded+size > limit: a size
 		// line such as 7fffffffffffffff would overflow the sum.
 		if size > limit-int64(len(s.chunkBuf)) {
-			writeErrorResponse(write, 413, "Request body too large")
+			s.answerErrorAndEnd(write, 413, "Request body too large")
 			return fmt.Errorf("chunked body exceeds %d byte limit", limit)
 		}
 		// Reserve the rest of this chunk at once rather than let the buffer
@@ -1427,7 +1499,7 @@ func (s *H1State) expectPanicked(r any, method, path string) {
 	// method and path are views of the receive buffer, which the engine reuses
 	// for the next request, and a log handler may keep the record.
 	s.Logger.Error("OnExpectContinue panicked; the request is answered 417 and the connection closed",
-		"panic", panicText(r),
+		"panic", safefmt.Sprint(r),
 		"method", strings.Clone(method),
 		"path", strings.Clone(path),
 		"stack", string(debug.Stack()),
@@ -1462,6 +1534,9 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 
 	req := &state.req
 	if state.CloseAfter {
+		if req.KeepAlive {
+			state.serverClose = true // the gate ends a conn the client kept (celeris#1695)
+		}
 		req.KeepAlive = false
 	}
 	s := populateCachedStream(state, req, body)
@@ -1477,6 +1552,7 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 		rw.write = write
 		rw.hijackFn = state.HijackFn
 		rw.shutdown = state.Shutdown
+		rw.handlerCloseStays = state.HandlerCloseStays
 	}
 	rw.keepAlive = req.KeepAlive
 	rw.isHEAD = req.Method == "HEAD"
@@ -1499,9 +1575,10 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 		// handler's response belongs to its goroutine (read the adapter only
 		// after the Detached check).
 		if !state.Detached.Load() && rw.streamBegun && !rw.streamInterim {
+			state.serverClose = false // a cut stream: nothing whole to deliver (CloseAfter may have set it)
 			return err
 		}
-		writeErrorResponse(write, 500, "Internal Server Error")
+		state.answerErrorAndEnd(write, 500, "Internal Server Error")
 		return err
 	}
 	if rw.hijacked {
@@ -1525,15 +1602,17 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 		case rw.streamInterim:
 			// Only interim (1xx) responses were sent: the final one is owed.
 			if rw.streamBroken {
-				writeErrorResponse(write, 500, "Internal Server Error")
+				state.answerErrorAndEnd(write, 500, "Internal Server Error")
 				err = errConnectionClose
 			} else {
 				_ = rw.WriteResponse(s, 200, [][2]string{{"content-length", "0"}}, nil)
 			}
 		case rw.streamOpen && (rw.streamBroken || !rw.streamComplete() || rw.Close(s) != nil):
 			// Closed without the last chunk, or the engine refused it: the
-			// response is cut.
+			// response is cut, and there is nothing whole to linger for
+			// (CloseAfter may have set serverClose).
 			err = errConnectionClose
+			state.serverClose = false
 		}
 		// A request-scoped response is over: do not keep a large chunk's
 		// scratch for the rest of a keep-alive connection.
@@ -1541,19 +1620,29 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 			rw.chunkBuf = nil
 		}
 		if !rw.keepAlive {
-			req.KeepAlive = false // a head written past the start of the shutdown said close
+			// A head written past the start of the shutdown, or one whose
+			// handler said Connection: close (celeris#1695), said close.
+			if err == nil && req.KeepAlive {
+				state.serverClose = true
+			}
+			req.KeepAlive = false
 		}
 		return err
 	}
-	// A response written once the engine's shutdown had begun said
-	// Connection: close and cleared rw.keepAlive (closing): the connection ends
-	// after it, whatever the request asked for. This is the decision CloseAfter
-	// makes at the start of a request, taken where the response is written, for
+	// A response written once the engine's shutdown had begun, or one whose
+	// handler set Connection: close (celeris#1695), said Connection: close and
+	// cleared rw.keepAlive (closing): the connection ends after it, whatever the
+	// request asked for. When the request asked to keep it, the server ends it
+	// (serverClose, errServerClose), and the engines linger on that close. For
+	// the shutdown this is the decision CloseAfter makes at the start of a request, taken where the response is written, for
 	// the handler that was already running when Shutdown began. ProcessH1 reads
 	// req.KeepAlive after every handler (errConnectionClose), and drops the
 	// bytes read behind this request: net/http does not serve a pipelined
 	// request behind the response that closes its conn.
 	if !detached && !rw.keepAlive {
+		if req.KeepAlive {
+			state.serverClose = true
+		}
 		req.KeepAlive = false
 	}
 	return nil

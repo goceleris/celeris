@@ -79,6 +79,12 @@ func (w *Worker) tryTransplant(fd int) {
 	if cs.fixedFile {
 		return
 	}
+	// A lingering close (celeris#1695) is never handed over: it is a
+	// half-closed socket on its way out, and a reap of its recv would end the
+	// linger early.
+	if cs.linger != lingerNone {
+		return
+	}
 	// Promoted async conn — owned by its dispatch goroutine, which self-transplants
 	// at its own park boundary. Skip here to avoid racing it.
 	//

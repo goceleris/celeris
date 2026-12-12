@@ -93,6 +93,7 @@ var armSites1430 = []struct {
 	{"worker.go", "flushSend", "a send started: the write clock starts at the stamp it takes"},
 	{"worker.go", "flushSendLink", "a send linked to a recv started: the write clock runs from the last read"},
 	{"worker.go", "closeConn", "a close deferred behind the SENDs in flight: the drain's bound starts"},
+	{"linger_close_1695.go", "beginLinger", "a lingering close (celeris#1695) starts: the closing drain's bound and the linger's first look"},
 	{"worker.go", "closeStalled", "a stalled stream closed: the drain's bound is spent, the next look reaps it"},
 	{"worker.go", "closeRefused", "an HTTP/2 conn closed for output that did not go out: the next look reaps it"},
 	{"worker.go", "armHeaderTimerAt", "a header deadline armed: the sweep is the kernel timer's fallback"},
