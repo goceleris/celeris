@@ -1752,7 +1752,17 @@ func (w *Worker) runLoop(ctx context.Context) {
 					// below, not read and dropped by the refusal. The conns it
 					// leaves with a request in the kernel are marked to be read on
 					// (gateRead) before the refusal goes up (celeris#1589).
+					//
+					// Without an Engine.Shutdown (a cancelled Listen context) there
+					// is no drain of the accept queue and no snapshot: the refusal is
+					// raised first, as before, and cancelAccept closes an accept
+					// completion it finds, unregistered (celeris#1589), as the
+					// shutdown did before the linger stage: the client is reset, a
+					// connection never accepted, and nothing waits for it.
 					open := w.listenFD >= 0
+					if !w.gracefulShutdown() {
+						w.refuseRecv = true
+					}
 					w.stopAccepting(ctx)
 					if open {
 						w.readOnWhatTheDrainTook()
@@ -3120,7 +3130,19 @@ func (w *Worker) cancelAccept(ctx context.Context, lfd int) {
 					}
 				}
 			default:
-				w.processCQE(ctx, c, now)
+				if ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&
+					w.draining && w.refuseRecv && !w.gracefulShutdown() {
+					// The shutdown's linger stage of a cancelled Listen context
+					// (no Engine.Shutdown), which raised the refusal first
+					// (runLoop): nothing it accepts is read, so the descriptor
+					// is closed without registering the connection, as
+					// endOwedOpsAtShutdown does for an accept completion it
+					// finds. Registered, its first request would be read and
+					// dropped and the conn closed with a FIN (celeris#1589).
+					closeFD(int(c.Res))
+				} else {
+					w.processCQE(ctx, c, now)
+				}
 				// The terminal CQE of an accept of THIS descriptor number ends
 				// the wait (celeris#896). Known limit (celeris#884 item 63,
 				// decided 2026-10-12 as a comment, not a fix): a terminal CQE

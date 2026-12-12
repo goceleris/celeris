@@ -118,7 +118,9 @@ func (w *Worker) afterShutdownDrain(queued, accepted, left int) {
 // is dropped when it sends one, as any conn is after the worker has looked
 // (celeris#1229). A lingering conn is closing, not asked (h1Asked), so it is
 // not marked. Only after a graceful shutdown's drain, whose snapshot this reads
-// (the marks are stale otherwise). Worker thread.
+// (the marks are stale otherwise); with no Engine.Shutdown the caller raises the
+// refusal first and cancelAccept closes what it finds posted, unregistered, so
+// no conn is accepted and left unread. Worker thread.
 func (w *Worker) readOnWhatTheDrainTook() {
 	if w.shutdownDrainStart == 0 || !w.gracefulShutdown() {
 		return

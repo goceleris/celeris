@@ -703,8 +703,9 @@ jobs:
       # refused), which the 8 MiB step above funds only as one: it skips the test
       # by name, and the test runs here with memlock raised and
       # CELERIS_REQUIRE_IOURING_WORKERS=1 turning an environment skip into a
-      # failure. The tally wants exactly one top-level RUN and PASS and no
-      # `--- SKIP` line of any kind.
+      # failure. The test has two arms (subtests: after an Engine.Shutdown, and a
+      # cancelled Listen context alone). The tally wants exactly one top-level RUN
+      # and PASS and no `--- SKIP` line of any kind, subtests included.
       - name: celeris#1589 shutdown linger accept (memlock raised, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash
