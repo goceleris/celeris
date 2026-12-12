@@ -280,6 +280,11 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				// adaptivePromoteThreshold and it goes to the streak below.
 				rt.promoteRouteImmediate(unmatchedAdaptiveKey)
 			default:
+				if dur > adaptivePromoteThreshold {
+					// The loop's own budget of slow time (unmatchedBudget): touched
+					// on a slow run only, so a fast run reads nothing new.
+					rt.recordUnmatchedSlowRun(c.workerID, c.workerIDSet, dur)
+				}
 				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
 			}
 			return nil
@@ -439,6 +444,11 @@ const adaptiveBlockingThreshold = 2 * time.Millisecond
 // before this constant). A route's key keeps adaptiveBlockingThreshold.
 // Internal: not a Config field, not an option.
 const unmatchedImmediateThreshold = 10 * time.Millisecond
+
+// The budget (unmatchedBudget, router.go) must not be under the single-run
+// bar, or one run between them would promote through the budget and lower the
+// bar: this does not compile if it is. It sits here, with the bar.
+const _ = uint64(unmatchedBudget - unmatchedImmediateThreshold)
 
 // adaptivePromoteStreak is how many CONSECUTIVE slow inline runs promote an
 // adaptive route to async. The consecutive requirement (a fast run resets the
