@@ -1,0 +1,402 @@
+# Throwaway: what does a client receive when the ShutdownTimeout ends? Main, on
+# epoll, io_uring and std. Push-triggered on the throwaway branch only; never
+# merged. The test file is written out below, so the branch is main plus this
+# one file.
+name: sdtimeout
+
+on:
+  push:
+    branches: [ab/sdtimeout-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  sdtimeout:
+    name: sdtimeout ${{ matrix.engine }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: epoll
+            sha: 55a2b3e5f157d41f017272905054b78027808947
+          - engine: io_uring
+            sha: 55a2b3e5f157d41f017272905054b78027808947
+          - engine: std
+            sha: 55a2b3e5f157d41f017272905054b78027808947
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+
+      - name: Write the test file into the tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > sdto_linux_test.go <<'SDTO_EOF'
+          //go:build linux
+
+          package celeris_test
+
+          import (
+          	"bufio"
+          	"context"
+          	"errors"
+          	"fmt"
+          	"io"
+          	"net"
+          	"net/http"
+          	"os"
+          	"strings"
+          	"sync"
+          	"sync/atomic"
+          	"syscall"
+          	"testing"
+          	"time"
+
+          	"github.com/goceleris/celeris"
+          )
+
+          // TestShutdownTimeoutCut asks what a client receives when the ShutdownTimeout
+          // ends: "connections still sending a response or lingering after a close are
+          // cut, and a client can lose the end of a response". The graceful shutdown is
+          // the one that cancelling the context of StartWithListenerAndContext starts,
+          // with Config.ShutdownTimeout = 100 ms. SDTO_ENGINE (epoll, io_uring or std)
+          // picks the engine; unset, all three are tried.
+          //
+          //	case1:  GET /big is 16 MiB written at once; the client reads 64 KiB every
+          //	        20 ms, and after about 1 MiB the context is cancelled.
+          //	case2:  GET /close answers 200, Connection: close, 4 KiB; the client sent
+          //	        100 KiB of extra bytes after the request (unread when the server
+          //	        closes), reads the whole response, then waits 300 ms without reading
+          //	        or closing, and the context is cancelled.
+          //	case2b: as case2, but the client reads nothing until the shutdown has
+          //	        returned.
+          //
+          // Only setup problems fail the test: the numbers never do.
+          func TestShutdownTimeoutCut(t *testing.T) {
+          	all := []struct {
+          		name string
+          		typ  celeris.EngineType
+          	}{
+          		{"epoll", celeris.Epoll},
+          		{"io_uring", celeris.IOUring},
+          		{"std", celeris.Std},
+          	}
+          	want := os.Getenv("SDTO_ENGINE")
+          	for _, e := range all {
+          		if want != "" && want != e.name {
+          			continue
+          		}
+          		for run := 1; run <= 3; run++ {
+          			sdCase1(t, e.name, e.typ, run)
+          		}
+          		for run := 1; run <= 3; run++ {
+          			sdCase2(t, e.name, e.typ, run, false)
+          		}
+          		for run := 1; run <= 3; run++ {
+          			sdCase2(t, e.name, e.typ, run, true)
+          		}
+          	}
+          }
+
+          const sdCloseBody = 4096
+
+          type sdServer struct {
+          	addr     string
+          	cancel   context.CancelFunc
+          	done     chan error
+          	t0       time.Time
+          	once     sync.Once
+          	retNanos atomic.Int64
+          }
+
+          // sdStart starts a server on an engine with ShutdownTimeout 100 ms and
+          // Workers 2, and waits until GET /ping answers.
+          func sdStart(typ celeris.EngineType) (*sdServer, error) {
+          	big := make([]byte, 16<<20)
+          	for i := range big {
+          		big[i] = byte('a' + i%26)
+          	}
+          	small := []byte(strings.Repeat("c", sdCloseBody))
+          	s := celeris.New(celeris.Config{Engine: typ, Workers: 2, ShutdownTimeout: 100 * time.Millisecond})
+          	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "pong") })
+          	s.GET("/big", func(c *celeris.Context) error { return c.Blob(http.StatusOK, "application/octet-stream", big) })
+          	s.GET("/close", func(c *celeris.Context) error {
+          		c.SetHeader("Connection", "close")
+          		return c.Blob(http.StatusOK, "text/plain", small)
+          	})
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		return nil, err
+          	}
+          	srv := &sdServer{addr: ln.Addr().String(), done: make(chan error, 1)}
+          	ctx, cancel := context.WithCancel(context.Background())
+          	srv.cancel = cancel
+          	go func() {
+          		err := s.StartWithListenerAndContext(ctx, ln)
+          		srv.retNanos.Store(time.Now().UnixNano())
+          		srv.done <- err
+          	}()
+          	deadline := time.Now().Add(10 * time.Second)
+          	for time.Now().Before(deadline) {
+          		select {
+          		case err := <-srv.done:
+          			return nil, fmt.Errorf("Start returned early: %v", err)
+          		default:
+          		}
+          		if nc, err := net.DialTimeout("tcp", srv.addr, time.Second); err == nil {
+          			_ = nc.SetDeadline(time.Now().Add(time.Second))
+          			_, werr := nc.Write([]byte("GET /ping HTTP/1.1\r\nHost: sd\r\n\r\n"))
+          			if werr == nil {
+          				if resp, rerr := http.ReadResponse(bufio.NewReader(nc), nil); rerr == nil {
+          					b, _ := io.ReadAll(resp.Body)
+          					_ = nc.Close()
+          					if resp.StatusCode == 200 && string(b) == "pong" {
+          						return srv, nil
+          					}
+          					time.Sleep(20 * time.Millisecond)
+          					continue
+          				}
+          			}
+          			_ = nc.Close()
+          		}
+          		time.Sleep(20 * time.Millisecond)
+          	}
+          	cancel()
+          	return nil, errors.New("not ready after 10 s")
+          }
+
+          // stop cancels the server's context once (starting the graceful shutdown) and
+          // waits up to 15 s for the Start call to return. It returns the time from the
+          // cancel to that return, or -1.
+          func (s *sdServer) stop() time.Duration {
+          	s.once.Do(func() {
+          		s.t0 = time.Now()
+          		s.cancel()
+          	})
+          	select {
+          	case err := <-s.done:
+          		s.done <- err
+          	case <-time.After(15 * time.Second):
+          		return -1
+          	}
+          	return time.Duration(s.retNanos.Load() - s.t0.UnixNano())
+          }
+
+          func sdDial(addr string) (net.Conn, error) {
+          	deadline := time.Now().Add(3 * time.Second)
+          	for {
+          		nc, err := net.DialTimeout("tcp", addr, 3*time.Second)
+          		if err == nil {
+          			return nc, nil
+          		}
+          		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+          			return nil, err
+          		}
+          		time.Sleep(20 * time.Millisecond)
+          	}
+          }
+
+          // sdEnd names how a read ended.
+          func sdEnd(err error) string {
+          	var ne net.Error
+          	switch {
+          	case err == nil:
+          		return "none"
+          	case errors.Is(err, io.EOF):
+          		return "EOF"
+          	case errors.Is(err, io.ErrUnexpectedEOF):
+          		return "EOF(short body)"
+          	case errors.Is(err, syscall.ECONNRESET):
+          		return "ECONNRESET"
+          	case errors.As(err, &ne) && ne.Timeout():
+          		return "timeout(still open)"
+          	}
+          	return "other:" + err.Error()
+          }
+
+          func ms(d time.Duration) int64 { return d.Milliseconds() }
+
+          func sdCase1(t *testing.T, name string, typ celeris.EngineType, run int) {
+          	srv, err := sdStart(typ)
+          	if err != nil {
+          		t.Errorf("%s case1 run %d: setup: %v", name, run, err)
+          		return
+          	}
+          	defer srv.stop()
+          	nc, err := sdDial(srv.addr)
+          	if err != nil {
+          		t.Errorf("%s case1 run %d: dial: %v", name, run, err)
+          		return
+          	}
+          	defer func() { _ = nc.Close() }()
+          	_ = nc.SetDeadline(time.Now().Add(20 * time.Second))
+          	if _, err := nc.Write([]byte("GET /big HTTP/1.1\r\nHost: sd\r\n\r\n")); err != nil {
+          		t.Errorf("%s case1 run %d: write: %v", name, run, err)
+          		return
+          	}
+          	resp, err := http.ReadResponse(bufio.NewReaderSize(nc, 64<<10), &http.Request{Method: "GET"})
+          	if err != nil {
+          		t.Errorf("%s case1 run %d: response head: %v", name, run, err)
+          		return
+          	}
+          	announced := resp.ContentLength
+          	buf := make([]byte, 64<<10)
+          	var (
+          		received   int64
+          		end        string
+          		shutdownAt time.Time
+          		stopped    = make(chan time.Duration, 1)
+          	)
+          	for {
+          		_ = nc.SetReadDeadline(time.Now().Add(10 * time.Second))
+          		n, err := resp.Body.Read(buf)
+          		received += int64(n)
+          		if err != nil {
+          			end = sdEnd(err)
+          			break
+          		}
+          		if shutdownAt.IsZero() && received >= 1<<20 {
+          			shutdownAt = time.Now()
+          			go func() { stopped <- srv.stop() }()
+          		}
+          		time.Sleep(20 * time.Millisecond)
+          	}
+          	endedAt := time.Now()
+          	after, startRet := int64(-1), int64(-1)
+          	if !shutdownAt.IsZero() {
+          		after = ms(endedAt.Sub(shutdownAt))
+          		select {
+          		case d := <-stopped:
+          			startRet = ms(d)
+          		case <-time.After(15 * time.Second):
+          		}
+          	}
+          	t.Logf("SDTO %s case1 run %d: announced=%d received=%d complete=%v end=%s after_shutdown_ms=%d start_returned_ms=%d",
+          		name, run, announced, received, received == announced && end == "EOF", end, after, startRet)
+          }
+
+          // sdCase2 is case2 (delayed false: the client reads the response at once,
+          // then waits 300 ms with the connection open) and case2b (delayed true: the
+          // client reads nothing until the shutdown has returned).
+          func sdCase2(t *testing.T, name string, typ celeris.EngineType, run int, delayed bool) {
+          	label := "case2"
+          	if delayed {
+          		label = "case2b"
+          	}
+          	srv, err := sdStart(typ)
+          	if err != nil {
+          		t.Errorf("%s %s run %d: setup: %v", name, label, run, err)
+          		return
+          	}
+          	defer srv.stop()
+          	nc, err := sdDial(srv.addr)
+          	if err != nil {
+          		t.Errorf("%s %s run %d: dial: %v", name, label, run, err)
+          		return
+          	}
+          	defer func() { _ = nc.Close() }()
+          	_ = nc.SetDeadline(time.Now().Add(20 * time.Second))
+          	// The request, then 100 KiB the server will not read once it has answered
+          	// with Connection: close: unread client bytes queued when it closes.
+          	payload := "GET /close HTTP/1.1\r\nHost: sd\r\n\r\n" + strings.Repeat("x", 100<<10)
+          	if _, err := nc.Write([]byte(payload)); err != nil {
+          		t.Errorf("%s %s run %d: write: %v", name, label, run, err)
+          		return
+          	}
+          	br := bufio.NewReader(nc)
+
+          	// readResponse reads head and body; it returns the announced length, the
+          	// body bytes received, whether the head said Connection: close, how the
+          	// read ended (the end of the body, or the error that cut it) and the head
+          	// error if there was no head.
+          	readResponse := func() (announced, received int64, closeHdr bool, end string, headErr error) {
+          		_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+          		resp, err := http.ReadResponse(br, &http.Request{Method: "GET"})
+          		if err != nil {
+          			return -1, 0, false, sdEnd(err), err
+          		}
+          		n, err := io.Copy(io.Discard, resp.Body)
+          		end = "EOF"
+          		if err != nil {
+          			end = sdEnd(err)
+          		}
+          		return resp.ContentLength, n, resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close"), end, nil
+          	}
+
+          	var (
+          		announced, received int64
+          		closeHdr            bool
+          		end                 string
+          		headErr             error
+          		startRet, after     int64
+          		afterEnd            string
+          	)
+          	if !delayed {
+          		announced, received, closeHdr, end, headErr = readResponse()
+          		time.Sleep(300 * time.Millisecond)
+          		t0 := time.Now()
+          		startRet = ms(srv.stop())
+          		// What the client sees of the connection once the shutdown is over.
+          		_ = nc.SetReadDeadline(time.Now().Add(2 * time.Second))
+          		_, rerr := br.ReadByte()
+          		afterEnd = sdEnd(rerr)
+          		after = ms(time.Since(t0))
+          		t.Logf("SDTO %s case2 run %d: announced=%d received=%d complete=%v head_err=%v close_hdr=%v end=%s conn_after_shutdown=%s after_shutdown_ms=%d start_returned_ms=%d",
+          			name, run, announced, received, headErr == nil && received == announced && announced == sdCloseBody && end == "EOF", headErr, closeHdr, end, afterEnd, after, startRet)
+          		return
+          	}
+          	time.Sleep(300 * time.Millisecond)
+          	t0 := time.Now()
+          	startRet = ms(srv.stop())
+          	announced, received, closeHdr, end, headErr = readResponse()
+          	after = ms(time.Since(t0))
+          	_ = nc.SetReadDeadline(time.Now().Add(2 * time.Second))
+          	_, rerr := br.ReadByte()
+          	afterEnd = sdEnd(rerr)
+          	t.Logf("SDTO %s case2b run %d: announced=%d received=%d complete=%v head_err=%v close_hdr=%v end=%s conn_after_response=%s after_shutdown_ms=%d start_returned_ms=%d",
+          		name, run, announced, received, headErr == nil && received == announced && announced == sdCloseBody && end == "EOF", headErr, closeHdr, end, afterEnd, after, startRet)
+          }
+          SDTO_EOF
+          echo "ref under test: $(git rev-parse HEAD)"
+          uname -a
+          cat /proc/version
+          echo "nproc: $(nproc)"
+          go version
+
+      - name: TestShutdownTimeoutCut on ${{ matrix.engine }}
+        shell: bash
+        env:
+          SDTO_ENGINE: ${{ matrix.engine }}
+        run: |
+          set +e
+          if [ "$SDTO_ENGINE" = io_uring ]; then
+            export CELERIS_REQUIRE_IOURING_WORKERS=1
+            sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          else
+            unset CELERIS_REQUIRE_IOURING_WORKERS
+          fi
+          echo "memlock (KiB): $(ulimit -l)"
+          echo "kernel: $(uname -r)"
+          go test -race=false -count=1 -timeout=10m -run '^TestShutdownTimeoutCut$' -v . 2>&1 | tee /tmp/sdto.log
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### sdtimeout ${{ matrix.engine }} ${{ matrix.sha }}"
+            echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
+            echo '```'
+            grep -E 'SDTO|setup|observation|^(---|ok|FAIL|PASS)' /tmp/sdto.log || echo "no matching line"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
