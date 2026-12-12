@@ -41,6 +41,7 @@ jobs:
           PAIRS: "40"
         run: |
           set -uo pipefail
+          set +e   # the runner's bash starts with -e: a failing test run must be counted, not end the loop
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l); kernel $(uname -r)"
           one() { # side index
