@@ -521,6 +521,13 @@ jobs:
           	return n
           }
 
+          STALL_EOF
+
+      - name: Write the test file into the tree (part 2; a run script is limited to 21000 characters)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> stall1690_linux_test.go <<'STALL2_EOF'
           // TestStallUnmatchedMidBlocker is the short-blocker case: a global middleware
           // that blocks 5 ms (a sleep, not "until released") for every unmatched
           // request after the first. Two variants, three fresh servers each:
@@ -767,7 +774,7 @@ jobs:
           		t.Logf("%s: released GET /miss/late: %v", tag, err)
           	}
           }
-          STALL_EOF
+          STALL2_EOF
           echo "ref under test: ${{ matrix.name }} $(git rev-parse HEAD)"
           uname -a
           cat /proc/version
