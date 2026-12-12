@@ -123,11 +123,13 @@ jobs:
           	)
           	s := celeris.New(celeris.Config{Engine: typ, Workers: 2})
           	s.Use(func(c *celeris.Context) error {
-          		r := mwRecord{method: c.Method(), path: c.Path()}
+          		// c.Method() and c.Path() are views into the connection's request
+          		// buffer, valid only during the handler: copy what is kept.
+          		r := mwRecord{method: strings.Clone(c.Method()), path: strings.Clone(c.Path())}
           		err := c.Next()
           		r.status = c.StatusCode()
           		if err != nil {
-          			r.err = err.Error()
+          			r.err = strings.Clone(err.Error())
           		}
           		mu.Lock()
           		rec = append(rec, r)
