@@ -170,7 +170,7 @@ func Register(addr string, plan platform.CPUPlan, enabled bool, logger *slog.Log
 			logger.Info(engine+evenMsg, "why", plan.Capacity.String())
 		}
 		return nil
-	case len(plan.CPUs) < 2:
+	case len(plan.CPUs) < 100:
 		return nil
 	case len(plan.CPUs) > MaxMembers:
 		if logger != nil {
