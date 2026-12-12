@@ -1,5 +1,5 @@
 # Throwaway: what does a client receive when the ShutdownTimeout ends? Main, on
-# epoll, io_uring and std. Push-triggered on the throwaway branch only; never
+# epoll, io_uring, adaptive and std. Push-triggered on the throwaway branch only; never
 # merged. The test file is written out below, so the branch is main plus this
 # one file.
 name: sdtimeout
@@ -25,6 +25,8 @@ jobs:
           - engine: io_uring
             sha: 55a2b3e5f157d41f017272905054b78027808947
           - engine: std
+            sha: 55a2b3e5f157d41f017272905054b78027808947
+          - engine: adaptive
             sha: 55a2b3e5f157d41f017272905054b78027808947
     steps:
       - name: Checkout main
@@ -72,7 +74,7 @@ jobs:
           // ends: "connections still sending a response or lingering after a close are
           // cut, and a client can lose the end of a response". The graceful shutdown is
           // the one that cancelling the context of StartWithListenerAndContext starts,
-          // with Config.ShutdownTimeout = 100 ms. SDTO_ENGINE (epoll, io_uring or std)
+          // with Config.ShutdownTimeout = 100 ms. SDTO_ENGINE (epoll, io_uring, adaptive or std)
           // picks the engine; unset, all three are tried.
           //
           //	case1:  GET /big is 16 MiB written at once; the client reads 64 KiB every
@@ -92,6 +94,7 @@ jobs:
           	}{
           		{"epoll", celeris.Epoll},
           		{"io_uring", celeris.IOUring},
+          		{"adaptive", celeris.Adaptive},
           		{"std", celeris.Std},
           	}
           	want := os.Getenv("SDTO_ENGINE")
@@ -385,6 +388,11 @@ jobs:
           if [ "$SDTO_ENGINE" = io_uring ]; then
             export CELERIS_REQUIRE_IOURING_WORKERS=1
             sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          elif [ "$SDTO_ENGINE" = adaptive ]; then
+            # adaptive starts on whichever native engine the host supports:
+            # memlock raised so that io_uring can start, nothing required.
+            unset CELERIS_REQUIRE_IOURING_WORKERS
+            sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           else
             unset CELERIS_REQUIRE_IOURING_WORKERS
           fi
@@ -397,6 +405,10 @@ jobs:
             echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
             echo '```'
             grep -E 'SDTO|setup|observation|^(---|ok|FAIL|PASS)' /tmp/sdto.log || echo "no matching line"
+            echo '```'
+            echo "engine log lines (first 12):"
+            echo '```'
+            grep -iE 'listening|tier|switch|adaptive|epoll engine|io_uring' /tmp/sdto.log | grep -v SDTO | head -12 || true
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
