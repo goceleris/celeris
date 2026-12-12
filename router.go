@@ -426,9 +426,12 @@ func (r *router) isPromoted(fullPath string) bool {
 		// since (promoteRoute from another loop) is a fresh one, and a plain
 		// Delete erased it, so the route read un-promoted at once and the
 		// conns that follow it back to inline (celeris#364) reverted early.
-		r.promoted.CompareAndDelete(fullPath, v)
+		released := r.promoted.CompareAndDelete(fullPath, v) // DIAGNOSTIC (never merged): the result is kept, nothing else changed
 		if sv, ok := r.slowStreak.Load(fullPath); ok {
 			sv.(*atomic.Int32).Store(0)
+		}
+		if released { // DIAGNOSTIC (never merged): release log, expired branch only, after the delete and the streak reset, no lock held
+			diagLogRelease(fullPath, v.(int64)) // DIAGNOSTIC (never merged)
 		}
 		return false
 	}
@@ -460,7 +463,10 @@ func (r *router) promoteRouteImmediate(fullPath string) {
 // runs it is promoted to async. The consecutive requirement makes a single cold
 // start / GC pause harmless while a genuinely-blocking handler (slow on every
 // run) promotes within a handful of requests.
-func (r *router) recordInlineRun(fullPath string, slow bool) {
+//
+// DIAGNOSTIC (never merged): it returns true when this call promoted the route (the caller logs it), false otherwise; the callers that ignore the result
+// are unchanged.
+func (r *router) recordInlineRun(fullPath string, slow bool) bool {
 	if !slow {
 		if v, ok := r.slowStreak.Load(fullPath); ok {
 			v.(*atomic.Int32).Store(0)
@@ -475,7 +481,7 @@ func (r *router) recordInlineRun(fullPath string, slow bool) {
 		// about two clock reads per unmatched request where that chain is
 		// adaptive (router.unmatchedAdaptive).
 		if fullPath == unmatchedAdaptiveKey {
-			return
+			return false // DIAGNOSTIC (never merged): was a bare return
 		}
 
 		// celeris#361: a route fast on adaptiveSettleStreak CONSECUTIVE runs is
@@ -500,7 +506,7 @@ func (r *router) recordInlineRun(fullPath string, slow bool) {
 			c.Store(adaptiveSettleStreak)
 			r.settled.Store(fullPath, struct{}{})
 		}
-		return
+		return false // DIAGNOSTIC (never merged): was a bare return
 	}
 	if v, ok := r.fastStreak.Load(fullPath); ok {
 		v.(*atomic.Int32).Store(0)
@@ -508,7 +514,9 @@ func (r *router) recordInlineRun(fullPath string, slow bool) {
 	v, _ := r.slowStreak.LoadOrStore(fullPath, new(atomic.Int32))
 	if v.(*atomic.Int32).Add(1) >= adaptivePromoteStreak {
 		r.promoteRoute(fullPath)
+		return true // DIAGNOSTIC (never merged): the caller logs the promotion
 	}
+	return false // DIAGNOSTIC (never merged): was the end of the function
 }
 
 // adaptiveLearning reports whether an adaptive route is still being observed —
@@ -539,7 +547,20 @@ func (r *router) adaptiveLearning(fullPath string) bool {
 // TestRouteAdaptive_SettleReopenCost. Nothing at all is added to the settled
 // fast path.
 func (r *router) reopenSettled() {
+	// DIAGNOSTIC (never merged): count the settled keys before the clear and log a tick that cleared any; a background goroutine, once per
+	// adaptiveSettleTTL, off every request path. The clear itself is unchanged.
+	n, unmatched := 0, false
+	r.settled.Range(func(k, _ any) bool {
+		n++
+		if k == unmatchedAdaptiveKey {
+			unmatched = true
+		}
+		return true
+	})
 	r.settled.Clear()
+	if n > 0 {
+		diagLogReopen(n, unmatched) // DIAGNOSTIC (never merged)
+	}
 }
 
 // startSettleReopener starts the background goroutine that calls
@@ -1061,19 +1082,27 @@ type unmatchedBudgetSlot struct {
 // the loop's sum within unmatchedBudgetWindow reaches unmatchedBudget. Called
 // on a slow run only. A window older than unmatchedBudgetWindow, or one that
 // starts after a step back of the clock, is started afresh.
-func (r *router) recordUnmatchedSlowRun(workerID int32, workerIDSet bool, dur time.Duration) {
+//
+// DIAGNOSTIC (never merged): it returns whether this run promoted the key and, for the log only, the slot used, the sum that reached the budget and the
+// age of the window at that moment (all values already in hand; no lock is held anywhere in this function, the slot is atomics only, as in A2). On a run
+// that did not promote it returns zeros.
+func (r *router) recordUnmatchedSlowRun(workerID int32, workerIDSet bool, dur time.Duration) (promoted bool, slot int, loopSumNs, windowAgeNs int64) {
 	i := unmatchedBudgetSlots
 	if workerIDSet {
 		i = int(uint32(workerID) & (unmatchedBudgetSlots - 1))
 	}
 	sl := &r.unmatchedBudget[i]
 	now := nowNano()
-	if st := sl.start.Load(); st == 0 || now-st > int64(unmatchedBudgetWindow) || now < st {
+	st := sl.start.Load()
+	if st == 0 || now-st > int64(unmatchedBudgetWindow) || now < st {
 		sl.start.Store(now)
 		sl.sum.Store(0)
+		st = now // DIAGNOSTIC (never merged): the window start in hand, for the log
 	}
-	if sl.sum.Add(int64(dur)) >= int64(unmatchedBudget) {
+	if sum := sl.sum.Add(int64(dur)); sum >= int64(unmatchedBudget) {
 		sl.sum.Store(0)
 		r.promoteRoute(unmatchedAdaptiveKey)
+		return true, i, sum, now - st // DIAGNOSTIC (never merged)
 	}
+	return false, 0, 0, 0 // DIAGNOSTIC (never merged)
 }

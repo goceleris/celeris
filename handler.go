@@ -279,13 +279,25 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				// route's 2 ms): see the constant. A run between
 				// adaptivePromoteThreshold and it goes to the streak below.
 				rt.promoteRouteImmediate(unmatchedAdaptiveKey)
+				// DIAGNOSTIC (never merged): log after the decision, the promote branch only; dur is the learner's own measured run
+				diagLogUnmatched("immediate", int64(dur), int64(unmatchedImmediateThreshold), c.workerID, c.workerIDSet, 0, 0, 0, false)
 			default:
+				// DIAGNOSTIC (never merged): the calls are unchanged (the budget first, then the streak, as in A2); their results say which rule promoted
+				var budgetHit bool
+				var slot int
+				var loopSum, windowAge int64
 				if dur > adaptivePromoteThreshold {
 					// The loop's own budget of slow time (unmatchedBudget): touched
 					// on a slow run only, so a fast run reads nothing new.
-					rt.recordUnmatchedSlowRun(c.workerID, c.workerIDSet, dur)
+					budgetHit, slot, loopSum, windowAge = rt.recordUnmatchedSlowRun(c.workerID, c.workerIDSet, dur)
 				}
-				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
+				streakHit := rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
+				switch { // DIAGNOSTIC (never merged): one line per run; when both rules fired on this run, rule=budget with also=streak
+				case budgetHit:
+					diagLogUnmatched("budget", int64(dur), int64(unmatchedBudget), c.workerID, c.workerIDSet, slot, loopSum, windowAge, streakHit)
+				case streakHit:
+					diagLogUnmatched("streak", int64(dur), int64(adaptivePromoteThreshold), c.workerID, c.workerIDSet, 0, 0, 0, false)
+				}
 			}
 			return nil
 		}
@@ -332,8 +344,13 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// Unambiguously a blocking I/O round-trip: promote on the first such
 			// run rather than waiting for adaptivePromoteStreak slow runs.
 			rt.promoteRouteImmediate(fullPath)
+			// DIAGNOSTIC (never merged): log after the decision, the promote branch only (kind=route)
+			diagLogPromotion(fullPath, "immediate", int64(dur), int64(adaptiveBlockingThreshold))
 		default:
-			rt.recordInlineRun(fullPath, dur > adaptivePromoteThreshold)
+			// DIAGNOSTIC (never merged): the call is unchanged; its result says whether this run completed the streak and promoted
+			if rt.recordInlineRun(fullPath, dur > adaptivePromoteThreshold) {
+				diagLogPromotion(fullPath, "streak", int64(dur), int64(adaptivePromoteThreshold)) // DIAGNOSTIC (never merged)
+			}
 		}
 		if err != nil {
 			a.handleError(c, s, err)
