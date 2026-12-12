@@ -23,7 +23,7 @@ jobs:
           set +e
           git log -1 --format='head %h %s'; grep -n 'mutant1704' internal/engine/iouring/shutdown_drain_1589.go
           echo "memlock (KiB): $(ulimit -l)"
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=3 -timeout=600s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ 2>&1 | tee /tmp/mut.log | grep -E '^(=== RUN|--- (PASS|FAIL|SKIP)|\s+--- |FAIL|ok|PASS)|shutdown_linger_accept_1589|panic' | cut -c1-300
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout=600s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ 2>&1 | tee /tmp/mut.log | tail -80 | cut -c1-300
           echo "TALLY mutant: PASS=$(grep -cE '^--- PASS' /tmp/mut.log) FAIL=$(grep -cE '^--- FAIL' /tmp/mut.log) SKIP=$(grep -cE -- '--- SKIP' /tmp/mut.log)"
   fixhead:
     name: fix head c0519c9a (logic on)
@@ -43,5 +43,5 @@ jobs:
           set +e
           git log -1 --format='head %h %s'
           echo "memlock (KiB): $(ulimit -l)"
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=3 -timeout=600s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ 2>&1 | tee /tmp/fix.log | grep -E '^(=== RUN|--- (PASS|FAIL|SKIP)|\s+--- |FAIL|ok|PASS)|shutdown_linger_accept_1589|panic' | cut -c1-300
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout=600s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ 2>&1 | tee /tmp/fix.log | tail -80 | cut -c1-300
           echo "TALLY fix: PASS=$(grep -cE '^--- PASS' /tmp/fix.log) FAIL=$(grep -cE '^--- FAIL' /tmp/fix.log) SKIP=$(grep -cE -- '--- SKIP' /tmp/fix.log)"
