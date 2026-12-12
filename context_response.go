@@ -30,6 +30,7 @@ import (
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/negotiate"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/rootfs"
 )
 
 var smallInts [1000]string
@@ -1059,24 +1060,54 @@ func (c *Context) serveFile(filePath, contentType string, onOpen func(modTime ti
 	if info, err := os.Stat(filePath); err == nil && notServable(info) {
 		return errNotRegular()
 	}
-	return c.serveOpenFile(filePath, contentType, onOpen)
-}
-
-// openForServe opens the file serveOpenFile serves: without blocking where the
-// platform has O_NONBLOCK, so that a FIFO swapped in for a regular file after the
-// stat does not wait in open(2) for a writer (the check on the open descriptor
-// then refuses it). A variable so that a test can put another file under a path
-// that was just stat-ed.
-var openForServe = openNonblock
-
-// serveOpenFile is serveFile for a path that was just stat-ed as a regular file
-// or a directory (fileFromDir): it checks the open descriptor again, which is
-// what is read, and bounds the buffered read.
-func (c *Context) serveOpenFile(filePath, contentType string, onOpen func(modTime time.Time, size int64)) error {
-	f, err := openForServe(filePath)
+	f, _, err := openForServe("", filePath, false, nil)
 	if err != nil {
 		return err
 	}
+	return c.serveOpened(f, filePath, contentType, onOpen)
+}
+
+// errNotFollowed is openForServe's answer when it was asked to let the kernel
+// follow a path and the file was not opened that way.
+var errNotFollowed = errors.New("celeris: not opened by following")
+
+// openForServe opens a file that is about to be served: without blocking where
+// the platform has O_NONBLOCK, so that a FIFO swapped in for a regular file after
+// the stat does not wait in open(2) for a writer (the check on the open
+// descriptor then refuses it). opened is the path whose extension gives the
+// content type.
+//
+//   - No base: name is the path the caller of File gave.
+//   - follow: name is a path below base as it was asked for, and the kernel
+//     follows the symlinks in it that stay below base (rootfs.Base.OpenFollow,
+//     Linux); errNotFollowed when the file is not opened that way.
+//   - Otherwise name is a resolved path below base, opened by a lookup that
+//     cannot leave base (rootfs.Open, celeris#888).
+//
+// A variable so that a test can change what is under a path that was just
+// checked.
+var openForServe = func(base, name string, follow bool, hidden func(rel string) bool) (f *os.File, opened string, err error) {
+	switch {
+	case base == "":
+		f, err = openNonblock(name)
+	case follow:
+		b := rootfs.Base{Dir: base}
+		defer b.Close()
+		f, target, ok := b.OpenFollow(name, hidden)
+		if !ok {
+			return nil, "", errNotFollowed
+		}
+		return f, target, nil
+	default:
+		f, err = rootfs.Open(base, name)
+	}
+	return f, name, err
+}
+
+// serveOpened serves a file that is open, and closes it. It checks the
+// descriptor, which is what is read, and not only the stat that came before it,
+// and bounds the buffered read. filePath's extension gives the content type.
+func (c *Context) serveOpened(f *os.File, filePath, contentType string, onOpen func(modTime time.Time, size int64)) error {
 	defer func() { _ = f.Close() }()
 
 	stat, err := f.Stat()
@@ -1213,7 +1244,11 @@ func (c *Context) trySendFile(f *os.File, status int, contentType string, offset
 // FileFromDir safely serves a file from within baseDir. The userPath is
 // cleaned and joined with baseDir; if the result escapes baseDir, a 400
 // error is returned. Symlinks are resolved and rechecked to prevent a
-// symlink under baseDir from escaping the directory boundary. A baseDir of
+// symlink under baseDir from escaping the directory boundary, and the file is
+// opened by a lookup that cannot leave baseDir, so a symlink put in the path
+// while the request runs is not followed out of it. On Linux that lookup is the
+// kernel's (openat2, RESOLVE_BENEATH), which follows the symlinks that stay
+// inside as it opens. A baseDir of
 // "." or "./" is the working directory and one of "/" the filesystem's root
 // (before v1.6.0 these two refused every file with a 400): with "/" nothing is
 // outside baseDir, so only the file's own existence limits what userPath may
@@ -1266,6 +1301,16 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 	if !ctxkit.PathWithin(base, abs) {
 		return NewHTTPError(400, "invalid file path")
 	}
+	// Linux: the kernel resolves the path as it opens it and cannot leave base,
+	// so there is nothing to check by name first. What it does not open that way
+	// (an absolute symlink, one that leaves base, a hidden target, no file, no
+	// openat2, no /proc) takes the resolving path below, which gives every
+	// refusal its answer.
+	if rootfs.Follows() {
+		if served, err := c.serveFollowed(base, abs, contentType, onOpen, hidden); served {
+			return err
+		}
+	}
 	// Resolve symlinks and recheck prefix to prevent symlink escape.
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
@@ -1278,16 +1323,14 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 	if !ctxkit.ResolvedWithin(resolvedBase, resolved) {
 		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrEscapes)
 	}
-	if hidden != nil {
-		// Where the path leads, not only what it says: a visible name that is a
-		// symlink to a dotfile of the tree is refused like the dotfile.
-		rel, ok := ctxkit.RelWithin(resolvedBase, resolved)
-		if !ok {
-			return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrEscapes)
-		}
-		if hidden(rel) {
-			return ctxkit.ErrHidden
-		}
+	rel, ok := ctxkit.RelWithin(resolvedBase, resolved)
+	if !ok {
+		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrEscapes)
+	}
+	// Where the path leads, not only what it says: a visible name that is a
+	// symlink to a dotfile of the tree is refused like the dotfile.
+	if hidden != nil && hidden(rel) {
+		return ctxkit.ErrHidden
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
@@ -1299,7 +1342,42 @@ func (c *Context) fileFromDir(baseDir, userPath, contentType string, onOpen func
 	if !info.Mode().IsRegular() {
 		return errNotRegular()
 	}
-	return c.serveOpenFile(resolved, contentType, onOpen)
+	// The checks above are by name, and the tree can change after them. The
+	// open is the one that holds: it looks the resolved name up below
+	// resolvedBase and cannot leave it. rel is empty when baseDir names the file
+	// itself.
+	openBase, name := resolvedBase, rel
+	if rel == "" {
+		openBase, name = rootfs.Split(resolved)
+	}
+	f, _, err := openForServe(openBase, name, false, nil)
+	if errors.Is(err, rootfs.ErrChanged) {
+		return NewHTTPError(400, "invalid file path").WithError(ctxkit.ErrEscapes)
+	}
+	if err != nil {
+		return err
+	}
+	return c.serveOpened(f, resolved, contentType, onOpen)
+}
+
+// serveFollowed serves abs, a path below base, opened in one pass of the kernel
+// that follows the symlinks staying below base and refuses those that leave it.
+// served false: the file was not opened this way and nothing was written.
+func (c *Context) serveFollowed(base, abs, contentType string, onOpen func(modTime time.Time, size int64), hidden func(rel string) bool) (served bool, err error) {
+	name, ok := ctxkit.RelWithin(base, abs)
+	if !ok || name == "" {
+		return false, nil
+	}
+	// A stat first, as everywhere: open(2) of a device calls its driver. What
+	// it says only chooses the way; the descriptor is what is served.
+	if info, err := os.Stat(abs); err != nil || !info.Mode().IsRegular() {
+		return false, nil
+	}
+	f, opened, err := openForServe(base, name, true, hidden)
+	if err != nil {
+		return false, nil
+	}
+	return true, c.serveOpened(f, opened, contentType, onOpen)
 }
 
 // FileFromFS serves a named file from an [fs.FS] (e.g. embed.FS). The content
