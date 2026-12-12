@@ -12,7 +12,7 @@ import (
 // its own goroutine, and returns; the Start call returns with it. A worker that
 // was not stuck in a handler is still running its shutdown drain meanwhile, and
 // two places on that stop path take a connection into the table: cancelAccept's
-// loop (an accept completion it reaps goes through processCQE) and the drain's
+// loop (an accept completion it reaps goes through processCQEUnlessMarked; a cancelled Listen that is not a graceful Shutdown closes it unregistered instead, celeris#1704) and the drain's
 // accept pass (drainQueueAtShutdown). A connection registered there after
 // Abandon walked the table is in no table Abandon read, so its socket is not
 // shut down, and the iteration that registered it would submit its recv and
