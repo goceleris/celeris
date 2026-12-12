@@ -144,13 +144,16 @@ func TestUnmatchedIsolatedRunUnder10msDoesNotPromote886(t *testing.T) {
 	}
 }
 
-// TestUnmatchedBlockerPromotesAfterTheStreak886: a chain that blocks 1 or 5
-// ms on every run (under 10 ms, over adaptivePromoteThreshold) is promoted by
-// the streak: not after any of the first adaptivePromoteStreak-1 runs, and by
-// the adaptivePromoteStreak-th. On r6 the 5 ms chain promoted on run 1 (the
-// 2 ms bar), so the first assertion fails there; the 1 ms chain does not.
+// TestUnmatchedBlockerPromotesAfterTheStreak886: a chain that blocks 500 or
+// 800 us on every run (over adaptivePromoteThreshold, and too short for the
+// per-loop budget of unmatched_budget_886_test.go to reach 10 ms in fewer runs
+// than the streak) is promoted by the streak: not after any of the first
+// adaptivePromoteStreak-1 runs, and by the adaptivePromoteStreak-th. The 5 ms
+// case of option A (promoted on the 8th run) is now promoted on the 2nd by the
+// budget: TestUnmatchedBlockerOnEveryRunPromotesOnTheSecond886. On r6 a
+// chain over 2 ms promoted on run 1; these two do not.
 func TestUnmatchedBlockerPromotesAfterTheStreak886(t *testing.T) {
-	for _, hold := range []string{"1ms", "5ms"} {
+	for _, hold := range []string{"500us", "800us"} {
 		t.Run(hold, func(t *testing.T) {
 			repeat886(t, func(g *holdRig886) string {
 				for run := 1; run < adaptivePromoteStreak; run++ {
