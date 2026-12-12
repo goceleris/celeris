@@ -326,6 +326,198 @@ jobs:
           	}
           	return resp.StatusCode, string(b), nil
           }
+
+          // TestStallUnmatchedNotFound is the same question for the other half of the
+          // unmatched chain: no global middleware, a custom NotFound handler that
+          // blocks. The first unmatched request (the learning one) sleeps 300 ms in the
+          // handler; a second blocks in it until released. If the handler did not run
+          // for the learning request (elapsed under 250 ms) the run is not counted and
+          // says so. Setup problems are t.Errorf, so the numbers print for all runs.
+          func TestStallUnmatchedNotFound(t *testing.T) {
+          	const runs = 5
+          	counts := make([]int, 0, runs)
+          	for i := 1; i <= runs; i++ {
+          		if n := stallNotFoundOnce(t, i); n >= 0 {
+          			counts = append(counts, n)
+          		}
+          	}
+          	t.Logf("STALLNFSUM: n per run = %v (runs counted: %d of %d)", counts, len(counts), runs)
+          }
+
+          // stallNotFoundOnce returns n, or -1 when the run is not counted.
+          func stallNotFoundOnce(t *testing.T, run int) int {
+          	t.Helper()
+
+          	var hook atomic.Pointer[func()]
+          	s := celeris.New(celeris.Config{
+          		Engine:  celeris.Epoll,
+          		Workers: 2,
+          		// AsyncHandlers left false: the sync default.
+          	})
+          	s.NotFound(func(c *celeris.Context) error {
+          		if strings.HasPrefix(c.Path(), "/miss") {
+          			if f := hook.Load(); f != nil {
+          				(*f)()
+          			}
+          		}
+          		return c.String(http.StatusNotFound, "nf")
+          	})
+          	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "pong") })
+          	s.GET("/async", func(c *celeris.Context) error { return c.String(http.StatusOK, "ok") }).Async()
+
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		t.Errorf("run %d: listen: %v", run, err)
+          		return -1
+          	}
+          	addr := ln.Addr().String()
+          	serveErr := make(chan error, 1)
+          	go func() { serveErr <- s.StartWithListener(ln) }()
+
+          	release := make(chan struct{})
+          	var releaseOnce sync.Once
+          	doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+          	conns := make([]*stallConn, 0, stallConns)
+          	defer func() {
+          		doRelease()
+          		for _, c := range conns {
+          			_ = c.c.Close()
+          		}
+          		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+          		defer cancel()
+          		if err := s.Shutdown(ctx); err != nil {
+          			t.Logf("run %d: shutdown: %v", run, err)
+          		}
+          		select {
+          		case <-serveErr:
+          		case <-time.After(10 * time.Second):
+          			t.Logf("run %d: observation: Start did not return within 10 s of Shutdown", run)
+          		}
+          	}()
+
+          	if err := waitReady(addr); err != nil {
+          		t.Errorf("run %d: %v", run, err)
+          		return -1
+          	}
+          	for len(conns) < stallConns {
+          		nc, err := dialRetry(addr)
+          		if err != nil {
+          			t.Errorf("run %d: dial %d: %v", run, len(conns), err)
+          			return -1
+          		}
+          		conns = append(conns, &stallConn{c: nc, br: bufio.NewReader(nc)})
+          	}
+          	for i, c := range conns {
+          		if err := c.send("/ping"); err != nil {
+          			t.Errorf("run %d: conn %d: write /ping: %v", run, i, err)
+          			return -1
+          		}
+          		code, body, err := c.read(5 * time.Second)
+          		if err != nil || code != 200 || body != "pong" {
+          			t.Errorf("run %d: conn %d: GET /ping = %d %q err=%v, want 200 pong", run, i, code, body, err)
+          			return -1
+          		}
+          	}
+          	if err := conns[0].send("/async"); err != nil {
+          		t.Errorf("run %d: write /async: %v", run, err)
+          		return -1
+          	}
+          	if code, body, err := conns[0].read(5 * time.Second); err != nil || code != 200 || body != "ok" {
+          		t.Errorf("run %d: GET /async = %d %q err=%v, want 200 ok", run, code, body, err)
+          		return -1
+          	}
+
+          	// The learning request: the handler sleeps 300 ms and returns.
+          	sleeper := func() { time.Sleep(300 * time.Millisecond) }
+          	hook.Store(&sleeper)
+          	start := time.Now()
+          	if err := conns[0].send("/miss/1"); err != nil {
+          		t.Errorf("run %d: write /miss/1: %v", run, err)
+          		return -1
+          	}
+          	code, body, err := conns[0].read(10 * time.Second)
+          	if err != nil {
+          		t.Errorf("run %d: GET /miss/1: %v", run, err)
+          		return -1
+          	}
+          	elapsed := time.Since(start)
+          	ran := elapsed >= 250*time.Millisecond
+          	t.Logf("run %d: learning GET /miss/1 -> %d %q after %v", run, code, body, elapsed.Round(time.Millisecond))
+          	t.Logf("run %d: NotFound handler ran: %v (elapsed >= 250 ms)", run, ran)
+          	if !ran {
+          		t.Logf("STALLNF: not counted (run %d): the NotFound handler did not run for the learning request", run)
+          		return -1
+          	}
+
+          	// The second unmatched request, on another connection, blocks in the
+          	// handler until the test releases it.
+          	entered := make(chan struct{}, 8)
+          	blocker := func() {
+          		select {
+          		case entered <- struct{}{}:
+          		default:
+          		}
+          		<-release
+          	}
+          	hook.Store(&blocker)
+          	const blocked = 1
+          	if err := conns[blocked].send("/miss/2"); err != nil {
+          		t.Errorf("run %d: write /miss/2: %v", run, err)
+          		return -1
+          	}
+          	select {
+          	case <-entered:
+          	case <-time.After(5 * time.Second):
+          		t.Errorf("run %d: the second unmatched request never reached the NotFound handler", run)
+          		return -1
+          	}
+
+          	var others []*stallConn
+          	for i, c := range conns {
+          		if i == blocked {
+          			continue
+          		}
+          		others = append(others, c)
+          	}
+          	sent := time.Now()
+          	for i, c := range others {
+          		if err := c.send("/ping"); err != nil {
+          			t.Errorf("run %d: write /ping on other conn %d: %v", run, i, err)
+          			return -1
+          		}
+          	}
+          	var (
+          		wg       sync.WaitGroup
+          		failures atomic.Int32
+          	)
+          	for _, c := range others {
+          		wg.Add(1)
+          		go func() {
+          			defer wg.Done()
+          			code, body, err := c.read(time.Until(sent.Add(time.Second)))
+          			if err != nil {
+          				failures.Add(1)
+          				return
+          			}
+          			if code != 200 || body != "pong" {
+          				t.Errorf("run %d: GET /ping = %d %q, want 200 pong", run, code, body)
+          			}
+          		}()
+          	}
+          	wg.Wait()
+          	n := int(failures.Load())
+          	t.Logf("STALLNF: %d of %d /ping did not answer while the second unmatched request was blocked (run %d)", n, len(others), run)
+
+          	doRelease()
+          	code, _, err = conns[blocked].read(10 * time.Second)
+          	if err != nil {
+          		t.Logf("run %d: released GET /miss/2: %v", run, err)
+          	} else {
+          		t.Logf("run %d: released GET /miss/2 -> %d", run, code)
+          	}
+          	return n
+          }
           STALL_EOF
           echo "ref under test: ${{ matrix.name }} $(git rev-parse HEAD)"
           uname -a
@@ -333,7 +525,7 @@ jobs:
           echo "nproc: $(nproc)"
           go version
 
-      - name: TestStallUnmatched (epoll only, memlock raised, io_uring not required)
+      - name: TestStallUnmatched, global middleware (epoll only, memlock raised)
         shell: bash
         run: |
           set +e
@@ -341,13 +533,33 @@ jobs:
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l)"
           echo "kernel: $(uname -r)"
-          go test -race=false -count=1 -timeout=10m -run TestStallUnmatched -v . 2>&1 | tee /tmp/stall.log
+          go test -race=false -count=1 -timeout=10m -run '^TestStallUnmatched$' -v . 2>&1 | tee /tmp/TestStallUnmatched.log
           rc=${PIPESTATUS[0]}
           {
-            echo "### stall1690 ${{ matrix.name }} ${{ matrix.sha }}"
+            echo "### TestStallUnmatched ${{ matrix.name }} ${{ matrix.sha }}"
             echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
             echo '```'
-            grep -E 'STALL' /tmp/stall.log || echo "no STALL line"
+            grep -E 'STALL|learning|never reached|Start did not return' /tmp/TestStallUnmatched.log || echo "no matching line"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: TestStallUnmatchedNotFound, custom NotFound handler (epoll only, memlock raised)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set +e
+          unset CELERIS_REQUIRE_IOURING_WORKERS
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          echo "kernel: $(uname -r)"
+          go test -race=false -count=1 -timeout=10m -run '^TestStallUnmatchedNotFound$' -v . 2>&1 | tee /tmp/TestStallUnmatchedNotFound.log
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### TestStallUnmatchedNotFound ${{ matrix.name }} ${{ matrix.sha }}"
+            echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
+            echo '```'
+            grep -E 'STALLNF|NotFound handler ran|learning|never reached|Start did not return' /tmp/TestStallUnmatchedNotFound.log || echo "no matching line"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
