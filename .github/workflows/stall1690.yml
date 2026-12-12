@@ -1,0 +1,305 @@
+# Throwaway: a short stall test for the question "does the event loop stall on a
+# blocking unmatched chain on v1.5.11, or is that something brought in since?"
+# Push-triggered on the throwaway branch only; never merged. The test file is
+# written out below, so the branch is main plus this one file.
+name: stall1690
+
+on:
+  push:
+    branches: [ab/stall1690-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  stall:
+    name: stall ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tag-1ff8feb4
+            sha: 1ff8feb48f3b7780ed3fb5bfb994cd587509b075
+          - name: base-7eb32ab9
+            sha: 7eb32ab934e860d2207f98eb8fc16ba8bf3f9e2e
+          - name: pr1690-453fc505
+            sha: 453fc50546e852510e193ebb876cfdc0aa344ba3
+    steps:
+      - name: Checkout the ref under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+
+      - name: Write the test file into the tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > stall1690_linux_test.go <<'STALL_EOF'
+          //go:build linux
+
+          package celeris_test
+
+          import (
+          	"bufio"
+          	"context"
+          	"fmt"
+          	"io"
+          	"net"
+          	"net/http"
+          	"strings"
+          	"sync"
+          	"sync/atomic"
+          	"testing"
+          	"time"
+
+          	"github.com/goceleris/celeris"
+          )
+
+          // TestStallUnmatched answers one question with the public API only: on the
+          // native epoll engine, with the sync default (AsyncHandlers false), at least
+          // one .Async() route and a global middleware that blocks on an unmatched
+          // request, does a blocked unmatched request hold its event loop?
+          //
+          // Each run: a fresh server (epoll, Workers 2), 32 keep-alive connections that
+          // all answer GET /ping, one "learning" unmatched request (its middleware
+          // sleeps 300 ms), then a second unmatched request whose middleware blocks
+          // until released. While it is blocked, GET /ping goes out on the other 31
+          // connections with a 1 s read deadline; n counts those that did not answer.
+          // The test prints n for each run and does not fail on n: the number is read
+          // per ref. It fails only when the setup itself does not work.
+          func TestStallUnmatched(t *testing.T) {
+          	const runs = 5
+          	counts := make([]int, 0, runs)
+          	for i := 1; i <= runs; i++ {
+          		n := stallUnmatchedOnce(t, i)
+          		counts = append(counts, n)
+          	}
+          	t.Logf("STALLSUM: n per run = %v", counts)
+          }
+
+          const stallConns = 32
+
+          func stallUnmatchedOnce(t *testing.T, run int) int {
+          	t.Helper()
+
+          	var hook atomic.Pointer[func()]
+          	s := celeris.New(celeris.Config{
+          		Engine:  celeris.Epoll,
+          		Workers: 2,
+          		// AsyncHandlers left false: the sync default.
+          	})
+          	s.Use(func(c *celeris.Context) error {
+          		if strings.HasPrefix(c.Path(), "/miss") {
+          			if f := hook.Load(); f != nil {
+          				(*f)()
+          			}
+          		}
+          		return c.Next()
+          	})
+          	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "pong") })
+          	s.GET("/async", func(c *celeris.Context) error { return c.String(http.StatusOK, "ok") }).Async()
+
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		t.Fatalf("run %d: listen: %v", run, err)
+          	}
+          	addr := ln.Addr().String()
+          	serveErr := make(chan error, 1)
+          	go func() { serveErr <- s.StartWithListener(ln) }()
+
+          	release := make(chan struct{})
+          	var releaseOnce sync.Once
+          	doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+          	conns := make([]*stallConn, 0, stallConns)
+          	defer func() {
+          		doRelease()
+          		for _, c := range conns {
+          			_ = c.c.Close()
+          		}
+          		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+          		defer cancel()
+          		if err := s.Shutdown(ctx); err != nil {
+          			t.Logf("run %d: shutdown: %v", run, err)
+          		}
+          		select {
+          		case <-serveErr:
+          		case <-time.After(10 * time.Second):
+          			t.Logf("run %d: Start did not return within 10 s of Shutdown", run)
+          		}
+          	}()
+
+          	// (2) 32 keep-alive connections; each answers GET /ping. The first dial
+          	// retries until the server is up.
+          	deadline := time.Now().Add(10 * time.Second)
+          	for len(conns) < stallConns {
+          		nc, err := net.Dial("tcp", addr)
+          		if err != nil {
+          			if len(conns) == 0 && time.Now().Before(deadline) {
+          				time.Sleep(20 * time.Millisecond)
+          				continue
+          			}
+          			t.Fatalf("run %d: dial %d: %v", run, len(conns), err)
+          		}
+          		conns = append(conns, &stallConn{c: nc, br: bufio.NewReader(nc)})
+          	}
+          	for i, c := range conns {
+          		if err := c.send("/ping"); err != nil {
+          			t.Fatalf("run %d: conn %d: write /ping: %v", run, i, err)
+          		}
+          		code, body, err := c.read(5 * time.Second)
+          		if err != nil || code != 200 || body != "pong" {
+          			t.Fatalf("run %d: conn %d: GET /ping = %d %q err=%v, want 200 pong", run, i, code, body, err)
+          		}
+          	}
+          	if err := conns[0].send("/async"); err != nil {
+          		t.Fatalf("run %d: write /async: %v", run, err)
+          	}
+          	if code, body, err := conns[0].read(5 * time.Second); err != nil || code != 200 || body != "ok" {
+          		t.Fatalf("run %d: GET /async = %d %q err=%v, want 200 ok", run, code, body, err)
+          	}
+
+          	// (3) the learning request: its middleware sleeps 300 ms and returns.
+          	sleeper := func() { time.Sleep(300 * time.Millisecond) }
+          	hook.Store(&sleeper)
+          	start := time.Now()
+          	if err := conns[0].send("/miss/1"); err != nil {
+          		t.Fatalf("run %d: write /miss/1: %v", run, err)
+          	}
+          	code, _, err := conns[0].read(10 * time.Second)
+          	if err != nil {
+          		t.Fatalf("run %d: GET /miss/1: %v", run, err)
+          	}
+          	t.Logf("run %d: learning GET /miss/1 -> %d after %v", run, code, time.Since(start).Round(time.Millisecond))
+
+          	// (4) the second unmatched request, on another connection, blocks until
+          	// the test releases it.
+          	entered := make(chan struct{}, 8)
+          	blocker := func() {
+          		select {
+          		case entered <- struct{}{}:
+          		default:
+          		}
+          		<-release
+          	}
+          	hook.Store(&blocker)
+          	const blocked = 1
+          	if err := conns[blocked].send("/miss/2"); err != nil {
+          		t.Fatalf("run %d: write /miss/2: %v", run, err)
+          	}
+          	select {
+          	case <-entered:
+          	case <-time.After(5 * time.Second):
+          		t.Fatalf("run %d: the second unmatched request never reached the middleware", run)
+          	}
+
+          	// While it is blocked: GET /ping on the other 31 connections, all sent at
+          	// once, each with a 1 s read deadline counted from the send.
+          	var others []*stallConn
+          	for i, c := range conns {
+          		if i == blocked {
+          			continue
+          		}
+          		others = append(others, c)
+          	}
+          	sent := time.Now()
+          	for i, c := range others {
+          		if err := c.send("/ping"); err != nil {
+          			t.Fatalf("run %d: write /ping on other conn %d: %v", run, i, err)
+          		}
+          	}
+          	// One reader per connection, so a connection that never answers cannot
+          	// make the deadline of the next one run out before it is read.
+          	var (
+          		wg       sync.WaitGroup
+          		failures atomic.Int32
+          	)
+          	for _, c := range others {
+          		wg.Add(1)
+          		go func() {
+          			defer wg.Done()
+          			code, body, err := c.read(time.Until(sent.Add(time.Second)))
+          			if err != nil {
+          				failures.Add(1)
+          				return
+          			}
+          			if code != 200 || body != "pong" {
+          				t.Errorf("run %d: GET /ping = %d %q, want 200 pong", run, code, body)
+          			}
+          		}()
+          	}
+          	wg.Wait()
+          	n := int(failures.Load())
+          	t.Logf("STALL: %d of %d /ping did not answer while the second unmatched request was blocked (run %d)", n, len(others), run)
+
+          	// Release the blocked request and see it finish.
+          	doRelease()
+          	code, _, err = conns[blocked].read(10 * time.Second)
+          	if err != nil {
+          		t.Logf("run %d: released GET /miss/2: %v", run, err)
+          	} else {
+          		t.Logf("run %d: released GET /miss/2 -> %d", run, code)
+          	}
+          	return n
+          }
+
+          type stallConn struct {
+          	c  net.Conn
+          	br *bufio.Reader
+          }
+
+          func (s *stallConn) send(path string) error {
+          	_ = s.c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+          	_, err := fmt.Fprintf(s.c, "GET %s HTTP/1.1\r\nHost: stall\r\n\r\n", path)
+          	return err
+          }
+
+          // read waits for one full response, at most d from now.
+          func (s *stallConn) read(d time.Duration) (int, string, error) {
+          	_ = s.c.SetReadDeadline(time.Now().Add(d))
+          	resp, err := http.ReadResponse(s.br, nil)
+          	if err != nil {
+          		return 0, "", err
+          	}
+          	defer func() { _ = resp.Body.Close() }()
+          	b, err := io.ReadAll(resp.Body)
+          	if err != nil {
+          		return resp.StatusCode, string(b), err
+          	}
+          	return resp.StatusCode, string(b), nil
+          }
+          STALL_EOF
+          echo "ref under test: ${{ matrix.name }} $(git rev-parse HEAD)"
+          uname -a
+          cat /proc/version
+          echo "nproc: $(nproc)"
+          go version
+
+      - name: TestStallUnmatched (epoll only, memlock raised, io_uring not required)
+        shell: bash
+        run: |
+          set +e
+          unset CELERIS_REQUIRE_IOURING_WORKERS
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          echo "kernel: $(uname -r)"
+          go test -race=false -count=1 -timeout=10m -run TestStallUnmatched -v . 2>&1 | tee /tmp/stall.log
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### stall1690 ${{ matrix.name }} ${{ matrix.sha }}"
+            echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
+            echo '```'
+            grep -E 'STALL' /tmp/stall.log || echo "no STALL line"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
