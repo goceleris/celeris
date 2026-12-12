@@ -1,7 +1,9 @@
 package static
 
 import (
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,12 +26,24 @@ import (
 //
 // The 304 below a linked Root is also timed at depths 2 and 4.
 //
-// The same file runs on every arm: it uses only what the oldest arm has. Before
-// a row is timed, one request is made and its status and body length are
-// checked, so a row cannot be timed on another response than the one it names.
-// The metrics "status", "bodylen", "fsmagic" (the filesystem the files are on)
-// and "openat2" (1 when the kernel answers openat2 there) go with each row.
+// r3 (GOBROW1-r3): the same file runs on every arm, the v1.5.11 tag included,
+// and it depends on nothing the tag lacks: no ETag format and no function of
+// static.go. For each row one warm-up GET with no conditional header goes
+// through the same dispatch the row uses; the ETag response header the arm
+// itself returned is the If-None-Match of the 304 rows. Before a row is timed
+// one request is checked: a 304 row must answer 304 with an empty body, a 200
+// row 200 with the 4096 bytes of the file. A row whose check fails in an arm is
+// NOT timed there (no loop, valid=0) and the process goes on; what the arm
+// served is reported in every case.
+//
+// Metrics of each row: status and bodylen (the response of the row's request,
+// as served), bodycrc (CRC-32 of its body), wstatus, wbodylen, wbodycrc (the
+// warm-up response), etagcrc (CRC-32 of the warm-up's ETag header, 0 if none),
+// valid (1 when the check passed), fsmagic (the filesystem the files are on)
+// and openat2 (1 when the kernel answers openat2 there).
 func BenchmarkRow1Cost(b *testing.B) {
+	file4k := make([]byte, 4096)
+	crc4k := crc32.ChecksumIEEE(file4k)
 	for _, depth := range []int{1, 2, 3, 4, 5} {
 		tmp, err := filepath.EvalSymlinks(b.TempDir())
 		if err != nil {
@@ -41,7 +55,7 @@ func BenchmarkRow1Cost(b *testing.B) {
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			b.Fatal(err)
 		}
-		if err := os.WriteFile(file, make([]byte, 4096), 0o600); err != nil {
+		if err := os.WriteFile(file, file4k, 0o600); err != nil {
 			b.Fatal(err)
 		}
 		mod := time.Unix(1_700_000_000, 0)
@@ -73,18 +87,46 @@ func BenchmarkRow1Cost(b *testing.B) {
 				if depth%2 == 0 && (r.shape != "linkroot" || kind != 304) {
 					continue
 				}
-				var hdr []string
-				wantBody := 4096
-				if kind == 304 {
-					hdr = []string{"if-none-match", weakETag(mod, 4096)}
-					wantBody = 0
-				}
 				b.Run(fmt.Sprintf("%d/depth%d/%s", kind, depth, r.shape), func(b *testing.B) {
-					row1Check(b, mw, "/"+r.path, kind, wantBody, hdr)
+					path := "/" + r.path
 					magic, openat2 := row1Facts(tmp)
-					benchPath888(b, mw, "/"+r.path, hdr...)
-					b.ReportMetric(float64(kind), "status")
-					b.ReportMetric(float64(wantBody), "bodylen")
+					warm := row1Get(mw, path, nil)
+					var hdr []string
+					req, valid := row1Served{}, false
+					if kind == 304 {
+						if warm.status == 200 && warm.etag != "" {
+							hdr = []string{"if-none-match", warm.etag}
+						}
+						req = warm
+						if hdr != nil {
+							req = row1Get(mw, path, hdr)
+						}
+						valid = hdr != nil && req.status == 304 && req.bodyLen == 0
+					} else {
+						req = row1Get(mw, path, nil)
+						valid = req.status == 200 && req.bodyLen == 4096 && req.bodyCRC == crc4k
+					}
+					if valid {
+						row1BenchPath(b, mw, path, hdr...)
+					} else {
+						b.Logf("row %d depth %d %s NOT timed: status %d, %d body bytes, warm-up status %d with ETag %q", kind, depth, r.shape, req.status, req.bodyLen, warm.status, warm.etag)
+					}
+					v := 0.0
+					if valid {
+						v = 1
+					}
+					b.ReportMetric(float64(req.status), "status")
+					b.ReportMetric(float64(req.bodyLen), "bodylen")
+					b.ReportMetric(float64(req.bodyCRC), "bodycrc")
+					b.ReportMetric(float64(warm.status), "wstatus")
+					b.ReportMetric(float64(warm.bodyLen), "wbodylen")
+					b.ReportMetric(float64(warm.bodyCRC), "wbodycrc")
+					etagCRC := 0.0
+					if warm.etag != "" {
+						etagCRC = float64(crc32.ChecksumIEEE([]byte(warm.etag)))
+					}
+					b.ReportMetric(etagCRC, "etagcrc")
+					b.ReportMetric(v, "valid")
 					b.ReportMetric(float64(magic), "fsmagic")
 					b.ReportMetric(float64(openat2), "openat2")
 				})
@@ -93,10 +135,19 @@ func BenchmarkRow1Cost(b *testing.B) {
 	}
 }
 
-// row1Check makes the request a row times, once, and stops the run unless it
-// gets the status and body length the row is named for.
-func row1Check(b *testing.B, mw celeris.HandlerFunc, path string, status, bodyLen int, hdr []string) {
-	b.Helper()
+// row1Served is what a request through the middleware got: the status (the
+// code of the HTTPError when the chain returned one), the body length and the
+// CRC-32 of the body, and the ETag header.
+type row1Served struct {
+	status  int
+	bodyLen int
+	bodyCRC uint32
+	etag    string
+}
+
+// row1Get makes one request through the middleware, the way a row does, and
+// returns what it got.
+func row1Get(mw celeris.HandlerFunc, path string, hdr []string) row1Served {
 	noop := func(_ *celeris.Context) error { return nil }
 	opts := []celeristest.Option{celeristest.WithHandlers(mw, noop)}
 	for i := 0; i+1 < len(hdr); i += 2 {
@@ -104,10 +155,20 @@ func row1Check(b *testing.B, mw celeris.HandlerFunc, path string, status, bodyLe
 	}
 	ctx, rec := celeristest.NewContext("GET", path, opts...)
 	defer celeristest.ReleaseContext(ctx)
-	if err := ctx.Next(); err != nil {
-		b.Fatalf("GET %s: %v", path, err)
+	err := ctx.Next()
+	s := row1Served{status: rec.StatusCode, bodyLen: len(rec.Body), bodyCRC: crc32.ChecksumIEEE(rec.Body)}
+	var he *celeris.HTTPError
+	switch {
+	case errors.As(err, &he):
+		s.status = he.Code
+	case err != nil:
+		s.status = -1
 	}
-	if rec.StatusCode != status || len(rec.Body) != bodyLen {
-		b.Fatalf("GET %s: status %d with %d body bytes, want %d with %d", path, rec.StatusCode, len(rec.Body), status, bodyLen)
+	for _, h := range rec.Headers {
+		if strings.EqualFold(h[0], "etag") {
+			s.etag = strings.Clone(h[1])
+			break
+		}
 	}
+	return s
 }
