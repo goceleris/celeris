@@ -1,0 +1,59 @@
+name: mut1704b-20261212
+# THROWAWAY (12 Dec 2026, the lead; coordinator msg_f6d9c53ce76b point 1, round 2): the two #1704 tests on the fix head df002334 (must PASS, 5 runs) and with ONLY readOnWhatTheDrainTook a no-op (both must FAIL behaviourally, none may SKIP). Memlock raised and CELERIS_REQUIRE_IOURING_WORKERS=1 as the new CI step. Never merged.
+on:
+  push:
+    branches: [ab/mut1704b-20261212]
+permissions:
+  contents: read
+jobs:
+  mutant:
+    name: mutant (logic off)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: engine test and rig test, race, memlock raised, 5 runs
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set +e
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          git log -1 --format='head %h %s'; grep -n 'mutant1704' internal/engine/iouring/shutdown_drain_1589.go
+          echo "memlock (KiB): $(ulimit -l)"
+          go test -race -count=5 -timeout=900s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ > /tmp/mut.log 2>&1
+          grep -E -- '--- (PASS|FAIL|SKIP): Test(ShutdownAnswers|ReadOnWhat)[A-Za-z0-9]*1589 ' /tmp/mut.log | sed 's/^[0-9TZ:.-]* //' | sort | uniq -c
+          grep -E 'shutdown_linger_accept_1589_linux_test.go:[0-9]+:' /tmp/mut.log | sed 's/^[0-9TZ:.-]* //' | sort | uniq -c | cut -c1-330
+          echo "TALLY mutant: engine PASS=$(grep -cE -- '^--- PASS: TestShutdownAnswers' /tmp/mut.log) FAIL=$(grep -cE -- '^--- FAIL: TestShutdownAnswers' /tmp/mut.log) SKIP=$(grep -cE -- '^--- SKIP: TestShutdownAnswers' /tmp/mut.log); rig PASS=$(grep -cE -- '^--- PASS: TestReadOnWhat' /tmp/mut.log) FAIL=$(grep -cE -- '^--- FAIL: TestReadOnWhat' /tmp/mut.log) SKIP=$(grep -cE -- '^--- SKIP: TestReadOnWhat' /tmp/mut.log)"
+  fixhead:
+    name: fix head df002334 (logic on)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: df002334a7b8363a615aed808cff37131ee861db
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: engine test and rig test, race, memlock raised, 5 runs
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set +e
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          git log -1 --format='head %h %s'
+          echo "memlock (KiB): $(ulimit -l)"
+          go test -race -count=5 -timeout=900s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ > /tmp/fix.log 2>&1
+          grep -E -- '--- (PASS|FAIL|SKIP): Test(ShutdownAnswers|ReadOnWhat)[A-Za-z0-9]*1589 ' /tmp/fix.log | sed 's/^[0-9TZ:.-]* //' | sort | uniq -c
+          grep -E 'shutdown_linger_accept_1589_linux_test.go:[0-9]+:' /tmp/fix.log | sed 's/^[0-9TZ:.-]* //' | sort | uniq -c | cut -c1-330
+          echo "TALLY fix: engine PASS=$(grep -cE -- '^--- PASS: TestShutdownAnswers' /tmp/fix.log) FAIL=$(grep -cE -- '^--- FAIL: TestShutdownAnswers' /tmp/fix.log) SKIP=$(grep -cE -- '^--- SKIP: TestShutdownAnswers' /tmp/fix.log); rig PASS=$(grep -cE -- '^--- PASS: TestReadOnWhat' /tmp/fix.log) FAIL=$(grep -cE -- '^--- FAIL: TestReadOnWhat' /tmp/fix.log) SKIP=$(grep -cE -- '^--- SKIP: TestReadOnWhat' /tmp/fix.log)"

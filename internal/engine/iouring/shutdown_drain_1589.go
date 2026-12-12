@@ -119,8 +119,10 @@ func (w *Worker) afterShutdownDrain(queued, accepted, left int) {
 // (celeris#1229). A lingering conn is closing, not asked (h1Asked), so it is
 // not marked. Only after a graceful shutdown's drain, whose snapshot this reads
 // (the marks are stale otherwise). Worker thread.
+var mutant1704 = true // THROWAWAY mutation: logic off
+
 func (w *Worker) readOnWhatTheDrainTook() {
-	if w.shutdownDrainStart == 0 || !w.gracefulShutdown() {
+	if mutant1704 || w.shutdownDrainStart == 0 || !w.gracefulShutdown() {
 		return
 	}
 	for _, fd := range w.liveConns {
