@@ -87,7 +87,7 @@ func get852(t *testing.T, cl *http.Client, method, url string) int {
 }
 
 // TestUnmatchedDispatchedLikeDefaultRoute852: after one unmatched request
-// whose chain blocked (5 ms, over adaptiveBlockingThreshold), routeAsync, the
+// whose chain blocked (20 ms, over unmatchedImmediateThreshold), routeAsync, the
 // engines' inline-or-async decision (H1 per request, H2 per stream), answers
 // true for every unmatched request when the server default is async or a
 // route is .Async() (celeris#886), and false when neither is so; routed
@@ -96,7 +96,7 @@ func get852(t *testing.T, cl *http.Client, method, url string) int {
 func TestUnmatchedDispatchedLikeDefaultRoute852(t *testing.T) {
 	block := func(c *Context) {
 		if c.Path() == "/block" {
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	unmatched := [][2]string{
@@ -134,7 +134,7 @@ func TestUnmatchedDispatchedLikeDefaultRoute852(t *testing.T) {
 				base, cl := startStd852(t, s)
 				return s.router, base, cl
 			}
-			// The fast phase is timed against adaptiveBlockingThreshold (2 ms). On a
+			// The fast phase is timed against unmatchedImmediateThreshold (10 ms). On a
 			// slow runner (coverage instrumentation) a fast run can exceed it and
 			// promote the route, so the phase is retried on a fresh server, up to
 			// five attempts. Only promotion on every attempt fails it.
@@ -196,7 +196,7 @@ func TestUnmatchedDispatchWithoutRoutes852(t *testing.T) {
 	s := New(Config{Engine: Std, AsyncHandlers: true})
 	s.Use(func(c *Context) error {
 		if c.Path() == "/block" {
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 		return c.Next()
 	})
