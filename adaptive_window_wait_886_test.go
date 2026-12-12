@@ -297,8 +297,8 @@ func TestNeverGrantingClientDoesNotPromote886(t *testing.T) {
 }
 
 // TestOwnBlockingStillPromotesWithWindowWait886: only the wait for window is
-// left out. A handler that blocks 10 ms on its own, and then waits for window,
-// is promoted on that run.
+// left out. A handler that blocks 20 ms on its own, and then waits for window,
+// is promoted on that run (20 ms: over unmatchedImmediateThreshold too).
 func TestOwnBlockingStillPromotesWithWindowWait886(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -310,9 +310,9 @@ func TestOwnBlockingStillPromotesWithWindowWait886(t *testing.T) {
 		{"unmatched/whole", "/nope", unmatchedAdaptiveKey, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt, _ := windowRun886(t, tc.path, tc.streamed, 10*time.Millisecond, 5*time.Second, granted886)
+			rt, _ := windowRun886(t, tc.path, tc.streamed, 20*time.Millisecond, 5*time.Second, granted886)
 			if !rt.isPromoted(tc.key) {
-				t.Error("not promoted after a run that blocked 10 ms on its own")
+				t.Error("not promoted after a run that blocked 20 ms on its own")
 			}
 		})
 	}

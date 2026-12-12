@@ -30,7 +30,7 @@ func TestSlowUnmatchedMiddlewareDoesNotStallTheLoop886(t *testing.T) {
 	s.Use(func(c *Context) error {
 		switch c.Path() {
 		case "/slow-once":
-			time.Sleep(5 * time.Millisecond) // over adaptiveBlockingThreshold
+			time.Sleep(20 * time.Millisecond) // over unmatchedImmediateThreshold
 		case "/held":
 			<-release
 		}
@@ -110,7 +110,7 @@ func TestUnmatchedDispatchFollowsAsyncRoutes886(t *testing.T) {
 			s := New(Config{})
 			s.Use(func(c *Context) error {
 				if c.Path() != "/ping" {
-					time.Sleep(5 * time.Millisecond)
+					time.Sleep(20 * time.Millisecond)
 				}
 				return c.Next()
 			})

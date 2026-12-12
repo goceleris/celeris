@@ -26,7 +26,7 @@ const pingers852 = 16
 // remote session store, an auth upstream) must not hold the engine worker,
 // and every connection on it, as it would not on a route inheriting that
 // default. The same holds under the sync default once a route is .Async()
-// (celeris#886). One unmatched request whose middleware sleeps 10 ms promotes
+// (celeris#886). One unmatched request whose middleware sleeps 25 ms promotes
 // the unmatched chain; then an unmatched request's middleware waits, for up to
 // 3 s, until pingers852 fresh connections have each been answered GET /ping.
 // Run inline on a worker, it holds every connection that worker owns, so it
@@ -54,7 +54,7 @@ func checkUnmatchedOffWorker852(t *testing.T, eng celeris.EngineType, proto stri
 		s.Use(func(c *celeris.Context) error {
 			switch c.Path() {
 			case "/warm-852":
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(25 * time.Millisecond)
 			case "/wait-852":
 				once.Do(func() { close(waiting) })
 				deadline := time.Now().Add(3 * time.Second)

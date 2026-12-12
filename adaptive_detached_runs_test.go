@@ -144,7 +144,9 @@ func (g *detachRig) serve(path string, mode detachedRunMode, sleep time.Duration
 }
 
 // TestDetachedRunOverBlockingThresholdDoesNotPromote: one upgrade or one SSE
-// detach whose timed run is over adaptiveBlockingThreshold (3 ms) does not
+// detach whose timed run is over the key's immediate threshold (3 ms against
+// adaptiveBlockingThreshold for a route, 20 ms against unmatchedImmediateThreshold
+// for the unmatched key) does not
 // promote the route, on a matched route and on the unmatched key alike, and a
 // run of the same length that does not detach still does (the control), as
 // does a hijack, with or without a Detach after it (the connection left the
@@ -169,9 +171,13 @@ func TestDetachedRunOverBlockingThresholdDoesNotPromote(t *testing.T) {
 		} {
 			t.Run(tc.name+"/"+key.name, func(t *testing.T) {
 				g := newDetachRig(t)
-				g.serve(key.path, tc.mode, 3*time.Millisecond)
+				over := 3 * time.Millisecond // over adaptiveBlockingThreshold
+				if key.key == unmatchedAdaptiveKey {
+					over = 20 * time.Millisecond // over unmatchedImmediateThreshold
+				}
+				g.serve(key.path, tc.mode, over)
 				if got := g.rt.isPromoted(key.key); got != tc.wantPromoted {
-					t.Errorf("after one %s run over adaptiveBlockingThreshold: promoted = %v, want %v",
+					t.Errorf("after one %s run over the key's immediate threshold: promoted = %v, want %v",
 						tc.name, got, tc.wantPromoted)
 				}
 				if got := g.rt.routeAsync("GET", key.path); got != tc.wantPromoted {
