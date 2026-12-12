@@ -106,6 +106,32 @@ func (w *Worker) afterShutdownDrain(queued, accepted, left int) {
 	}
 }
 
+// readOnWhatTheDrainTook marks to be read on (gateRead, gateReadsOn) every conn
+// that afterShutdownDrain's snapshot found with a request in the kernel, for the
+// caller that raises refuseRecv right after the listener's close: the shutdown's
+// linger stage (celeris#1695) holds the worker with conns lingering, and the
+// refusal would drop the first request of a conn the drain accepted (or an
+// accept completion brought) in that very call, whose recv completes after it.
+// The conn would then be closed with an empty receive queue, a FIN for a request
+// it was accepted for; before the linger stage the worker shut down at once and
+// the kernel reset it. A conn the snapshot did not mark holds no request yet and
+// is dropped when it sends one, as any conn is after the worker has looked
+// (celeris#1229). A lingering conn is closing, not asked (h1Asked), so it is
+// not marked. Only after a graceful shutdown's drain, whose snapshot this reads
+// (the marks are stale otherwise); with no Engine.Shutdown the caller raises the
+// refusal first and cancelAccept closes what it finds posted, unregistered, so
+// no conn is accepted and left unread. Worker thread.
+func (w *Worker) readOnWhatTheDrainTook() {
+	if w.shutdownDrainStart == 0 || !w.gracefulShutdown() {
+		return
+	}
+	for _, fd := range w.liveConns {
+		if cs := w.conns[fd]; cs != nil && cs.shutdownUnread {
+			cs.gateRead = true
+		}
+	}
+}
+
 // leaveOwedAtDone reports, for a worker of a graceful shutdown whose send
 // drain has nothing left to wait for, whether its listener is
 // still open with something it must not drop: connections in its accept queue,

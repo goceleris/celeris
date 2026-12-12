@@ -513,7 +513,7 @@ jobs:
           set -o pipefail
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
           allowed='TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
@@ -694,6 +694,36 @@ jobs:
           echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
           if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
             echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
+            exit 1
+          fi
+      # celeris#1589 after celeris#1698: the shutdown's linger stage held the worker
+      # with refuseRecv up, and a connection the shutdown drain accepted meanwhile
+      # had its request read and dropped (accepted, then closed with a FIN). The
+      # engine test of that window starts two workers (a config with one is
+      # refused), which the 8 MiB step above funds only as one: it skips the test
+      # by name, and the test runs here with memlock raised and
+      # CELERIS_REQUIRE_IOURING_WORKERS=1 turning an environment skip into a
+      # failure. The test has two arms (subtests: after an Engine.Shutdown, and a
+      # cancelled Listen context alone). The tally wants exactly one top-level RUN
+      # and PASS and no `--- SKIP` line of any kind, subtests included.
+      - name: celeris#1589 shutdown linger accept (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          top='TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589'
+          go test -race -count=1 -timeout=300s -v -run "^${top}\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1589-linger.log
+          ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/c1589-linger.log || true)
+          passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/c1589-linger.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1589-linger.log)
+          echo "celeris#1589 linger accept: top-level RUN $ran PASS $passed (want 1), SKIP lines $skipped (want 0)"
+          if [ "$ran" -ne 1 ] || [ "$passed" -ne 1 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $top to run once and PASS with no SKIP line -- was it renamed or removed, did it skip"
+            echo "(a skip is not coverage), or did this runner fund fewer than two io_uring workers?"
             exit 1
           fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be
