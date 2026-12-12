@@ -52,6 +52,7 @@ jobs:
           import (
           	"bufio"
           	"context"
+          	"errors"
           	"fmt"
           	"io"
           	"net"
@@ -59,6 +60,7 @@ jobs:
           	"strings"
           	"sync"
           	"sync/atomic"
+          	"syscall"
           	"testing"
           	"time"
 
@@ -70,13 +72,14 @@ jobs:
           // one .Async() route and a global middleware that blocks on an unmatched
           // request, does a blocked unmatched request hold its event loop?
           //
-          // Each run: a fresh server (epoll, Workers 2), 32 keep-alive connections that
-          // all answer GET /ping, one "learning" unmatched request (its middleware
-          // sleeps 300 ms), then a second unmatched request whose middleware blocks
-          // until released. While it is blocked, GET /ping goes out on the other 31
-          // connections with a 1 s read deadline; n counts those that did not answer.
-          // The test prints n for each run and does not fail on n: the number is read
-          // per ref. It fails only when the setup itself does not work.
+          // Each run: a fresh server (epoll, Workers 2), a readiness probe, 32
+          // keep-alive connections that all answer GET /ping, one "learning" unmatched
+          // request (its middleware sleeps 300 ms), then a second unmatched request
+          // whose middleware blocks until released. While it is blocked, GET /ping goes
+          // out on the other 31 connections with a 1 s read deadline; n counts those
+          // that did not answer. The test prints n for each run and does not fail on n:
+          // the number is read per ref. It fails only when the setup itself does not
+          // work.
           func TestStallUnmatched(t *testing.T) {
           	const runs = 5
           	counts := make([]int, 0, runs)
@@ -88,6 +91,52 @@ jobs:
           }
 
           const stallConns = 32
+
+          // dialRetry dials addr, retrying on connection refused for up to 3 s. The
+          // native engine closes the listener it is given and rebinds it with
+          // SO_REUSEPORT, so for a moment after start nothing listens on the address.
+          func dialRetry(addr string) (net.Conn, error) {
+          	deadline := time.Now().Add(3 * time.Second)
+          	for {
+          		nc, err := net.DialTimeout("tcp", addr, 3*time.Second)
+          		if err == nil {
+          			return nc, nil
+          		}
+          		if !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+          			return nil, err
+          		}
+          		time.Sleep(20 * time.Millisecond)
+          	}
+          }
+
+          // waitReady polls a probe GET /ping on a fresh connection every 20 ms, for up
+          // to 10 s, until it answers 200 pong. The probe connection is closed each try.
+          func waitReady(addr string) error {
+          	deadline := time.Now().Add(10 * time.Second)
+          	var last error
+          	for time.Now().Before(deadline) {
+          		nc, err := net.DialTimeout("tcp", addr, time.Second)
+          		if err == nil {
+          			p := &stallConn{c: nc, br: bufio.NewReader(nc)}
+          			if err = p.send("/ping"); err == nil {
+          				var code int
+          				var body string
+          				code, body, err = p.read(time.Second)
+          				if err == nil && code == 200 && body == "pong" {
+          					_ = nc.Close()
+          					return nil
+          				}
+          				if err == nil {
+          					err = fmt.Errorf("probe answered %d %q", code, body)
+          				}
+          			}
+          			_ = nc.Close()
+          		}
+          		last = err
+          		time.Sleep(20 * time.Millisecond)
+          	}
+          	return fmt.Errorf("not ready after 10 s: %w", last)
+          }
 
           func stallUnmatchedOnce(t *testing.T, run int) int {
           	t.Helper()
@@ -139,16 +188,15 @@ jobs:
           		}
           	}()
 
-          	// (2) 32 keep-alive connections; each answers GET /ping. The first dial
-          	// retries until the server is up.
-          	deadline := time.Now().Add(10 * time.Second)
+          	// Readiness first: a probe on a fresh connection answers 200 pong.
+          	if err := waitReady(addr); err != nil {
+          		t.Fatalf("run %d: %v", run, err)
+          	}
+
+          	// (2) 32 keep-alive connections; each answers GET /ping.
           	for len(conns) < stallConns {
-          		nc, err := net.Dial("tcp", addr)
+          		nc, err := dialRetry(addr)
           		if err != nil {
-          			if len(conns) == 0 && time.Now().Before(deadline) {
-          				time.Sleep(20 * time.Millisecond)
-          				continue
-          			}
           			t.Fatalf("run %d: dial %d: %v", run, len(conns), err)
           		}
           		conns = append(conns, &stallConn{c: nc, br: bufio.NewReader(nc)})
