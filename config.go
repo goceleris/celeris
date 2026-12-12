@@ -1085,6 +1085,9 @@ type Config struct {
 	//
 	// The same contract as [Config.OnConnect]: it runs on the event-loop
 	// goroutine on the native engines and must not call runtime.Goexit.
+	//
+	// OnDisconnect can run after Start has returned, for a connection abandoned
+	// at the ShutdownTimeout, as the driver onClose callbacks already do.
 	OnDisconnect func(addr string)
 
 	// TrustedProxies is a list of trusted proxy CIDR ranges (e.g., "10.0.0.0/8",
