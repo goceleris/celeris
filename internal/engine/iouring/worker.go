@@ -1745,8 +1745,19 @@ func (w *Worker) runLoop(ctx context.Context) {
 					// read from now on is answered (the snapshot of the drain's
 					// first pass is the only one, celeris#1229: refuseRecv drops
 					// a new head and arms no recv), and nothing is accepted.
-					w.refuseRecv = true
+					//
+					// The listener closes first, with refuseRecv still down: what
+					// stopAccepting accepts (the queue it drains, the accept
+					// completions it handles) is answered, as in the held branch
+					// below, not read and dropped by the refusal. The conns it
+					// leaves with a request in the kernel are marked to be read on
+					// (gateRead) before the refusal goes up (celeris#1589).
+					open := w.listenFD >= 0
 					w.stopAccepting(ctx)
+					if open {
+						w.readOnWhatTheDrainTook()
+					}
+					w.refuseRecv = true
 					w.stopDetachedProducers() // as the shutdown it stands in for ended them
 				}
 				if held {
