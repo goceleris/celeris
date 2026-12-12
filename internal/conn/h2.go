@@ -322,13 +322,30 @@ func putH2StreamEncoder(enc *h2StreamEncoder) {
 // return without ever allocating the encoder's internal dynamic table. On
 // workloads like the h2c upgrade bench (where every response matches the fast
 // path), this saves ~8% of server-side allocations per connection.
+//
+// Every response header block that is not pre-encoded is built here, so this is
+// where connection-specific fields are left out (celeris#1695): a handler, or
+// Adapt copying a net/http handler's headers, may have set one, and a client
+// takes a response that carries it as malformed. headers is not modified.
 func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	if e.hpackEnc == nil {
 		e.hpackEnc = hpack.NewEncoder(&e.hpackBuf)
 		e.hpackEnc.SetMaxDynamicTableSize(0)
 	}
 	e.hpackBuf.Reset()
+	// The common block has no such field, and then no field is looked at
+	// again. A field a connection value names is only possible with one.
+	filter := false
 	for _, h := range headers {
+		if connectionSpecific(h[0], h[1]) {
+			filter = true
+			break
+		}
+	}
+	for _, h := range headers {
+		if filter && omittedOverH2(headers, h[0], h[1]) {
+			continue
+		}
 		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
 			return nil, err
 		}
