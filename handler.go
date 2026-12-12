@@ -438,7 +438,7 @@ const adaptiveBlockingThreshold = 2 * time.Millisecond
 // and holds the loop for that one run each time (up to 10 ms; up to 2 ms
 // before this constant). A route's key keeps adaptiveBlockingThreshold.
 // Internal: not a Config field, not an option.
-const unmatchedImmediateThreshold = 10 * time.Millisecond
+const unmatchedImmediateThreshold = 2 * time.Millisecond
 
 // adaptivePromoteStreak is how many CONSECUTIVE slow inline runs promote an
 // adaptive route to async. The consecutive requirement (a fast run resets the
