@@ -53,17 +53,9 @@ jobs:
       - name: patch A
         shell: bash
         run: |
-          python3 - <<'PYEOF'
-          p="internal/engine/iouring/shutdown_drain_1589.go"
-          s=open(p).read()
-          old="func (w *Worker) readOnWhatTheDrainTook() {
-	if w.shutdownDrainStart == 0 || !w.gracefulShutdown() {"
-          assert old in s
-          open(p,"w").write(s.replace(old,"var mutant1704 = true
-
-func (w *Worker) readOnWhatTheDrainTook() {
-	if mutant1704 || w.shutdownDrainStart == 0 || !w.gracefulShutdown() {"))
-          PYEOF
+          set -e
+          sed -i 's/if w.shutdownDrainStart == 0 || !w.gracefulShutdown() {/if true || w.shutdownDrainStart == 0 || !w.gracefulShutdown() {/' internal/engine/iouring/shutdown_drain_1589.go
+          git diff --stat; test -n "$(git diff --stat)"
       - name: both tests, race, memlock raised, 10 runs
         shell: bash
         env:
@@ -95,15 +87,9 @@ func (w *Worker) readOnWhatTheDrainTook() {
       - name: patch B
         shell: bash
         run: |
-          python3 - <<'PYEOF'
-          p="internal/engine/iouring/worker.go"
-          s=open(p).read()
-          old="if ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&
-					w.draining && w.refuseRecv && !w.gracefulShutdown() {"
-          assert old in s
-          open(p,"w").write(s.replace(old,"if false && ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&
-					w.draining && w.refuseRecv && !w.gracefulShutdown() {"))
-          PYEOF
+          set -e
+          sed -i 's/if ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&$/if false \&\& ud\&udMask == udAccept \&\& c.Res >= 0 \&\& decodeGen(ud) == 0 \&\& !w.fixedFiles \&\&/' internal/engine/iouring/worker.go
+          git diff --stat; test -n "$(git diff --stat)"
       - name: both tests, race, memlock raised, 10 runs
         shell: bash
         env:
