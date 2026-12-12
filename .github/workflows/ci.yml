@@ -380,12 +380,16 @@ jobs:
           #     "celeris#1577 native Detach-after-writer order, without -race" below runs
           #     them and forbids the skip. Whichever of #1571 and #1583 merges second
           #     removes this entry (with #1583 the order is safe under -race).
+          #   * TestShutdownTimeoutLateWriteRoutes/io_uring and /adaptive (celeris#1573):
+          #     their inline cells need three io_uring workers and the runner's 8 MiB
+          #     funds one; the step "celeris#1573 late writes with io_uring's workers"
+          #     below runs them with memlock raised and forbids the skip.
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -514,10 +518,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
           CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
-          allowed='TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
+          allowed='TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
-          # other step enforces them (they are not in the nine above):
+          # other step enforces them (they are not in the eleven above):
           #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
           #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
           #     rings fit at that soft limit. All five jobs observed on the runner kernel
@@ -543,7 +547,7 @@ jobs:
           echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
           if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
             grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
-            echo "expected no SKIP line other than the nine that other steps enforce and the two host-dependent ones named above (listed above if any),"
+            echo "expected no SKIP line other than the eleven that other steps enforce and the two host-dependent ones named above (listed above if any),"
             echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
             echo "removed or failed?"
             exit 1
@@ -694,6 +698,71 @@ jobs:
           echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
           if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
             echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
+            exit 1
+          fi
+      # celeris#1573: TestShutdownTimeoutLateWriteRoutes holds one io_uring worker
+      # per route on its inline cells and leaves two free, so those cells need
+      # at least three workers. The runner's 8 MiB memlock funds one: the root
+      # step above lets them skip by name (its allow-list). Here memlock is
+      # raised and CELERIS_REQUIRE_IOURING_WORKERS=1 turns that skip into a
+      # failure: the test must RUN and PASS once with every one of its six
+      # cells PASS by name and no SKIP line. The forced-order and batch-residue
+      # tests of the abandon at ShutdownTimeout (two workers each, one where
+      # memlock funds one ring, and valid either way, so the root step runs them
+      # too) run beside it, by name, under the same rule.
+      - name: celeris#1573 late writes with io_uring's workers (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          tops='TestShutdownTimeoutLateWriteRoutes|TestShutdownTimeoutNoHandlerAfterAbandon|TestShutdownTimeoutAbandonBatchResidue'
+          go test -race -count=1 -timeout=600s -v -run "^(${tops})\$" ./test/server 2>&1 | tee /tmp/c1573.log
+          want=$(tr '|' '\n' <<<"$tops" | wc -l)
+          passed=$(grep -cE "^--- PASS: (${tops}) \(" /tmp/c1573.log || true)
+          cells=$(grep -cE "^[[:space:]]+--- PASS: TestShutdownTimeoutLateWriteRoutes/(epoll|epoll-async|io_uring|io_uring-async|adaptive|adaptive-async) \(" /tmp/c1573.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1573.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1573.log)
+          echo "celeris#1573 late writes: top-level PASS $passed (want $want), late-write cells PASS $cells (want 6), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$cells" -ne 6 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $tops to PASS, all six cells of TestShutdownTimeoutLateWriteRoutes to PASS by name, and no SKIP line"
+            echo "(a skip is not coverage: did this runner fund fewer than three io_uring workers?)"
+            exit 1
+          fi
+      # celeris#1573: the give-back tests of the shutdown drain and the pause pass
+      # (limiter_giveback_1573_linux_test.go) run an engine of two io_uring workers
+      # with Config.MaxConns set. The runner's 8 MiB memlock funds one worker, so
+      # at the `unit` job's package step they skip at the top level (their names
+      # are in that step's allow-list). Here memlock is raised and
+      # CELERIS_REQUIRE_IOURING_WORKERS=1 turns that skip into a failure: both
+      # tests must RUN and PASS with their four cells PASS by name, every cell
+      # must log one GIVEBACK1573 EXERCISED line (the path it names was reached),
+      # and there must be no SKIP and no FAIL line.
+      - name: celeris#1573 limiter give-back, drain and pause pass (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          tops='TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
+          go test -race -count=1 -timeout=300s -v -run "^(${tops})\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1573gb.log
+          want=$(tr '|' '\n' <<<"$tops" | wc -l)
+          passed=$(grep -cE "^--- PASS: (${tops}) \(" /tmp/c1573gb.log || true)
+          cells=$(grep -cE "^[[:space:]]+--- PASS: (${tops})/(mark-before-registration|mark-after-registration) \(" /tmp/c1573gb.log || true)
+          exercised=$(grep -cF 'GIVEBACK1573 EXERCISED' /tmp/c1573gb.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1573gb.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1573gb.log)
+          echo "celeris#1573 give-back: top-level PASS $passed (want $want), cells PASS $cells (want 4), EXERCISED lines $exercised (want 4), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$cells" -ne 4 ] || [ "$exercised" -ne 4 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $tops to PASS, all four cells (mark-before-registration and mark-after-registration of each) to PASS by name,"
+            echo "four GIVEBACK1573 EXERCISED lines and no SKIP or FAIL line"
+            echo "(a skip is not coverage: did this runner fund fewer than two io_uring workers?)"
             exit 1
           fi
       # celeris#1589 after celeris#1698: the shutdown's linger stage held the worker

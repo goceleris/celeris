@@ -5,6 +5,8 @@ package epoll
 import (
 	"context"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/portcheck"
 )
@@ -45,6 +47,17 @@ import (
 // pass and before it reads the drained connections' requests, so that the
 // time their handlers take does not widen that window.
 //
+// An Engine.Abandon that has run (Engine.abandoned) ends the drain at the
+// accept pass (celeris#1573): the connections the pass accepted are not read
+// or answered. Abandon reads each loop's epoll set once and shuts down what
+// that set listed, so a connection registered after the read is in no set it
+// will shut down, and answering it would send bytes to a client after the
+// abandon. The mark is read after the pass, which registered the connections,
+// and Abandon sets it before it reads any set: a connection registered before
+// the read is shut down by Abandon and one registered after it finds the mark.
+// The drain shuts its own connections down (shutdown, not close: the loop
+// closes them as it does any conn), so their peers see the end of the stream.
+//
 // Loop thread, with the listener open.
 func (l *Loop) drainQueueAtShutdown() {
 	queued := portcheck.AcceptQueueLen(l.listenFD)
@@ -65,6 +78,18 @@ func (l *Loop) drainQueueAtShutdown() {
 	}
 	left := portcheck.AcceptQueueLen(l.listenFD)
 	l.closeListenerNow()
+	if a := l.abandoned; a != nil && len(fds) > 0 && a.Load() {
+		shut := 0
+		for _, fd := range fds {
+			if l.conns[fd] != nil && unix.Shutdown(fd, unix.SHUT_RDWR) == nil {
+				shut++
+			}
+		}
+		if h := testHookMarked.Load(); h != nil {
+			(*h)("drain", shut)
+		}
+		return
+	}
 	now := mono.Now()
 	for _, fd := range fds {
 		if l.conns[fd] != nil {
