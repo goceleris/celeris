@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           git worktree add /tmp/base 31f74b490e4de8d7510d2a0debd81bb782cfc992
-          git worktree add /tmp/fix c0519c9afe4f5adac372b901db0a403f3e58a0c8
+          git worktree add /tmp/fix f61bce9be639b4a5ef4ee42c203a9c2e5f9cb9c3
           for s in base fix; do
             ( cd /tmp/$s && go test -race -c -o /tmp/$s.test . && git log -1 --format="$s: %h %s" )
           done
