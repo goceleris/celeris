@@ -27,9 +27,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git worktree add /tmp/with 31f74b490e4de8d7510d2a0debd81bb782cfc992
-          git worktree add /tmp/without fa84ca09c98ee67106c0fa066fa2a39fb75445f6
-          for s in with without; do
+          git worktree add /tmp/base 31f74b490e4de8d7510d2a0debd81bb782cfc992
+          git worktree add /tmp/fix c0519c9afe4f5adac372b901db0a403f3e58a0c8
+          for s in base fix; do
             ( cd /tmp/$s && go test -race -c -o /tmp/$s.test . && git log -1 --format="$s: %h %s" )
           done
       - name: interleaved runs of TestNativeRestartWithReusePort1589/io_uring
@@ -56,10 +56,10 @@ jobs:
             if [ "$rc" != 0 ]; then grep -E 'restart_1589_linux_test.go:(434|458|470)|FAIL|panic' /tmp/run-$side-$i.log | cut -c1-700 | head -20; fi
           }
           for i in $(seq 1 "$PAIRS"); do
-            if [ $((i % 2)) = 1 ]; then one with $i; one without $i; else one without $i; one with $i; fi
+            if [ $((i % 2)) = 1 ]; then one base $i; one fix $i; else one fix $i; one base $i; fi
           done > /tmp/results.txt 2>&1
           cat /tmp/results.txt
-          for side in with without; do
+          for side in base fix; do
             n=$(grep -c "side=$side " /tmp/results.txt || true)
             bad=$(grep "side=$side " /tmp/results.txt | grep -cvE 'rc=0 fail_main=0 fail_both=0' || true)
             badboth=$(grep "side=$side " /tmp/results.txt | grep -cvE 'fail_both=0' || true)
