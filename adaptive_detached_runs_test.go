@@ -209,9 +209,13 @@ func TestDetachedSlowRunBetweenFastOnesDoesNotPromote(t *testing.T) {
 // it) is not promoted by the classifier, however many times: after sixteen
 // upgrades the route is not promoted and routeAsync, the engines' decision, is
 // false, so its connections stay inline. Its owner marks the route .Async().
-// Both bands (500 us, over adaptivePromoteThreshold only, and 3 ms, over
-// adaptiveBlockingThreshold too), for an upgrade and an SSE detach, on a route
-// and on the unmatched key.
+// Three bands, for an upgrade and an SSE detach, on a route and on the
+// unmatched key: 500 us (over adaptivePromoteThreshold only: the streak band
+// of both keys), 3 ms (over adaptiveBlockingThreshold, so the immediate band
+// of a ROUTE, but under unmatchedImmediateThreshold, so the streak band of the
+// unmatched key) and 20 ms (over unmatchedImmediateThreshold too: the
+// immediate band of both keys, the only band in which the unmatched key's run
+// would promote at once if it were classified).
 func TestDetachedRunsThatBlockOnEveryUpgradeAreNeverPromoted(t *testing.T) {
 	const upgrades = 16
 	for _, mode := range []struct {
@@ -221,7 +225,7 @@ func TestDetachedRunsThatBlockOnEveryUpgradeAreNeverPromoted(t *testing.T) {
 		for _, band := range []struct {
 			name string
 			d    time.Duration
-		}{{"500us", 500 * time.Microsecond}, {"3ms", 3 * time.Millisecond}} {
+		}{{"500us", 500 * time.Microsecond}, {"3ms", 3 * time.Millisecond}, {"20ms", 20 * time.Millisecond}} {
 			for _, key := range []struct{ name, path, key string }{
 				{"route", "/r", "/r"},
 				{"unmatched", "/nope", unmatchedAdaptiveKey},
