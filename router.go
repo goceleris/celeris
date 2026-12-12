@@ -155,6 +155,11 @@ type router struct {
 	// (Server.doPrepare vs Server.Shutdown) and both must be idempotent.
 	reopenMu   sync.Mutex
 	reopenStop chan struct{}
+
+	// unmatchedBudget is dead data (THROWAWAY, ROWS56 addendum 6, the placement
+	// control A2L): A2's per-loop slot array, declared as A2 declares it, read and
+	// written by nothing.
+	unmatchedBudget [unmatchedBudgetSlots + 1]unmatchedBudgetSlot
 }
 
 // Route is an opaque handle to a registered route. Use the Name method to
@@ -989,4 +994,39 @@ func (r *router) setStaticEntry(method, path string, entry staticEntry) {
 		r.customStatic[method] = m
 	}
 	m[path] = entry
+}
+
+// unmatchedBudgetSlots and unmatchedBudgetSlot are A2's per-loop slot (two atomics,
+// 112 bytes of padding) and its count, used by nothing. THROWAWAY, not for merge: the
+// placement control A2L of the cost read of celeris#1690, ROWS56 addendum 6.
+const unmatchedBudgetSlots = 64
+
+type unmatchedBudgetSlot struct {
+	start atomic.Int64
+	sum   atomic.Int64
+	_     [112]byte
+}
+
+// a2lPadRoot is dead code: the only call is behind a condition that is never true
+// (Server.waitDirectShutdown, which tests nowNano against nil), and it is there to be
+// linked, at the address and with the size that A2's recordUnmatchedSlowRun has.
+// Adds no global variable and no string.
+//
+//go:noinline
+func a2lPadRoot(p *[16]int64) {
+	a2lPadA()
+	p[0] = p[5] + p[11]
+	p[1] = p[6] + p[12]
+	p[2] = p[7]*7 + p[13]
+	p[3] = p[8]*9 + p[14]
+	p[4] = p[9]*11 + p[15]
+	p[5] = p[10]*13 + p[0]
+	p[6] = p[11]*15 + p[1]
+	p[7] = p[12]*17 + p[2]
+	p[8] = p[13]*19 + p[3]
+	p[9] = p[14]*21 + p[4]
+	p[10] = p[15]*23 + p[5]
+	p[11] = p[0]*25 + p[6]
+	p[12] = p[1]*27 + p[7]
+	p[13] = p[2]*29 + p[8]
 }

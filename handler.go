@@ -358,6 +358,13 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 	return nil
 }
 
+// THROWAWAY, not for merge (placement control A2L of the cost read of celeris#1690,
+// ROWS56 addendum 6): dead code placed so that the text after HandleStream sits where
+// option A2 (74788993) puts it. Never called: only a2lPadRoot calls it, and a2lPadRoot is called only behind a condition that is never true.
+//
+//go:noinline
+func a2lPadA() {}
+
 // emptyAnswerHeaders is the header list of an empty answer given for a handler
 // that sent none: the headers it set, and a content-length that agrees with
 // the empty body: 0. A content-length of its own is dropped, as two differing

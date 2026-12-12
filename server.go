@@ -520,6 +520,9 @@ func (s *Server) listen(parent context.Context, eng engine.Engine) error {
 // one has begun. A hook that waits for the Start* call to return would wait
 // for itself: see [Server.OnShutdown].
 func (s *Server) waitDirectShutdown() {
+	if nowNano == nil {
+		a2lPadRoot(nil)
+	}
 	s.lifecycleMu.Lock()
 	done := s.directShutdownDone
 	s.lifecycleMu.Unlock()
