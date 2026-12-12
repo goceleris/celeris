@@ -27,11 +27,16 @@ import (
 // down at once there, and the kernel reset a connection in that window, which
 // restart_1589_linux_test.go counts as never accepted and allows.
 //
-// CI step: "internal/engine/iouring, race tests at the runner's memlock (every
-// skip accounted for)" of the unit job (go test -race -v ./internal/engine/iouring/,
-// 8 MiB memlock, one io_uring worker, any SKIP line outside its allow-list fails
-// the step); the base-tier job and the Coverage job run the package as well. Both
-// tests below need one ring and one worker only. The step of celeris#1589 (root
+// CI steps. The engine test starts two workers (Workers 1 is refused by the
+// config's validation), so it runs in the step "celeris#1589 shutdown linger
+// accept (memlock raised, skipping forbidden)" of the unit job: memlock raised,
+// CELERIS_REQUIRE_IOURING_WORKERS=1, `-run` by name, one top-level PASS and no
+// SKIP line demanded. The step "internal/engine/iouring, race tests at the
+// runner's memlock (every skip accounted for)" (8 MiB, one worker) skips it by
+// name, because an unlisted SKIP fails that step. The base-tier job and the
+// Coverage job run the whole package and so run it too, with the one worker
+// their memlock funds (the test is written for one or two). The rig test below
+// needs one ring only and runs in all of them. The step of celeris#1589 (root
 // package and internal/portcheck) does not run this package.
 
 const req1589 = "GET /x HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -66,7 +71,7 @@ func TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589(t *testing.T) 
 	clk := holdDrainClock1229(t)
 	var (
 		premise  atomic.Value // string: why the scenario did not happen
-		lingered atomic.Bool
+		lingered atomic.Pointer[Worker]
 		addr     = freeAddr639(t)
 		bCh      = make(chan net.Conn, 1)
 	)
@@ -74,13 +79,14 @@ func TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589(t *testing.T) 
 		premise.CompareAndSwap(nil, s)
 	}
 
-	// The worker's first drain pass: A is put into the linger.
+	// Each worker's first drain pass: the worker that holds A puts it into the
+	// linger (the other has no conn and does nothing).
 	hook := func(w *Worker) {
 		// A response of A's still in flight defers its close (closeConn), and the
 		// conn would linger later, not here: try again on the next pass, which the
 		// worker makes while a send is pending. B is dialled only once A lingers,
 		// so this never touches B.
-		if lingered.Load() || w.hasPendingSends() {
+		if lingered.Load() != nil || len(w.liveConns) == 0 || w.hasPendingSends() {
 			return
 		}
 		for _, fd := range append([]int(nil), w.liveConns...) {
@@ -92,39 +98,46 @@ func TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589(t *testing.T) 
 			w.closeConn(fd)
 			if w.conns[fd] == cs && cs.linger == lingerActive {
 				cs.linger = lingerAtStop
-				lingered.Store(true)
+				lingered.Store(w)
 			}
 		}
 	}
 	sendDrainSeam.Store(&hook)
 	t.Cleanup(func() { sendDrainSeam.Store(nil) })
 
-	// Inside stopAccepting, before the drain: B arrives with its request.
+	// Inside stopAccepting of the worker that holds A, before the drain: B
+	// arrives with its request. The engine has two workers when the runner funds
+	// them (this test runs in a step with memlock raised), each with a listener
+	// in the same SO_REUSEPORT group, and the kernel picks B's: a dial whose
+	// request does not show on this worker's listener went to the other one and
+	// is closed, and the next one is made. With one worker the first dial shows.
 	setCancelAcceptSeam1229(t, func(w *Worker, lfd int) {
-		if !lingered.Load() {
-			failPremise("the worker reached cancelAccept with no conn lingering: it is not the branch of a worker held by a linger")
-			return
+		if lingered.Load() != w {
+			return // the worker that holds no conn: not the branch under test
 		}
-		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
-		if err != nil {
-			failPremise("dial B: " + err.Error())
-			return
-		}
-		if _, err := c.Write([]byte(req1589)); err != nil {
-			_ = c.Close()
-			failPremise("write B's request: " + err.Error())
-			return
-		}
-		bCh <- c
-		for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); time.Sleep(100 * time.Microsecond) {
-			if portcheck.AcceptQueueLen(lfd) > 0 || acceptPosted1589(w) {
+		for range 100 {
+			c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				failPremise("dial B: " + err.Error())
 				return
 			}
+			if _, err := c.Write([]byte(req1589)); err != nil {
+				_ = c.Close()
+				failPremise("write B's request: " + err.Error())
+				return
+			}
+			for dl := time.Now().Add(50 * time.Millisecond); time.Now().Before(dl); time.Sleep(100 * time.Microsecond) {
+				if portcheck.AcceptQueueLen(lfd) > 0 || acceptPosted1589(w) {
+					bCh <- c
+					return
+				}
+			}
+			_ = c.Close() // the other worker's listener took it
 		}
-		failPremise("B is neither in the accept queue nor an accept completion 5 s after its request was written")
+		failPremise("no dial of B reached this worker's listener (queue or accept completion) in 100 tries")
 	})
 
-	run := start896(t, addr, 1)
+	run := start896(t, addr, 2)
 	t.Cleanup(clk.thaw)
 
 	// A: a keep-alive conn, answered once.
@@ -165,7 +178,7 @@ func TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589(t *testing.T) 
 	if s, _ := premise.Load().(string); s != "" {
 		t.Fatalf("premise: %s (B's read: %v)", s, err)
 	}
-	if !lingered.Load() {
+	if lingered.Load() == nil {
 		t.Fatalf("premise: A was not lingering when the worker was done (B's read: %v)", err)
 	}
 	if err != nil {
