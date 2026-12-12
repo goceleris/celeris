@@ -26,6 +26,8 @@ jobs:
             sha: 7eb32ab934e860d2207f98eb8fc16ba8bf3f9e2e
           - name: pr1690-453fc505
             sha: 453fc50546e852510e193ebb876cfdc0aa344ba3
+          - name: A-94d43dba
+            sha: 94d43dba8137da70702d918da3605b91984d3ec4
     steps:
       - name: Checkout the ref under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -518,6 +520,253 @@ jobs:
           	}
           	return n
           }
+
+          // TestStallUnmatchedMidBlocker is the short-blocker case: a global middleware
+          // that blocks 5 ms (a sleep, not "until released") for every unmatched
+          // request after the first. Two variants, three fresh servers each:
+          //
+          //	learn300: the first unmatched request sleeps 300 ms (as in the other
+          //	          tests), then the burst of 5 ms ones follows;
+          //	nolearn:  no 300 ms request: the first unmatched request is already a
+          //	          5 ms one, so only the 5 ms runs can promote anything.
+          //
+          // The burst is 40 unmatched requests, 10 pipelined on each of 4 connections.
+          // Right after it is written, GET /ping goes out on 31 other connections and
+          // the ones slower than 20 ms are counted (MIDSTALL). After the burst, one
+          // more 5 ms unmatched request is held in the middleware by a 200 ms-class
+          // blocker released by the test, and /ping is sent on the 31 connections: if
+          // they all answer while it is held, that request ran off the event loop
+          // (MIDPROMOTED). Only setup problems fail the test; the numbers are read per
+          // ref. Where the middleware does not run for an unmatched request at all
+          // (the tag), MIDCALLS says so.
+          func TestStallUnmatchedMidBlocker(t *testing.T) {
+          	for _, learn := range []bool{true, false} {
+          		for run := 1; run <= 3; run++ {
+          			stallMidOnce(t, run, learn)
+          		}
+          	}
+          }
+
+          func stallMidOnce(t *testing.T, run int, learn bool) {
+          	t.Helper()
+          	variant := "nolearn"
+          	if learn {
+          		variant = "learn300"
+          	}
+          	tag := fmt.Sprintf("variant=%s, run %d", variant, run)
+
+          	const burstConns, burstEach, pingConns = 4, 10, 31
+          	var hook atomic.Pointer[func()]
+          	s := celeris.New(celeris.Config{
+          		Engine:  celeris.Epoll,
+          		Workers: 2,
+          		// AsyncHandlers left false: the sync default.
+          	})
+          	s.Use(func(c *celeris.Context) error {
+          		if strings.HasPrefix(c.Path(), "/miss") {
+          			if f := hook.Load(); f != nil {
+          				(*f)()
+          			}
+          		}
+          		return c.Next()
+          	})
+          	s.GET("/ping", func(c *celeris.Context) error { return c.String(http.StatusOK, "pong") })
+          	s.GET("/async", func(c *celeris.Context) error { return c.String(http.StatusOK, "ok") }).Async()
+
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		t.Errorf("%s: listen: %v", tag, err)
+          		return
+          	}
+          	addr := ln.Addr().String()
+          	serveErr := make(chan error, 1)
+          	go func() { serveErr <- s.StartWithListener(ln) }()
+
+          	release := make(chan struct{})
+          	var releaseOnce sync.Once
+          	doRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+          	var conns []*stallConn
+          	defer func() {
+          		doRelease()
+          		for _, c := range conns {
+          			_ = c.c.Close()
+          		}
+          		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+          		defer cancel()
+          		if err := s.Shutdown(ctx); err != nil {
+          			t.Logf("%s: shutdown: %v", tag, err)
+          		}
+          		select {
+          		case <-serveErr:
+          		case <-time.After(10 * time.Second):
+          			t.Logf("%s: observation: Start did not return within 10 s of Shutdown", tag)
+          		}
+          	}()
+
+          	if err := waitReady(addr); err != nil {
+          		t.Errorf("%s: %v", tag, err)
+          		return
+          	}
+          	for len(conns) < burstConns+pingConns {
+          		nc, err := dialRetry(addr)
+          		if err != nil {
+          			t.Errorf("%s: dial %d: %v", tag, len(conns), err)
+          			return
+          		}
+          		conns = append(conns, &stallConn{c: nc, br: bufio.NewReader(nc)})
+          	}
+          	for i, c := range conns {
+          		if err := c.send("/ping"); err != nil {
+          			t.Errorf("%s: conn %d: write /ping: %v", tag, i, err)
+          			return
+          		}
+          		if code, body, err := c.read(5 * time.Second); err != nil || code != 200 || body != "pong" {
+          			t.Errorf("%s: conn %d: GET /ping = %d %q err=%v, want 200 pong", tag, i, code, body, err)
+          			return
+          		}
+          	}
+          	if err := conns[0].send("/async"); err != nil {
+          		t.Errorf("%s: write /async: %v", tag, err)
+          		return
+          	}
+          	if code, body, err := conns[0].read(5 * time.Second); err != nil || code != 200 || body != "ok" {
+          		t.Errorf("%s: GET /async = %d %q err=%v, want 200 ok", tag, code, body, err)
+          		return
+          	}
+          	burst := conns[:burstConns]
+          	pingers := conns[burstConns:]
+
+          	if learn {
+          		sleeper := func() { time.Sleep(300 * time.Millisecond) }
+          		hook.Store(&sleeper)
+          		if err := burst[0].send("/miss/learn"); err != nil {
+          			t.Errorf("%s: write /miss/learn: %v", tag, err)
+          			return
+          		}
+          		if _, _, err := burst[0].read(10 * time.Second); err != nil {
+          			t.Errorf("%s: GET /miss/learn: %v", tag, err)
+          			return
+          		}
+          	}
+
+          	// The burst: 40 unmatched requests, 10 pipelined on each of 4
+          	// connections, each held 5 ms in the middleware.
+          	var calls atomic.Int32
+          	short := func() {
+          		calls.Add(1)
+          		time.Sleep(5 * time.Millisecond)
+          	}
+          	hook.Store(&short)
+          	var reqs strings.Builder
+          	for _, c := range burst {
+          		reqs.Reset()
+          		for i := 0; i < burstEach; i++ {
+          			fmt.Fprintf(&reqs, "GET /miss/b%d HTTP/1.1\r\nHost: stall\r\n\r\n", i)
+          		}
+          		_ = c.c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+          		if _, err := c.c.Write([]byte(reqs.String())); err != nil {
+          			t.Errorf("%s: write burst: %v", tag, err)
+          			return
+          		}
+          	}
+          	// GET /ping on the other 31 connections right after, each timed.
+          	sent := time.Now()
+          	for i, c := range pingers {
+          		if err := c.send("/ping"); err != nil {
+          			t.Errorf("%s: write /ping on conn %d: %v", tag, i, err)
+          			return
+          		}
+          	}
+          	var (
+          		wg   sync.WaitGroup
+          		slow atomic.Int32
+          		maxL atomic.Int64
+          	)
+          	for _, c := range pingers {
+          		wg.Add(1)
+          		go func() {
+          			defer wg.Done()
+          			_, _, err := c.read(2 * time.Second)
+          			d := time.Since(sent)
+          			if err != nil || d > 20*time.Millisecond {
+          				slow.Add(1)
+          			}
+          			for {
+          				m := maxL.Load()
+          				if int64(d) <= m || maxL.CompareAndSwap(m, int64(d)) {
+          					break
+          				}
+          			}
+          		}()
+          	}
+          	wg.Wait()
+          	t.Logf("MIDSTALL: %d of %d pings slower than 20 ms during the burst (slowest %v; %s)", slow.Load(), len(pingers), time.Duration(maxL.Load()).Round(time.Millisecond), tag)
+
+          	// Read the 40 burst answers.
+          	burstStart := time.Now()
+          	for i, c := range burst {
+          		for j := 0; j < burstEach; j++ {
+          			if _, _, err := c.read(10 * time.Second); err != nil {
+          				t.Errorf("%s: burst conn %d answer %d: %v", tag, i, j, err)
+          				return
+          			}
+          		}
+          	}
+          	t.Logf("MIDCALLS: the middleware ran for %d of %d burst requests (%s; answers read %v after the pings)", calls.Load(), burstConns*burstEach, tag, time.Since(burstStart).Round(time.Millisecond))
+
+          	// One more 5 ms unmatched request, held in the middleware until the test
+          	// releases it: do /ping answers still come back meanwhile?
+          	time.Sleep(100 * time.Millisecond)
+          	entered := make(chan struct{}, 8)
+          	blocker := func() {
+          		select {
+          		case entered <- struct{}{}:
+          		default:
+          		}
+          		<-release
+          	}
+          	hook.Store(&blocker)
+          	if err := burst[1].send("/miss/late"); err != nil {
+          		t.Errorf("%s: write /miss/late: %v", tag, err)
+          		return
+          	}
+          	select {
+          	case <-entered:
+          	case <-time.After(3 * time.Second):
+          		t.Logf("MIDPROMOTED: n/a, the middleware did not run for the later unmatched request (%s)", tag)
+          		return
+          	}
+          	sent = time.Now()
+          	for i, c := range pingers {
+          		if err := c.send("/ping"); err != nil {
+          			t.Errorf("%s: write /ping (late) on conn %d: %v", tag, i, err)
+          			return
+          		}
+          	}
+          	var within2, within200 atomic.Int32
+          	for _, c := range pingers {
+          		wg.Add(1)
+          		go func() {
+          			defer wg.Done()
+          			_, _, err := c.read(200 * time.Millisecond)
+          			d := time.Since(sent)
+          			if err == nil {
+          				within200.Add(1)
+          				if d <= 2*time.Millisecond {
+          					within2.Add(1)
+          				}
+          			}
+          		}()
+          	}
+          	wg.Wait()
+          	t.Logf("MIDPROMOTED: %v (while the later 5 ms unmatched request was held: %d of %d pings answered within 200 ms, %d within 2 ms; %s)",
+          		within200.Load() == int32(len(pingers)), within200.Load(), len(pingers), within2.Load(), tag)
+          	doRelease()
+          	if _, _, err := burst[1].read(10 * time.Second); err != nil {
+          		t.Logf("%s: released GET /miss/late: %v", tag, err)
+          	}
+          }
           STALL_EOF
           echo "ref under test: ${{ matrix.name }} $(git rev-parse HEAD)"
           uname -a
@@ -560,6 +809,26 @@ jobs:
             echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
             echo '```'
             grep -E 'STALLNF|NotFound handler ran|learning|never reached|Start did not return' /tmp/TestStallUnmatchedNotFound.log || echo "no matching line"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: TestStallUnmatchedMidBlocker, 5 ms blocker burst (epoll only, memlock raised)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set +e
+          unset CELERIS_REQUIRE_IOURING_WORKERS
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          echo "kernel: $(uname -r)"
+          go test -race=false -count=1 -timeout=10m -run '^TestStallUnmatchedMidBlocker$' -v . 2>&1 | tee /tmp/TestStallUnmatchedMidBlocker.log
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### TestStallUnmatchedMidBlocker ${{ matrix.name }} ${{ matrix.sha }}"
+            echo "kernel $(uname -r), nproc $(nproc), go test exit $rc"
+            echo '```'
+            grep -E 'MID|never reached|Start did not return|^(---|ok|FAIL|PASS)' /tmp/TestStallUnmatchedMidBlocker.log || echo "no matching line"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
