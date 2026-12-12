@@ -686,7 +686,11 @@ func (w *Worker) endOwedOpsAtShutdown() {
 		}
 		deadline := drainclock.Now() + shutdownFDDrainNanos
 		for pending() && drainclock.Now() < deadline {
-			if err := shutdownRingWait(w.ring, 10*time.Millisecond); err != nil {
+			err := shutdownRingWait(w.ring, 10*time.Millisecond)
+			if err == nil && drainFault(w, drainFaultRingErr) {
+				err = unix.EIO // test seam only (celeris#1573): a ring error before the reap
+			}
+			if err != nil {
 				if !ringWaitRetryable(err) {
 					ringErr = err
 					break
@@ -777,6 +781,12 @@ func (w *Worker) endOwedOpsAtShutdown() {
 			w.noteListenCancelGaveUp(ringErr)
 		}
 	}
+	// celeris#1573: the drain above may not have reaped (it is skipped when the
+	// cancel of the listen socket's accept found no room in the SQ ring and no
+	// connection is owed, and it stops on a ring error before its reap): an
+	// accept completion still in the CQ ring carries a descriptor that no table
+	// holds, and nothing else will close it.
+	w.closeAcceptsInCQ()
 	for i := range w.pendingRelease {
 		if e := &w.pendingRelease[i]; e.holdsFD {
 			closeFD(int(e.fd))
@@ -798,6 +808,11 @@ func (w *Worker) endOwedOpsAtShutdown() {
 // every shutdown used to. Worker thread only.
 func (w *Worker) queueListenAcceptCancel() bool {
 	if w.ring == nil || w.sqpoll || w.listenFD < 0 {
+		return false
+	}
+	if drainFault(w, drainFaultSQFull) {
+		// Test seam only (celeris#1573): the SQ ring has no room, as below.
+		w.noteListenCancelGaveUp(errors.New("the SQ ring is full"))
 		return false
 	}
 	sqe := w.getCancelSQE()

@@ -104,6 +104,23 @@ jobs:
         run: >-
           go test -tags postgres -race -count=1 -timeout=300s
           ./test/conformance/postgres/...
+      # Two first calls on an empty pool, both refused at a role's CONNECTION
+      # LIMIT 1 because PostgreSQL counts backends still starting (celeris#1637):
+      # 500 rounds against this version's service, no error allowed (the role's
+      # limit is the one hit, not the service's max_connections). Named
+      # tally, no SKIP.
+      - name: Two first calls refused together (celeris#1637)
+        shell: bash
+        env:
+          CELERIS_PG_CEILING_DSN: postgres://celeris:celeris@127.0.0.1:5432/celeristest?sslmode=disable
+        run: |
+          set -o pipefail
+          go test -tags 'postgres pgceiling' -race -count=1 -timeout=600s -v \
+            -run '^TestFirstCallsRefusedTogether1637$' ./test/conformance/postgres/ 2>&1 | tee /tmp/pg-1637.log
+          .github/scripts/named-tally.sh "two first calls refused together" /tmp/pg-1637.log TestFirstCallsRefusedTogether1637
+          skipped=$(.github/scripts/skip-count.sh /tmp/pg-1637.log)
+          echo "two first calls refused together: SKIP lines $skipped (want 0)"
+          [ "$skipped" -eq 0 ] || { echo "::error::a skip is not coverage"; exit 1; }
       # Rows streamed on the real event loop (64 rows or more): infinity and a real 9999-12-31 23:59:59 into a string;
       # the eight binary-to-text decoders (time, timetz, interval, inet, cidr, macaddr, macaddr8, oid) against the
       # server's own text, and a native *[]byte of them holding the wire bytes streamed as buffered. Each must RUN

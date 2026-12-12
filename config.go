@@ -626,7 +626,36 @@ type Config struct {
 	// ShutdownTimeout is the deadline of the graceful shutdown that cancelling
 	// the context of StartWithContext or StartWithListenerAndContext starts
 	// (default 30s): one deadline for the drain of in-flight requests and then
-	// the OnShutdown hooks, which run with what is left of it.
+	// the OnShutdown hooks, which run with what is left of it (a context that
+	// is already done, when the drain used all of it: the hooks run all the
+	// same, and the Start call returns after them).
+	//
+	// When the timeout runs out with a handler still running, the Start call
+	// returns anyway, after the OnShutdown hooks. A handler cannot be stopped:
+	// it keeps running.
+	//
+	// On epoll, io_uring and adaptive, from that return on:
+	//   - the server has no listener and creates none: the address can be
+	//     bound again at once;
+	//   - no connection is accepted;
+	//   - the connections the engine holds are shut down, and their clients see
+	//     the end of the stream; the exceptions are in docs/shutdown-timeout.md.
+	//     A hijacked connection stays the application's.
+	//
+	// A handler that outlives the timeout keeps its [Context], request and
+	// response. What it writes after its connection was shut down is discarded.
+	// A worker that was busy at that moment may still start handlers for
+	// requests that had already arrived. What the OnShutdown hooks released is
+	// gone, so a program that gets the timeout error should exit, not keep
+	// serving.
+	//
+	// A worker stuck in a handler releases its sockets and goroutines only
+	// when that handler returns. std leaves the connections of running handlers
+	// open, as net/http does.
+	//
+	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
+	// cancel); a ctx that is never done waits for the handler. Set the timeout
+	// above the time the longest request you want to finish needs.
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing
