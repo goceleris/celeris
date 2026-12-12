@@ -248,7 +248,13 @@ func TestParkedConnWithNothingParkedIsStillReapedByReadTimeout885(t *testing.T) 
 		r := newTCPClosingRig876(t, resource.Config{ReadTimeout: rt, IdleTimeout: -1, WriteTimeout: 600 * time.Millisecond}, 1<<20)
 		r.cs.lastActivity = mono.Now()
 		r.l.armEpollOut(r.cs)
+		// The idle clock starts at endWrite, inside the last handleWritable. The
+		// lower bound is measured from before that call and the upper bound from
+		// after the loop, so a scheduling pause cannot make a correct reap read
+		// as early or as late.
+		drainedLo := time.Now()
 		for i := 0; i < 400 && csWritePending(r.cs); i++ {
+			drainedLo = time.Now()
 			for r.read(256<<10) > 0 {
 			}
 			r.l.handleWritable(r.cs)
@@ -261,7 +267,7 @@ func TestParkedConnWithNothingParkedIsStillReapedByReadTimeout885(t *testing.T) 
 			time.Sleep(20 * time.Millisecond)
 			r.l.checkTimeouts()
 			if !r.open() {
-				if gone := time.Since(drained); gone < rt || gone > rt+250*time.Millisecond {
+				if gone := time.Since(drainedLo); gone < rt || time.Since(drained) > rt+250*time.Millisecond {
 					t.Errorf("an idle conn was reaped %v after its response ended, want ReadTimeout %v", gone.Round(time.Millisecond), rt)
 				}
 				return
@@ -272,14 +278,19 @@ func TestParkedConnWithNothingParkedIsStillReapedByReadTimeout885(t *testing.T) 
 	t.Run("not-tcp-parked", func(t *testing.T) {
 		const rt = 300 * time.Millisecond
 		r := newClosingRig876(t, resource.Config{ReadTimeout: rt, IdleTimeout: -1, WriteTimeout: time.Hour}, 1<<20)
+		// start is taken before the stamps, so a scheduling pause can only make the
+		// measured interval longer than the real one (the lower bound never reads
+		// early); stamped is taken after them, so the upper bound is measured from
+		// no earlier than the real clock start and a pause cannot push it over.
+		start := time.Now()
 		r.cs.lastActivity = mono.Now()
 		r.l.armEpollOut(r.cs)
-		start := time.Now()
+		stamped := time.Now()
 		for time.Since(start) < 2*time.Second {
 			time.Sleep(20 * time.Millisecond)
 			r.l.checkTimeouts()
 			if !r.open() {
-				if gone := time.Since(start); gone < rt || gone > rt+250*time.Millisecond {
+				if gone := time.Since(start); gone < rt || time.Since(stamped) > rt+250*time.Millisecond {
 					t.Errorf("a parked conn whose socket reports no acknowledged bytes was reaped %v in, want ReadTimeout %v", gone.Round(time.Millisecond), rt)
 				}
 				return
