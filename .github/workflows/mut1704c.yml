@@ -1,0 +1,122 @@
+name: mut1704c-20261212
+# THROWAWAY (12 Dec 2026, the lead; coordinator msg_f6d9c53ce76b point 1, round 3): #1704 head f61bce9b: the fix head (all tests must PASS), mutant A (readOnWhatTheDrainTook no-op: graceful arm and rig test must FAIL), mutant B (cancelAccept's close of an unregistered accept switched off: cancel-only arm must FAIL). Memlock raised, REQUIRE env, 10 runs each. Never merged.
+on:
+  push:
+    branches: [ab/mut1704c-20261212]
+permissions:
+  contents: read
+jobs:
+  fixhead:
+    name: fix head f61bce9b (logic on)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: f61bce9be639b4a5ef4ee42c203a9c2e5f9cb9c3
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: no patch
+        shell: bash
+        run: |
+          echo no patch
+      - name: both tests, race, memlock raised, 10 runs
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set +e
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          git log -1 --format='head %h %s'; git diff --stat | tail -3
+          echo "memlock (KiB): $(ulimit -l)"
+          go test -race -count=10 -timeout=1500s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ > /tmp/t.log 2>&1
+          echo "--- result lines (count, line) ---"
+          grep -E -- '^\s*--- (PASS|FAIL|SKIP): Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log | sed 's/^[0-9TZ:.-]* *//; s/ (.*//' | sort | uniq -c
+          echo "--- assertion messages ---"
+          grep -E 'shutdown_(linger_accept|read_on)_1589_linux_test.go:[0-9]+:' /tmp/t.log | sed 's/^[0-9TZ:.-]* *//' | sort | uniq -c | cut -c1-340
+          echo "TALLY fixhead: top-level PASS=$(grep -cE -- '^--- PASS: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log) FAIL=$(grep -cE -- '^--- FAIL: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log) SKIP=$(grep -cE -- '--- SKIP: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log)"
+  mutantA:
+    name: mutant A (graceful logic off)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: f61bce9be639b4a5ef4ee42c203a9c2e5f9cb9c3
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: patch A
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          p="internal/engine/iouring/shutdown_drain_1589.go"
+          s=open(p).read()
+          old="func (w *Worker) readOnWhatTheDrainTook() {
+	if w.shutdownDrainStart == 0 || !w.gracefulShutdown() {"
+          assert old in s
+          open(p,"w").write(s.replace(old,"var mutant1704 = true
+
+func (w *Worker) readOnWhatTheDrainTook() {
+	if mutant1704 || w.shutdownDrainStart == 0 || !w.gracefulShutdown() {"))
+          PYEOF
+      - name: both tests, race, memlock raised, 10 runs
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set +e
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          git log -1 --format='head %h %s'; git diff --stat | tail -3
+          echo "memlock (KiB): $(ulimit -l)"
+          go test -race -count=10 -timeout=1500s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ > /tmp/t.log 2>&1
+          echo "--- result lines (count, line) ---"
+          grep -E -- '^\s*--- (PASS|FAIL|SKIP): Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log | sed 's/^[0-9TZ:.-]* *//; s/ (.*//' | sort | uniq -c
+          echo "--- assertion messages ---"
+          grep -E 'shutdown_(linger_accept|read_on)_1589_linux_test.go:[0-9]+:' /tmp/t.log | sed 's/^[0-9TZ:.-]* *//' | sort | uniq -c | cut -c1-340
+          echo "TALLY mutantA: top-level PASS=$(grep -cE -- '^--- PASS: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log) FAIL=$(grep -cE -- '^--- FAIL: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log) SKIP=$(grep -cE -- '--- SKIP: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log)"
+  mutantB:
+    name: mutant B (cancel-only door off)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: f61bce9be639b4a5ef4ee42c203a9c2e5f9cb9c3
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: patch B
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          p="internal/engine/iouring/worker.go"
+          s=open(p).read()
+          old="if ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&
+					w.draining && w.refuseRecv && !w.gracefulShutdown() {"
+          assert old in s
+          open(p,"w").write(s.replace(old,"if false && ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&
+					w.draining && w.refuseRecv && !w.gracefulShutdown() {"))
+          PYEOF
+      - name: both tests, race, memlock raised, 10 runs
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_DUALSTACK: "1"
+        run: |
+          set +e
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          git log -1 --format='head %h %s'; git diff --stat | tail -3
+          echo "memlock (KiB): $(ulimit -l)"
+          go test -race -count=10 -timeout=1500s -v -run '^(TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589|TestReadOnWhatTheDrainTookMarksTheConnsHoldingARequest1589)$' ./internal/engine/iouring/ > /tmp/t.log 2>&1
+          echo "--- result lines (count, line) ---"
+          grep -E -- '^\s*--- (PASS|FAIL|SKIP): Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log | sed 's/^[0-9TZ:.-]* *//; s/ (.*//' | sort | uniq -c
+          echo "--- assertion messages ---"
+          grep -E 'shutdown_(linger_accept|read_on)_1589_linux_test.go:[0-9]+:' /tmp/t.log | sed 's/^[0-9TZ:.-]* *//' | sort | uniq -c | cut -c1-340
+          echo "TALLY mutantB: top-level PASS=$(grep -cE -- '^--- PASS: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log) FAIL=$(grep -cE -- '^--- FAIL: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log) SKIP=$(grep -cE -- '--- SKIP: Test(ShutdownAnswers|ReadOnWhat)' /tmp/t.log)"
