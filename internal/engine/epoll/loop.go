@@ -3111,9 +3111,9 @@ func (l *Loop) initProtocol(cs *connState) {
 		// not served, and the conn is closed once they have gone out.
 		cs.h1State.WriteBacklogged = cs.overBacklogH1
 		// The streaming write-error query (celeris#884 item 45, #885 item
-		// 30): a StreamWriter's Write, Flush and Close ask it after the
-		// write hook, which has no error return. Detach swaps in one that
-		// takes detachMu.
+		// 30): a StreamWriter's Write and Close ask it after the write
+		// hook, which has no error return (Flush asks it only after Detach).
+		// Detach swaps in one that takes detachMu.
 		cs.h1State.SetWriteErrQuery(cs)
 		// Scatter-gather body writer: handler hands large bodies to the
 		// engine as a zero-copy slice, which it writes at once with

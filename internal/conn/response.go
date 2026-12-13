@@ -179,12 +179,13 @@ type h1ResponseAdapter struct {
 	sendFile func(header []byte, file *os.File, offset, length int64) error
 	// writeErr, when non-nil, is the engine's write-error query
 	// (H1State.SetWriteErrQuery): a streaming Write asks it with the size of
-	// the chunk before it stages it, and Write, Flush and Close ask it after
-	// the write hook, which cannot report an error itself. werr latches what it
-	// returned for the rest of the response (the engine closes a connection it
-	// reports on, so it never outlives one); WriteHeader starts a response and
-	// clears it. Only the streaming methods touch either: WriteResponse and
-	// the other whole-response paths are not affected. Like the rest of the
+	// the chunk before it stages it, and Write and Close ask it after the
+	// write hook, which cannot report an error itself (Flush asks it only
+	// after Detach). werr latches what it returned for the rest of the
+	// response (the engine closes a connection it reports on, so it never
+	// outlives one); WriteHeader starts a response and clears it. Only the
+	// streaming methods touch either: WriteResponse and the other
+	// whole-response paths are not affected. Like the rest of the
 	// adapter they are not safe for concurrent use: calls on one StreamWriter
 	// must be serialised.
 	writeErr  WriteErrQuery
@@ -1414,7 +1415,7 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 //
 // Context.Detach swaps four things on the adapter (switchStream): the write hook,
 // the write-error query, the chunk scratch and the flag that shrinks it. A
-// goroutine that is inside WriteHeader, Write, Flush or Close then reads them.
+// goroutine that is inside WriteHeader, Write or Close then reads them.
 // Before Detach the write hook only appends to the connection's send buffer
 // and holds no lock; after it the hook is the engine's guarded one, which
 // locks detachMu. A stale hook that kept running beside the guarded one would
@@ -1439,12 +1440,14 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 // the flags only by an Or or an And that leaves the count bits as they are
 // (releaseStream says why the roll-back must not store).
 //
-// WriteHeader, Write, Flush and Close carry their body twice: after the test of
+// WriteHeader, Write and Close carry their body twice: after the test of
 // gateSwapped, where the detached side runs it as it ran before the gate, with
-// one load more and no other frame; and in countedHeader, countedChunk,
-// countedFlush and countedClose, which hold the count, its deferred leave
-// (open-coded) and the body in one frame. TestStreamBodiesAreOneCopy1577 holds
-// the copies equal.
+// one load more and no other frame; and in countedHeader, countedChunk and
+// countedClose, which hold the count, its deferred leave (open-coded) and the
+// body in one frame. TestStreamBodiesAreOneCopy1577 holds the copies equal.
+// Flush is not counted: before Detach it returns werr, which Detach never
+// writes, and it stages no bytes and asks no query, so it has nothing to
+// order against the swap.
 const (
 	gateCount   = 1<<30 - 1
 	gateClosing = 1 << 30
@@ -1452,7 +1455,7 @@ const (
 )
 
 // enterStream counts a call that found the adapter not yet detached (WriteHeader,
-// Write, Flush and Close look at gateSwapped first, inline, so that a call on the
+// Write and Close look at gateSwapped first, inline, so that a call on the
 // detached side costs one load). It reports whether the call is counted: it runs
 // on the pre-Detach side and must be ended with leaveStream (deferred, so that a
 // panic out of the hook cannot leave the count up, which a swap would wait on
@@ -1827,23 +1830,14 @@ func (a *h1ResponseAdapter) streamComplete() bool {
 
 // Flush has nothing to send: the write hook does not hold bytes back for it
 // (on the native engines before Detach they wait for the handler to return,
-// which a Flush cannot change, see StreamWriter.Flush). It reports what the
-// engine says of the connection, as Write does.
+// which a Flush cannot change, see StreamWriter.Flush). Before Detach it
+// returns only the error an earlier Write or Close already latched: it takes no
+// count and asks no query, so a connection the engine has torn down since the
+// last Write is reported by the next Write or Close, not by this Flush. After
+// Detach it reports what the engine says of the connection, as Write does.
 func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
 	if a.gate.Load()&gateSwapped == 0 {
-		return a.countedFlush()
-	}
-	if a.werr != nil {
 		return a.werr
-	}
-	return a.askWriteErr(0)
-}
-
-// countedFlush is Flush on the pre-Detach side: the same body, counted (see the
-// stream gate).
-func (a *h1ResponseAdapter) countedFlush() error {
-	if a.enterStream() {
-		defer a.leaveStream()
 	}
 	if a.werr != nil {
 		return a.werr
