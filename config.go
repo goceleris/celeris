@@ -1027,10 +1027,11 @@ type Config struct {
 	// on its first such run however many fast ones came before it, and one
 	// that blocks for less is caught once its slow runs reach a tenth of a
 	// loop's time or 8 slow runs come in a row; a chain that blocks less
-	// often than that is not caught. The first such request still runs
+	// often than that is not caught. On HTTP/2 and on the std engine the
+	// runs of all loops count together. The first such request still runs
 	// inline and holds its worker until it returns, as does the first after
-	// a promotion expires (a few seconds). With this unset and no async route it always
-	// runs inline. So a global middleware that can block (a remote session
+	// a promotion expires (a few seconds). With this unset and no async
+	// route it always runs inline. So a global middleware that can block (a remote session
 	// store, an auth upstream, pprof's profile) can hold a worker for
 	// unmatched requests; mount it on .Async() routes where that matters.
 	//
