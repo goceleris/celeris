@@ -26,6 +26,21 @@ func connectionSpecific(name, value string) bool {
 	return false
 }
 
+// connSpecificLens has bit n set for each length n of a name that
+// connectionSpecific can match: te, upgrade, connection and keep-alive,
+// proxy-connection, transfer-encoding.
+const connSpecificLens uint32 = 1<<len("te") | 1<<len("upgrade") | 1<<len("connection") | 1<<len("keep-alive") |
+	1<<len("proxy-connection") | 1<<len("transfer-encoding")
+
+// mayBeConnectionSpecific reports whether connectionSpecific can be true for
+// name, from its length alone: a shift and a test, which the compiler inlines.
+// It is false for every name that is not connection-specific, and true for a few
+// others; connectionSpecific decides.
+func mayBeConnectionSpecific(name string) bool {
+	n := len(name)
+	return n < 32 && connSpecificLens>>n&1 != 0
+}
+
 // connectionLists reports whether token is a member of the comma-separated
 // value of any connection field in headers, without regard to case.
 func connectionLists(headers [][2]string, token string) bool {
