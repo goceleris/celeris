@@ -275,25 +275,57 @@ func TestEncodeHeadersFirstBlockKeepsTableSizeUpdate1695(t *testing.T) {
 	}
 }
 
-// Every name connectionSpecific matches is a length the inline test lets through,
-// in any case; the lengths it lets through are the lengths of those names only.
+// refMayMatch says whether a name of length n whose first byte is b could be
+// matched by strings.EqualFold against one of the six forbidden names: the name
+// is that forbidden name with its first byte replaced by b.
+func refMayMatch(n int, b byte) bool {
+	for _, f := range []string{"te", "upgrade", "connection", "keep-alive", "proxy-connection", "transfer-encoding"} {
+		if len(f) == n && strings.EqualFold(string([]byte{b})+f[1:], f) {
+			return true
+		}
+	}
+	return false
+}
+
+// The inline screen never rejects a forbidden name in any letter case, and
+// passes exactly the names whose length and first byte could be one: every
+// length 0 to 69 against every first byte 0 to 255.
 func TestMayBeConnectionSpecific1695(t *testing.T) {
-	lens := map[int]bool{}
-	for _, n := range []string{"te", "upgrade", "connection", "keep-alive", "proxy-connection", "transfer-encoding"} {
-		lens[len(n)] = true
-		for _, v := range []string{n, strings.ToUpper(n), strings.ToUpper(n[:1]) + n[1:]} {
-			if !mayBeConnectionSpecific(v) || !connectionSpecific(v, "gzip") {
-				t.Errorf("%q: inline test %v, connectionSpecific %v", v, mayBeConnectionSpecific(v), connectionSpecific(v, "gzip"))
+	for n := range 70 {
+		for b := range 256 {
+			name := strings.Repeat("x", n)
+			if n > 0 {
+				name = string([]byte{byte(b)}) + name[1:]
+			}
+			want := n > 0 && refMayMatch(n, byte(b))
+			if got := mayBeConnectionSpecific(name); got != want {
+				t.Errorf("length %d, first byte %#02x: screen %v, want %v", n, b, got, want)
 			}
 		}
 	}
-	for n := range 70 {
-		name := strings.Repeat("x", n)
-		if got := mayBeConnectionSpecific(name); got != lens[n] {
-			t.Errorf("length %d: inline test %v, want %v", n, got, lens[n])
+	for _, n := range []string{"te", "upgrade", "connection", "keep-alive", "proxy-connection", "transfer-encoding"} {
+		// Every letter case of every byte: 2^len names would be too many, so every
+		// single byte upper-cased, and the whole name in upper and lower case.
+		names := []string{n, strings.ToUpper(n)}
+		for i := range n {
+			names = append(names, n[:i]+strings.ToUpper(n[i:i+1])+n[i+1:])
 		}
-		if connectionSpecific(name, "") {
-			t.Errorf("%q is connection-specific", name)
+		for _, v := range names {
+			if !mayBeConnectionSpecific(v) || !connectionSpecific(v, "gzip") {
+				t.Errorf("%q: screen %v, connectionSpecific %v", v, mayBeConnectionSpecific(v), connectionSpecific(v, "gzip"))
+			}
+		}
+	}
+	// Names that real blocks carry and that need no call.
+	for _, n := range []string{":status", "set-cookie", "expires", "content-encoding", "content-language", "content-type", "content-length", "etag", "date", "server", "vary", "x-request-id"} {
+		if mayBeConnectionSpecific(n) {
+			t.Errorf("%q passes the screen", n)
+		}
+	}
+	// Non-ASCII characters that EqualFold folds onto ASCII letters change the byte length.
+	for _, n := range []string{"\u212Aeep-alive", "tran\u017Fer-encoding", "\u212Ae", "connection\u212A"} {
+		if connectionSpecific(n, "x") {
+			t.Errorf("%q is connection-specific", n)
 		}
 	}
 }

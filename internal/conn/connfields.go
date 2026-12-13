@@ -26,19 +26,40 @@ func connectionSpecific(name, value string) bool {
 	return false
 }
 
-// connSpecificLens has bit n set for each length n of a name that
-// connectionSpecific can match: te, upgrade, connection and keep-alive,
-// proxy-connection, transfer-encoding.
-const connSpecificLens uint32 = 1<<len("te") | 1<<len("upgrade") | 1<<len("connection") | 1<<len("keep-alive") |
-	1<<len("proxy-connection") | 1<<len("transfer-encoding")
+// connSpecificFirst is indexed by the length of a name: bit k is set when a
+// name of that length can be connection-specific and its first byte is the
+// letter 'a'+k in either case. The six names: te and transfer-encoding start
+// with t, upgrade with u, connection with c, keep-alive with k, proxy-connection
+// with p. A length no name has is 0.
+var connSpecificFirst = [...]uint32{
+	len("te"):                1 << ('t' - 'a'),
+	len("upgrade"):           1 << ('u' - 'a'),
+	len("connection"):        1<<('c'-'a') | 1<<('k'-'a'), // and len("keep-alive")
+	len("proxy-connection"):  1 << ('p' - 'a'),
+	len("transfer-encoding"): 1 << ('t' - 'a'),
+}
 
 // mayBeConnectionSpecific reports whether connectionSpecific can be true for
-// name, from its length alone: a shift and a test, which the compiler inlines.
-// It is false for every name that is not connection-specific, and true for a few
-// others; connectionSpecific decides.
+// name, from its length and first byte alone: a load, a shift and a test, which
+// the compiler inlines. It never reports false for a name connectionSpecific
+// matches, and reports true for some that it does not (":status" is no longer
+// one of them; "tx" and "upgrad_" are); connectionSpecific decides.
+//
+// Setting bit 0x20 of the first byte is exact for the first letters: the only
+// bytes that become 't', 'u', 'c', 'k' or 'p' are that letter and its upper case
+// (two bytes that differ in bit 0x20 only), and a shift count of 26 or more, as
+// from any byte that is not a letter, finds no bit. strings.EqualFold matches the
+// six ASCII names only with the same ASCII letters in either case: the other
+// characters that it folds onto them, U+212A (Kelvin sign) onto k and U+017F
+// (long s) onto s, are more than one byte long, so a name that has one has more
+// bytes than the rune count of the name it would match, and never has the
+// length of any of the six.
 func mayBeConnectionSpecific(name string) bool {
 	n := len(name)
-	return n < 32 && connSpecificLens>>n&1 != 0
+	if n == 0 || n >= len(connSpecificFirst) {
+		return false
+	}
+	return connSpecificFirst[n]>>(uint(name[0]|0x20)-'a')&1 != 0
 }
 
 // connectionLists reports whether token is a member of the comma-separated
