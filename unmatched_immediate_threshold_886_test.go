@@ -63,7 +63,17 @@ func newHoldRig886(t *testing.T) *holdRig886 {
 	s.GET("/r", func(c *Context) error {
 		if d := time.Duration(g.routeHold.Load()); d > 0 {
 			start := time.Now()
-			time.Sleep(d)
+			if d < 2*time.Millisecond {
+				// A sleep this short is not reliable on a loaded runner: on the
+				// Coverage job (-race, coverage) a 0.7 ms sleep ran 2.5 to 5.4 ms
+				// in six attempts in a row. Spin to the deadline instead, so the
+				// run is as long as asked and a run over the route's 2 ms bar
+				// needs a real stall (which the stretched guard discards).
+				for time.Since(start) < d {
+				}
+			} else {
+				time.Sleep(d)
+			}
 			if got := int64(time.Since(start)); d < 2*time.Millisecond && got > g.routeLongest.Load() {
 				g.routeLongest.Store(got)
 			}
