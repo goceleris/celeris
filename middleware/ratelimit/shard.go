@@ -113,7 +113,11 @@ func (l *slidingWindowLimiter) allow(key string, now int64) (bool, int, int64) {
 	weight := float64(w.prevCount)*(1-fraction) + float64(w.currCount)
 	remaining := l.limit - int(math.Floor(weight)) - 1
 
-	if weight+1 > float64(l.limit) {
+	// Admit while the weighted count is below the limit. The request counts
+	// inside the limit: after it, the count is below limit+1, so its floor
+	// (what the window reports) is at most limit. Refusing at weight+1 > limit
+	// instead lost the fractional stretch below limit under steady demand.
+	if weight >= float64(l.limit) {
 		resetNano := w.windowStart + l.windowNano
 		if remaining < 0 {
 			remaining = 0
@@ -257,16 +261,18 @@ func (l *shardedLimiter) allow(key string, now int64) (bool, int, int64) {
 		return true, l.burst - 1, reset
 	}
 
-	// Refill tokens. Clamp elapsed to zero to handle clock step-backs (NTP).
-	elapsed := float64(now-b.lastFill) / float64(time.Second)
-	if elapsed < 0 {
-		elapsed = 0
+	// Refill and move lastFill only forward. now was read before the lock,
+	// so it can be older than lastFill (another request took the lock
+	// first); moving lastFill back would refill that span a second time.
+	// A stale request spends from the tokens already there.
+	if now > b.lastFill {
+		elapsed := float64(now-b.lastFill) / float64(time.Second)
+		b.tokens += elapsed * l.rps
+		if b.tokens > float64(l.burst) {
+			b.tokens = float64(l.burst)
+		}
+		b.lastFill = now
 	}
-	b.tokens += elapsed * l.rps
-	if b.tokens > float64(l.burst) {
-		b.tokens = float64(l.burst)
-	}
-	b.lastFill = now
 
 	if b.tokens < 1 {
 		remaining := 0

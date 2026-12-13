@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/goceleris/celeris/internal/portcheck"
 )
 
 // holdPort decides the concrete host:port that both sub-engines will serve on
@@ -119,24 +121,13 @@ func bindHold(family int, ta *net.TCPAddr, reuseAddr bool) (string, *os.File, er
 		return "", nil, fmt.Errorf("%s: %w", step, err)
 	}
 
-	var sa unix.Sockaddr
-	if family == unix.AF_INET {
-		sa4 := &unix.SockaddrInet4{Port: ta.Port}
-		if ip4 := ta.IP.To4(); ip4 != nil {
-			copy(sa4.Addr[:], ip4)
-		}
-		sa = sa4
-	} else {
+	sa := holdSockaddr(family, ta)
+	if family != unix.AF_INET {
 		// net.Listen clears IPV6_V6ONLY on every IPv6 TCP listener, which is
 		// what makes a wildcard one dual-stack.
 		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 0); err != nil {
 			return fail("setsockopt IPV6_V6ONLY", err)
 		}
-		sa6 := &unix.SockaddrInet6{Port: ta.Port, ZoneId: zoneIndex(ta.Zone)}
-		if ip6 := ta.IP.To16(); ip6 != nil && !ta.IP.IsUnspecified() {
-			copy(sa6.Addr[:], ip6)
-		}
-		sa = sa6
 	}
 
 	if reuseAddr {
@@ -179,6 +170,50 @@ func bindHold(family int, ta *net.TCPAddr, reuseAddr bool) (string, *os.File, er
 	// is collected. The descriptor is blocking, so os.NewFile does not
 	// register it with the runtime poller.
 	return resolved, os.NewFile(uintptr(fd), "celeris-adaptive-port-hold"), nil
+}
+
+// holdSockaddr is ta as a socket address of family, the one bindHold binds.
+func holdSockaddr(family int, ta *net.TCPAddr) unix.Sockaddr {
+	if family == unix.AF_INET {
+		sa4 := &unix.SockaddrInet4{Port: ta.Port}
+		if ip4 := ta.IP.To4(); ip4 != nil {
+			copy(sa4.Addr[:], ip4)
+		}
+		return sa4
+	}
+	sa6 := &unix.SockaddrInet6{Port: ta.Port, ZoneId: zoneIndex(ta.Zone)}
+	if ip6 := ta.IP.To16(); ip6 != nil && !ta.IP.IsUnspecified() {
+		copy(sa6.Addr[:], ip6)
+	}
+	return sa6
+}
+
+// checkAddr is the adaptive engine's refusal of an address another socket
+// already listens on (celeris#1589). New runs it once, before holdPort takes
+// the hold, and never again: not at a switch, whose incoming sub-engine binds
+// while the outgoing one's listeners are up, nor at a resume. It probes the
+// address and family holdPort will bind and hand the sub-engines (a wildcard
+// host is the dual-stack [::] wherever net.Listen makes it so), under this
+// process's start lock of the port (portcheck.Lock), which New releases once
+// the hold is bound: an exclusive hold refuses every later probe, of this
+// process or another, because a probe sets no SO_REUSEPORT. A shared hold
+// (beside the TIME_WAIT ends of a listener without SO_REUSEPORT) does not,
+// so there a second server that probes before the start engine listens can
+// still start.
+//
+// An address that does not resolve, or with port 0, is not checked: holdPort
+// reports the first, and the kernel gives the second a port of its own.
+func checkAddr(addr string) (unlock func(), err error) {
+	ta, rerr := net.ResolveTCPAddr("tcp", addr)
+	if rerr != nil || ta.Port == 0 {
+		return func() {}, nil
+	}
+	unlock = portcheck.Lock(ta.Port)
+	if err := portcheck.Probe(addr, holdSockaddr(listenFamily(ta.IP), ta)); err != nil {
+		unlock()
+		return func() {}, err
+	}
+	return unlock, nil
 }
 
 // listenFamily is the address family net.Listen("tcp", ...) gives a listener

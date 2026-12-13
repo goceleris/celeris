@@ -2,6 +2,8 @@ package redis
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"time"
@@ -212,7 +214,7 @@ func (p *redisPool) acquireCmd(ctx context.Context, hint int) (*redisConn, error
 		}
 		c, err := p.cmd.Acquire(ctx, hint)
 		if err != nil {
-			return nil, err
+			return nil, innerAcquireErr(err)
 		}
 		if c.closed.Load() {
 			p.cmd.Discard(c)
@@ -267,7 +269,7 @@ func (p *redisPool) discardCmd(c *redisConn) {
 func (p *redisPool) acquirePubSub(ctx context.Context) (*redisConn, error) {
 	c, err := p.pubsub.Acquire(ctx, -1)
 	if err != nil {
-		return nil, err
+		return nil, innerAcquireErr(err)
 	}
 	c.state.setMode(modePubSub)
 	return c, nil
@@ -310,4 +312,25 @@ func (p *redisPool) setOnPush(fn func(string, []protocol.Value)) {
 // Stats returns command-pool statistics.
 func (p *redisPool) Stats() async.PoolStats {
 	return p.cmd.Stats()
+}
+
+// innerAcquireErr translates the error of an inner pool's Acquire for the
+// caller. After Client.Close the inner pool answers async.ErrPoolClosed, and a
+// dial that met the event loop the Client released answers
+// eventloop.ErrLoopClosed. Both are errors of internal packages that a caller
+// cannot name, so they come back as ErrClosed, wrapping the original (the same
+// translation as memcached's acquire). Any other error is returned as it is.
+//
+// It stays out of line so that the frames and success paths of acquireCmd and
+// acquirePubSub stay as they were: written inline in postgres's acquire, the
+// same check kept err live across the errors.Is call and grew the frame by 16
+// bytes (measured for celeris#1586). The body is over the inlining budget today; the pragma keeps it out
+// of line if a cleanup shrinks it. Do not remove the pragma in a cleanup.
+//
+//go:noinline
+func innerAcquireErr(err error) error {
+	if errors.Is(err, async.ErrPoolClosed) || errors.Is(err, eventloop.ErrLoopClosed) {
+		return fmt.Errorf("%w: %w", ErrClosed, err)
+	}
+	return err
 }

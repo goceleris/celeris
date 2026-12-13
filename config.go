@@ -123,6 +123,15 @@ type Config struct {
 	// on the port have no SO_REUSEPORT (a net/http server's TIME_WAIT ends,
 	// say), the hold it can take is the weaker one: it keeps out the sockets
 	// that do not set SO_REUSEADDR, not those that do (net.Listen's do).
+	//
+	// On the epoll, io_uring and adaptive engines a server refuses to start on
+	// an address another socket already listens on, as the std engine
+	// (net.Listen) does: Start returns an error that names the address and
+	// matches [ErrAddrInUse]. An address that only overlaps (0.0.0.0:8080
+	// beside a listener on 127.0.0.1:8080, or a dual-stack [::]:8080) counts,
+	// as it does for net.Listen. The connections a stopped server left in
+	// TIME_WAIT do not: a server restarted at once on its port starts. Set
+	// [Config.ReusePort] to share the address on purpose.
 	Addr string
 	// Protocol is the HTTP protocol version (default Auto — auto-detect H1/H2).
 	Protocol Protocol
@@ -361,8 +370,12 @@ type Config struct {
 	// that begins with a HEADERS frame without END_HEADERS and is not complete this
 	// long after that frame ends the connection with GOAWAY(ENHANCE_YOUR_CALM).
 	ReadHeaderTimeout time.Duration
-	// WriteTimeout is the max duration for writing the response; what it
-	// bounds differs by engine, as the paragraphs below set out.
+	// WriteTimeout is, on the native engines (epoll, io_uring, adaptive), a
+	// bound on how long a queued response may go without progress, not a limit
+	// on the whole response (on the std engine it is net/http's deadline for
+	// writing the whole response); what counts as progress, and the bound a
+	// closing connection gets, differ by engine, as the paragraphs below set
+	// out.
 	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
 	// is refused when the server starts.
 	//
@@ -613,7 +626,36 @@ type Config struct {
 	// ShutdownTimeout is the deadline of the graceful shutdown that cancelling
 	// the context of StartWithContext or StartWithListenerAndContext starts
 	// (default 30s): one deadline for the drain of in-flight requests and then
-	// the OnShutdown hooks, which run with what is left of it.
+	// the OnShutdown hooks, which run with what is left of it (a context that
+	// is already done, when the drain used all of it: the hooks run all the
+	// same, and the Start call returns after them).
+	//
+	// When the timeout runs out with a handler still running, the Start call
+	// returns anyway, after the OnShutdown hooks. A handler cannot be stopped:
+	// it keeps running.
+	//
+	// On epoll, io_uring and adaptive, from that return on:
+	//   - the server has no listener and creates none: the address can be
+	//     bound again at once;
+	//   - no connection is accepted;
+	//   - the connections the engine holds are shut down, and their clients see
+	//     the end of the stream; the exceptions are in docs/shutdown-timeout.md.
+	//     A hijacked connection stays the application's.
+	//
+	// A handler that outlives the timeout keeps its [Context], request and
+	// response. What it writes after its connection was shut down is discarded.
+	// A worker that was busy at that moment may still start handlers for
+	// requests that had already arrived. What the OnShutdown hooks released is
+	// gone, so a program that gets the timeout error should exit, not keep
+	// serving.
+	//
+	// A worker stuck in a handler releases its sockets and goroutines only
+	// when that handler returns. std leaves the connections of running handlers
+	// open, as net/http does.
+	//
+	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
+	// cancel); a ctx that is never done waits for the handler. Set the timeout
+	// above the time the longest request you want to finish needs.
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing
@@ -938,8 +980,9 @@ type Config struct {
 	// and a Goexit ends that loop for good, leaving its connections and its
 	// SO_REUSEPORT listener unserved. The engine logs an Error and cannot
 	// recover; see [Route.Sync]. The global middleware and the NotFound or
-	// MethodNotAllowed handler of a request no route matches run inline too
-	// (see below), so they must not call it either. An [Route.Async] route's
+	// MethodNotAllowed handler of a request no route matches run inline too,
+	// at least until a run of them blocks (see below), so they must not call
+	// it either. An [Route.Async] route's
 	// handler does not run on the loop, so a Goexit there leaves the loop
 	// serving: on HTTP/1.1 the native engines close that connection and log an
 	// Error; on HTTP/2 the stream gets no answer and nothing is logged (see
@@ -975,17 +1018,22 @@ type Config struct {
 	//
 	// A request no route matches (a 404, a 405, the automatic OPTIONS
 	// answer) runs the global middleware ([Server.Use]) and any NotFound /
-	// MethodNotAllowed handler. With this set it is dispatched like a route
-	// that inherits this default: inline until a timed run of that chain
+	// MethodNotAllowed handler. With this set, or with at least one route
+	// marked [Route.Async] / [Route.UsesDriver], it is dispatched like a route
+	// that inherits an async default: inline until a timed run of that chain
 	// blocks, then async. All unmatched requests share that one state, and
 	// unlike a route's it never settles: every unmatched request is timed
-	// (two clock reads), so a blocking one is caught however many fast ones
-	// came before it, though the first such request still runs inline and
-	// holds its worker until it returns. With this unset it always runs
-	// inline, even when routes are .Async(). So a global middleware that can
-	// block (a remote session store, an auth upstream, pprof's profile) can
-	// hold a worker for unmatched requests; mount it on .Async() routes where
-	// that matters.
+	// (two clock reads), so a chain that blocks for 10 ms or more is caught
+	// on its first such run however many fast ones came before it, and one
+	// that blocks for less is caught once its slow runs reach a tenth of a
+	// loop's time or 8 slow runs come in a row; a chain that blocks less
+	// often than that is not caught. On HTTP/2 and on the std engine the
+	// runs of all loops count together. The first such request still runs
+	// inline and holds its worker until it returns, as does the first after
+	// a promotion expires (a few seconds). With this unset and no async
+	// route it always runs inline. So a global middleware that can block (a remote session
+	// store, an auth upstream, pprof's profile) can hold a worker for
+	// unmatched requests; mount it on .Async() routes where that matters.
 	//
 	// DRIVERS: celeris drivers opened WithEngine(srv) pick their netpoll-park
 	// fast path from the server's EFFECTIVE async state — true when this flag
@@ -1043,6 +1091,9 @@ type Config struct {
 	//
 	// The same contract as [Config.OnConnect]: it runs on the event-loop
 	// goroutine on the native engines and must not call runtime.Goexit.
+	//
+	// OnDisconnect can run after Start has returned, for a connection abandoned
+	// at the ShutdownTimeout, as the driver onClose callbacks already do.
 	OnDisconnect func(addr string)
 
 	// TrustedProxies is a list of trusted proxy CIDR ranges (e.g., "10.0.0.0/8",
@@ -1140,6 +1191,45 @@ type Config struct {
 	// not name a path's methods to a client that has not authenticated sets
 	// DisableAutoOPTIONS and answers OPTIONS in its own middleware or routes.
 	DisableAutoOPTIONS bool
+
+	// ReusePort lets several servers or processes listen on [Config.Addr]:
+	// the kernel shares new connections among them, and each server counts
+	// and drains only its own (its metrics, MaxConns and Shutdown see only
+	// the connections it accepted). The default, false, makes a server refuse
+	// to start on an address another socket already listens on
+	// ([ErrAddrInUse], on every engine); with ReusePort set the epoll,
+	// io_uring and adaptive engines do not check and bind beside the other
+	// listeners as they did before v1.6.0, and the std engine listens with
+	// SO_REUSEPORT.
+	//
+	// Set it on a process that joins a deliberate group: several processes
+	// that serve one port side by side, one per core or one per container
+	// sharing a network namespace, and the restart of a native server without
+	// refusing connections: start the new process on the same address with
+	// ReusePort while the old one serves, then stop the old one. New
+	// connections are not refused across that restart; a request already on
+	// its way on a kept-alive connection when the old process closes it gets
+	// no answer and must be sent again, as with any HTTP/1.1 server
+	// (celeris#1591; see [Server.Shutdown]). On the native engines only the
+	// process that joins needs the option: their listeners always have
+	// SO_REUSEPORT. On the standard engine every process on the address must
+	// set it: its listener has SO_REUSEPORT only with the option. A restart
+	// that hands the socket over through [InheritListener] and
+	// [Server.StartWithListener] (the standard engine's recipe) needs no
+	// ReusePort for its first start. The group is a SO_REUSEPORT group, so it
+	// forms only among listeners of one user that set SO_REUSEPORT; when the
+	// listener on the address does not (net.Listen's, std without the
+	// option) the start fails and the error says the option cannot help.
+	//
+	// The check is made at start: two servers started within milliseconds of
+	// each other in different processes can both pass it (within one process
+	// the second waits for the first and is refused).
+	//
+	// Linux only. On macOS, Windows and FreeBSD a server with ReusePort set
+	// fails to start with an error that says so: their kernels do not split
+	// new connections among the listeners of one port the way Linux does
+	// (FreeBSD's SO_REUSEPORT_LB would, and is not used today).
+	ReusePort bool
 }
 
 // EngineMetrics is a point-in-time snapshot of engine-level performance counters.
@@ -1181,6 +1271,7 @@ func (c Config) toResourceConfig() resource.Config {
 		DisableKeepAlive:     c.DisableKeepAlive,
 		DisableDeferAccept:   c.DisableDeferAccept,
 		Logger:               c.Logger,
+		ReusePort:            c.ReusePort,
 	}
 
 	// Not behind a "> 0" guard, so that Validate sees a negative value: a

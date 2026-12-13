@@ -28,6 +28,13 @@ var ErrNotRegular = errors.New("not a regular file")
 // exist.
 var ErrEscapes = errors.New("path escapes the base directory")
 
+// ErrIsDir is carried (wrapped in an HTTPError 400) by the error of the
+// registered FileFromDir, and by Context.FileFromDir, for a path that is a
+// directory once symlinks are resolved. Nothing has been written to the
+// response. Server.Static and RouteGroup.Static answer it as a missing file, a
+// 404: they serve no directory and no index file.
+var ErrIsDir = errors.New("path is a directory")
+
 // windows is whether a backslash separates path elements.
 var windows = runtime.GOOS == "windows"
 

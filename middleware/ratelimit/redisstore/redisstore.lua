@@ -16,12 +16,30 @@ local rate  = tonumber(ARGV[2])
 local burst = tonumber(ARGV[3])
 local ttl   = tonumber(ARGV[4])
 
+local nowStr = ARGV[1]
 local state = redis.call('HMGET', key, 'tokens', 'last')
-local tokens = tonumber(state[1])
-local last   = tonumber(state[2])
+local tokens  = tonumber(state[1])
+local lastStr = state[2]
+local last    = tonumber(lastStr)
 if tokens == nil then
     tokens = burst
     last = now
+    lastStr = nowStr
+end
+
+-- A caller whose clock is behind the stored last must not move last back:
+-- the span since that last would be refilled a second time. Take the later.
+-- Unix nanoseconds are above 2^53, so Lua doubles round them: compare and
+-- store the decimal strings (same width) to keep last exact.
+local behind
+if lastStr and #nowStr == #lastStr then
+    behind = nowStr < lastStr
+else
+    behind = now < last
+end
+if behind then
+    now = last
+    nowStr = lastStr
 end
 
 -- Refill: add (elapsed_seconds * rate) tokens, capped at burst.
@@ -36,7 +54,7 @@ if tokens >= 1 then
     tokens = tokens - 1
 end
 
-redis.call('HMSET', key, 'tokens', tokens, 'last', now)
+redis.call('HMSET', key, 'tokens', tokens, 'last', nowStr)
 redis.call('EXPIRE', key, ttl)
 
 local missing = 1 - tokens

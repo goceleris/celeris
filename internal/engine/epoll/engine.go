@@ -4,6 +4,7 @@ package epoll
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -11,12 +12,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/goceleris/celeris/internal/deferlinger"
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/engine/internal/abandon"
 	"github.com/goceleris/celeris/internal/engine/internal/bindiag"
 	"github.com/goceleris/celeris/internal/engine/internal/errclass"
 	"github.com/goceleris/celeris/internal/limit"
 	"github.com/goceleris/celeris/internal/platform"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 	"github.com/goceleris/celeris/internal/tcpack"
@@ -106,12 +111,63 @@ type Engine struct {
 	// nil when the user set none. It is held here and handed to every loop,
 	// and it is not part of cfg: see resource.Config.ConnLimit.
 	limiter *limit.Limiter
+
+	// portHold is the port 0 hold Listen took (bindiag.ResolvePort0,
+	// celeris#895), nil for an address with a port, or abandonedHold once
+	// Abandon has run. Listen closes the hold as it returns, and Abandon at
+	// the shutdown deadline, when Listen may not return until a handler does;
+	// the Swaps hand it to one of them. An Abandon that runs before Listen has
+	// published the hold leaves abandonedHold, and Listen, finding it, closes
+	// the hold itself and starts nothing. Declared last, cold, so that no
+	// other field moves.
+	portHold atomic.Pointer[os.File]
+
+	// abandoned goes up first thing in Abandon and stays up (celeris#1573).
+	// A loop's shutdown drain looks at it once, after its accept pass and
+	// before it serves what that pass accepted (Loop.drainQueueAtShutdown):
+	// a connection registered after Abandon read the loop's epoll set is in no
+	// set Abandon will shut down, so the drain shuts it down itself instead of
+	// answering it. Read nowhere else, never on the serving path. Declared
+	// last, cold, so that no other field moves.
+	abandoned atomic.Bool
+}
+
+// abandonedHold is the mark Abandon leaves in portHold. It is never a socket
+// and never closed.
+var abandonedHold = new(os.File)
+
+// releasePortHold closes the port 0 hold, once, from any goroutine: Listen's
+// return.
+func (e *Engine) releasePortHold() {
+	if f := e.portHold.Swap(nil); f != nil && f != abandonedHold {
+		_ = f.Close()
+	}
+}
+
+// abandonPortHold is releasePortHold for Abandon: it leaves abandonedHold, so a
+// Listen that has not published its hold yet closes it and starts nothing.
+func (e *Engine) abandonPortHold() {
+	if f := e.portHold.Swap(abandonedHold); f != nil && f != abandonedHold {
+		_ = f.Close()
+	}
 }
 
 // portHoldHook is called by Listen with the address a port 0 was resolved
 // to, while the hold on that port is held and no loop has bound it yet. A
 // test hook (celeris#895), nil outside tests.
 var portHoldHook func(addr string)
+
+// portHoldStoreHook is called by Listen after a port 0 hold was taken and
+// before it is published to Abandon (portHold), with the address it holds. A
+// test that blocks in it makes an Abandon run first (celeris#1573). A test
+// hook, nil outside tests.
+var portHoldStoreHook atomic.Pointer[func(addr string)]
+
+// handOverClosedHook is called by Listen right after it closed a listener
+// handed to StartWithListener, in the moment before the engine's own sockets
+// bind its address: a test measures that moment, or takes the port in it
+// (celeris#1654). nil outside tests. Atomic, as listenedHook.
+var handOverClosedHook atomic.Pointer[func(addr string)]
 
 // New creates a new epoll engine.
 func New(cfg resource.Config, handler stream.Handler) (*Engine, error) {
@@ -144,13 +200,25 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// If a listener was provided (StartWithListener), use its bound address
 	// and close the Go-managed listener so our raw epoll sockets can bind
 	// with SO_REUSEPORT. Log the ownership transfer so users see it.
+	var handedInode uint64
+	handedAlone := false
 	if e.cfg.Listener != nil {
+		// celeris#1589: the socket's inode, to tell after the close below
+		// whether the same socket still listens (its descriptor open in
+		// another process).
+		handedInode = portcheck.ListenerInode(e.cfg.Listener)
+		// celeris#1654: whether the listener's own bind proved nothing else
+		// listened on the address, to word a refusal after the close.
+		handedAlone = portcheck.HandedAlone(e.cfg.Listener)
 		e.cfg.Addr = e.cfg.Listener.Addr().String()
 		if e.cfg.Logger != nil {
 			e.cfg.Logger.Info("epoll: closing supplied listener to rebind via SO_REUSEPORT",
 				"addr", e.cfg.Addr)
 		}
 		_ = e.cfg.Listener.Close()
+		if h := handOverClosedHook.Load(); h != nil {
+			(*h)(e.cfg.Addr)
+		}
 		e.cfg.Listener = nil
 	}
 
@@ -160,15 +228,71 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// own. The hold keeps the chosen port until Listen returns, not only
 	// until every loop is listening: a pause closes every listen socket and
 	// the resume binds the port again, which nothing else may have taken in
-	// between. It never listens, so it takes no connection.
+	// between. It never listens, so it takes no connection. An abandon closes
+	// it earlier (Abandon): no resume follows one.
 	concrete, hold, err := bindiag.ResolvePort0(e.cfg.Addr, parseAddr)
 	if err != nil {
 		return fmt.Errorf("epoll: %w", err)
 	}
-	defer func() { _ = hold.Close() }()
+	if hold != nil {
+		if h := portHoldStoreHook.Load(); h != nil {
+			(*h)(concrete)
+		}
+	}
+	if hold != nil && !e.portHold.CompareAndSwap(nil, hold) {
+		// Abandon ran first (celeris#1573): the shutdown gave up before the
+		// start, and Listen's ctx is already cancelled. Serve nothing.
+		_ = hold.Close()
+		return nil
+	}
+	defer e.releasePortHold()
 	e.cfg.Addr = concrete
 	if portHoldHook != nil {
 		portHoldHook(concrete)
+	}
+
+	// celeris#1589: refuse an address another socket already listens on,
+	// once, before the first loop binds, unless the config shares it on
+	// purpose. A supplied listener was closed above, so it never trips the
+	// check; a port 0 was given a port nothing is bound to and is not
+	// checked. Never at a resume or a listener re-create: those bind beside
+	// this engine's other loops, which are listening.
+	//
+	// celeris#1654: the probe comes first, and /proc/net/tcp is read
+	// (HandedOver) only to word a refusal, so the moment between the close of
+	// a supplied listener and the loops' bind is no longer than before
+	// celeris#1589's read.
+	releaseCheck := func() {}
+	// hold != nil: the address had port 0, and the engine holds the port the
+	// kernel just gave it, which nothing else listens on; the probe would only
+	// meet that hold (it refuses a socket without SO_REUSEPORT).
+	if !e.cfg.ReusePort && hold == nil {
+		release, err := portcheck.Start(e.cfg.Addr, parseAddr)
+		if err != nil {
+			// A handed-over listener whose socket still listens after the
+			// close is open in another process (celeris#1589), and the error
+			// says so. One whose own bind proved the address free was taken in
+			// the moment between the close and the bind (celeris#1654).
+			if herr := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); herr != nil {
+				return fmt.Errorf("epoll: %w", herr)
+			}
+			// Only when /proc could be read: otherwise HandedOver could not
+			// have seen a copy open elsewhere, which the probe refuses alike.
+			if handedAlone && portcheck.ProcNetReadable(e.cfg.Addr, parseAddr) {
+				err = portcheck.TakenInGap(err)
+			}
+			return fmt.Errorf("epoll: %w", err)
+		}
+		// Released once every loop listens (below), or on any return
+		// before that.
+		releaseCheck = release
+		defer release()
+	} else if err := portcheck.HandedOver(e.cfg.Addr, parseAddr, handedInode); err != nil {
+		// ReusePort set, no probe: a handed-over listener whose socket still
+		// listens after the close is open in another process, and no socket
+		// of this engine can bind beside it, whatever ReusePort says
+		// (celeris#1589).
+		return fmt.Errorf("epoll: %w", err)
 	}
 
 	resolved := e.cfg.Resources.Resolve()
@@ -185,6 +309,13 @@ func (e *Engine) Listen(ctx context.Context) error {
 	resolved.Workers = len(cpus)
 
 	resolved.MaxEvents = splitMaxEvents(resolved.MaxEvents, topo, plan.Allowed)
+
+	// An Abandon that ran before this point (the shutdown gave up while Listen
+	// was still probing the address): start no loop, bind no listener
+	// (celeris#1573). With a fixed port there is no hold to tell Listen so.
+	if e.abandoned.Load() {
+		return nil
+	}
 
 	e.mu.Lock()
 	e.loops = make([]*Loop, resolved.Workers)
@@ -212,6 +343,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 		l.pause = &e.pause
 		l.drainBudget = &e.drainBudget
 		l.shutdownBegun = &e.shutdownBegun
+		l.abandoned = &e.abandoned
 		e.loops[i] = l
 	}
 	e.mu.Unlock()
@@ -235,9 +367,15 @@ func (e *Engine) Listen(ctx context.Context) error {
 		if initErr := <-l.ready; initErr != nil {
 			innerCancel()
 			wg.Wait()
+			if errors.Is(initErr, errAbandonedStart1573) {
+				return nil // Abandon ran first (celeris#1573): serve nothing
+			}
 			return initErr
 		}
 	}
+	// Every loop listens: a second engine of this process may probe now,
+	// and is refused.
+	releaseCheck()
 	// Every loop has pinned (or failed to) before it reported ready.
 	platform.LogPinOutcome(e.cfg.Logger, "epoll", nicIRQReport(e.cfg.Logger, plan, e.cfg.Addr), takePinFailures(loops))
 
@@ -249,6 +387,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// the h2 idle clock needs the answer only long after this.
 	tcpack.Start()
 
+	if h := testHookBeforeAddrStore.Load(); h != nil {
+		(*h)()
+	}
 	if len(e.loops) > 0 {
 		// celeris#639: publish an address a loop recorded before it signalled
 		// ready, never getsockname on a listenFD the loop may have closed since,
@@ -267,6 +408,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 			return fmt.Errorf("epoll: no loop could report the address it bound for %s", e.cfg.Addr)
 		}
 		e.addr.Store(&addr)
+		// The pair of Abandon's mark: see abandonAfterPublish.
+		if tcp, ok := addr.(*net.TCPAddr); ok {
+			e.abandonAfterPublish(tcp.Port)
+		}
 	}
 
 	e.cfg.Logger.Info("epoll engine listening", "addr", e.cfg.Addr, "loops", resolved.Workers)
@@ -294,15 +439,142 @@ func (e *Engine) Listen(ctx context.Context) error {
 // is done, but no longer than the config's WriteTimeout while that is set,
 // and for at least shutdownSendDrainFloor, ending as soon as nothing is left
 // to send, before its conn is closed (see Loop.sendDrainWait).
-// Server.Shutdown calls it before it cancels Listen's context, and a cancel
-// of StartWithContext's context reaches the loops first but the watcher's
-// Shutdown follows at once, within the drain's floor.
+// Server.Shutdown calls it before it cancels Listen's context, and so does a
+// cancel of StartWithContext's context, through the watcher's Server.Shutdown
+// (celeris#1589). It does not wait: each loop empties its listener's accept
+// queue once when it sees the cancel, and only after a Shutdown
+// (Loop.stopAccepting).
 func (e *Engine) Shutdown(ctx context.Context) error {
 	// First: a response written from here on says Connection: close, one a
 	// handler is still writing included (see conn.H1State.Shutdown).
 	e.shutdownBegun.Store(true)
 	e.drainBudget.Store(&ctx)
 	return nil
+}
+
+// Abandon implements engine.Abandoner: the shutdown has run out of time with
+// handlers still running. A loop whose handler (or whose wait for its async
+// handlers) has not returned cannot close anything, so from here the sockets
+// each loop's epoll set holds on the server's port, its listener and its
+// connections, are shut down: the listener leaves the SO_REUSEPORT group and
+// frees the address at once, and the connections' peers see the end of the
+// stream. They are shut down, not closed: the descriptor numbers stay the
+// loop's until it closes them itself, after the handlers have returned, so a
+// write a handler makes after this is discarded or refused and cannot reach a
+// socket that was given the same number.
+//
+// The epoll descriptor is duplicated under ctlMu, which the loop takes to close
+// it, and the duplicate is read after the lock is let go.
+// Driver connections registered in the same set are not touched (they are not
+// bound to the server's port). A port 0 hold is closed first, so the port is
+// free to any bind, not only to one with SO_REUSEPORT; one that Listen has not
+// published yet is closed by Listen, which then starts nothing
+// (abandonPortHold).
+//
+// The mark (abandoned) goes up before any set is read, so a loop that is not
+// stuck and accepts a connection in its shutdown drain after the read finds the
+// mark and shuts that connection down instead of answering it (celeris#1573).
+// The pause pass, the drain pass and an adoption read the mark after they
+// register a connection and close it or shut it down. A loop that sees the mark
+// on its cancelled-context pass shuts every connection of its table down
+// (Loop.shutdownConnsMarked) and goes straight to its shutdown. The listeners
+// are shut first, directly and before any set is read, for every loop that
+// published one (Loop.listenRef); where /proc/self/fdinfo cannot be read the
+// walk shuts no connection, and the listeners are still shut.
+//
+// What is not prevented: a loop that was inside an iteration when Abandon ran
+// may still start handlers, when it moves again, for requests that had already
+// arrived. Their writes are refused once their connection is shut down, which
+// the walk or the loop's own sweep does; an answer written before the walk
+// reaches the connection can reach the client.
+// Idempotent; never waits for a loop or a handler.
+func (e *Engine) Abandon() {
+	// Before anything is read or shut down: a loop's drain that registers a
+	// connection after this point either sees the mark, or registered it before
+	// the Store and so before the set read below, which then finds it.
+	e.abandoned.Store(true)
+	e.abandonPortHold()
+	// The published address, or, while Listen is between its loops' ready and
+	// that publication, the port of a listener a loop has published: an Abandon
+	// in that gap reaches the loops that already listen. Nothing listening yet
+	// is Listen's to deal with: it reads the mark after it publishes
+	// (abandonAfterPublish), and again before it starts any loop.
+	port := e.abandonPort()
+	if port == 0 {
+		return
+	}
+	if h := testHookAbandonMarked.Load(); h != nil {
+		(*h)()
+	}
+	e.abandonSockets(port)
+}
+
+// abandonAfterPublish is Listen's half of the pair with Abandon (celeris#1573):
+// Abandon raises the mark and then reads the address and the loops' published
+// listeners; Listen publishes the loops, the listeners (each loop before its
+// ready) and the address, and then reads the mark, so one of the two always
+// sees the other. A mark that is up at that point means an Abandon that ran in
+// the start (and may have found nothing to shut): Listen shuts the listeners and
+// the connections itself. Idempotent with Abandon's own pass.
+func (e *Engine) abandonAfterPublish(port int) {
+	if e.abandoned.Load() {
+		e.abandonSockets(port)
+	}
+}
+
+// abandonSockets shuts down, for port, every loop's listener (directly, from
+// what the loop published) and then what each loop's epoll set holds,
+// listeners first. Never waits for a loop or a handler. Safe to run twice,
+// concurrently or not.
+func (e *Engine) abandonSockets(port int) {
+	var total abandon.Counts
+	supported := true
+	loops := e.loopSnapshot()
+	// Every loop's listener, directly and before any set is read: the set of a
+	// large table takes time to read, and the listeners are the one thing every
+	// loop knows without it. The number and inode a loop published at its start
+	// are checked on a duplicate (abandon.Shutdown), so a loop that has closed
+	// the descriptor meanwhile, or a number the process has reissued, is left
+	// alone; nothing here reads Loop.listenFD, which is the loop's own. The same
+	// SHUT_RD as the walk's: the listener leaves the SO_REUSEPORT group and the
+	// address is free at once. A listener not published (re-created after a
+	// pause) is reached by the walk below.
+	for _, l := range loops {
+		if l == nil {
+			continue
+		}
+		if r := l.listenRef.Load(); r != nil {
+			total = total.Add(abandon.Shutdown(r.fd, r.ino, port))
+		}
+	}
+	for _, l := range loops {
+		if l == nil {
+			continue
+		}
+		// The lock covers the duplication alone; the duplicate is the
+		// loop's epoll instance for as long as this pass holds it.
+		epfd := -1
+		l.ctlMu.RLock()
+		if !l.ctlClosed && l.epollFD >= 0 {
+			if nfd, err := abandon.Dup(l.epollFD); err == nil {
+				epfd = nfd
+			}
+		}
+		l.ctlMu.RUnlock()
+		if epfd >= 0 {
+			// Each loop's listener is shut down before its connections
+			// (abandon.ShutdownEpollSet): a listener left open for the whole
+			// walk of a large table could queue connections meanwhile.
+			c, ok := abandon.ShutdownEpollSet(epfd, port)
+			_ = unix.Close(epfd)
+			total = total.Add(c)
+			supported = supported && ok
+		}
+	}
+	if e.cfg.Logger != nil && total != (abandon.Counts{}) {
+		e.cfg.Logger.Warn("epoll: Listen had not returned at the shutdown deadline (a handler is still running, or a peer is not taking its response): the listeners are released and the connections shut down, nothing is waited for",
+			"listeners", total.Listeners, "connections", total.Conns, "procfs_readable", supported)
+	}
 }
 
 // Sendfile implements engine.SendfileCapable using sendfile(2) (celeris#317).
@@ -517,6 +789,7 @@ func (l *Loop) wakeIfSuspended() {
 var (
 	_ engine.Engine           = (*Engine)(nil)
 	_ engine.AcceptController = (*Engine)(nil)
+	_ engine.Abandoner        = (*Engine)(nil)
 )
 
 // Addr returns the bound listener address.

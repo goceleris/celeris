@@ -154,6 +154,9 @@ func newEpollPair(t *testing.T, h stream.Handler) *epollPair {
 		Protocol:           engine.HTTP1,
 		DisableDeferAccept: true,
 		Resources:          resource.Resources{Workers: 2},
+		// Two engines on one address is the point of the pair, as for the
+		// adaptive engine's own sub-engines (celeris#1589).
+		ReusePort: true,
 	}.WithDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup

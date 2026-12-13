@@ -3,13 +3,11 @@
 package redis_test
 
 import (
-	"context"
-	"net"
 	"testing"
-	"time"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/driver/redis"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 type benchMode = struct {
@@ -18,30 +16,21 @@ type benchMode = struct {
 }
 
 func benchStarted(b *testing.B, et celeris.EngineType) *celeris.Server {
-	srv := celeris.New(celeris.Config{Addr: "127.0.0.1:0", Engine: et})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		b.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.StartWithListener(ln) }()
-	b.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
+	b.Helper()
+	// The engine binds 127.0.0.1:0 and holds the port itself
+	// (nativetest.StartAddr, celeris#1653). Any other Start error leaves the
+	// mode out (nil); an address refusal is never read as that.
+	// A server that does not bind now fails the test, where it used to
+	// drop the mode (the helper never asks Absent about that).
+	r := nativetest.StartAddr(b, func(addr string) *celeris.Server {
+		return celeris.New(celeris.Config{Addr: addr, Engine: et})
+	}, nativetest.Options[*celeris.Server]{
+		Absent: func(error) bool { return true },
 	})
-	for i := 0; i < 2000 && srv.Addr() == nil; i++ {
-		select {
-		case <-done:
-			return nil
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	if srv.Addr() == nil {
+	if r == nil {
 		return nil
 	}
-	return srv
+	return r.Server
 }
 
 // benchPlatformModes are the integrated modes: a started epoll and a started

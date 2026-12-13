@@ -62,11 +62,10 @@ func TestRoundTripAgainstReferenceDrivers(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = cel.ExecContext(context.Background(), "DROP TYPE IF EXISTS "+enum) })
 
-	// time, interval, inet and cidr have no binary decoder in celeris. The
-	// extended reads here run on the default DSN, where the query is cached and
-	// celeris asks for those columns in text, so they agree with pgx and lib/pq
-	// and are not classified (B3 remains for auto_cache_statements=false, which
-	// test/conformance/postgres covers).
+	// time, interval, inet and cidr have a binary-to-text decoder in celeris:
+	// the extended reads ask for them in binary on every path and decode them
+	// to the server's text, so they agree with pgx and lib/pq and are not
+	// classified.
 	type refCase struct {
 		name string
 		expr string // SELECT expression

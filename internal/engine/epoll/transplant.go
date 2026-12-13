@@ -237,7 +237,7 @@ func (l *Loop) flushedAtBoundary(cs *connState) bool {
 	// relinkPending: the loop gave the conn up mid-handler and its dispatch
 	// goroutine owes it back (celeris#669); the conn is not at a boundary the
 	// loop has seen until an entry puts it back on the dirty list.
-	return !cs.dirty && !cs.epollOut && !cs.relinkPending && cs.writePos == 0 && cs.pendingBytes == 0 &&
+	return cs.linger == lingerNone && !cs.dirty && !cs.epollOut && !cs.relinkPending && cs.writePos == 0 && cs.pendingBytes == 0 &&
 		len(cs.writeBuf) == 0 && len(cs.bodyBuf) == 0 && cs.sendfile == nil
 }
 

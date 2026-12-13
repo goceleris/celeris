@@ -2,12 +2,14 @@ package static
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/celeristest"
@@ -320,6 +322,32 @@ func TestDotfilesIndex888(t *testing.T) {
 	spa := New(Config{Root: root, Index: "d/.index.html", SPA: true})
 	if o, _ := outcomeOf888(t, spa, "/nothing/here"); o.status != 200 || o.body != "DOTINDEX" {
 		t.Errorf("SPA with a dot-named Index: %v, want 200 DOTINDEX", o)
+	}
+}
+
+// TestDotfilesLinkToIndexBelowRoot888: a link below Root to a dot-named file
+// is hidden although the Index, "d/.index.html", names that file when read
+// together with Root's own last element: only the part of a path below Root is
+// judged.
+func TestDotfilesLinkToIndexBelowRoot888(t *testing.T) {
+	skipWindows888(t)
+	root := filepath.Join(t.TempDir(), "d")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".index.html"), []byte("DOTINDEX"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".index.html", filepath.Join(root, "pub")); err != nil {
+		t.Fatal(err)
+	}
+	mw := New(Config{Root: root, Index: "d/.index.html"})
+	later := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+	for _, hdr := range [][]string{nil, {"if-modified-since", later}} {
+		rec, err := get888(t, mw, "/pub", hdr...)
+		if rec.StatusCode == 200 || rec.StatusCode == 304 || strings.Contains(string(rec.Body), "DOTINDEX") {
+			t.Errorf("GET /pub %v: status %d body %q err %v, want hidden", hdr, rec.StatusCode, rec.Body, err)
+		}
 	}
 }
 

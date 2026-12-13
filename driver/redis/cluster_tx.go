@@ -78,7 +78,14 @@ func (t *ClusterTx) Exec(ctx context.Context) error {
 	}
 	tx, err := node.client.TxPipeline(ctx)
 	if err != nil {
-		return err
+		// A refresh closed the node's Client under the call (see
+		// rerouteRefused): nothing was sent, so it goes to the slot's owner.
+		if node = t.cluster.rerouteRefused(uint16(t.slot), node, err); node == nil {
+			return t.cluster.settle(err)
+		}
+		if tx, err = node.client.TxPipeline(ctx); err != nil {
+			return t.cluster.settle(err)
+		}
 	}
 	defer func() { _ = tx.Discard() }()
 	// Queue commands on the real Tx, keeping references to the Tx's pipeCmds
@@ -128,7 +135,14 @@ func (c *ClusterClient) Watch(ctx context.Context, fn func(tx *Tx) error, keys .
 	if node == nil {
 		return ErrClosed
 	}
-	return node.client.Watch(ctx, fn, keys...)
+	// Not retried: an error may come from fn, which may have run. A refusal
+	// (a refresh closed the node's Client under the call) returns the inner
+	// pool's error, not ErrClosed, while the ClusterClient is open.
+	err := node.client.Watch(ctx, fn, keys...)
+	if err != nil {
+		err = c.settle(err)
+	}
+	return err
 }
 
 // ---------- Typed command methods ----------

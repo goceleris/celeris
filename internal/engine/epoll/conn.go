@@ -229,7 +229,7 @@ type connState struct {
 	detectN  uint8           // 1 byte: bytes at the head of buf received but too few to detect on, under detect.PrefaceLen (celeris#870); 0 once detected
 	goMoved  bool            // 1 byte: the dispatch goroutine's flush took bytes of a response (left the rest queued, or emptied the queue; resyncPending); under detachMu, consumed by noteWriteProgress (celeris#885 items 35 and 45)
 	gateRead bool            // 1 byte: the pool wait's gate found a request in the kernel's receive queue (holdUnreadAtGate, celeris#1104): refusesRecv lets it be read
-	_        [1]byte         // padding to 8-byte alignment
+	linger   uint8           // 1 byte: the lingering close (celeris#1695): lingerNone, lingerOwed, lingerActive. Loop thread; read on close paths only. In what was padding: no field moved
 	buf      []byte          // 24 bytes
 	writeBuf []byte          // 24 bytes: single append buffer for pending writes
 	bodyBuf  []byte          // 24 bytes: zero-copy body slice for writev scatter-gather
@@ -655,6 +655,7 @@ func releaseConnState(cs *connState) {
 	cs.asyncOutBuf = trimPooledBuf(cs.asyncOutBuf)
 	cs.writeBuf = trimPooledBuf(cs.writeBuf)
 	cs.peerClosed = false
+	cs.linger = lingerNone
 	cs.closeSince = 0
 	cs.writeSince = 0
 	cs.closePending = 0

@@ -109,7 +109,7 @@ func TestWorkersShareTheHandoffFailureBuckets(t *testing.T) {
 		Resources: resource.Resources{Workers: 2},
 	}, transplantTestHandler{})
 	if err != nil {
-		t.Skipf("iouring engine unavailable: %v", err)
+		skipHost(t, "iouring engine unavailable: %v", err)
 	}
 	resolved := e.cfg.Resources.Resolve()
 	workers, err := e.createWorkers(SelectTier(e.profile, 0), make([]int, resolved.Workers), resolved)

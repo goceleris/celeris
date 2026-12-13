@@ -119,7 +119,7 @@ func TestSearchStaticPrefixFallsBackToCatchAll(t *testing.T) {
 		{"/f/search", "/f/search", map[string]string{}},
 		{"/f/settings/x", "/f/*rest", map[string]string{"rest": "/settings/x"}},
 		{"/f/x", "/f/*rest", map[string]string{"rest": "/x"}},
-		{"/f/", "/f/*rest", map[string]string{"rest": ""}},
+		{"/f/", "/f/*rest", map[string]string{"rest": "/"}},
 	})
 }
 
@@ -137,7 +137,7 @@ func TestSearchStaticPrefixParamBeforeCatchAll(t *testing.T) {
 func TestSearchPrefixNodeWithCatchAllChild(t *testing.T) {
 	checkAllOrders(t, []string{"/a/settings", "/a/search", "/a/se/*rest", "/a/:id"}, []lookupCase{
 		{"/a/se", "/a/:id", map[string]string{"id": "se"}},
-		{"/a/se/", "/a/se/*rest", map[string]string{"rest": ""}},
+		{"/a/se/", "/a/se/*rest", map[string]string{"rest": "/"}},
 		{"/a/se/x", "/a/se/*rest", map[string]string{"rest": "/x"}},
 		{"/a/settings", "/a/settings", map[string]string{}},
 		{"/a/sex", "/a/:id", map[string]string{"id": "sex"}},
@@ -192,14 +192,23 @@ func TestSearchBacktrackDeep(t *testing.T) {
 
 // A parameter that was matched and then abandoned leaves nothing in Params.
 func TestSearchBacktrackLeavesNoStaleParams(t *testing.T) {
-	r := routeSet("/x/:a/settings", "/x/:a/search", "/x/:b/:c/d", "/x/:a/:e")
+	r := routeSet("/x/:a/settings", "/x/:a/search", "/x/:a/:c/d", "/x/:a/:c", "/x/*rest")
 	var params Params
 	handlers, fp, _ := r.find("GET", "/x/1/se", &params)
-	if handlers == nil || fp != "/x/:a/:e" {
+	if handlers == nil || fp != "/x/:a/:c" {
 		t.Fatalf("GET /x/1/se reached %q", fp)
 	}
-	if len(params) != 2 || params[0] != (Param{"a", "1"}) || params[1] != (Param{"e", "se"}) {
-		t.Errorf("params = %v, want a=1 e=se", params)
+	if len(params) != 2 || params[0] != (Param{"a", "1"}) || params[1] != (Param{"c", "se"}) {
+		t.Errorf("params = %v, want a=1 c=se", params)
+	}
+	// :a and :c are both taken and both given up before the catch-all answers.
+	params = params[:0]
+	handlers, fp, _ = r.find("GET", "/x/1/se/zz", &params)
+	if handlers == nil || fp != "/x/*rest" {
+		t.Fatalf("GET /x/1/se/zz reached %q", fp)
+	}
+	if len(params) != 1 || params[0] != (Param{"rest", "/1/se/zz"}) {
+		t.Errorf("params = %v, want rest=/1/se/zz only", params)
 	}
 }
 

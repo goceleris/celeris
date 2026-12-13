@@ -42,6 +42,11 @@ import (
 //
 // With 16 iterations the unfixed code skips Shutdown in about half of them;
 // the chance that it skips none is 2^-16.
+//
+// Since celeris#1589 the context handed to Listen keeps ctx's values but not
+// its cancel: a cancel stops Listen through the watcher's Shutdown, so Listen
+// no longer returns ahead of it and the two-ready select cannot arise. The
+// test still pins the contract: Start returns after that Shutdown.
 func TestStartWithContextShutsDownWhenListenReturnsFirst(t *testing.T) {
 	const iterations = 16
 	// How long an iteration waits, after Start returned without having shut

@@ -17,8 +17,8 @@ import (
 // newUnmatchedAdapter886 builds an adapter the way Start does, under the
 // AsyncHandlers default with one global middleware that sleeps for the
 // duration the request's path names: "/slow" 500us (over
-// adaptivePromoteThreshold, under adaptiveBlockingThreshold), "/block" 5 ms
-// (over adaptiveBlockingThreshold), anything else not at all.
+// adaptivePromoteThreshold, under unmatchedImmediateThreshold), "/block" 20 ms
+// (over unmatchedImmediateThreshold), anything else not at all.
 func newUnmatchedAdapter886(t *testing.T) (*routerAdapter, *router) {
 	t.Helper()
 	s := New(Config{AsyncHandlers: true})
@@ -27,7 +27,7 @@ func newUnmatchedAdapter886(t *testing.T) (*routerAdapter, *router) {
 		case "/slow":
 			time.Sleep(500 * time.Microsecond)
 		case "/block":
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 		return c.Next()
 	})
@@ -64,7 +64,7 @@ func TestUnmatchedKeyNeverSettles886(t *testing.T) {
 		t.Fatal("the unmatched key is neither learning nor promoted")
 	}
 	if rt.isPromoted(unmatchedAdaptiveKey) {
-		t.Skip("a fast run took over adaptiveBlockingThreshold on this runner and promoted the key; the settle path was exercised")
+		t.Skip("a fast run took over unmatchedImmediateThreshold on this runner and promoted the key; the settle path was exercised")
 	}
 	serve886(t, ra, "GET", "/block")
 	for _, rq := range [][2]string{{"GET", "/nope"}, {"HEAD", "/nope"}, {"DELETE", "/ping"}, {"OPTIONS", "/ping"}} {
@@ -77,7 +77,7 @@ func TestUnmatchedKeyNeverSettles886(t *testing.T) {
 	}
 }
 
-// TestUnmatchedKeySlowStreakPromotes886: the 300 us - 2 ms band, which no
+// TestUnmatchedKeySlowStreakPromotes886: the 300 us - 10 ms band, which no
 // single run promotes, promotes the unmatched key after adaptivePromoteStreak
 // consecutive slow runs, including after a long fast prefix. Pins the slow
 // path of recordInlineRun for the unmatched key, which no test of #852 did: a
@@ -88,11 +88,11 @@ func TestUnmatchedKeySlowStreakPromotes886(t *testing.T) {
 		serve886(t, ra, "GET", "/nope")
 	}
 	if rt.routeAsync("GET", "/nope") {
-		t.Skip("a fast run took over adaptiveBlockingThreshold on this runner and promoted the key")
+		t.Skip("a fast run took over unmatchedImmediateThreshold on this runner and promoted the key")
 	}
 	for range adaptivePromoteStreak {
 		if rt.routeAsync("GET", "/nope") {
-			break // a slow run took over adaptiveBlockingThreshold: promoted early, as designed
+			break // a slow run took over unmatchedImmediateThreshold: promoted early, as designed
 		}
 		serve886(t, ra, "GET", "/slow")
 	}
