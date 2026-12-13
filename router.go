@@ -155,6 +155,10 @@ type router struct {
 	// (Server.doPrepare vs Server.Shutdown) and both must be idempotent.
 	reopenMu   sync.Mutex
 	reopenStop chan struct{}
+
+	// THROWAWAY layout control of the #1690 A2 lookup read: the field A2 appends, of its type, size
+	// and position (the last field of the struct), never read or written. No code of A2.
+	unmatchedBudget [unmatchedBudgetSlots + 1]unmatchedBudgetSlot
 }
 
 // Route is an opaque handle to a registered route. Use the Name method to
@@ -987,4 +991,13 @@ func (r *router) setStaticEntry(method, path string, entry staticEntry) {
 		r.customStatic[method] = m
 	}
 	m[path] = entry
+}
+
+// unmatchedBudgetSlots and unmatchedBudgetSlot are A2's, byte for byte (THROWAWAY layout control: type and constant only).
+const unmatchedBudgetSlots = 64
+
+type unmatchedBudgetSlot struct {
+	start atomic.Int64 // nowNano() at the window's first slow run
+	sum   atomic.Int64 // ns of slow-run wall time since start
+	_     [112]byte
 }
