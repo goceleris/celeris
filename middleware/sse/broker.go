@@ -1106,7 +1106,7 @@ func (b *Broker) Publish(e Event) *PreparedEvent {
 		return b.publishRecorded(e)
 	}
 	pe := NewPreparedEvent(e)
-	b.PublishPrepared(pe)
+	b.publishNoStore(pe)
 	return pe
 }
 
@@ -1218,7 +1218,8 @@ func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 		return
 	}
 	// The loop is picked once per call: a Broker without a store runs the loop
-	// below, which is the loop it ran before replay existed.
+	// below, which is the loop it ran before replay existed. Publish runs a copy
+	// of it, publishNoStore, so that it tests for a store once: change both.
 	if b.hasStore {
 		b.publishPreparedStore(pe)
 		return
@@ -1234,6 +1235,54 @@ func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 		default:
 			if policy == nil {
 				// Default is BrokerPolicyDrop — nothing to clean up: the
+				// event was dropped by this non-blocking send.
+				b.droppedEvents.Add(1)
+				continue
+			}
+			// The slow path uses c after the lock is released. Count it
+			// on c now, while c is subscribed: the handler's unsubscribe
+			// takes b.mu, so it cannot have completed, and releaseClient
+			// waits for the count before c goes back to its pool.
+			c.brokerRefs.Add(1)
+			slowClients = append(slowClients, c)
+			slowStates = append(slowStates, s)
+		}
+	}
+	b.mu.RUnlock()
+
+	if len(slowClients) == 0 {
+		return
+	}
+
+	// From a handler the engine runs inline (an event loop thread) the rest does
+	// not run here: it waits for every OnSlowSubscriber callback, which can write
+	// to its Client and so wait for a client that reads slowly, and a loop thread
+	// must not wait for that. One goroutine settles the slow subscribers and
+	// Publish returns. The test is made only here, for a Publish that has a slow
+	// subscriber and a policy; every other Publish returns above.
+	if conn.OnLoopThread() {
+		go b.settleSlow(policy, pe, slowClients, slowStates, false)
+		return
+	}
+	b.settleSlow(policy, pe, slowClients, slowStates, false)
+}
+
+// publishNoStore is the loop of PublishPrepared for a Broker without a store,
+// copied so that Publish, which has tested for a store, calls it and does not
+// test again in PublishPrepared. Keep it the same as that loop. The caller has
+// checked that there is no store and that pe is not nil.
+func (b *Broker) publishNoStore(pe *PreparedEvent) {
+	policy := b.cfg.OnSlowSubscriber
+	var slowClients []*Client
+	var slowStates []*brokerSubscriber
+
+	b.mu.RLock()
+	for c, s := range b.subscribers {
+		select {
+		case s.queue <- pe:
+		default:
+			if policy == nil {
+				// Default is BrokerPolicyDrop: nothing to clean up: the
 				// event was dropped by this non-blocking send.
 				b.droppedEvents.Add(1)
 				continue
