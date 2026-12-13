@@ -1673,8 +1673,9 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// queued on a socket that was shut down, so a handler may start
 	// for such a conn, with its writes refused (EPIPE), and the conn then
 	// ends. That includes a conn an ordinary acceptAll registered after the
-	// mark earlier in the same iteration (acceptAll reads no mark): it is a
-	// request that arrived before the listeners were shut, the soft window of
+	// mark in the previous iteration, in its batch or in the listenHot
+	// re-drain after it (acceptAll reads no mark): it is a request that
+	// arrived before the listeners were shut, the soft window of
 	// celeris#1573. Once per pause close, never in acceptAll.
 	if a := l.abandoned; a != nil && a.Load() {
 		var taken []int
