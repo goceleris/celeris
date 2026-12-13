@@ -524,7 +524,7 @@ jobs:
           allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
-          # other step enforces them (they are not in the eleven above):
+          # other step enforces them (they are not in the thirteen above):
           #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
           #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
           #     rings fit at that soft limit. All five jobs observed on the runner kernel
@@ -550,7 +550,7 @@ jobs:
           echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
           if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
             grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
-            echo "expected no SKIP line other than the eleven that other steps enforce and the two host-dependent ones named above (listed above if any),"
+            echo "expected no SKIP line other than the thirteen that other steps enforce and the two host-dependent ones named above (listed above if any),"
             echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
             echo "removed or failed?"
             exit 1
