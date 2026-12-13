@@ -56,7 +56,10 @@ func listenRaceCycles(t *testing.T, iterations int, mk func(t *testing.T, e *Eng
 			Resources: resource.Resources{Workers: 2},
 		}, &reqCountHandler{})
 		if err != nil {
-			t.Skipf("epoll engine unavailable: %v", err)
+			// epoll.New fails on config validation only: a failure here is a
+			// Config the test got wrong, not a host without the engine
+			// (celeris#890 item 95).
+			t.Fatalf("epoll.New: %v", err)
 		}
 		read, done := mk(t, e)
 

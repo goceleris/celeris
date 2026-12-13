@@ -56,7 +56,7 @@ func startTestEngine(t *testing.T) (*Engine, func()) {
 		var err error
 		e, err = New(cfg, h)
 		if err != nil {
-			t.Skipf("iouring engine unavailable: %v", err)
+			skipHost(t, "iouring engine unavailable: %v", err)
 		}
 
 		// Each attempt's goroutine gets its own engine and done channel.

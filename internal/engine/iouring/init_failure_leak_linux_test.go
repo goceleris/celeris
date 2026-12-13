@@ -54,9 +54,12 @@ const envRequireIOUring656 = "CELERIS_REQUIRE_IOURING_WORKERS"
 // declares these tests mandatory. An address refusal among args always fails:
 // the tests that pick a port, close it and hand the address to the engine can
 // lose it to another server before the engine binds it, and a refusal is not
-// an io_uring this host cannot run (celeris#1653).
+// an io_uring this host cannot run (celeris#1653). So does a config validation
+// error, in args or in the message (failOnConfigValidation): a Config the test
+// got wrong is not a host limit either.
 func skipOrFail656(t *testing.T, format string, args ...any) {
 	t.Helper()
+	failOnConfigValidation(t, format, args...)
 	msg := fmt.Sprintf(format, args...)
 	for _, a := range args {
 		if err, ok := a.(error); ok && (errors.Is(err, portcheck.ErrAddrInUse) || errors.Is(err, syscall.EADDRINUSE)) {
