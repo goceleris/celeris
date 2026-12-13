@@ -446,7 +446,8 @@ func (r *router) promoteRoute(fullPath string) {
 }
 
 // promoteRouteImmediate promotes an adaptive route after a single
-// unambiguously-blocking inline run (> adaptiveBlockingThreshold), skipping the
+// unambiguously-blocking inline run (> adaptiveBlockingThreshold for a route,
+// > unmatchedImmediateThreshold for the unmatched key), skipping the
 // adaptivePromoteStreak hysteresis. The fast streak is cleared so a burst of
 // prior fast runs cannot settle the route once the promotion TTL expires and it
 // re-enters the learning path.
@@ -1027,7 +1028,7 @@ func (r *router) setStaticEntry(method, path string, entry staticEntry) {
 // The window starts at the loop's first slow run and a run over 100 ms later
 // starts a new one, so two 5 ms hits not more than 100 ms apart promote (from
 // 10 hits a second, 5 % of the loop) and hits further apart never do; a
-// steady blocker is promoted from a share of about 5 % (hits just over 50 ms
+// steady blocker is promoted from a share of about 5 % (5 ms hits up to 100 ms
 // apart, two to a window) to 10 %, depending on how its hits fall in the
 // windows. A blocker of 1 hit a second (0.5 % of a loop at 5 ms) is never
 // promoted: a stated SOFT limit, as is any intermittent blocker under 10 ms
@@ -1049,7 +1050,8 @@ const (
 
 // unmatchedBudgetSlots is how many worker ids have a slot of their own (a
 // power of two: the id is masked). Ids at 64 or over share a slot with
-// another loop, which only makes the budget count both: a count never lost.
+// another loop, which only makes the budget count both: an add can still be
+// lost when two loops write one slot at once.
 // A run with no worker id (an HTTP/2 stream, the std engine, a synthetic
 // stream) uses the slot after them, number 64: on HTTP/2 that is ONE slot for
 // the whole server, so the budget is a sum over every loop there, which errs

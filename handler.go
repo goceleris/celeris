@@ -442,8 +442,10 @@ const adaptiveBlockingThreshold = 2 * time.Millisecond
 // adaptivePromoteThreshold, as a route in that band does. The streak is one
 // count for the key, and a fast unmatched run resets it, so a chain that
 // blocks only on some unmatched requests, between fast ones, is not promoted
-// and holds the loop for that one run each time (up to 10 ms; up to 2 ms
-// before this constant). A route's key keeps adaptiveBlockingThreshold.
+// by the streak or by one run, and holds the loop for that one run each time
+// (up to 10 ms; up to 2 ms before this constant), unless the per-loop budget
+// of recordUnmatchedSlowRun promotes it (10 ms of slow runs within 100 ms on
+// one loop). A route's key keeps adaptiveBlockingThreshold.
 // Internal: not a Config field, not an option.
 const unmatchedImmediateThreshold = 10 * time.Millisecond
 
