@@ -60,6 +60,10 @@ const maxToHandlerBodySize = maxBodySize
 // then does not return. Streaming after the request is over is misuse; keep
 // WriteTimeout set, or let such wrappers unwrap.
 //
+// Over HTTP/2 the response leaves out the handler's connection-specific fields
+// (RFC 9113 section 8.2.2) and the fields a Connection value names; over HTTP/1
+// every field is sent.
+//
 // This is the reverse of [Adapt] / [AdaptFunc] which wrap net/http handlers
 // for use inside celeris.
 func ToHandler(h HandlerFunc) http.Handler {

@@ -556,7 +556,11 @@ func TestHTTP1KeepsEveryResponseField1712(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = s.Shutdown(ctx)
-			<-done
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Errorf("Start did not return within 15s of Shutdown")
+			}
 		})
 		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 			if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {

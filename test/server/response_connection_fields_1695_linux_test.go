@@ -23,11 +23,12 @@ import (
 	"github.com/goceleris/celeris/middleware/websocket"
 )
 
-// celeris#1695, on the native engines, read off the wire: no HTTP/2 response
-// header block carries a connection-specific field (RFC 9113 section 8.2.2) or a
-// field a connection value names, whoever set it. The response is read with a
-// raw framer and an HPACK decoder: Go's client hides these fields. The HTTP/1.1
-// upgrades, which those fields make, are unchanged.
+// celeris#1695 (the native engines) and celeris#1712 (std), read off the wire:
+// no HTTP/2 response header block carries a connection-specific field (RFC 9113
+// section 8.2.2) or a field a connection value names, whoever set it, on every
+// engine. The response is read with a raw framer and an HPACK decoder: Go's
+// client hides these fields. The HTTP/1.1 upgrades, which those fields make, are
+// unchanged.
 
 // bigBody1695 is larger than a socket's send buffer and many DATA frames.
 const bigBody1695 = 4 << 20
@@ -299,11 +300,8 @@ func checkH2Fields1695(t *testing.T, r h2Response1695, wantStatus string, wantKe
 	}
 }
 
-func TestNoConnectionFieldOverHTTP2OnTheNativeEngines1695(t *testing.T) {
+func TestNoConnectionFieldOverHTTP21695(t *testing.T) {
 	for _, e := range engines761 {
-		if e.name == "std" {
-			continue
-		}
 		t.Run(e.name, func(t *testing.T) {
 			addr := startServer421(t, e.eng, routes1695(t))
 			for _, tc := range []struct {

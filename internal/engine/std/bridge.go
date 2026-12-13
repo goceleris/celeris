@@ -470,10 +470,12 @@ func AppendRequestHeaders(hdrs [][2]string, h http.Header) [][2]string {
 // no longer ends the HTTP/2 connection. The callers use it for HTTP/2 only; an
 // HTTP/1 response copies every field as before.
 //
-// The common response has no such field and costs one pass over headers, a
-// length-and-first-byte test per field (stream.MayBeConnectionSpecific, inlined)
-// and no allocation; at the first field that is connection-specific the fields
-// are copied again with the filter.
+// The common response has no such field and costs one pass over headers to look
+// for one, a length-and-first-byte test per field
+// (stream.MayBeConnectionSpecific, inlined), and no allocation of its own; the
+// fields are then added to h in a second loop. At the first field that is
+// connection-specific the loop that looks stops, and the fields are added to h
+// leaving out those stream.OmittedOverH2 names, in place of the plain loop.
 func AddH2ResponseFields(h http.Header, headers [][2]string) {
 	for _, hdr := range headers {
 		if stream.MayBeConnectionSpecific(hdr[0]) && stream.ConnectionSpecific(hdr[0], hdr[1]) {
