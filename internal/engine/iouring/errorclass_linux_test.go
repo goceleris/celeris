@@ -170,7 +170,7 @@ func startRespondingEngine(t *testing.T) (*Engine, func()) {
 	}
 	e, err := New(cfg, respondingHandler{})
 	if err != nil {
-		t.Skipf("iouring engine unavailable: %v", err)
+		skipHost(t, "iouring engine unavailable: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -184,7 +184,7 @@ func startRespondingEngine(t *testing.T) (*Engine, func()) {
 			if errors.Is(lerr, portcheck.ErrAddrInUse) {
 				t.Fatalf("iouring engine Listen: %v", lerr)
 			}
-			t.Skipf("engine never bound: Listen returned %v", lerr)
+			skipHost(t, "engine never bound: Listen returned %v", lerr)
 		default:
 		}
 		time.Sleep(10 * time.Millisecond)
