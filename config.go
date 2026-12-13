@@ -164,7 +164,17 @@ type Config struct {
 	// count is honoured and never left unpinned: the extra loops wrap
 	// round-robin over the non-little CPUs, each pinned, so the CPUs that get a
 	// second loop (4 of 8 for Workers 12) take about twice the connections of
-	// the others, which get one. On io_uring a count is still capped by
+	// the others, which get one. With Workers not set, new connections are
+	// also shared among those loops in proportion to the capacity of each
+	// loop's CPU, where the kernel alone would spread them evenly: a classic
+	// BPF program on the address's SO_REUSEPORT group (SO_ATTACH_REUSEPORT_CBPF,
+	// no privilege needed, Linux 4.6 or later) picks loop i with probability
+	// w_i / sum(w), w_i being the capacity of loop i's CPU divided by the loops
+	// on that CPU. It is not attached on a host whose CPUs are alike or that
+	// exports no capacity, with a Workers you set, or with [Config.ReusePort]
+	// (the group may then hold another process's listeners); when it cannot
+	// be attached the even spread stays and the engine logs one line saying
+	// why. On io_uring a count is still capped by
 	// RLIMIT_MEMLOCK. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and
@@ -980,8 +990,9 @@ type Config struct {
 	// and a Goexit ends that loop for good, leaving its connections and its
 	// SO_REUSEPORT listener unserved. The engine logs an Error and cannot
 	// recover; see [Route.Sync]. The global middleware and the NotFound or
-	// MethodNotAllowed handler of a request no route matches run inline too
-	// (see below), so they must not call it either. An [Route.Async] route's
+	// MethodNotAllowed handler of a request no route matches run inline too,
+	// at least until a run of them blocks (see below), so they must not call
+	// it either. An [Route.Async] route's
 	// handler does not run on the loop, so a Goexit there leaves the loop
 	// serving: on HTTP/1.1 the native engines close that connection and log an
 	// Error; on HTTP/2 the stream gets no answer and nothing is logged (see
@@ -1017,17 +1028,22 @@ type Config struct {
 	//
 	// A request no route matches (a 404, a 405, the automatic OPTIONS
 	// answer) runs the global middleware ([Server.Use]) and any NotFound /
-	// MethodNotAllowed handler. With this set it is dispatched like a route
-	// that inherits this default: inline until a timed run of that chain
+	// MethodNotAllowed handler. With this set, or with at least one route
+	// marked [Route.Async] / [Route.UsesDriver], it is dispatched like a route
+	// that inherits an async default: inline until a timed run of that chain
 	// blocks, then async. All unmatched requests share that one state, and
 	// unlike a route's it never settles: every unmatched request is timed
-	// (two clock reads), so a blocking one is caught however many fast ones
-	// came before it, though the first such request still runs inline and
-	// holds its worker until it returns. With this unset it always runs
-	// inline, even when routes are .Async(). So a global middleware that can
-	// block (a remote session store, an auth upstream, pprof's profile) can
-	// hold a worker for unmatched requests; mount it on .Async() routes where
-	// that matters.
+	// (two clock reads), so a chain that blocks for 10 ms or more is caught
+	// on its first such run however many fast ones came before it, and one
+	// that blocks for less is caught once its slow runs reach a tenth of a
+	// loop's time or 8 slow runs come in a row; a chain that blocks less
+	// often than that is not caught. On HTTP/2 and on the std engine the
+	// runs of all loops count together. The first such request still runs
+	// inline and holds its worker until it returns, as does the first after
+	// a promotion expires (a few seconds). With this unset and no async
+	// route it always runs inline. So a global middleware that can block (a remote session
+	// store, an auth upstream, pprof's profile) can hold a worker for
+	// unmatched requests; mount it on .Async() routes where that matters.
 	//
 	// DRIVERS: celeris drivers opened WithEngine(srv) pick their netpoll-park
 	// fast path from the server's EFFECTIVE async state — true when this flag

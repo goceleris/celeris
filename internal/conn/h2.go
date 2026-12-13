@@ -322,6 +322,19 @@ func putH2StreamEncoder(enc *h2StreamEncoder) {
 // return without ever allocating the encoder's internal dynamic table. On
 // workloads like the h2c upgrade bench (where every response matches the fast
 // path), this saves ~8% of server-side allocations per connection.
+//
+// Every response header block that is not pre-encoded is built here, so this is
+// where connection-specific fields are left out (celeris#1695): a handler, or
+// Adapt copying a net/http handler's headers, may have set one, and a client
+// takes a response that carries it as malformed. headers is not modified.
+//
+// The common block has no such field, and it is encoded in one pass: a field
+// whose name has the length of no forbidden name costs one shift and a test. At
+// the first field that is connection-specific, what was written is discarded
+// and the block is encoded again by encodeHeadersFiltered. That is exact because
+// the dynamic table size is 0: no field is indexed, so WriteField keeps no state
+// between fields, except the one table size update before the first field of the
+// encoder's first block (see encodeHeadersFiltered).
 func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	if e.hpackEnc == nil {
 		e.hpackEnc = hpack.NewEncoder(&e.hpackBuf)
@@ -329,6 +342,32 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	}
 	e.hpackBuf.Reset()
 	for _, h := range headers {
+		if mayBeConnectionSpecific(h[0]) && connectionSpecific(h[0], h[1]) {
+			return e.encodeHeadersFiltered(headers)
+		}
+		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
+			return nil, err
+		}
+	}
+	return e.hpackBuf.Bytes(), nil
+}
+
+// encodeHeadersFiltered discards what encodeHeaders wrote of the block and
+// encodes all of it again, leaving out every field omittedOverH2 names.
+func (e *h2StreamEncoder) encodeHeadersFiltered(headers [][2]string) ([]byte, error) {
+	// The first field an encoder writes is preceded by a table size update (a
+	// byte of the form 001xxxxx, which no field representation starts with).
+	// If it is in what is discarded, the encoder has spent it, so the block would
+	// lose it: ask for the size update again (the same size, 0, which changes no
+	// table: nothing is ever indexed), and the next field is preceded by it.
+	if b := e.hpackBuf.Bytes(); len(b) > 0 && b[0]&0xe0 == 0x20 {
+		e.hpackEnc.SetMaxDynamicTableSize(0)
+	}
+	e.hpackBuf.Reset()
+	for _, h := range headers {
+		if omittedOverH2(headers, h[0], h[1]) {
+			continue
+		}
 		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
 			return nil, err
 		}

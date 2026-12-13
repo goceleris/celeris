@@ -21,8 +21,8 @@ import "time"
 // Being a route's handler is not what decides it: this applies to every
 // HandlerFunc that runs on the loop. For a request that no route matches, the
 // global middleware ([Server.Use]) and the [Server.NotFound] or
-// [Server.MethodNotAllowed] handler run inline whatever the routes are marked
-// (see [Config.AsyncHandlers]), so they must not call Goexit either. For a
+// [Server.MethodNotAllowed] handler run inline, at least until a run of them
+// blocks (see [Config.AsyncHandlers]), so they must not call Goexit either. For a
 // request that matches a route, the global middleware runs as part of that
 // route's chain, on the goroutine the route's handler runs on. The
 // [Config.OnConnect] and [Config.OnDisconnect] callbacks run on the loop as
