@@ -88,12 +88,13 @@ func TestH1StreamWriteQuery884(t *testing.T) {
 		t.Fatalf("a Write of the next response: %v", err)
 	}
 
-	// A conn that has been torn down: every call reports it, and Write
-	// stages nothing.
+	// A conn that has been torn down: a Flush before Detach asks nothing and
+	// reports nothing (no call has latched an error), and the next Write
+	// reports it and stages nothing.
 	q.closed = true
-	before := staged
-	if err := a.Flush(s); !errors.Is(err, ErrConnClosed) {
-		t.Fatalf("Flush on a closed conn: %v", err)
+	before, asked := staged, len(q.asked)
+	if err := a.Flush(s); err != nil || len(q.asked) != asked {
+		t.Fatalf("Flush on a closed conn before Detach: %v after %d queries, want nil and none", err, len(q.asked)-asked)
 	}
 	if err := a.Write(s, []byte("late")); !errors.Is(err, ErrConnClosed) {
 		t.Fatalf("Write on a closed conn: %v", err)
@@ -101,6 +102,44 @@ func TestH1StreamWriteQuery884(t *testing.T) {
 	if staged != before {
 		t.Fatalf("a Write on a closed conn was staged")
 	}
+}
+
+// Before Detach a Flush returns only the error an earlier Write or Close
+// latched and asks the engine nothing, so a close the engine made since the last
+// Write is reported by the next Write or Close, and the gate is never taken.
+func TestH1FlushBeforeDetachAsksNoQuery1583(t *testing.T) {
+	staged := 0
+	q := &fakeQuery884{staged: &staged, limit: 100}
+	a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	flushQuietly := func(want error) {
+		t.Helper()
+		asked := len(q.asked)
+		if err := a.Flush(nil); !errors.Is(err, want) {
+			t.Fatalf("Flush = %v, want %v", err, want)
+		}
+		if len(q.asked) != asked || a.gate.Load() != 0 {
+			t.Fatalf("Flush asked %d queries and left the gate at %#x, want none and 0", len(q.asked)-asked, a.gate.Load())
+		}
+	}
+
+	flushQuietly(nil)
+	if err := a.Write(nil, make([]byte, 40)); err != nil {
+		t.Fatal(err)
+	}
+	flushQuietly(nil)
+	if err := a.Write(nil, make([]byte, 60)); !errors.Is(err, ErrWriteRefused) {
+		t.Fatalf("a chunk over the limit: %v", err)
+	}
+	flushQuietly(ErrWriteRefused) // the refusal is latched
+
+	// The engine closes the conn: Flush does not see it, Close does.
+	a = &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	q.closed = true
+	flushQuietly(nil)
+	if err := a.Close(nil); !errors.Is(err, ErrConnClosed) {
+		t.Fatalf("Close on a closed conn: %v, want ErrConnClosed", err)
+	}
+	flushQuietly(ErrConnClosed) // and it is latched now
 }
 
 // The last chunk is asked for like any other write, so the edge is exact: a

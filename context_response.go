@@ -2409,12 +2409,15 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 // while the handler is still running, Detach it (see
 // [Context.EngineSupportsAsyncDetach]).
 //
-// On those engines Write, Flush and Close report a connection the engine has
-// torn down, as net/http does: after the peer has gone away they return an
-// error wrapping [net.ErrClosed]. The engine learns of it on its own thread,
-// so a Write issued at the moment the peer resets can still return nil, and
-// one made before Detach by a handler that blocks the engine's thread cannot
-// see it at all. A detached connection whose peer stopped reading is closed
+// On those engines Write and Close report a connection the engine has torn
+// down, as net/http does: after the peer has gone away they return an error
+// wrapping [net.ErrClosed]. Before Detach, Flush reports only an error that an
+// earlier Write or Close already returned (such as [ErrStreamRefused]); it does
+// not ask the engine, so the engine's close is reported by the next Write or
+// Close. After Detach, Flush reports it too. The engine learns of the close on
+// its own thread, so a Write issued at the moment the peer resets can still
+// return nil, and one made before Detach by a handler that blocks the engine's
+// thread cannot see it at all. A detached connection whose peer stopped reading is closed
 // once more than 64 MiB are unsent: the Write that finds them over the limit
 // is dropped and returns [ErrStreamRefused] (not an error wrapping
 // [net.ErrClosed]), and so does each one after it. The Write before it, which

@@ -82,9 +82,9 @@ const rollBackRuns1577 = 25000
 // roll-back after which the gate reads as detached (it never is, here), if the
 // gate is not 0 once the calls stop, and if a Detach after the roll-backs does
 // not return within a bounded time (a hang is a failure, not a stuck binary).
-// Two arms: three goroutines on Flush (calls that only read the adapter, so
-// several may run at once), and one goroutine that makes every counted call in
-// turn (WriteHeader, Write, Flush, Close), as the one owner of a StreamWriter does.
+// The arm is one goroutine that makes every call in turn (WriteHeader, Write,
+// Flush, Close), as the one owner of a StreamWriter does. Flush is not counted:
+// TestConcurrentFlushesNeverTouchTheGate1583 runs it from three goroutines.
 func TestRollBackKeepsTheCountOfACallThatArrivedDuringTheHold1577(t *testing.T) {
 	// The defect this guards shows only while the callers and the roll-back
 	// run on different Ps at once: with one P the test passed on the head
@@ -92,9 +92,6 @@ func TestRollBackKeepsTheCountOfACallThatArrivedDuringTheHold1577(t *testing.T) 
 	// least 4, whatever -cpu or GOMAXPROCS says) and restores it at the end.
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(max(4, runtime.GOMAXPROCS(0))))
 	t.Logf("GOMAXPROCS %d, NumCPU %d", runtime.GOMAXPROCS(0), runtime.NumCPU())
-	t.Run("three_goroutines_on_Flush", func(t *testing.T) {
-		rollBackAgainstCalls1577(t, 3, func(a *h1ResponseAdapter) { _ = a.Flush(nil) })
-	})
 	t.Run("one_goroutine_on_every_call", func(t *testing.T) {
 		chunk := make([]byte, 64)
 		rollBackAgainstCalls1577(t, 1, func(a *h1ResponseAdapter) {
@@ -104,6 +101,79 @@ func TestRollBackKeepsTheCountOfACallThatArrivedDuringTheHold1577(t *testing.T) 
 			_ = a.Close(nil)
 		})
 	})
+}
+
+// Flush before Detach takes no count and runs no hook or query, however many
+// goroutines call it. Three goroutines Flush flat out while the hold of a Detach
+// that is rolled back is taken and released over and over, then while a Detach
+// completes. The gate must read exactly the flags the hold set (a count in it
+// would be a Flush that entered), the old hook and the old query must never run,
+// and a Flush that finds the adapter detached asks the new query.
+func TestConcurrentFlushesNeverTouchTheGate1583(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(max(4, runtime.GOMAXPROCS(0))))
+	state := NewH1State()
+	state.rw.keepAlive = true
+	var hookCalls atomic.Int64
+	hook := func([]byte) { hookCalls.Add(1) }
+	state.rw.write = hook
+	oldQ, newQ := &qB1577{}, &qB1577{}
+	state.SetWriteErrQuery(oldQ)
+	a := &state.rw
+
+	var stop atomic.Bool
+	var calls, bad atomic.Int64
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if a.Flush(nil) != nil {
+					bad.Add(1)
+				}
+				calls.Add(1)
+				runtime.Gosched()
+			}
+		}()
+	}
+	defer func() { stop.Store(true); wg.Wait() }()
+	next := func() { // let at least one Flush run before the next step
+		for c := calls.Load(); calls.Load() == c; {
+			runtime.Gosched()
+		}
+	}
+
+	for i := range 2000 {
+		next()
+		state.HoldStream()
+		if g := a.gate.Load(); g != gateClosing {
+			t.Fatalf("hold %d: the gate reads %#x, want only the closing flag: a Flush counted itself", i, g)
+		}
+		state.SwitchStreamHooks(hook, oldQ) // the roll-back puts the old hook and query back
+		state.ReleaseStream(false)
+		if g := a.gate.Load(); g != 0 {
+			t.Fatalf("roll-back %d: the gate reads %#x, want 0", i, g)
+		}
+	}
+	next()
+	state.SwapStreamHooks(hook, newQ, true) // the Detach completes
+	for c := calls.Load(); calls.Load() < c+100; {
+		runtime.Gosched()
+	}
+	stop.Store(true)
+	wg.Wait()
+	if g := a.gate.Load(); g != gateClosing|gateSwapped {
+		t.Errorf("the gate reads %#x after the Detach, want only the closing and swapped flags %#x", g, uint32(gateClosing|gateSwapped))
+	}
+	if n := oldQ.asked.Load(); n != 0 || hookCalls.Load() != 0 {
+		t.Errorf("Flush ran the old query %d time(s) and the hook %d time(s), want none", n, hookCalls.Load())
+	}
+	if newQ.asked.Load() == 0 {
+		t.Error("no Flush asked the new query after the Detach")
+	}
+	if bad.Load() != 0 {
+		t.Errorf("%d Flush(es) returned an error nobody latched", bad.Load())
+	}
 }
 
 func rollBackAgainstCalls1577(t *testing.T, callers int, call func(a *h1ResponseAdapter)) {

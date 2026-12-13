@@ -19,7 +19,7 @@ import (
 //	write            H1State.UpdateWriteFn (s.rw.write = fn)        against Write, WriteHeader, Close
 //	scratchDetached  UpdateWriteFn (s.rw.scratchDetached = true)    against Write
 //	chunkBuf         UpdateWriteFn (s.rw.chunkBuf = nil)            against Write
-//	writeErr         SetWriteErrQuery (s.rw.writeErr = q)           against askWriteErr (Flush, Write, ...)
+//	writeErr         SetWriteErrQuery (s.rw.writeErr = q)           against askWriteErr (Write, Close, ...)
 //
 // and check what the race detector cannot: that no call of the old hook is
 // running when the swap returns, or starts after it. The tests go through
@@ -193,7 +193,7 @@ func TestDetachSwapsTheErrorQueryWhileACallIsInFlight1577(t *testing.T) {
 	qa := &qA1577{afterSwap: &afterSwapA, swapped: &r.swapped}
 	qb := &qB1577{}
 	r.state.SetWriteErrQuery(qa)
-	inflight1577(t, r, func(a *h1ResponseAdapter) { _ = a.Flush(nil) },
+	inflight1577(t, r, func(a *h1ResponseAdapter) { _ = a.Write(nil, []byte("x")) },
 		func() { swapHooks1577(r.state, r.new, qb, true) })
 	if n := afterSwapA.Load(); n != 0 {
 		t.Errorf("the old query was asked %d time(s) after the swap returned", n)
