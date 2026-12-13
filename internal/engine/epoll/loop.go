@@ -1664,8 +1664,18 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// load and Abandon's mark before its walk, so a connection the walk missed
 	// is dealt with here. The ones the pass took are CLOSED, on this thread
 	// (fresh, no dispatch goroutine yet), so the epoll_wait that follows finds
-	// no conn for their readiness and starts no handler; the rest of the table
-	// is shut down as the sweep does. Once per pause close, never in acceptAll.
+	// no conn for their readiness and starts no handler for them. The rest of
+	// the table is only shut down (shutdownConnsMarked, site "pause-table"),
+	// not closed: those conns stay registered. This close is reached when the
+	// loop top found the context live (a cancelled one sweeps and shuts down
+	// there instead), and the same iteration goes on to epoll_wait, since the
+	// context is read only at the top. Linux still returns a request already
+	// queued on a socket that was shut down, so a handler may start
+	// for such a conn, with its writes refused (EPIPE), and the conn then
+	// ends. That includes a conn an ordinary acceptAll registered after the
+	// mark earlier in the same iteration (acceptAll reads no mark): it is a
+	// request that arrived before the listeners were shut, the soft window of
+	// celeris#1573. Once per pause close, never in acceptAll.
 	if a := l.abandoned; a != nil && a.Load() {
 		var taken []int
 		if first <= len(l.liveConns) {
