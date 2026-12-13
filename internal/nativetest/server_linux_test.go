@@ -3,10 +3,10 @@
 package nativetest_test
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,45 +14,21 @@ import (
 	"github.com/goceleris/celeris/internal/nativetest"
 )
 
-// gapListener is the listener of the first attempt in
-// TestStartRetriesAPortTakenInTheGap. Its Close closes the real listener and
-// returns only after another goroutine has bound the port just freed: the
-// moment, inside StartWithListener, between the engine's close of the
-// listener it was given and its loops' bind, is then always lost to a foreign
-// listener, as it was once in CI (celeris#1653).
-type gapListener struct {
-	net.Listener
-	once    sync.Once
-	foreign chan net.Listener
-	err     error
-}
-
-func (g *gapListener) Close() error {
-	err := g.Listener.Close()
-	g.once.Do(func() {
-		addr := g.Listener.Addr().String()
-		taken := make(chan struct{})
-		go func() {
-			defer close(taken)
-			ln, lerr := net.Listen("tcp", addr)
-			if lerr != nil {
-				g.err = lerr
-				return
-			}
-			g.foreign <- ln
-		}()
-		<-taken
-	})
-	return err
-}
-
 // TestStartRetriesAPortTakenInTheGap: on the epoll engine a foreign listener
 // takes the port in the gap of StartWithListener; the start is refused with
 // ErrAddrInUse, the helper logs it and starts a new server on a fresh port,
 // and the address it hands over is answered by the test's own server, not by
 // the foreign listener.
+//
+// The first attempt's Start closes the listener itself, lets the foreign
+// listener bind the port and only then hands the closed listener over: the
+// engine reads its address and finds the port taken, as it does when the port
+// is lost between its own close and its loops' bind, which once happened in CI
+// (celeris#1653). A wrapper whose Close takes the port cannot be used: the
+// native engines accept only a *net.TCPListener (celeris#1682).
 func TestStartRetriesAPortTakenInTheGap(t *testing.T) {
-	gap := &gapListener{foreign: make(chan net.Listener, 1)}
+	var first net.Listener
+	taken := make(chan net.Listener, 1)
 	attempts := 0
 	var foreign net.Listener
 	rec := run(t, func(tb testing.TB) {
@@ -64,17 +40,28 @@ func TestStartRetriesAPortTakenInTheGap(t *testing.T) {
 			Listen: func() (net.Listener, error) {
 				attempts++
 				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil || attempts > 1 {
-					return ln, err
+				if attempts == 1 {
+					first = ln
 				}
-				gap.Listener = ln
-				return gap, nil
+				return ln, err
+			},
+			Start: func(s *celeris.Server, ln net.Listener) error {
+				if ln == first {
+					addr := ln.Addr().String()
+					_ = ln.Close()
+					other, err := net.Listen("tcp", addr)
+					if err != nil {
+						return fmt.Errorf("harness: the foreign listener could not bind %s: %v", addr, err)
+					}
+					taken <- other
+				}
+				return s.StartWithListener(ln)
 			},
 		})
 		select {
-		case foreign = <-gap.foreign:
+		case foreign = <-taken:
 		default:
-			tb.Fatalf("harness: no foreign listener took the first port (%v)", gap.err)
+			tb.Fatal("harness: no foreign listener took the first port")
 		}
 		defer func() { _ = foreign.Close() }()
 		if r.Addr == foreign.Addr().String() {
