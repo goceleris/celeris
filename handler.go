@@ -282,7 +282,9 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			default:
 				if dur > adaptivePromoteThreshold {
 					// The loop's own budget of slow time (unmatchedBudget): touched
-					// on a slow run only, so a fast run reads nothing new.
+					// on a slow run only, so a fast run reads nothing new. An HTTP/2
+					// stream carries no worker id, so on HTTP/2 the budget is one
+					// slot for the whole server (the std engine shares one too).
 					rt.recordUnmatchedSlowRun(c.workerID, c.workerIDSet, dur)
 				}
 				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)

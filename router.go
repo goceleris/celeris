@@ -158,8 +158,11 @@ type router struct {
 
 	// unmatchedBudget (celeris#886) is the unmatched key's per-loop budget of
 	// slow-run time, see recordUnmatchedSlowRun. Slot i is the loop whose
-	// worker id masks to i; the last slot is for a run with no worker id (the
-	// std engine, a synthetic stream). Touched on a slow unmatched run only.
+	// worker id masks to i; the last slot (64) is for a run with no worker id.
+	// An HTTP/2 stream carries none, so on HTTP/2 the budget is ONE slot for
+	// the whole server, summed over every loop, which errs toward promoting
+	// more. The std engine and a synthetic stream carry none either and share
+	// that slot too. Touched on a slow unmatched run only.
 	unmatchedBudget [unmatchedBudgetSlots + 1]unmatchedBudgetSlot
 }
 
@@ -1008,6 +1011,12 @@ func (r *router) setStaticEntry(method, path string, entry staticEntry) {
 // when the sum reaches unmatchedBudget, 10 ms of 100 ms, a tenth of that loop.
 // A fast run, on this loop or another, touches nothing of it.
 //
+// "Per loop" holds for HTTP/1 on the epoll and io_uring engines only, where a
+// run carries its loop's worker id. An HTTP/2 stream carries no worker id, so
+// on HTTP/2 every unmatched run uses slot 64 and the budget is ONE sum for the
+// whole server, not one per loop; that errs toward promoting more. The std
+// engine shares one slot too.
+//
 // Why 100 ms and 10 ms. The hosted diagnostic found the false promotions to be
 // ONE run each, of 2.0 to 4.13 ms, 6 to 26 s apart, on one loop at a time. A
 // single such run adds 4.13 ms at most to a loop's sum: 2.4 times under the
@@ -1041,6 +1050,10 @@ const (
 // unmatchedBudgetSlots is how many worker ids have a slot of their own (a
 // power of two: the id is masked). Ids at 64 or over share a slot with
 // another loop, which only makes the budget count both: a count never lost.
+// A run with no worker id (an HTTP/2 stream, the std engine, a synthetic
+// stream) uses the slot after them, number 64: on HTTP/2 that is ONE slot for
+// the whole server, so the budget is a sum over every loop there, which errs
+// toward promoting more.
 const unmatchedBudgetSlots = 64
 
 // unmatchedBudgetSlot is one loop's window: the time its first slow run of the
@@ -1057,10 +1070,12 @@ type unmatchedBudgetSlot struct {
 
 // recordUnmatchedSlowRun adds one slow run (over adaptivePromoteThreshold, and
 // not over unmatchedImmediateThreshold) of the unmatched chain to the budget of
-// the loop it ran on, and promotes the unmatched key, as the streak does, when
-// the loop's sum within unmatchedBudgetWindow reaches unmatchedBudget. Called
-// on a slow run only. A window older than unmatchedBudgetWindow, or one that
-// starts after a step back of the clock, is started afresh.
+// the loop it ran on (slot 64, one for the whole server, for a run with no
+// worker id: HTTP/2, the std engine), and promotes the unmatched key, as the
+// streak does, when the loop's sum within unmatchedBudgetWindow reaches
+// unmatchedBudget. Called on a slow run only. A window older than
+// unmatchedBudgetWindow, or one that starts after a step back of the clock, is
+// started afresh.
 func (r *router) recordUnmatchedSlowRun(workerID int32, workerIDSet bool, dur time.Duration) {
 	i := unmatchedBudgetSlots
 	if workerIDSet {
