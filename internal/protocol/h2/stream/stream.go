@@ -215,7 +215,12 @@ type Stream struct {
 // never watches a later use of the stream.
 type streamCtx struct {
 	state atomic.Uint32 // ctxCancelled | ctxDoneClosed
-	done  atomic.Value  // chan struct{}, set by the first Done: a new channel, or closedChan once cancelled
+	// sendWaitUs is how long, in microseconds, the writes of this use have
+	// spent sending at the peer's pace (SendWait.End; Stream.SendWaited).
+	// Here, and not on Stream, for the four bytes of padding before done:
+	// neither struct grows. A write that waited has asked for this context.
+	sendWaitUs atomic.Uint32
+	done       atomic.Value // chan struct{}, set by the first Done: a new channel, or closedChan once cancelled
 	// stop removes the registration with the parent context this one was
 	// bound to (BindParentContext); nil if it has none. Written before the
 	// context is published, read only after it is taken from the stream.

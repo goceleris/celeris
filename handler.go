@@ -264,8 +264,9 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			start := time.Now()
 			a.handleUnmatched(c, s)
 			// An upgrade or a detach that left the loop is not a measurement of
-			// a blocking handler; see the route's block below.
-			dur := time.Since(start)
+			// a blocking handler, and a wait for the peer's window is not part
+			// of one; see the route's block below.
+			dur := ownRunTime(c, s, hook, time.Since(start))
 			switch {
 			case c.detached && hook && !c.hijacked:
 				// not classified
@@ -294,7 +295,7 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		hook := s.OnDetach != nil // a snapshot: the stream is not read after a detach
 		start := time.Now()
 		err := c.Next()
-		dur := time.Since(start)
+		dur := ownRunTime(c, s, hook, time.Since(start))
 		switch {
 		case c.detached && hook && !c.hijacked:
 			// A run that ends in an upgrade or an SSE detach on a native HTTP/1
@@ -371,6 +372,24 @@ func emptyAnswerHeaders(c *Context, head bool) [][2]string {
 		hdrs = append(hdrs, [2]string{"content-length", "0"})
 	}
 	return hdrs
+}
+
+// ownRunTime is dur, the duration of a timed run of s's chain, without the
+// time the run's writes waited for the peer's HTTP/2 window (celeris#886). A
+// stream on the worker pool because its connection is over the outbound budget
+// blocks in its response write until the peer grants window (celeris#893):
+// counted as the handler's time, a client that reads late would promote any
+// adaptive route to async dispatch, for every connection.
+//
+// A run no longer than adaptivePromoteThreshold is fast whatever it waited, so
+// the stream is asked only above it. It is not asked either after a hijack, or
+// after a detach that left the loop (hook): the stream is not read then, and
+// the caller does not classify the latter.
+func ownRunTime(c *Context, s *stream.Stream, hook bool, dur time.Duration) time.Duration {
+	if dur <= adaptivePromoteThreshold || c.hijacked || (c.detached && hook) {
+		return dur
+	}
+	return dur - s.SendWaited()
 }
 
 // adaptivePromoteThreshold is the inline handler duration that counts as a
