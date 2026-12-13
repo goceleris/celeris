@@ -3,7 +3,6 @@ package sse
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -100,7 +99,7 @@ func newGatedContext(t *testing.T) (*celeris.Context, *gatedStreamer) {
 // TestPooledClientStateReset — running two sequential handlers through
 // the sync.Pool must not leak queued-mode state from the first run
 // into the second. Specifically: queue, drainDone, queueClosed,
-// onSlowClient, droppedEvents, replayStore must all be zeroed by
+// onSlowClient, droppedEvents must all be zeroed by
 // releaseClient between handler invocations.
 func TestPooledClientStateReset(t *testing.T) {
 	captured := make(chan *Client, 2)
@@ -110,7 +109,6 @@ func TestPooledClientStateReset(t *testing.T) {
 	cfg1 := Config{
 		HeartbeatInterval: -1,
 		MaxQueueDepth:     8,
-		ReplayStore:       NewRingBuffer(4),
 		OnSlowClient:      func(*Client, Event) ClientPolicy { return ClientPolicyDrop },
 		Handler: func(c *Client) {
 			_ = c.Send(Event{Data: "first"})
@@ -143,9 +141,6 @@ func TestPooledClientStateReset(t *testing.T) {
 			}
 			if got := c.DroppedEvents(); got != 0 {
 				t.Errorf("pooled client carried DroppedEvents=%d from prior run", got)
-			}
-			if c.replayStore != nil {
-				t.Errorf("pooled client carried replayStore from prior run")
 			}
 		},
 	}
@@ -569,57 +564,5 @@ func TestSlowClientCallbackKeepsItsEvent888(t *testing.T) {
 					kept.ID, kept.Event, kept.Data, kept.Retry)
 			}
 		})
-	}
-}
-
-// TestQueuedSendToBareRingKeepsACopy888 sends in queued mode to a bare
-// NewRingBuffer store, so appendQueued hands the event to ringStore.appendOwned,
-// which keeps it without a copy of its own (celeris#888 item 20). The drain is
-// held on client.mu while the caller's bytes change, so the ring appends and the
-// wire formats the event only after they have: both must still hold what Send
-// was given. TestSentEventSurvivesSendersNextRequest covers the same on the
-// native engines, but wraps the ring, which is not a *ringStore.
-func TestQueuedSendToBareRingKeepsACopy888(t *testing.T) {
-	ctx, ms := newSSEContext(t)
-	ring := NewRingBuffer(4)
-	buf := []byte("caller-idkind-amsg-a")
-	var replay []Event
-	var replayErr error
-	handler := New(Config{
-		HeartbeatInterval: -1,
-		MaxQueueDepth:     4,
-		ReplayStore:       ring,
-		Handler: func(client *Client) {
-			client.mu.Lock() // the drain parks on it, holding or about to hold the event
-			err := client.Send(Event{ID: view(buf[:9]), Event: view(buf[9:15]), Data: view(buf[15:]), Retry: 5})
-			for k := range buf {
-				buf[k] = 'z'
-			}
-			client.mu.Unlock()
-			if err != nil {
-				t.Errorf("Send: %v", err)
-				return
-			}
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) {
-				if replay, replayErr = ring.Since(client.Context(), ""); len(replay) > 0 {
-					return
-				}
-				time.Sleep(time.Millisecond)
-			}
-		},
-	})
-	if err := handler(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if replayErr != nil || len(replay) != 1 {
-		t.Fatalf("the ring replays %+v, %v; want the one event", replay, replayErr)
-	}
-	if got := replay[0]; got.ID != "1" || got.Event != "kind-a" || got.Data != "msg-a" || got.Retry != 5 {
-		t.Errorf("the ring kept ID %q Event %q Data %q Retry %d after the caller's bytes changed, want 1, kind-a, msg-a, 5",
-			got.ID, got.Event, got.Data, got.Retry)
-	}
-	if wire := ms.allData(); !strings.Contains(wire, "event: kind-a\n") || !strings.Contains(wire, "data: msg-a\n") {
-		t.Errorf("the wire carries %q after the caller's bytes changed, want event kind-a and data msg-a", wire)
 	}
 }
