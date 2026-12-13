@@ -321,13 +321,27 @@ func Leave(fd int) {
 // attaches the program again if it dropped one. Every Listen and Leave sweeps
 // too, before it records its own change.
 //
-// The one such close is epoll's: a listener re-created at a resume whose
-// epoll registration fails is closed inside the loop, which then runs its
-// shutdown; epoll calls Sweep first thing there. Until then (microseconds)
-// the model holds a member that has left: its index is past the kernel's group
-// after the swap, so the program's weights are skewed, and no connection goes
-// to a closed socket. A Listen or Leave that STARTS after that close sweeps
-// first and stays exact. The order can still differ from the kernel's in two
+// The closes that need it are epoll's, both of a listener re-created at a
+// resume and closed inside the loop, which then runs its shutdown (epoll
+// calls Sweep first thing there): one whose epoll registration fails, and one
+// that finds the abandon mark of celeris#1573 (recreateListenSocket). Until
+// then (microseconds) the model holds a member that has left: its index is
+// past the kernel's group after the swap, so the program's weights are
+// skewed, and no connection goes to a closed socket. A Listen or Leave that
+// STARTS after that close sweeps first and stays exact.
+//
+// Two paths of celeris#1573 take a member out of the kernel's group with
+// shutdown(2) and keep its descriptor open, so Sweep does not drop it: its
+// own Leave follows in the shutdown of its loop or worker. They are the
+// abandon's shutdown of the listeners from outside the loops (the engines'
+// Abandon, through abandon.Shutdown) and the io_uring worker's shutdown of its
+// listen socket before it closes the accept completions left in the CQ ring
+// (closeAcceptsInCQ). Between that shutdown and the Leave the model holds a
+// member that has left, with the same skew. All of these happen only while an
+// engine is shutting down or abandoning, so the weights skew then and not
+// otherwise.
+//
+// The order can still differ from the kernel's in two
 // ways, both of which skew weights only: the close lands inside another
 // loop's locked step (after its listen(2) or shutdown, before its sweep), so
 // the kernel and the model apply the two changes in opposite orders; or two
