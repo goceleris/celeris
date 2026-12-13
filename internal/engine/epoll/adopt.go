@@ -252,6 +252,20 @@ func (l *Loop) attachFD(ctx context.Context, fd int, carry engine.Carryover, now
 	// and a carry that did arrive was dropped, its client left waiting for an
 	// answer to a request no handler saw (celeris#543).
 	if len(carry.Buffered) > 0 {
+		// Marked by an Abandon (celeris#1573): this conn left the source's table
+		// and was in no table or set Abandon's walk could reach, so it is shut
+		// down here, after its registration (which is before this load, as
+		// Abandon's mark is before its walk), and its carried request is not
+		// replayed. Only while an adoption is running, once per adopted conn;
+		// nothing on the iteration's common path.
+		if a := l.abandoned; a != nil && a.Load() {
+			if unix.Shutdown(fd, unix.SHUT_RDWR) == nil {
+				if h := testHookMarked.Load(); h != nil {
+					(*h)("adopt", 1)
+				}
+			}
+			return
+		}
 		if l.async {
 			l.replayCarriedAsync(cs, fd, carry.Buffered, recvCounted)
 			return
