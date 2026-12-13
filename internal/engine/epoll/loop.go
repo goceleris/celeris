@@ -406,6 +406,24 @@ type Loop struct {
 	limiter     *limit.Limiter
 	limWaiter   *limit.Waiter
 	acceptGated bool
+
+	// abandonSwept is set once the marked loop has shut its table down
+	// (shutdownConnsMarked, celeris#1573). Loop thread. It sits in the padding
+	// after acceptGated, so no offset moves.
+	abandonSwept bool
+
+	// abandoned points at the engine's mark of an Abandon that has run
+	// (Engine.abandoned, celeris#1573). Read once per shutdown drain, after the
+	// accept pass and before the drained connections are served
+	// (drainQueueAtShutdown), never on the serving path. nil in a loop built
+	// without an engine (tests). Declared last, cold, so that no other field
+	// moves.
+	abandoned *atomic.Bool
+
+	// listenRef is the loop's listener as Engine.Abandon needs it: the number
+	// and the inode, published once at the loop's start (publishListenRef,
+	// abandon_1573_linux.go). Declared last, cold, so that no other field moves.
+	listenRef atomic.Pointer[listenRef]
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -483,6 +501,21 @@ func newLoop(id, cpuID int, handler stream.Handler,
 // method of its own so that run keeps the number of returns that lets the
 // compiler open-code its defers.
 func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
+	// The listener is published for Engine.Abandon and the mark read after it
+	// (celeris#1573): Abandon raises the mark and then reads the published
+	// listeners, this loop publishes and then reads the mark, so one sees the
+	// other. If an Abandon ran before this bind, no listener of an abandoned
+	// engine is left: the socket and the epoll descriptor are closed and the
+	// loop reports it as its ready. Here and not in runLoop, which keeps its
+	// text (and its open-coded defers).
+	l.publishListenRef(listenFD)
+	if l.abandonedUp() {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- errAbandonedStart1573
+		return false
+	}
 	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
 		Events: unix.EPOLLIN | unix.EPOLLET,
 		Fd:     int32(listenFD),
@@ -689,7 +722,9 @@ func (l *Loop) runLoop(ctx context.Context) {
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
 		if l.listenFD < 0 && !paused && ctx.Err() == nil {
-			fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+			// recreateListenSocket is createListenSocket for this loop, and refuses
+			// once an Abandon has run (celeris#1573).
+			fd, err := l.recreateListenSocket()
 			l.deferCapable = !l.cfg.DisableDeferAccept
 			if err != nil {
 				// This loop is about to stop accepting for good, so
@@ -1621,7 +1656,35 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// handshake before the close and may already have sent a request.
 	// Accept them through the normal path and serve them before the listen
 	// socket goes: the close would otherwise abort them (celeris#662).
+	first := len(l.liveConns) // the pass appends to liveConns; what it took is [first:]
 	l.acceptQueuedOnPause(ctx)
+	// Marked by an Abandon (celeris#1573): the pass registered connections that
+	// Abandon's walk may have read the set before, and this iteration's
+	// epoll_wait would read and answer them. The registration is before this
+	// load and Abandon's mark before its walk, so a connection the walk missed
+	// is dealt with here. The ones the pass took are CLOSED, on this thread
+	// (fresh, no dispatch goroutine yet), so the epoll_wait that follows finds
+	// no conn for their readiness and starts no handler; the rest of the table
+	// is shut down as the sweep does. Once per pause close, never in acceptAll.
+	if a := l.abandoned; a != nil && a.Load() {
+		var taken []int
+		if first <= len(l.liveConns) {
+			for _, cs := range l.liveConns[first:] {
+				taken = append(taken, cs.fd)
+			}
+		}
+		closed := 0
+		for _, fd := range taken {
+			if fd >= 0 && fd < len(l.conns) && l.conns[fd] != nil {
+				l.closeConn(fd)
+				closed++
+			}
+		}
+		if h := testHookMarked.Load(); h != nil {
+			(*h)("pause", closed)
+		}
+		l.shutdownConnsMarked("pause-table")
+	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
@@ -5942,6 +6005,16 @@ func (l *Loop) shutdown() {
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet (celeris#658).
 	l.closeAdoptQueue()
+	// The onClose callbacks of the driver conns run here, on this thread, before
+	// anything else of the shutdown (celeris#1573): a loop blocked in one goes no
+	// further and cannot exit until it returns. Unlike on io_uring the abandon
+	// still reaches this loop's connections, because its walk needs only the epoll
+	// descriptor, which is closed last (closeEpollFD), and a readable
+	// /proc/self/fdinfo. Accepted: the callbacks of the in-tree drivers (postgres,
+	// redis, memcached and the shared async bridge) hold only short locks and wait
+	// on no lock or channel that a stuck handler can hold (read from the code, not
+	// run), and internal/engine/provider.go says that a callback must not block on
+	// application code.
 	l.shutdownDrivers()
 
 	// Phase 0 (celeris#1104): close the HTTP/1 conns that hold nothing, now,
@@ -6243,6 +6316,12 @@ func (l *Loop) h2PoolSettled() bool {
 // closes at once, and what is still in the kernel's accept queue is reset, as
 // the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
+	// Marked by an Abandon (celeris#1573): serve nothing more, whatever the
+	// loop holds. Once per loop; read only here, after the cancel.
+	if a := l.abandoned; a != nil && !l.abandonSwept && a.Load() {
+		l.abandonSwept = true
+		l.shutdownConnsMarked("sweep")
+	}
 	if l.listenFD < 0 {
 		return
 	}
