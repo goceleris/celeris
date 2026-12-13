@@ -62,7 +62,7 @@ func TestListenWithCancelledContextPublishesTheBoundAddress(t *testing.T) {
 				Resources: resource.Resources{Workers: 4},
 			}, respondingHandler{})
 			if nerr != nil {
-				t.Skipf("New: %v", nerr)
+				skipHost(t, "New: %v", nerr)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -131,7 +131,7 @@ func TestListenRefusesToStartWhenNoWorkerReportsItsAddress(t *testing.T) {
 			Resources: resource.Resources{Workers: 2},
 		}, respondingHandler{})
 		if nerr != nil {
-			t.Skipf("New: %v", nerr)
+			skipHost(t, "New: %v", nerr)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

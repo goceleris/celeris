@@ -98,7 +98,7 @@ func runPauseQueued662(t *testing.T, pause bool) {
 		OnDisconnect: func(string) { disconnects.Add(1) },
 	}, h)
 	if err != nil {
-		t.Skipf("iouring engine unavailable: %v", err)
+		skipHost(t, "iouring engine unavailable: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

@@ -49,7 +49,7 @@ func BenchmarkAcceptCloseChurn959(b *testing.B) {
 		Resources: resource.Resources{Workers: 2},
 	}, testHandler{})
 	if err != nil {
-		b.Skipf("iouring engine unavailable: %v", err)
+		skipHost(b, "iouring engine unavailable: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

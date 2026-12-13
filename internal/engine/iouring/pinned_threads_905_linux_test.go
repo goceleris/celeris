@@ -159,6 +159,12 @@ func BenchmarkListenStopCycle905(b *testing.B) {
 
 func startIOUring905(t *testing.T) (int, func()) {
 	t.Helper()
+	// Workers is one per CPU up to four, and a count under resource.MinWorkers
+	// is refused by New: on a one-CPU host that is a missing CPU, not a failure
+	// of the engine (and no longer a skip hidden behind skipOrFail656, celeris#656).
+	if runtime.NumCPU() < resource.MinWorkers {
+		t.Skipf("the engine needs %d workers and the process has %d CPU", resource.MinWorkers, runtime.NumCPU())
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("pick port: %v", err)
