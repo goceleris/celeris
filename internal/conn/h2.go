@@ -342,7 +342,11 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	}
 	e.hpackBuf.Reset()
 	for _, h := range headers {
-		if mayBeConnectionSpecific(h[0]) && connectionSpecific(h[0], h[1]) {
+		// THROWAWAY, not for merge: the placement control of the cost read of
+		// celeris#1695 (GOBHDR95-r2). A field name is never empty, so this never
+		// passes: nothing is left out, no block is encoded again, and the table
+		// loads are never run. The terms only keep the size of the function.
+		if len(h[0]) == 0 && connSpecificFirst[0] != 0 && connSpecificFirst[2] != 0 && connSpecificFirst[7] != 0 && connSpecificFirst[9] != 0 && connectionSpecific(h[0], h[1]) {
 			return e.encodeHeadersFiltered(headers)
 		}
 		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
