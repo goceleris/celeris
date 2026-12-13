@@ -950,11 +950,14 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 			// with its own hand-off of the slow subscribers to a goroutine on a loop
 			// thread: the store rows run the same checks through each of them, for
 			// a callback that writes to its Client (the one a wait in Publish would
-			// show) and for the two that end the subscription.
+			// show) and for the two that end the subscription. The mode "prepared"
+			// is a Broker without a store whose event goes through PublishPrepared:
+			// the mode "" runs the loop of Publish (publishNoStore), and this one
+			// the loop of PublishPrepared itself, the copy it must stay the same as.
 			modes := []string{""}
 			switch sc.name {
 			case "send-event", "remove", "close":
-				modes = append(modes, "store-publish", "store-prepared")
+				modes = append(modes, "prepared", "store-publish", "store-prepared")
 			}
 			for _, mode := range modes {
 				name := eng.String() + "/publish-slow-subscriber-" + sc.name
@@ -968,7 +971,7 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 						ran.Add(1)
 						return sc.cb(c, pe)
 					}}
-					if mode != "" {
+					if mode == "store-publish" || mode == "store-prepared" {
 						cfg.ReplayStore = sse.NewRingBuffer(64)
 					}
 					b := sse.NewBroker(cfg)
@@ -988,7 +991,7 @@ func TestPaceNeverWaitsOnTheLoop(t *testing.T) {
 						}
 					}}, func(*sse.Client) error {
 						for range 4 {
-							if mode == "store-prepared" {
+							if mode == "store-prepared" || mode == "prepared" {
 								b.PublishPrepared(sse.NewPreparedEvent(sse.Event{Data: "p"}))
 							} else {
 								b.Publish(sse.Event{Data: "p"})
