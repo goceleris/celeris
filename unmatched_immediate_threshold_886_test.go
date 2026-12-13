@@ -37,6 +37,9 @@ type holdRig886 struct {
 	rt        *router
 	routeHold atomic.Int64 // ns the route GET /r sleeps
 	longest   atomic.Int64 // ns, the longest sleep the chain measured on a path under holdPrefix886
+	// routeLongest is the longest sleep of GET /r measured among those meant
+	// to stay under the route's 2 ms bar (a hold under 2 ms), in ns.
+	routeLongest atomic.Int64
 }
 
 func newHoldRig886(t *testing.T) *holdRig886 {
@@ -59,7 +62,11 @@ func newHoldRig886(t *testing.T) *holdRig886 {
 	})
 	s.GET("/r", func(c *Context) error {
 		if d := time.Duration(g.routeHold.Load()); d > 0 {
+			start := time.Now()
 			time.Sleep(d)
+			if got := int64(time.Since(start)); d < 2*time.Millisecond && got > g.routeLongest.Load() {
+				g.routeLongest.Store(got)
+			}
 		}
 		return c.String(200, "ok")
 	})
@@ -82,12 +89,14 @@ func (g *holdRig886) serve(t *testing.T, path string) {
 	st.Release()
 }
 
-// stretched reports whether a sleep of the chain came within 1 ms of 10 ms, so
-// a run meant to stay under the unmatched key's immediate bar may not have.
-// The 10 ms is written out, not read from unmatchedImmediateThreshold: the
-// tests say what the bar must be.
+// stretched reports whether a sleep of the chain came within 1 ms of 10 ms, or
+// a sleep of the route meant to stay under its 2 ms bar came within 0.2 ms of
+// it, so a run meant to stay under a bar may not have. The 10 ms and the 2 ms
+// are written out, not read from the constants: the tests say what the bars
+// must be.
 func (g *holdRig886) stretched() bool {
-	return time.Duration(g.longest.Load()) > 9*time.Millisecond
+	return time.Duration(g.longest.Load()) > 9*time.Millisecond ||
+		time.Duration(g.routeLongest.Load()) > 1800*time.Microsecond
 }
 
 // repeat886 runs attempt on up to six fresh servers. An attempt returns
@@ -102,7 +111,7 @@ func repeat886(t *testing.T, attempt func(g *holdRig886) (problem string)) {
 		problem := attempt(g)
 		switch {
 		case g.stretched():
-			t.Logf("attempt %d: a sleep of %v came near the 10 ms bar; retrying on a fresh server", n, time.Duration(g.longest.Load()))
+			t.Logf("attempt %d: a sleep came near a bar (chain %v of 10 ms, route %v of 2 ms); retrying on a fresh server", n, time.Duration(g.longest.Load()), time.Duration(g.routeLongest.Load()))
 		case problem == "":
 			return
 		default:
