@@ -57,20 +57,24 @@ func newOptionsChain(middleware []HandlerFunc) []HandlerFunc {
 // unmatched requests too, whether or not a NotFound / MethodNotAllowed
 // handler is set (celeris#852).
 //
-// Under the AsyncHandlers default those chains can block an engine worker as
-// a route's can, so when they run more than the built-in answer an
-// unmatched request is dispatched like a route inheriting that default:
-// inline until a run blocks, then async (router.unmatchedAdaptive). Without
-// that, every 404 from a blocking global middleware (a remote session store,
-// an auth upstream) would stall the worker and every connection on it.
+// Those chains can block an engine worker as a route's can. So where the
+// server dispatches async at all (the AsyncHandlers default, or a route that is
+// .Async() under the sync default, celeris#886) and they run more than the
+// built-in answer, an unmatched request is dispatched adaptively: inline until
+// a run blocks, then async (router.unmatchedAdaptive). Without that, every 404
+// from a blocking global middleware (a remote session store, an auth upstream)
+// would stall the worker and every connection on it, and it has no .Async()
+// mark to carry.
 func (a *routerAdapter) buildUnmatchedChains() {
 	s := a.server
 	a.notFoundChain = newUnmatchedChain(s.middleware, s.notFoundHandler, builtinNotFound)
 	a.methodNotAllowedChain = newMethodNotAllowedChain(s.middleware, s.methodNotAllowedHandler)
-	// Written only when true: Server.AsyncHandlers, which a driver opened
-	// WithEngine may call while Start runs, reads the flag only when the
-	// default is sync, and then nothing writes it.
-	if s.router.defaultAsync &&
+	// Written only when true, and only when the default is async or a route is:
+	// Server.AsyncHandlers, which a driver opened WithEngine may call while
+	// Start runs, reads the flag only when neither is so (it returns on the
+	// config flag, and hasAsyncRoutes tests asyncRouteCount before the flag),
+	// and then nothing writes it.
+	if (s.router.defaultAsync || s.router.asyncRouteCount > 0) &&
 		(len(s.middleware) > 0 || s.notFoundHandler != nil || s.methodNotAllowedHandler != nil) {
 		s.router.unmatchedAdaptive = true
 	}
@@ -270,9 +274,19 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			switch {
 			case c.detached && hook && !c.hijacked:
 				// not classified
-			case dur > adaptiveBlockingThreshold:
+			case dur > unmatchedImmediateThreshold:
+				// One run over unmatchedImmediateThreshold (10 ms, not the
+				// route's 2 ms): see the constant. A run between
+				// adaptivePromoteThreshold and it goes to the streak below.
 				rt.promoteRouteImmediate(unmatchedAdaptiveKey)
 			default:
+				if dur > adaptivePromoteThreshold {
+					// The loop's own budget of slow time (unmatchedBudget): touched
+					// on a slow run only, so a fast run reads nothing new. An HTTP/2
+					// stream carries no worker id, so on HTTP/2 the budget is one
+					// slot for the whole server (the std engine shares one too).
+					rt.recordUnmatchedSlowRun(c.workerID, c.workerIDSet, dur)
+				}
 				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
 			}
 			return nil
@@ -414,6 +428,31 @@ const adaptivePromoteThreshold = 300 * time.Microsecond
 // chain's wall-clock (even under GC/scheduling jitter), so it cannot misfire on
 // a CPU route; the 300µs/streak path still handles the borderline 300µs–2ms band.
 const adaptiveBlockingThreshold = 2 * time.Millisecond
+
+// unmatchedImmediateThreshold is adaptiveBlockingThreshold for the unmatched
+// key only (celeris#886): one inline run of the unmatched chain over it
+// promotes the key at once. It is 10 ms, not 2 ms, because every request no
+// route matches shares ONE key, and a single run over 2 ms of such a chain is
+// far more often a GC pause or a preemption on a busy loop than a blocking
+// chain. A diagnostic on the hosted runners found that 22 of 22 promotions of
+// the unmatched key in 6 windows were one run of 2.0 to 4.1 ms, each held on
+// the goroutine path for adaptivePromoteTTL. A chain that blocks for 10 ms or
+// more still promotes after one run. One that blocks for 0.3 to 10 ms
+// promotes after adaptivePromoteStreak CONSECUTIVE runs over
+// adaptivePromoteThreshold, as a route in that band does. The streak is one
+// count for the key, and a fast unmatched run resets it, so a chain that
+// blocks only on some unmatched requests, between fast ones, is not promoted
+// by the streak or by one run, and holds the loop for that one run each time
+// (up to 10 ms; up to 2 ms before this constant), unless the per-loop budget
+// of recordUnmatchedSlowRun promotes it (10 ms of slow runs within 100 ms on
+// one loop). A route's key keeps adaptiveBlockingThreshold.
+// Internal: not a Config field, not an option.
+const unmatchedImmediateThreshold = 10 * time.Millisecond
+
+// The budget (unmatchedBudget, router.go) must not be under the single-run
+// bar, or one run between them would promote through the budget and lower the
+// bar: this does not compile if it is. It sits here, with the bar.
+const _ = uint64(unmatchedBudget - unmatchedImmediateThreshold)
 
 // adaptivePromoteStreak is how many CONSECUTIVE slow inline runs promote an
 // adaptive route to async. The consecutive requirement (a fast run resets the

@@ -124,8 +124,8 @@ type router struct {
 	// and any NotFound / MethodNotAllowed handler, which can block, so it
 	// starts inline and is promoted, under unmatchedAdaptiveKey, once an
 	// inline run is observed to block. Set by buildUnmatchedChains when the
-	// server default is async and that chain runs more than the built-in
-	// answer; read-only while serving.
+	// server default is async or a route is (celeris#886) and that chain runs
+	// more than the built-in answer; read-only while serving.
 	unmatchedAdaptive bool
 	// promoted records adaptive fullPaths that have been promoted to async
 	// after sustained blocking inline runs. sync.Map: concurrent reads on the
@@ -155,6 +155,15 @@ type router struct {
 	// (Server.doPrepare vs Server.Shutdown) and both must be idempotent.
 	reopenMu   sync.Mutex
 	reopenStop chan struct{}
+
+	// unmatchedBudget (celeris#886) is the unmatched key's per-loop budget of
+	// slow-run time, see recordUnmatchedSlowRun. Slot i is the loop whose
+	// worker id masks to i; the last slot (64) is for a run with no worker id.
+	// An HTTP/2 stream carries none, so on HTTP/2 the budget is ONE slot for
+	// the whole server, summed over every loop, which errs toward promoting
+	// more. The std engine and a synthetic stream carry none either and share
+	// that slot too. Touched on a slow unmatched run only.
+	unmatchedBudget [unmatchedBudgetSlots + 1]unmatchedBudgetSlot
 }
 
 // Route is an opaque handle to a registered route. Use the Name method to
@@ -316,12 +325,12 @@ func (r *Route) Async() *Route {
 // HTTP/1.1 the native engines close that connection and log an Error; on
 // HTTP/2 the stream gets no answer and nothing is logged). Marking routes
 // does not cover a request that matches no route: its global middleware and
-// its NotFound or MethodNotAllowed handler run inline whatever the routes are
-// marked (see [Config.AsyncHandlers]), and a Goexit in them ends the loop the
-// same way. The [Std] engine runs each request on its own goroutine, where a
-// Goexit ends that request's goroutine (net/http closes an HTTP/1.1
-// connection). Panics are different: the router answers a panic in a handler
-// with a 500.
+// its NotFound or MethodNotAllowed handler run inline, at least until a run of
+// them blocks (see [Config.AsyncHandlers]), and a Goexit in an inline run ends
+// the loop the same way. The [Std] engine runs each request on its own
+// goroutine, where a Goexit ends that request's goroutine (net/http closes an
+// HTTP/1.1 connection). Panics are different: the router answers a panic in a
+// handler with a 500.
 func (r *Route) Sync() *Route {
 	return r.setAsync(false)
 }
@@ -437,7 +446,8 @@ func (r *router) promoteRoute(fullPath string) {
 }
 
 // promoteRouteImmediate promotes an adaptive route after a single
-// unambiguously-blocking inline run (> adaptiveBlockingThreshold), skipping the
+// unambiguously-blocking inline run (> adaptiveBlockingThreshold for a route,
+// > unmatchedImmediateThreshold for the unmatched key), skipping the
 // adaptivePromoteStreak hysteresis. The fast streak is cleared so a burst of
 // prior fast runs cannot settle the route once the promotion TTL expires and it
 // re-enters the learning path.
@@ -466,8 +476,8 @@ func (r *router) recordInlineRun(fullPath string, slow bool) {
 		// has no .Async() opt-out as a route has. A settled key would run
 		// that request inline on the engine worker until the re-opener
 		// happened to time it, so the unmatched key stays on the timed path:
-		// about two clock reads per unmatched request under AsyncHandlers
-		// with a chain that does more than the built-in answer.
+		// about two clock reads per unmatched request where that chain is
+		// adaptive (router.unmatchedAdaptive).
 		if fullPath == unmatchedAdaptiveKey {
 			return
 		}
@@ -677,7 +687,9 @@ func (r *router) addRouteWithAsync(method, path string, handlers []HandlerFunc, 
 // hasAsyncRoutes reports whether any registered route, or the unmatched
 // chain (unmatchedAdaptive), can resolve to async dispatch. The engine uses
 // this (OR'd with the server default) to decide whether to wire up the async
-// dispatch infrastructure at all.
+// dispatch infrastructure at all. The count is tested first on purpose: Start
+// writes unmatchedAdaptive under the sync default only when the count is not
+// zero, while Server.AsyncHandlers may be reading (buildUnmatchedChains).
 func (r *router) hasAsyncRoutes() bool {
 	return r.asyncRouteCount > 0 || r.unmatchedAdaptive
 }
@@ -700,8 +712,8 @@ func (r *router) unmatchedPromoted() bool {
 // common async-annotated case, e.g. /api/...) resolve via the O(1) static
 // map with zero allocation; parameterised routes pay a scratch Params walk.
 // When no route matches, the request runs the unmatched chain, which is
-// dispatched like a route inheriting the server default (unmatchedPromoted,
-// celeris#852).
+// dispatched adaptively where the server dispatches async at all
+// (unmatchedPromoted, celeris#852, celeris#886).
 func (r *router) routeAsync(method, path string) bool {
 	idx := methodIndex(method)
 	if idx >= 0 {
@@ -987,4 +999,98 @@ func (r *router) setStaticEntry(method, path string, entry staticEntry) {
 		r.customStatic[method] = m
 	}
 	m[path] = entry
+}
+
+// unmatchedBudgetWindow and unmatchedBudget (celeris#886) are the second way
+// the unmatched key is promoted, for a chain that blocks on SOME unmatched
+// requests only. The streak (adaptivePromoteStreak consecutive slow runs) is
+// one count for the key, shared by every loop and reset by any fast run, so a
+// chain that blocks now and then, between fast unmatched runs, never reached
+// it and held its loop on every such request for good. The budget is per
+// loop: the wall time of the loop's runs over adaptivePromoteThreshold is
+// summed within a window of unmatchedBudgetWindow, and the key is promoted
+// when the sum reaches unmatchedBudget, 10 ms of 100 ms, a tenth of that loop.
+// A fast run, on this loop or another, touches nothing of it.
+//
+// "Per loop" holds for HTTP/1 on the epoll and io_uring engines only, where a
+// run carries its loop's worker id. An HTTP/2 stream carries no worker id, so
+// on HTTP/2 every unmatched run uses slot 64 and the budget is ONE sum for the
+// whole server, not one per loop; that errs toward promoting more. The std
+// engine shares one slot too.
+//
+// Why 100 ms and 10 ms. The hosted diagnostic found the false promotions to be
+// ONE run each, of 2.0 to 4.13 ms, 6 to 26 s apart, on one loop at a time. A
+// single such run adds 4.13 ms at most to a loop's sum: 2.4 times under the
+// budget, so it never promotes alone, and it takes three of them within 100
+// ms of one loop to reach it, where the data shows one in 6 s or more (about
+// sixty windows between two). The window is long enough for two runs of 5 ms
+// and short enough that the sum is a share of the loop, not a day's total.
+// The window starts at the loop's first slow run and a run over 100 ms later
+// starts a new one, so two 5 ms hits not more than 100 ms apart promote (from
+// 10 hits a second, 5 % of the loop) and hits further apart never do; a
+// steady blocker is promoted from a share of about 5 % (5 ms hits up to 100 ms
+// apart, two to a window) to 10 %, depending on how its hits fall in the
+// windows. A blocker of 1 hit a second (0.5 % of a loop at 5 ms) is never
+// promoted: a stated SOFT limit, as is any intermittent blocker under 10 ms
+// per 100 ms on one loop, which stays inline.
+//
+// unmatchedBudget must not be under unmatchedImmediateThreshold, or one run
+// between them would promote through the budget and lower that bar: the
+// check beside unmatchedImmediateThreshold does not compile otherwise. A sum
+// of exactly the budget promotes.
+//
+// What the data does not say: it timed runs over 2 ms only, and none during a
+// 5 s hold, so the spacing is a floor of what was seen, and how often runs of
+// 0.3 to 2 ms occur per loop on the r56-miss cell is not measured. Each of
+// them counts toward the budget. Internal: not a Config field, not an option.
+const (
+	unmatchedBudgetWindow = 100 * time.Millisecond
+	unmatchedBudget       = 10 * time.Millisecond
+)
+
+// unmatchedBudgetSlots is how many worker ids have a slot of their own (a
+// power of two: the id is masked). Ids at 64 or over share a slot with
+// another loop, which only makes the budget count both: an add can still be
+// lost when two loops write one slot at once.
+// A run with no worker id (an HTTP/2 stream, the std engine, a synthetic
+// stream) uses the slot after them, number 64: on HTTP/2 that is ONE slot for
+// the whole server, so the budget is a sum over every loop there, which errs
+// toward promoting more.
+const unmatchedBudgetSlots = 64
+
+// unmatchedBudgetSlot is one loop's window: the time its first slow run of the
+// window was timed (0: none yet) and the sum of the slow runs since. They are
+// atomics because the slot of a run with no worker id, and a slot two loops
+// share, are written from several goroutines; a loop alone on its slot pays
+// uncontended atomics on a slow run only. Padded to 128 bytes so no two slots
+// share a cache line whatever the array's alignment.
+type unmatchedBudgetSlot struct {
+	start atomic.Int64 // nowNano() at the window's first slow run
+	sum   atomic.Int64 // ns of slow-run wall time since start
+	_     [112]byte
+}
+
+// recordUnmatchedSlowRun adds one slow run (over adaptivePromoteThreshold, and
+// not over unmatchedImmediateThreshold) of the unmatched chain to the budget of
+// the loop it ran on (slot 64, one for the whole server, for a run with no
+// worker id: HTTP/2, the std engine), and promotes the unmatched key, as the
+// streak does, when the loop's sum within unmatchedBudgetWindow reaches
+// unmatchedBudget. Called on a slow run only. A window older than
+// unmatchedBudgetWindow, or one that starts after a step back of the clock, is
+// started afresh.
+func (r *router) recordUnmatchedSlowRun(workerID int32, workerIDSet bool, dur time.Duration) {
+	i := unmatchedBudgetSlots
+	if workerIDSet {
+		i = int(uint32(workerID) & (unmatchedBudgetSlots - 1))
+	}
+	sl := &r.unmatchedBudget[i]
+	now := nowNano()
+	if st := sl.start.Load(); st == 0 || now-st > int64(unmatchedBudgetWindow) || now < st {
+		sl.start.Store(now)
+		sl.sum.Store(0)
+	}
+	if sl.sum.Add(int64(dur)) >= int64(unmatchedBudget) {
+		sl.sum.Store(0)
+		r.promoteRoute(unmatchedAdaptiveKey)
+	}
 }
