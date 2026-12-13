@@ -2412,7 +2412,7 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 // On those engines Write and Close report a connection the engine has torn
 // down, as net/http does: after the peer has gone away they return an error
 // wrapping [net.ErrClosed]. Before Detach, Flush reports only an error that an
-// earlier Write or Close already returned (such as [ErrStreamRefused]); it does
+// earlier WriteHeader, Write or Close already returned (such as [ErrStreamRefused]); it does
 // not ask the engine, so the engine's close is reported by the next Write or
 // Close. After Detach, Flush reports it too. The engine learns of the close on
 // its own thread, so a Write issued at the moment the peer resets can still

@@ -535,8 +535,9 @@ func (s *H1State) UpdateWriteFn(fn func([]byte)) {
 // response adapter (HoldStream, SwitchStreamHooks, ReleaseStream), so that a
 // goroutine that took the StreamWriter and was already inside WriteHeader,
 // Write or Close when the handler called Detach is ordered against it
-// (#1577). From the call on, no new StreamWriter call starts on the pre-Detach
-// side (a call that arrives waits), and it returns once the calls already inside
+// (#1577). From the call on, no new WriteHeader, Write or Close starts on the
+// pre-Detach side (a call that arrives waits; a Flush does not wait, it only
+// reads the latched error), and it returns once the calls already inside
 // have left. From then on nothing reads the connection's state through the pre-Detach
 // write hook or query, so the hook may change it. The wait ends because what a
 // call holds it off for cannot park: before Detach a call runs the adapter's own
@@ -590,7 +591,7 @@ type WriteErrQuery interface {
 // and Flush too once the response is detached (the write hook, func([]byte),
 // has no error return: it is also the HTTP/2 writer). WriteHeader, Write and
 // Close ask it with the size of what they are about to stage, before they
-// stage it, and Write and Close ask it again after the hook; the call returns
+// stage it, and ask it again after the hook; the call returns
 // what it reports and the adapter drops the rest of that response's writes.
 // Before Detach a Flush returns only what an earlier call latched and asks
 // nothing. nil removes it. It is for the engine's setup of

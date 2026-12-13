@@ -1861,7 +1861,7 @@ func (a *h1ResponseAdapter) streamComplete() bool {
 // Flush has nothing to send: the write hook does not hold bytes back for it
 // (on the native engines before Detach they wait for the handler to return,
 // which a Flush cannot change, see StreamWriter.Flush). Before Detach it
-// returns only the error an earlier Write or Close already latched: it takes no
+// returns only the error an earlier WriteHeader, Write or Close already latched: it takes no
 // count and asks no query, so a connection the engine has torn down since the
 // last Write is reported by the next Write or Close, not by this Flush. After
 // Detach it reports what the engine says of the connection, as Write does.
