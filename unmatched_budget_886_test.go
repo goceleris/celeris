@@ -275,7 +275,7 @@ func TestUnmatchedBudgetIsPerLoop886(t *testing.T) {
 // TestUnmatchedSingleRunBarsHold886 (T10): the single-run bar of the unmatched
 // key is still 10 ms (one 12 ms run promotes on its own, with a worker id as
 // without) and a ROUTE's key still promotes on one run over 2 ms and is not
-// touched by the budget (an intermittent 1.5 ms route run is not promoted).
+// touched by the budget (an intermittent 0.7 ms route run is not promoted).
 func TestUnmatchedSingleRunBarsHold886(t *testing.T) {
 	t.Run("12ms unmatched run", func(t *testing.T) {
 		// Not through repeat886: its stall guard throws away a run of 12 ms by
@@ -301,14 +301,20 @@ func TestUnmatchedSingleRunBarsHold886(t *testing.T) {
 			return ""
 		})
 	})
-	t.Run("intermittent 1.5ms route", func(t *testing.T) {
+	t.Run("intermittent 0.7ms route", func(t *testing.T) {
+		// The hold is over adaptivePromoteThreshold (300 us), so every slow run
+		// would feed a budget that counted a route's runs: 20 of them within
+		// 60 ms of the stubbed clock sum to 14 ms, over the 10 ms budget. It is
+		// well under the route's 2 ms bar, 1.3 ms below it: a sleep of 1.5 ms
+		// left only 0.5 ms and a loaded CI runner stretched it past the bar in
+		// every attempt, which promotes the route on its own.
 		withBudgetRig886(t, func(g *budgetRig886) string {
-			for range 10 {
-				g.routeHold.Store(int64(1500 * time.Microsecond))
+			for range 20 {
+				g.routeHold.Store(int64(700 * time.Microsecond))
 				g.serveOn(t, 1, "/r")
 				g.routeHold.Store(0)
 				g.serveOn(t, 1, "/r")
-				g.step(10 * time.Millisecond)
+				g.step(3 * time.Millisecond)
 			}
 			if g.rt.isPromoted("/r") || g.promoted() {
 				return "the budget promoted a route, or the unmatched key, through a route's runs"
