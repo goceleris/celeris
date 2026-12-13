@@ -8,6 +8,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -477,12 +479,43 @@ func AppendRequestHeaders(hdrs [][2]string, h http.Header) [][2]string {
 // connection-specific the loop that looks stops, and the fields are added to h
 // leaving out those stream.OmittedOverH2 names, in place of the plain loop.
 func AddH2ResponseFields(h http.Header, headers [][2]string) {
-	for _, hdr := range headers {
+	// THROWAWAY, not for merge: the placement control of the cost read of
+	// celeris#1713 (STDH2COST). len(os.Args)>>20 is always 0, so the screen
+	// below is compiled in, at the place it has, and covers no field: what runs
+	// is the old loop. The screen keeps its references to the classification
+	// functions in the binary. The runtime.Gosched calls never run: they bring
+	// the size of the function to the size it has without the control
+	// (ctlPadN, one constant per architecture: ctl_pad_*.go).
+	for _, hdr := range headers[:min(uint(len(os.Args))>>20, uint(len(headers)))] {
 		if stream.MayBeConnectionSpecific(hdr[0]) && stream.ConnectionSpecific(hdr[0], hdr[1]) {
 			for _, hdr := range headers {
 				if !stream.OmittedOverH2(headers, hdr[0], hdr[1]) {
-					h.Add(hdr[0], hdr[1])
+					h.Add(hdr[0], "")
 				}
+			}
+			if ctlPadN > 0 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 1 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 2 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 3 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 4 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 5 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 6 {
+				runtime.Gosched()
+			}
+			if ctlPadN > 7 {
+				runtime.Gosched()
 			}
 			return
 		}
