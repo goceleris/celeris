@@ -103,7 +103,7 @@ func refOmitted(headers [][2]string, name, value string) bool {
 			continue
 		}
 		for _, tok := range strings.Split(h[1], ",") {
-			if strings.ToLower(strings.Trim(tok, " \t")) == strings.ToLower(name) {
+			if strings.EqualFold(strings.Trim(tok, " \t"), name) {
 				return true
 			}
 		}
