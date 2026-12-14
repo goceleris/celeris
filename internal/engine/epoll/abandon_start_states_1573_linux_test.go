@@ -133,7 +133,8 @@ func dialSend1573(t *testing.T, addr, req string) net.Conn {
 // two loops, so a cell that needs one loop in its handler and nothing else
 // running holds both. It dials connections, asks each /who (the handler answers
 // with its worker id), and sends /busy on the first connection of each worker; it
-// returns once every loop is inside its handler. The connections stay open for
+// returns once every loop is inside its handler; it waits for each /busy to
+// start before it dials again. The connections stay open for
 // the test's life. Not exercised = FAIL: a loop never got a connection, or a
 // handler never started.
 func holdEveryLoop1573(t *testing.T, g *engine1573, loops int) {
@@ -163,6 +164,17 @@ func holdEveryLoop1573(t *testing.T, g *engine1573, loops int) {
 		held[string(b)] = true
 		if _, err := c.Write([]byte(reqBusy1573)); err != nil {
 			t.Fatalf("not exercised: write /busy: %v", err)
+		}
+		// Wait for this /busy to start before the next dial. The held loop's
+		// epoll batch is fixed once its handler runs; a dial before that could
+		// put the listen socket's event in the same batch, and when /busy
+		// returned the loop would accept its queue (X included) in an ordinary
+		// acceptAll before its next top ran the pause close.
+		for dl := time.Now().Add(10 * time.Second); g.h.busy.Load() < int64(len(held)); {
+			if time.Now().After(dl) {
+				t.Fatalf("not exercised: /busy never started on loop %s (%d of %d loops inside /busy)", b, g.h.busy.Load(), len(held))
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 	if len(held) < loops {
@@ -288,9 +300,14 @@ func TestAbandonDuringListenStart1573(t *testing.T) {
 // on a goroutine and is held right after the mark, before it shuts anything;
 // /busy is released, so the loop's next top runs the pause close, whose pass
 // accepts X. Asserted: the marked pause pass closed at least one connection (not
-// exercised otherwise); zero bytes reach X, its connection ends, and ZERO
-// handler starts follow for it (the pass closes what it took, so the same
-// iteration's epoll_wait finds no conn). Expected on 5ad69ab7: the
+// exercised otherwise, and the test stops there); zero bytes reach X, its
+// connection ends, and ZERO handler starts follow for it (the pass closes what
+// it took, so the same iteration's epoll_wait finds no conn). holdEveryLoop1573
+// waits for each /busy to start before the next dial, so no held loop's batch
+// can hold the listen socket's event: when /busy returns the loop's next top
+// runs the pause close with X still queued, and the pass takes X (an ordinary
+// acceptAll in the same batch would take it first, and the pass would close
+// nothing). Expected on 5ad69ab7: the
 // pass registers X, the same iteration's epoll_wait returns its readiness, the
 // handler runs and its response reaches X (Abandon is held, nothing is shut).
 func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
@@ -386,7 +403,7 @@ func TestAbandonDuringPauseAcceptPass1573(t *testing.T) {
 		t.Fatal("Abandon did not return")
 	}
 	if pauseShut.Load() < 1 {
-		t.Errorf("not exercised: the marked pause pass closed no connection (the loop never ran the pause close with X queued)")
+		t.Fatalf("not exercised: the marked pause pass closed no connection (the loop never ran the pause close with X queued)")
 	}
 	t.Logf("pause pass closed %d connection(s); /plain handler starts: %d", pauseShut.Load(), g.h.plain.Load())
 	if n := g.h.plain.Load(); n != 0 {

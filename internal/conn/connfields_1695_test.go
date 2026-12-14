@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"golang.org/x/net/http2/hpack"
+
+	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
 // celeris#1695: what the HTTP/2 writer leaves out of a header block.
@@ -298,7 +300,7 @@ func TestMayBeConnectionSpecific1695(t *testing.T) {
 				name = string([]byte{byte(b)}) + name[1:]
 			}
 			want := n > 0 && refMayMatch(n, byte(b))
-			if got := mayBeConnectionSpecific(name); got != want {
+			if got := stream.MayBeConnectionSpecific(name); got != want {
 				t.Errorf("length %d, first byte %#02x: screen %v, want %v", n, b, got, want)
 			}
 		}
@@ -311,20 +313,20 @@ func TestMayBeConnectionSpecific1695(t *testing.T) {
 			names = append(names, n[:i]+strings.ToUpper(n[i:i+1])+n[i+1:])
 		}
 		for _, v := range names {
-			if !mayBeConnectionSpecific(v) || !connectionSpecific(v, "gzip") {
-				t.Errorf("%q: screen %v, connectionSpecific %v", v, mayBeConnectionSpecific(v), connectionSpecific(v, "gzip"))
+			if !stream.MayBeConnectionSpecific(v) || !stream.ConnectionSpecific(v, "gzip") {
+				t.Errorf("%q: screen %v, connectionSpecific %v", v, stream.MayBeConnectionSpecific(v), stream.ConnectionSpecific(v, "gzip"))
 			}
 		}
 	}
 	// Names that real blocks carry and that need no call.
 	for _, n := range []string{":status", "set-cookie", "expires", "content-encoding", "content-language", "content-type", "content-length", "etag", "date", "server", "vary", "x-request-id"} {
-		if mayBeConnectionSpecific(n) {
+		if stream.MayBeConnectionSpecific(n) {
 			t.Errorf("%q passes the screen", n)
 		}
 	}
 	// Non-ASCII characters that EqualFold folds onto ASCII letters change the byte length.
 	for _, n := range []string{"\u212Aeep-alive", "tran\u017Fer-encoding", "\u212Ae", "connection\u212A"} {
-		if connectionSpecific(n, "x") {
+		if stream.ConnectionSpecific(n, "x") {
 			t.Errorf("%q is connection-specific", n)
 		}
 	}

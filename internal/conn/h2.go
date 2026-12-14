@@ -342,7 +342,7 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	}
 	e.hpackBuf.Reset()
 	for _, h := range headers {
-		if mayBeConnectionSpecific(h[0]) && connectionSpecific(h[0], h[1]) {
+		if stream.MayBeConnectionSpecific(h[0]) && stream.ConnectionSpecific(h[0], h[1]) {
 			return e.encodeHeadersFiltered(headers)
 		}
 		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
@@ -353,7 +353,7 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 }
 
 // encodeHeadersFiltered discards what encodeHeaders wrote of the block and
-// encodes all of it again, leaving out every field omittedOverH2 names.
+// encodes all of it again, leaving out every field stream.OmittedOverH2 names.
 func (e *h2StreamEncoder) encodeHeadersFiltered(headers [][2]string) ([]byte, error) {
 	// The first field an encoder writes is preceded by a table size update (a
 	// byte of the form 001xxxxx, which no field representation starts with).
@@ -365,7 +365,7 @@ func (e *h2StreamEncoder) encodeHeadersFiltered(headers [][2]string) ([]byte, er
 	}
 	e.hpackBuf.Reset()
 	for _, h := range headers {
-		if omittedOverH2(headers, h[0], h[1]) {
+		if stream.OmittedOverH2(headers, h[0], h[1]) {
 			continue
 		}
 		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {

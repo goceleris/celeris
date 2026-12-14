@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/deferlinger"
@@ -520,6 +521,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 		Events: unix.EPOLLIN | unix.EPOLLET,
 		Fd:     int32(listenFD),
 	}); err != nil {
+		capweight.Leave(listenFD)
 		_ = unix.Close(listenFD)
 		l.listenFD = -1
 		l.closeEpollFD()
@@ -541,6 +543,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 		}
 	}
 	if efd < 0 && l.limiter != nil {
+		capweight.Leave(listenFD)
 		_ = unix.Close(listenFD)
 		l.listenFD = -1
 		l.closeEpollFD()
@@ -1664,8 +1667,19 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// load and Abandon's mark before its walk, so a connection the walk missed
 	// is dealt with here. The ones the pass took are CLOSED, on this thread
 	// (fresh, no dispatch goroutine yet), so the epoll_wait that follows finds
-	// no conn for their readiness and starts no handler; the rest of the table
-	// is shut down as the sweep does. Once per pause close, never in acceptAll.
+	// no conn for their readiness and starts no handler for them. The rest of
+	// the table is only shut down (shutdownConnsMarked, site "pause-table"),
+	// not closed: those conns stay registered. This close is reached when the
+	// loop top found the context live (a cancelled one sweeps and shuts down
+	// there instead), and the same iteration goes on to epoll_wait, since the
+	// context is read only at the top. Linux still returns a request already
+	// queued on a socket that was shut down, so a handler may start
+	// for such a conn, with its writes refused (EPIPE), and the conn then
+	// ends. That includes a conn an ordinary acceptAll registered after the
+	// mark in the previous iteration, in its batch or in the listenHot
+	// re-drain after it (acceptAll reads no mark): it is a request that
+	// arrived before the listeners were shut, the soft window of
+	// celeris#1573. Once per pause close, never in acceptAll.
 	if a := l.abandoned; a != nil && a.Load() {
 		var taken []int
 		if first <= len(l.liveConns) {
@@ -1686,6 +1700,7 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 		l.shutdownConnsMarked("pause-table")
 	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
+	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
 	// No listen fd to drain — clear the re-arm flag so it doesn't pin
@@ -6014,6 +6029,12 @@ func (l *Loop) shutdown() {
 	// loop's own flush is untouched.
 	defer l.flushBatchedCounters()
 
+	// A listener re-created at a resume whose epoll registration failed was
+	// closed in the loop, without a Leave, right before this shutdown: the
+	// group's model drops it now, before the handlers and the send drain
+	// below are waited for (internal/capweight).
+	capweight.Sweep()
+
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet (celeris#658).
@@ -6201,6 +6222,7 @@ func (l *Loop) shutdown() {
 	l.sweepRetract()
 
 	if l.listenFD >= 0 {
+		capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Close(l.listenFD)
 		l.listenFD = -1 // a Goexit in a later step must not close the number twice (reportLoopExit)
 	}
@@ -6355,6 +6377,7 @@ func (l *Loop) closeListenerNow() {
 		return
 	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
+	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
 	l.listenHot = false
@@ -6505,7 +6528,10 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
+	// listen(2) through the model of the address's group, when the address is
+	// weighted by CPU capacity (internal/capweight): the join is recorded and
+	// the program attached again.
+	if err := capweight.Listen(fd, 4096, addr); err != nil {
 		diag := bindiag.Format(fd, sa)
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("listen: %w [%s]", err, diag)

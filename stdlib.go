@@ -60,6 +60,10 @@ const maxToHandlerBodySize = maxBodySize
 // then does not return. Streaming after the request is over is misuse; keep
 // WriteTimeout set, or let such wrappers unwrap.
 //
+// Over HTTP/2 the response leaves out the handler's connection-specific fields
+// (RFC 9113 section 8.2.2) and the fields a Connection value names; over HTTP/1
+// every field is sent.
+//
 // This is the reverse of [Adapt] / [AdaptFunc] which wrap net/http handlers
 // for use inside celeris.
 func ToHandler(h HandlerFunc) http.Handler {
@@ -269,15 +273,19 @@ func (rw *toStdlibResponseWriter) StreamDetachedOn(s *stream.Stream) {
 	s.OnWSDetachClose = func(fn func()) { context.AfterFunc(ctx, fn) }
 }
 
-func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, headers [][2]string, body []byte) error {
+func (rw *toStdlibResponseWriter) WriteResponse(s *stream.Stream, status int, headers [][2]string, body []byte) error {
 	if g, ok := rw.w.(*toStdlibGuarded); ok {
 		// Ordered with the streaming calls of the request (not refused by
 		// over: this is the handler's answer, or ToHandler's own).
-		return rw.writeResponseGuarded(g, status, headers, body)
+		return rw.writeResponseGuarded(g, s, status, headers, body)
 	}
 	h := rw.w.Header()
-	for _, hdr := range headers {
-		h.Add(hdr[0], hdr[1])
+	if s.ProtoMajor() == 2 {
+		std.AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
 	}
 	if len(body) > 0 && h.Get("Content-Length") == "" {
 		h.Set("Content-Length", strconv.Itoa(len(body)))
@@ -293,13 +301,17 @@ func (rw *toStdlibResponseWriter) WriteResponse(_ *stream.Stream, status int, he
 	return nil
 }
 
-func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, status int, headers [][2]string, body []byte) error {
+func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, s *stream.Stream, status int, headers [][2]string, body []byte) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	w := g.ResponseWriter
 	h := w.Header()
-	for _, hdr := range headers {
-		h.Add(hdr[0], hdr[1])
+	if s.ProtoMajor() == 2 {
+		std.AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
 	}
 	if len(body) > 0 && h.Get("Content-Length") == "" {
 		h.Set("Content-Length", strconv.Itoa(len(body)))
@@ -324,7 +336,7 @@ func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, statu
 // hands out first (StreamTaken, or StreamDetachedOn for a detached Context),
 // so a call on an unguarded writer is refused. Close flushes; net/http ends
 // the response when ServeHTTP returns.
-func (rw *toStdlibResponseWriter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
+func (rw *toStdlibResponseWriter) WriteHeader(s *stream.Stream, status int, headers [][2]string) error {
 	g, ok := rw.w.(*toStdlibGuarded)
 	if !ok {
 		return stream.ErrStreamEnded
@@ -335,8 +347,12 @@ func (rw *toStdlibResponseWriter) WriteHeader(_ *stream.Stream, status int, head
 		return stream.ErrStreamEnded
 	}
 	h := g.Header()
-	for _, hdr := range headers {
-		h.Add(hdr[0], hdr[1])
+	if s.ProtoMajor() == 2 {
+		std.AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
 	}
 	g.WriteHeader(status)
 	rw.flushed = true

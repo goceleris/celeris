@@ -103,21 +103,34 @@ var testHookMarked atomic.Pointer[func(site string, n int)]
 var testHookAbandonMarked atomic.Pointer[func()]
 
 // shutdownConnsMarked is the marked loop's sweep (celeris#1573): once it has
-// seen the cancel and the mark, a loop serves nothing more, so it shuts down
+// seen the mark (and, at the sweep site, the cancel), a loop shuts down
 // every connection in its table, not only the ones its own drain accept pass
 // took. A connection registered after Abandon read the epoll set is in no set
 // Abandon will shut down, and the loop would read it and answer it.
 //
 // The sockets are shut down (SHUT_RDWR), not closed, as Abandon's walk does: a
 // write a handler makes meanwhile is refused (EPIPE) and cannot reach a socket
-// that was given the same number. The loop does not go back to epoll_wait for
-// them: poolWaitSettled answers true for a swept loop, so the same pass runs
-// shutdown, which closes them (its phase 0 and phase 3), and nothing reads a
-// socket or dispatches a handler after the sweep. A request already read, whose
-// handler is running or queued behind one, may finish: its writes are refused
-// and its connection ends. A request still in the kernel's receive queue is not
-// read at all. Hijacked conns are skipped: the descriptor is the caller's, and
-// may be closed.
+// that was given the same number. Two sites call it, and what follows differs.
+//
+// Site "sweep" (stopAccepting, the context cancelled): the loop does not go
+// back to epoll_wait for them: poolWaitSettled answers true for a swept loop,
+// so the same pass runs shutdown, which closes them (its phase 0 and phase 3),
+// and nothing reads a socket or dispatches a handler after the sweep. A
+// request already read, whose handler is running or queued behind one, may
+// finish: its writes are refused and its connection ends. A request still in
+// the kernel's receive queue is not read at all.
+//
+// Site "pause-table" (closeListenerAfterDrain, reached when the loop top found
+// the context live): the same iteration goes on to epoll_wait, since the
+// context is read only at the top, and the conns stay registered. Linux still
+// returns a request already queued on a socket that was shut down, so the loop
+// reads it and a handler may start, with its writes refused (EPIPE); the conn
+// then ends. This is the soft window of celeris#1573: the request arrived before
+// the listeners were shut. A conn the pause pass itself took is closed before
+// this call and starts no handler.
+//
+// Hijacked conns are skipped: the descriptor is the caller's, and may be
+// closed.
 //
 // driverMu is held (shared) across the walk. hijackConn clears a conn's slot
 // under it before it closes the descriptor, so a conn whose slot is still its
