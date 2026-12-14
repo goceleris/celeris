@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -127,15 +128,70 @@ var wdRoutes = []wdRoute{
 	{"async handler writes itself", true, false},
 }
 
+// wdFirstWait makes a paced client wait for the writer's first wait. The test
+// asserts that the writer waited at least once, which needs Unsent above the
+// high mark, which needs the client to be behind by more than the kernel's two
+// socket queues plus the mark. A client paced by a sleep only gets there if it
+// is slower than the writer, and on a loaded runner it is not (celeris#1542:
+// 0 waits, the kernel absorbed 3 to 4.4 MiB). With this gate the client reads
+// nothing until Unsent has passed the mark, so the writer's first wait does not
+// depend on any rate. A nil *wdFirstWait gates nothing: every method is safe on
+// nil, so the callers that do not use it are unchanged.
+type wdFirstWait struct {
+	ch      chan struct{}
+	once    sync.Once
+	crossed atomic.Bool
+}
+
+func newWdFirstWait() *wdFirstWait { return &wdFirstWait{ch: make(chan struct{})} }
+
+// cross is called by the writer when Unsent is above the mark, before WaitDrain.
+func (f *wdFirstWait) cross() {
+	if f == nil {
+		return
+	}
+	f.crossed.Store(true)
+	f.once.Do(func() { close(f.ch) })
+}
+
+// end is called when the writer's loop ends: a client still held is let go, so
+// that the stream's own result is what the test reports (not a timeout).
+func (f *wdFirstWait) end() {
+	if f == nil {
+		return
+	}
+	f.once.Do(func() { close(f.ch) })
+}
+
+// await blocks the client until the writer crossed the mark or ended. It fails
+// only when neither happened within d: the engine did not report the mark's
+// worth of unsent bytes with a client that reads nothing, which is a product
+// failure and not a pacing one.
+func (f *wdFirstWait) await(d time.Duration, high int) error {
+	if f == nil {
+		return nil
+	}
+	select {
+	case <-f.ch:
+		return nil
+	case <-time.After(d):
+		return fmt.Errorf("the writer never had more than %d KiB unsent within %v although the client was not reading: the engine did not hold back the bytes the kernel refused (a product failure, not pacing)", high>>10, d)
+	}
+}
+
+// wdFirstWaitTimeout bounds how long the client waits for the writer's first wait.
+const wdFirstWaitTimeout = 30 * time.Second
+
 // wdPaced is a handler that streams total bytes in chunks, and waits for the
 // connection to drain to low whenever more than high is unsent.
 func wdPaced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamResult) HandlerFunc {
-	return wdPacedTraced(r, total, chunk, high, low, res, nil)
+	return wdPacedTraced(r, total, chunk, high, low, res, nil, nil)
 }
 
 // wdPacedTraced is wdPaced that also records its writes into tr (nil records
-// nothing): what the handler does is the same.
-func wdPacedTraced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamResult, tr *wdTrace) HandlerFunc {
+// nothing) and tells fw (nil tells nothing) when it first finds more than high
+// unsent, before it waits: what the handler does is the same.
+func wdPacedTraced(r wdRoute, total int64, chunk, high, low int, res chan<- wdStreamResult, tr *wdTrace, fw *wdFirstWait) HandlerFunc {
 	return func(c *Context) error {
 		sw := c.StreamWriter()
 		done := c.Detach()
@@ -143,6 +199,7 @@ func wdPacedTraced(r wdRoute, total int64, chunk, high, low int, res chan<- wdSt
 			var out wdStreamResult
 			defer func() { done(); res <- out }()
 			defer tr.writerDone()
+			defer fw.end()
 			buf := make([]byte, chunk)
 			if out.err = sw.WriteHeader(200, nil); out.err != nil {
 				return
@@ -159,6 +216,7 @@ func wdPacedTraced(r wdRoute, total int64, chunk, high, low int, res chan<- wdSt
 				out.maxUnsent = max(out.maxUnsent, u)
 				tr.written(out.sent, u)
 				if u > high {
+					fw.cross()
 					out.waits++
 					waitStart := time.Now()
 					out.err = sw.WaitDrain(ctx, low)
@@ -182,13 +240,14 @@ func wdPacedTraced(r wdRoute, total int64, chunk, high, low int, res chan<- wdSt
 
 // wdSlowGet reads the body at about 256 KiB per pause and returns its size.
 func wdSlowGet(url string, perPause int, pause time.Duration) (int64, error) {
-	return wdSlowGetTraced(url, perPause, pause, nil)
+	return wdSlowGetTraced(url, perPause, pause, nil, nil, 0)
 }
 
 // wdSlowGetTraced is wdSlowGet that also records its reads into tr and looks at
-// the connection's sockets at the marks of tr (nil records nothing): the
-// request and the reads are the same.
-func wdSlowGetTraced(url string, perPause int, pause time.Duration, tr *wdTrace) (int64, error) {
+// the connection's sockets at the marks of tr (nil records nothing), and that
+// reads nothing of the body until fw says the writer passed the mark high (nil
+// waits for nothing): the request and the reads are the same.
+func wdSlowGetTraced(url string, perPause int, pause time.Duration, tr *wdTrace, fw *wdFirstWait, high int) (int64, error) {
 	tp := &http.Transport{DisableKeepAlives: true}
 	var conn atomic.Pointer[net.Conn]
 	if tr != nil {
@@ -208,6 +267,9 @@ func wdSlowGetTraced(url string, perPause int, pause time.Duration, tr *wdTrace)
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if err := fw.await(wdFirstWaitTimeout, high); err != nil {
+		return 0, err
+	}
 	buf := make([]byte, perPause)
 	var got int64
 	for {
@@ -398,13 +460,14 @@ func TestWaitDrainNativeAfterDetach(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			wdForEachEngine(t, func(t *testing.T, e EngineType) {
 				res := make(chan wdStreamResult, 1)
+				fw := newWdFirstWait() // the client reads after the writer's first wait
 				addr, _ := wdStartNative(t, e, Config{}, func(s *Server) {
-					rt := s.GET("/x", wdPaced(r, total, chunk, high, low, res))
+					rt := s.GET("/x", wdPacedTraced(r, total, chunk, high, low, res, nil, fw))
 					if r.async {
 						rt.Async()
 					}
 				})
-				got, err := wdSlowGet("http://"+addr+"/x", 256<<10, 4*time.Millisecond)
+				got, err := wdSlowGetTraced("http://"+addr+"/x", 256<<10, 4*time.Millisecond, nil, fw, high)
 				out := wdWait(t, res, 30*time.Second, "writer result")
 				if err != nil || got != total || out.err != nil {
 					t.Fatalf("client got %d of %d (err %v), writer err %v", got, int64(total), err, out.err)
@@ -839,8 +902,9 @@ func TestWaitDrainAdaptiveSwitchMidStream(t *testing.T) {
 	const total, chunk, high, low = 96 << 20, 64 << 10, 4 << 20, 512 << 10
 	wdSkipUnlessIOUring(t)
 	res := make(chan wdStreamResult, 1)
+	fw := newWdFirstWait() // the client reads after the writer's first wait
 	addr, s := wdStartNative(t, Adaptive, Config{}, func(s *Server) {
-		s.GET("/x", wdPaced(wdRoute{async: true, goro: true}, total, chunk, high, low, res)).Async()
+		s.GET("/x", wdPacedTraced(wdRoute{async: true, goro: true}, total, chunk, high, low, res, nil, fw)).Async()
 	})
 	ae, ok := (*s.engineRef.Load()).(*adaptive.Engine)
 	if !ok {
@@ -853,7 +917,7 @@ func TestWaitDrainAdaptiveSwitchMidStream(t *testing.T) {
 	}
 	cdone := make(chan clientEnd, 1)
 	go func() {
-		n, err := wdSlowGet("http://"+addr+"/x", 256<<10, 4*time.Millisecond)
+		n, err := wdSlowGetTraced("http://"+addr+"/x", 256<<10, 4*time.Millisecond, nil, fw, high)
 		cdone <- clientEnd{n, err}
 	}()
 	time.Sleep(700 * time.Millisecond) // the stream is running and the writer has waited
