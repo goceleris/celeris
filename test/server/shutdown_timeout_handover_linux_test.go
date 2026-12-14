@@ -105,9 +105,12 @@ func newStuckServer(cell stallCell, addr string, workers int, timeout time.Durat
 		return err
 	}))
 	mark(s.GET("/hang/stream", func(c *celeris.Context) error {
+		// Counted on entry, as the str and file routes are: a count after the
+		// three writes below would leave a handler that had started, and not
+		// yet reached it, out of the count the test takes.
+		sr.entered["stream"].Add(1)
 		sw := c.StreamWriter()
 		if sw == nil {
-			sr.entered["stream"].Add(1)
 			sr.hold()
 			sr.put("stream", nil)
 			return nil
@@ -115,7 +118,6 @@ func newStuckServer(cell stallCell, addr string, workers int, timeout time.Durat
 		_ = sw.WriteHeader(200, [][2]string{{"content-type", "text/plain"}})
 		_, _ = sw.Write([]byte("early\n"))
 		_ = sw.Flush()
-		sr.entered["stream"].Add(1)
 		sr.hold()
 		var first error
 		for k := 0; k < 3; k++ {
@@ -230,6 +232,28 @@ func closeAll(ks []*hoClient) {
 	}
 }
 
+// enteredQuiet waits until no handler of any route has entered for quiet (at
+// most limit), and returns. fillHandlers dials again when a handler has not
+// entered within 15 ms, so a request it sent earlier may still be on its way
+// to a handler when it returns; this lets that request enter before the count
+// is taken.
+func enteredQuiet(sr *stuckRoutes, quiet, limit time.Duration) {
+	sum := func() (n int64) {
+		for _, r := range stuckRouteNames {
+			n += sr.entered[r].Load()
+		}
+		return n
+	}
+	end := time.Now().Add(limit)
+	last, since := sum(), time.Now()
+	for time.Now().Before(end) && time.Since(since) < quiet {
+		time.Sleep(10 * time.Millisecond)
+		if n := sum(); n != last {
+			last, since = n, time.Now()
+		}
+	}
+}
+
 // fillHandlers sends requests, on fresh connections, until want handlers of
 // route are running, and returns the connections (the callers of the stuck
 // requests). A request that a busy loop has not read yet is not counted.
@@ -249,11 +273,33 @@ func fillHandlers(t *testing.T, addr, route string, sr *stuckRoutes, want int) [
 	return conns
 }
 
-func workersOf(s *celeris.Server) int {
-	if ei := s.EngineInfo(); ei != nil {
-		return ei.Metrics.Workers
+// workersOf returns the number of workers of s's engine, once the engine has
+// published it. startPlain returns on the first 200 of /ping, and an io_uring
+// worker answers it before Listen has assigned e.workers and stored the
+// address (it waits for every ring, then does its start-up reports, then
+// assigns the workers, then the address), so Metrics.Workers read at that
+// moment is 0 although the engine runs its full count (celeris#578 documents
+// the gap). The address is stored after the workers, so a non-nil Addr means
+// the count is final. It waits for both, at most 5 s, and fails the test
+// when the engine has published no worker by then: 0 is never a memlock cap
+// (the engine keeps at least one worker).
+func workersOf(t *testing.T, s *celeris.Server) int {
+	t.Helper()
+	end := time.Now().Add(5 * time.Second)
+	for {
+		published := s.Addr() != nil
+		n := 0
+		if ei := s.EngineInfo(); ei != nil {
+			n = ei.Metrics.Workers
+		}
+		if published && n > 0 {
+			return n
+		}
+		if !time.Now().Before(end) {
+			t.Fatalf("the engine published no workers (address published: %v, %d workers) 5 s after /ping answered", published, n)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	return 0
 }
 
 // TestShutdownTimeoutAbandonLeavesTheNextServerAlone: server 1 has idle
@@ -282,7 +328,7 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 				// Only blue-green starts server 2 while server 1 listens.
 				reuse := mode == "blue-green"
 				s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 500*time.Millisecond, sr, file, reuse) }, addr)
-				workers := workersOf(s1)
+				workers := workersOf(t, s1)
 				idle := dialServed(addr, 150, 2*time.Second)
 				// A known number of handlers inside before the deadline: one per
 				// route, as many as leave a worker free.
@@ -448,11 +494,21 @@ func TestShutdownTimeoutBlueGreenStress(t *testing.T) {
 // them after the Start call has returned, and reports what each late write
 // returned. A buffered response returns nil (the engine finds the connection
 // shut down when the handler returns); no late byte reaches the caller of a
-// stuck request. The handlers are counted as they entered before the
-// deadline (sr.entered), not as the test asked for them: a request served
-// after the return is one late write too many. The file's body starts with a
-// late- marker, so a file response that reaches its caller is seen. A cell
-// with no handler inside did not exercise the case and fails.
+// stuck request. The handlers are counted as they entered (sr.entered), not
+// as the test asked for them. The count "inside" is taken before Shutdown is
+// called (there is no deadline yet), once sr.entered has stayed unchanged for
+// 100 ms. fillHandlers dials again when a handler has not entered within
+// 15 ms, so a request sent before the count can still enter after it, before
+// the deadline: the late write results of a route must be at least inside,
+// and every handler that entered reports one. The count of handlers that
+// entered by the time Start returned is logged, not asserted: a handler a
+// worker had already read may still run after the return, with its writes
+// refused (Abandon in internal/engine/iouring/engine.go), and the log shows
+// whether that happened. What must never happen is a late byte at a caller
+// of any request the test sent, counted or not: that check is exact. The
+// file's body starts with a late- marker, so a file
+// response that reaches its caller is seen. A cell with no handler inside did
+// not exercise the case and fails.
 func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(file, append([]byte("late-file\n"), make([]byte, 300<<10)...), 0o600); err != nil {
@@ -464,11 +520,12 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			sr := newStuckRoutes()
 			t.Cleanup(sr.let)
 			s, done := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 400*time.Millisecond, sr, file, false) }, addr)
-			workers := workersOf(s)
+			workers := workersOf(t, s)
 			// An inline cell holds one worker per route and leaves two free, so
 			// it needs at least three. io_uring gets fewer where RLIMIT_MEMLOCK
-			// funds fewer rings (one at a runner's 8 MiB): there the cell skips,
-			// with the skip on the step's allow-list, and the step "celeris#1573
+			// funds fewer rings (one at a runner's 8 MiB): workersOf has waited
+			// for the engine to publish its count, so a count under 3 here is
+			// the engine's own. The cell then skips, and the step "celeris#1573
 			// late writes with io_uring's workers" runs it with memlock raised
 			// and CELERIS_REQUIRE_IOURING_WORKERS=1, where it may not skip.
 			if !cell.async && workers < 3 {
@@ -477,7 +534,7 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 				cancel()
 				<-done
 				if (cell.eng == celeris.IOUring || cell.eng == celeris.Adaptive) && os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") != "1" {
-					t.Skipf("%s runs %d worker(s) here (RLIMIT_MEMLOCK); the inline cell needs 3: the step \"celeris#1573 late writes with io_uring's workers\" runs it with memlock raised", cell.name, workers)
+					t.Skipf("%s: the engine published %d worker(s) (fewer than the 3 the inline cell needs; RLIMIT_MEMLOCK funds fewer rings when the engine logs \"capped by RLIMIT_MEMLOCK\"): the step \"celeris#1573 late writes with io_uring's workers\" runs it with memlock raised", cell.name, workers)
 				}
 				t.Fatalf("not exercised: %d workers, the inline cell needs 3", workers)
 			}
@@ -491,6 +548,7 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 					stuck = append(stuck, fillHandlers(t, addr, route, sr, 1)...)
 				}
 			}
+			enteredQuiet(sr, 100*time.Millisecond, 5*time.Second)
 			inside := map[string]int{}
 			total := 0
 			for route, w := range wantPer {
@@ -512,6 +570,10 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			if took := time.Since(begin); took > 3*time.Second {
 				t.Errorf("returned after %v", took)
 			}
+			atReturn := map[string]int64{}
+			for _, route := range stuckRouteNames {
+				atReturn[route] = sr.entered[route].Load()
+			}
 			sr.let()
 			var foreign int
 			for _, c := range stuck {
@@ -522,18 +584,22 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 				}
 				_ = c.Close()
 			}
-			// Poll for every late write: a handler that never reports is a failure.
+			// Poll for every late write of every handler that entered (entered is
+			// read inside the loop, as a handler may still enter after the
+			// release): a handler that never reports is a failure.
 			until := time.Now().Add(10 * time.Second)
+			reported := false
 			for time.Now().Before(until) {
 				sr.mu.Lock()
 				all := true
-				for route, n := range inside {
-					if len(sr.late[route]) < n {
+				for _, route := range stuckRouteNames {
+					if int64(len(sr.late[route])) < sr.entered[route].Load() {
 						all = false
 					}
 				}
 				sr.mu.Unlock()
 				if all {
+					reported = true
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -541,12 +607,17 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			sr.mu.Lock()
 			defer sr.mu.Unlock()
 			for _, route := range stuckRouteNames {
-				t.Logf("%s: route %s: %d handlers inside before the deadline, %d entered in all, late write results %v", cell.name, route, inside[route], sr.entered[route].Load(), sr.late[route])
+				t.Logf("%s: route %s: %d handlers inside before Shutdown, %d entered when Start returned, %d entered in all, late write results %v", cell.name, route, inside[route], atReturn[route], sr.entered[route].Load(), sr.late[route])
+			}
+			for _, route := range stuckRouteNames {
+				if entered := sr.entered[route].Load(); !reported && int64(len(sr.late[route])) < entered {
+					t.Errorf("route %s: %d handlers entered, %d late write results after 10 s", route, entered, len(sr.late[route]))
+				}
 			}
 			for route, n := range inside {
 				got := sr.late[route]
-				if len(got) != n {
-					t.Errorf("route %s: %d late write results, want %d (the handlers inside before the deadline)", route, len(got), n)
+				if len(got) < n {
+					t.Errorf("route %s: %d late write results, want at least %d (the handlers inside before Shutdown)", route, len(got), n)
 					continue
 				}
 				// Fixed results: nil for a buffered response, c.File (sendfile
