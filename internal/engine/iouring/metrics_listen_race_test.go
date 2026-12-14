@@ -35,7 +35,7 @@ func TestMetricsDuringListenIsRaceFree(t *testing.T) {
 	}
 	e, err := New(cfg, &asyncChurnHandler{})
 	if err != nil {
-		t.Skipf("iouring engine unavailable: %v", err)
+		skipHost(t, "iouring engine unavailable: %v", err)
 	}
 
 	// started closes after the reader's FIRST call, and the publish loop

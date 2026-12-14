@@ -5,12 +5,12 @@ package cache_test
 import (
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/nativetest"
 	"github.com/goceleris/celeris/middleware/cache"
 	"github.com/goceleris/celeris/middleware/store"
 )
@@ -45,23 +45,18 @@ func (s *neverSetKV) Set(_ context.Context, _ string, _ []byte, _ time.Duration)
 // at once. The longest wait is the one that counts.
 func TestDefaultSetTimeoutBoundsTheLoopHold888(t *testing.T) {
 	kv := &neverSetKV{KV: store.NewMemoryKV(), entered: make(chan struct{}, 1), release: make(chan struct{})}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	s := celeris.New(celeris.Config{Engine: celeris.Epoll, Workers: 2})
-	s.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
-	s.GET("/c", cache.New(cache.Config{Store: kv}), func(c *celeris.Context) error { return c.String(200, "v") })
-	started := make(chan error, 1)
-	go func() { started <- s.StartWithListener(ln) }()
-	t.Cleanup(func() {
-		close(kv.release)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = s.Shutdown(ctx)
-		<-started
-	})
+	// The engine binds 127.0.0.1:0 and holds the port itself, so no other
+	// server can take it before the loops bind (nativetest.StartAddr,
+	// celeris#1653); the helper fails at once on a Start error and hands over
+	// the server's own address once it is bound. Its cleanup stops the server
+	// after the one below has released the held Set.
+	addr := nativetest.StartAddr(t, func(addr string) *celeris.Server {
+		s := celeris.New(celeris.Config{Engine: celeris.Epoll, Workers: 2, Addr: addr})
+		s.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
+		s.GET("/c", cache.New(cache.Config{Store: kv}), func(c *celeris.Context) error { return c.String(200, "v") })
+		return s
+	}, nativetest.Options[*celeris.Server]{}).Addr
+	t.Cleanup(func() { close(kv.release) })
 	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	get := func(path string) (string, time.Duration, error) {
 		began := time.Now()
@@ -72,20 +67,6 @@ func TestDefaultSetTimeoutBoundsTheLoopHold888(t *testing.T) {
 		defer func() { _ = r.Body.Close() }()
 		b, err := io.ReadAll(r.Body)
 		return r.Header.Get("X-Cache") + " " + string(b), time.Since(began), err
-	}
-	// The server is up when /ping answers.
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		if _, _, err := get("/ping"); err == nil {
-			break
-		}
-		select {
-		case err := <-started:
-			t.Fatalf("Start returned %v", err)
-		case <-time.After(20 * time.Millisecond):
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the server did not come up in 30 s")
-		}
 	}
 
 	type result struct {

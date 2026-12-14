@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           # The api/ check type-checks the nested modules too, and apidump
           # builds from the tools module, so their go.sum files key the cache.
           cache-dependency-path: |
@@ -206,7 +206,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       # celeris#1178 (internal/mono): the SKEW CANARY. The package's clock reads one
       # hour away from the wall (and from the process's start) when the test binary is
       # built with -tags celeris_monoskew and run with CELERIS_MONO_SKEW, so a site
@@ -380,12 +380,16 @@ jobs:
           #     "celeris#1577 native Detach-after-writer order, without -race" below runs
           #     them and forbids the skip. Whichever of #1571 and #1583 merges second
           #     removes this entry (with #1583 the order is safe under -race).
+          #   * TestShutdownTimeoutLateWriteRoutes/io_uring and /adaptive (celeris#1573):
+          #     their inline cells need three io_uring workers and the runner's 8 MiB
+          #     funds one; the step "celeris#1573 late writes with io_uring's workers"
+          #     below runs them with memlock raised and forbids the skip.
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -513,11 +517,14 @@ jobs:
           set -o pipefail
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
-          allowed='TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895'
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
+          # The two TestCapWeightIOUring tests need one worker per CPU that is not little
+          # and skip when the runner's memlock does not fund them; the step "capacity
+          # weighting, every engine" runs them with memlock raised and forbids the skip.
+          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
-          # other step enforces them (they are not in the nine above):
+          # other step enforces them (they are not in the thirteen above):
           #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
           #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
           #     rings fit at that soft limit. All five jobs observed on the runner kernel
@@ -543,7 +550,7 @@ jobs:
           echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
           if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
             grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
-            echo "expected no SKIP line other than the nine that other steps enforce and the two host-dependent ones named above (listed above if any),"
+            echo "expected no SKIP line other than the thirteen that other steps enforce and the two host-dependent ones named above (listed above if any),"
             echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
             echo "removed or failed?"
             exit 1
@@ -694,6 +701,134 @@ jobs:
           echo "celeris#1589 tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
           if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
             echo "expected every celeris#1589 test of the root package and internal/portcheck to PASS with no SKIP line"
+            exit 1
+          fi
+      # celeris#1573: TestShutdownTimeoutLateWriteRoutes holds one io_uring worker
+      # per route on its inline cells and leaves two free, so those cells need
+      # at least three workers. The runner's 8 MiB memlock funds one: the root
+      # step above lets them skip by name (its allow-list). Here memlock is
+      # raised and CELERIS_REQUIRE_IOURING_WORKERS=1 turns that skip into a
+      # failure: the test must RUN and PASS once with every one of its six
+      # cells PASS by name and no SKIP line. The forced-order and batch-residue
+      # tests of the abandon at ShutdownTimeout (two workers each, one where
+      # memlock funds one ring, and valid either way, so the root step runs them
+      # too) run beside it, by name, under the same rule.
+      - name: celeris#1573 late writes with io_uring's workers (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          tops='TestShutdownTimeoutLateWriteRoutes|TestShutdownTimeoutNoHandlerAfterAbandon|TestShutdownTimeoutAbandonBatchResidue'
+          go test -race -count=1 -timeout=600s -v -run "^(${tops})\$" ./test/server 2>&1 | tee /tmp/c1573.log
+          want=$(tr '|' '\n' <<<"$tops" | wc -l)
+          passed=$(grep -cE "^--- PASS: (${tops}) \(" /tmp/c1573.log || true)
+          cells=$(grep -cE "^[[:space:]]+--- PASS: TestShutdownTimeoutLateWriteRoutes/(epoll|epoll-async|io_uring|io_uring-async|adaptive|adaptive-async) \(" /tmp/c1573.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1573.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1573.log)
+          echo "celeris#1573 late writes: top-level PASS $passed (want $want), late-write cells PASS $cells (want 6), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$cells" -ne 6 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $tops to PASS, all six cells of TestShutdownTimeoutLateWriteRoutes to PASS by name, and no SKIP line"
+            echo "(a skip is not coverage: did this runner fund fewer than three io_uring workers?)"
+            exit 1
+          fi
+      # celeris#1573: the give-back tests of the shutdown drain and the pause pass
+      # (limiter_giveback_1573_linux_test.go) run an engine of two io_uring workers
+      # with Config.MaxConns set. The runner's 8 MiB memlock funds one worker, so
+      # at the `unit` job's package step they skip at the top level (their names
+      # are in that step's allow-list). Here memlock is raised and
+      # CELERIS_REQUIRE_IOURING_WORKERS=1 turns that skip into a failure: both
+      # tests must RUN and PASS with their four cells PASS by name, every cell
+      # must log one GIVEBACK1573 EXERCISED line (the path it names was reached),
+      # and there must be no SKIP and no FAIL line.
+      - name: celeris#1573 limiter give-back, drain and pause pass (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          tops='TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
+          go test -race -count=1 -timeout=300s -v -run "^(${tops})\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1573gb.log
+          want=$(tr '|' '\n' <<<"$tops" | wc -l)
+          passed=$(grep -cE "^--- PASS: (${tops}) \(" /tmp/c1573gb.log || true)
+          cells=$(grep -cE "^[[:space:]]+--- PASS: (${tops})/(mark-before-registration|mark-after-registration) \(" /tmp/c1573gb.log || true)
+          exercised=$(grep -cF 'GIVEBACK1573 EXERCISED' /tmp/c1573gb.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1573gb.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1573gb.log)
+          echo "celeris#1573 give-back: top-level PASS $passed (want $want), cells PASS $cells (want 4), EXERCISED lines $exercised (want 4), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$cells" -ne 4 ] || [ "$exercised" -ne 4 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $tops to PASS, all four cells (mark-before-registration and mark-after-registration of each) to PASS by name,"
+            echo "four GIVEBACK1573 EXERCISED lines and no SKIP or FAIL line"
+            echo "(a skip is not coverage: did this runner fund fewer than two io_uring workers?)"
+            exit 1
+          fi
+      # celeris#1589 after celeris#1698: the shutdown's linger stage held the worker
+      # with refuseRecv up, and a connection the shutdown drain accepted meanwhile
+      # had its request read and dropped (accepted, then closed with a FIN). The
+      # engine test of that window starts two workers (a config with one is
+      # refused), which the 8 MiB step above funds only as one: it skips the test
+      # by name, and the test runs here with memlock raised and
+      # CELERIS_REQUIRE_IOURING_WORKERS=1 turning an environment skip into a
+      # failure. The test has two arms (subtests: after an Engine.Shutdown, and a
+      # cancelled Listen context alone). The tally wants exactly one top-level RUN
+      # and PASS and no `--- SKIP` line of any kind, subtests included.
+      - name: celeris#1589 shutdown linger accept (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          top='TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589'
+          go test -race -count=1 -timeout=300s -v -run "^${top}\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1589-linger.log
+          ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/c1589-linger.log || true)
+          passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/c1589-linger.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1589-linger.log)
+          echo "celeris#1589 linger accept: top-level RUN $ran PASS $passed (want 1), SKIP lines $skipped (want 0)"
+          if [ "$ran" -ne 1 ] || [ "$passed" -ne 1 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $top to run once and PASS with no SKIP line -- was it renamed or removed, did it skip"
+            echo "(a skip is not coverage), or did this runner fund fewer than two io_uring workers?"
+            exit 1
+          fi
+      # The capacity weighting among the loops of a host with little CPUs
+      # (internal/capweight): every TestCapWeight test of internal/capweight and of
+      # the three engines runs here, memlock raised so that the io_uring workers start,
+      # with CELERIS_REQUIRE_IOURING_WORKERS=1 and CELERIS_REQUIRE_UPSWITCH=1: no SKIP
+      # line of any kind, every top-level test PASS. After every change of the
+      # SO_REUSEPORT group (start, pause, resume, a pause withdrawn half way, a loop's
+      # exit, an adaptive switch both ways) the tests check that the model's index i is
+      # the listener the kernel picks (the mapping test) and that connections are
+      # shared by weight. The io_uring tests skip in the package step above at the
+      # runner's memlock (its allow-list names them).
+      - name: capacity weighting, every engine (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_REQUIRE_IOURING_WORKERS: "1"
+          CELERIS_REQUIRE_UPSWITCH: "1"
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          pkgs="./internal/capweight/ ./internal/engine/epoll/ ./internal/engine/iouring/ ./internal/adaptive/"
+          # shellcheck disable=SC2086  # word-splitting is intentional: one package per arg
+          go test -race -count=1 -timeout=600s -v -run '^TestCapWeight' $pkgs 2>&1 | tee /tmp/capweight.log
+          # shellcheck disable=SC2086
+          want=$(go test -list '^TestCapWeight' $pkgs | grep -cE '^Test')
+          passed=$(grep -cE '^--- PASS: TestCapWeight[A-Za-z0-9_]* \(' /tmp/capweight.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/capweight.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/capweight.log)
+          echo "capacity weighting tests: top-level PASS $passed (want $want), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne "$want" ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected every TestCapWeight test to PASS with no SKIP line"
             exit 1
           fi
       # celeris#543: a transplant's carried bytes (Carryover.Buffered) must be
@@ -1722,7 +1857,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: Root package — shard tests (race, each must PASS by name)
         shell: bash
         env:
@@ -1775,7 +1910,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       # celeris#641: the default engine's own package ran in no CI job. It
       # needs two things the unit job does not give it.
       #
@@ -2090,7 +2225,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       # celeris#656: the three tests that pin the failed-worker listen-socket
       # leak ask for TWO io_uring workers on one port, and RLIMIT_MEMLOCK funds
       # one per 12 MiB (internal/engine/iouring/ring.go minMemlockPerWorker). GitHub
@@ -2236,7 +2371,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       # TestSendZCWindowGuardUnderRace holds the SEND_ZC first-CQE -> NOTIF
       # window open (internal/zcwindow.SetHold, -tags=validation only) while
       # the handler pushes 256 x 64 KiB frames at a steady pace to a client
@@ -2356,7 +2491,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       # The celeris#715 / celeris#685 trials (-tags=validation only; the
       # holds are internal/recvtheft). Each parks the worker that closed a
       # connection A with a recv still able to resolve A's descriptor number
@@ -2680,7 +2815,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: internal/engine/iouring at the base tier (race, tier asserted, skips accounted for)
         shell: bash
         run: |
@@ -2737,7 +2872,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: test/server large-response tests at full size (no race, no coverage)
         shell: bash
         run: |
@@ -2790,6 +2925,100 @@ jobs:
             echo "expected the full-size bodies, not the lean ones -- did lean761() become true here (race or coverage), or did a size change?"
             exit 1
           fi
+  # celeris#1695: the lingering close of an HTTP/1 connection the server ends
+  # after a response, on epoll, io_uring and Adaptive, on both architectures. The
+  # first step runs the 1695 wire tests under the race detector, memlock raised
+  # (they start io_uring engines), and requires each to PASS with no SKIP line.
+  # The control step builds the repro tests with the linger switched off (tag
+  # celeris_nolinger: main plus the handler-close half) and requires each to FAIL
+  # on every engine, and for the reason it exists: a reset that cut the response,
+  # or answered the client's later bytes (a FAIL for another reason, a timeout or
+  # a build error, proves nothing).
+  linger-close:
+    name: Lingering close and its control (./test/server, celeris#1695, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: The 1695 wire tests, race detector, no SKIP
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
+          go test -race -count=1 -timeout=900s -v -run '^(TestLinger[A-Za-z]*1695|TestHandlerConnectionCloseEndsHTTP1H1c1695)$' ./test/server/ > linger.log 2>&1 || true
+          grep -E '^(--- |    --- |ok|FAIL|PASS)' linger.log | head -400 || true
+          tests=$(grep -cE '^--- PASS: Test(Linger[A-Za-z]*|HandlerConnectionCloseEndsHTTP1H1c)1695 ' linger.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL' linger.log || true)
+          skipped=$(grep -cE '^[[:space:]]*--- SKIP' linger.log || true)
+          echo "celeris#1695 wire tests: PASS $tests (want 11), FAIL lines $failed (want 0), SKIP lines $skipped (want 0)"
+          if [ "$tests" -ne 11 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E -B12 '^[[:space:]]*--- (FAIL|SKIP)' linger.log | head -300 || true
+            exit 1
+          fi
+      # The io_uring shutdown's snapshot rule (celeris#1229) on the base tier
+      # (single-shot recv): a head that reaches a conn after the drain's first
+      # pass is not answered, also while a lingering conn keeps the worker
+      # serving (celeris#1695).
+      - name: The shutdown snapshot rule on the io_uring base tier, with the linger
+        shell: bash
+        env:
+          CELERIS_MAX_IOURING_TIER: base
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          go test -race -count=3 -timeout=300s -v -run '^TestShutdownSnapshotIsTakenOnce1229$' ./internal/engine/iouring/ > snapshot.log 2>&1 || true
+          grep -E '^[[:space:]]*(--- |ok|FAIL)|_test.go:[0-9]+:' snapshot.log | head -60 || true
+          passed=$(grep -cE '^--- PASS: TestShutdownSnapshotIsTakenOnce1229 ' snapshot.log || true)
+          bad=$(grep -cE '^[[:space:]]*--- (FAIL|SKIP)' snapshot.log || true)
+          echo "celeris#1229 snapshot on the base tier: PASS $passed (want 3), FAIL or SKIP lines $bad (want 0)"
+          if [ "$passed" -ne 3 ] || [ "$bad" -ne 0 ]; then
+            exit 1
+          fi
+      - name: "Control: without the linger the repro tests fail, for the reason they exist"
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          repros=(TestLingerServerCloseLargeBody1695 TestLingerServerCloseSmallBody1695 TestLingerShutdownMidDownload1695 TestLingerByteBoundWaitsForDelivery1695 TestLingerErrorAnswers1695)
+          run=$(IFS='|'; echo "${repros[*]}")
+          # No -v: a failing test's messages follow its FAIL line, indented under it.
+          if go test -tags celeris_nolinger -count=1 -timeout=600s -run "^(${run})\$" ./test/server/ > control.log 2>&1; then
+            echo "the repro tests passed with the linger switched off: they do not see the truncation"
+            exit 1
+          fi
+          head -400 control.log
+          cat > check.awk <<'AWK'
+          function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
+          {
+            if (inblock) {
+              if (indent($0) <= base) { inblock = 0 } else if ($0 ~ reason) { found = 1 }
+            }
+            if (!seen && index($0, "--- FAIL: " name " ") > 0) { seen = 1; inblock = 1; base = indent($0) }
+          }
+          END { print (!seen ? "missing" : (found ? "ok" : "noreason")) }
+          AWK
+          bad=0
+          for t in "${repros[@]}"; do
+            for e in epoll io_uring adaptive; do
+              # A cut only: a body or stream ended by a reset, or short of its
+              # length by an early end (unexpected EOF). A timeout, or a clean
+              # end, is no reason.
+              got=$(awk -v name="$t/$e" -v reason='(body bytes, then|stream ended with) .*(connection reset|broken pipe|unexpected EOF)|answered with a reset' -f check.awk control.log)
+              echo "control: $t/$e: $got"
+              if [ "$got" != ok ]; then bad=1; fi
+            done
+          done
+          exit $bad
 
   # celeris#809: a 64 MiB HTTP/2 response to golang.org/x/net's http2.Transport took
   # about 16 s on epoll, io_uring and adaptive and 0.07 s on std (fixed by #965).
@@ -2817,7 +3046,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: TestH2XNetLargeResponseVsStd809 (no race, no coverage)
         shell: bash
         run: |
@@ -2858,7 +3087,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: Sweep-due tests under -race (skipping forbidden)
         shell: bash
         run: |
@@ -2872,6 +3101,7 @@ jobs:
             TestLoopWithADetachedConnectionKeepsTheFloor1430
             TestBusyLoopSweepsAtMostOnceAFloorPeriod885
             TestNextDueIsTheEarliestOfWhatTheWalkSees1430
+            TestALoweringMadeDuringTheWalkSurvivesItsStore1636
             TestSweepDue1430
             TestLowerNextDue1430
             TestHooksBringTheNextWalkForward1430
@@ -2906,7 +3136,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       # A skip here is a hole in the matrix, not coverage (celeris#684): the
       # step fails on any `--- SKIP` line (the matrix skips nothing today).
       - name: Conformance matrix (engines × protocols)
@@ -2957,7 +3187,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: Postgres conformance
         shell: bash
         run: |
@@ -3142,7 +3372,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: Build root module
         run: go build ./...
       - name: Build middleware/compress
@@ -3157,6 +3387,135 @@ jobs:
       - name: Build middleware/protobuf
         run: go build ./...
         working-directory: middleware/protobuf
+
+  # celeris#888: a file below a Root or a FileFromDir base is looked up in a way
+  # that a symlink put in the path while the request runs cannot take outside.
+  # The tests change the tree under the requests, some from a hook and some from
+  # a goroutine that exchanges a directory with a symlink without end, so one run
+  # says little: each runs 200 times here, under the race detector. The tally
+  # needs every one of the 200 runs of all seven to PASS and no SKIP line (a
+  # skip is not coverage). The last step prints the cost of each form of the
+  # lookup on this runner, and of whole requests, this branch beside main: the
+  # Root a directory, the Root a symlink, and a relative and an absolute symlink
+  # below it, at depths 1, 3 and 5; it asserts nothing.
+  static-root-swap:
+    name: Static root swaps, 200 runs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: Swap tests, 200 runs each
+        shell: bash
+        run: |
+          set -o pipefail
+          root='TestFileFromDirParentSwappedBeforeOpen888|TestFileFromDirParentSwapStress888'
+          static='TestRoot304SwapBetweenStatAndCheck888|TestRoot304SwapAfterStat888|TestRoot304SwapStress888|TestRootSendSwapStress888|TestRootBrowseSwapStress888'
+          failed=0
+          go test -race -count=200 -timeout=600s -v -run "^(${root})\$" . > swap.log 2>&1 || failed=$((failed + 1))
+          go test -race -count=200 -timeout=600s -v -run "^(${static})\$" ./middleware/static/ >> swap.log 2>&1 || failed=$((failed + 1))
+          passed=$(grep -cE '^--- PASS: Test' swap.log || true)
+          skipped=$(grep -cE '^[[:space:]]*--- SKIP: ' swap.log || true)
+          echo "celeris#888 swap tests: PASS $passed (want 1400), SKIP lines $skipped (want 0), go test runs failed $failed (want 0)"
+          grep -E '^ok|^FAIL' swap.log || true
+          if [ "$passed" -ne 1400 ] || [ "$skipped" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            grep -E -B8 '^[[:space:]]*--- (FAIL|SKIP): ' swap.log | head -200 || true
+            exit 1
+          fi
+      # Which way a request takes to a file behind a symlink that stays inside the
+      # Root: on Linux the kernel follows a relative one and an absolute one is
+      # resolved first; on macOS both are resolved. Neither uses os.Root. One
+      # test per platform, which must have run and passed.
+      - name: The lookup package, and which way a symlink is served
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=120s -v ./internal/rootfs/
+          go test -race -count=1 -timeout=120s -v -run '^TestInRootLinkRoute' ./middleware/static/ 2>&1 | tee route.log
+          grep -qE '^--- PASS: TestInRootLinkRoute(Linux|Darwin)888 ' route.log
+      # The swap tests are worth what they can see. Without RESOLVE_BENEATH the
+      # kernel follows a symlink out of the Root: this builds the package that
+      # way, from a changed copy of one file, and requires the swap tests and the
+      # kernel test to fail, the first saying that something from outside was
+      # served.
+      - name: "Control: without RESOLVE_BENEATH the tests fail"
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -o pipefail
+          src=internal/rootfs/follow_linux.go
+          copy="$RUNNER_TEMP/follow_linux.go"
+          sed 's/^const followed = unix.RESOLVE_BENEATH | /const followed = /' "$src" > "$copy"
+          if cmp -s "$src" "$copy"; then echo "the line to change was not found in $src"; exit 1; fi
+          printf '{"Replace":{"%s":"%s"}}\n' "$PWD/$src" "$copy" > "$RUNNER_TEMP/overlay.json"
+          if go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout=300s -v -run '^(TestRoot304SwapStress888|TestRootSendSwapStress888)$' ./middleware/static/ > control.log 2>&1; then
+            echo "the swap tests passed although links out of the Root were followed"
+            exit 1
+          fi
+          grep -E 'from outside [1-9]|^[[:space:]]*--- FAIL' control.log || true
+          grep -qE 'from outside [1-9]' control.log
+          if go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -timeout=120s -run '^TestKernelRefusesALinkThatLeaves$' ./internal/rootfs/ > kernel.log 2>&1; then
+            echo "the kernel test passed without RESOLVE_BENEATH"
+            exit 1
+          fi
+          grep -q 'want EXDEV' kernel.log
+      # Printed, not asserted. The whole requests run for this branch and for
+      # main's static.go and context_response.go built into the same tree, turn
+      # and turn about, three rounds; the table is also the job's summary.
+      - name: Cost of the lookups, and of whole requests beside main (printed, not asserted)
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -run '^$' -bench BenchmarkForms -benchtime 100ms -count 3 -timeout=300s ./internal/rootfs/
+          go test -c -o "$RUNNER_TEMP/branch.test" ./middleware/static/
+          arms=branch
+          main="$RUNNER_TEMP/main"
+          mkdir -p "$main"
+          git fetch --quiet --no-tags --depth=1 origin main
+          git show FETCH_HEAD:middleware/static/static.go > "$main/static.go"
+          git show FETCH_HEAD:context_response.go > "$main/context_response.go"
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}\n' "$PWD/middleware/static/static.go" "$main/static.go" "$PWD/context_response.go" "$main/context_response.go" > "$main/overlay.json"
+          if go test -overlay "$main/overlay.json" -c -o "$RUNNER_TEMP/main.test" ./middleware/static/; then
+            arms="main branch"
+          else
+            echo "main's two files do not build in this tree: no main arm"
+          fi
+          : > "$RUNNER_TEMP/rows.txt"
+          uname -mr
+          for round in 1 2 3; do
+            echo "round $round"
+            for arm in $arms; do
+              (cd middleware/static && "$RUNNER_TEMP/$arm.test" -test.run '^$' -test.bench BenchmarkStaticRootDepth888 -test.benchtime 100ms -test.benchmem) | sed "s/^Benchmark/$arm Benchmark/" | tee -a "$RUNNER_TEMP/rows.txt"
+            done
+          done
+          python3 - "$RUNNER_TEMP/rows.txt" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import re, statistics, sys
+
+          rows = {}
+          for line in open(sys.argv[1]):
+              m = re.match(r"(main|branch) BenchmarkStaticRootDepth888/(\S+?)(?:-\d+)?\s+\d+\s+([\d.]+) ns/op", line)
+              if m:
+                  rows.setdefault(m.group(2), {}).setdefault(m.group(1), []).append(float(m.group(3)) / 1000)
+          print("| request, us, median of 3 | main | this branch | branch / main |")
+          print("|---|---|---|---|")
+          for name, arms in rows.items():
+              b = statistics.median(arms["branch"])
+              if "main" in arms:
+                  a = statistics.median(arms["main"])
+                  print(f"| {name} | {a:.2f} | {b:.2f} | {b / a:.2f} |")
+              else:
+                  print(f"| {name} | | {b:.2f} | |")
+          if not rows:
+              sys.exit("no benchmark rows were read")
+          EOF
 
   # Windows is a development/testing target: the drivers (redis, postgres,
   # memcached) and the nine middleware stores built on them compile there and
@@ -3179,7 +3538,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: Build root module
         run: go build ./...
       # The whole module: packages whose files are all Linux-only (the engines,
@@ -3221,9 +3580,15 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
       - name: Fallback and driver tests
         shell: bash
+        env:
+          # The connloss cells of driver/postgres append the block of every hang
+          # they print to this file (celeris#1673); the next step adds it to the
+          # job summary. Written with a forward slash after runner.temp so that the
+          # Go test binary and the bash step below name the file in the same form.
+          CELERIS_CONNLOSS_BLOCKS: ${{ runner.temp }}/connloss-blocks.txt
         run: |
           set -o pipefail
           # The race detector needs cgo, which windows-latest's runner has no C
@@ -3253,6 +3618,32 @@ jobs:
             echo "expected no FAIL, no SKIP and every required test PASS -- a skip is not coverage"
             exit 1
           fi
+      # celeris#888: the lookup below a directory is os.Root here, and Windows
+      # has directory junctions of its own. The deterministic swap tests move a
+      # directory under a request from a hook.
+      - name: File lookup below a Root (celeris#888)
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout=300s -v ./internal/rootfs/
+          go test -count=1 -timeout=300s -v -run '^(TestFileFromDirParentSwappedBeforeOpen888|TestServeOpenFileChecksTheOpenDescriptor888)$' .
+          go test -count=1 -timeout=300s -v -run '^(TestRoot304SwapBetweenStatAndCheck888|TestRoot304SwapAfterStat888|TestInRootLinkRoute(Darwin|Other)888)$' ./middleware/static/ 2>&1 | tee route.log
+          grep -qE '^--- PASS: TestInRootLinkRoute(Darwin|Other)888 ' route.log
+      - name: Connloss hang blocks (job summary)
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/connloss-blocks.txt"
+          if [ -s "$f" ]; then
+            {
+              echo '### connloss hang blocks'
+              echo
+              echo '```'
+              head -c 900000 "$f"
+              echo
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   vulncheck:
     name: Vulnerability Check
@@ -3264,9 +3655,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The scan reports the toolchain it runs with, so this job pins the same
-          # version as the module floor (go.mod, 1.27.4); the jobs that read the
-          # floor with go-version-file resolve it too.
-          go-version: "1.27.4"
+          # version as every other job. That can be a later patch release than
+          # the module floor (the `go` directive of go.mod).
+          go-version: "1.27.5"
       # govulncheck is a `tool` of the separate .github/tools module, so the
       # version that runs is the one its go.mod names and its go.sum hashes
       # (Dependabot bumps it), not whatever @latest resolves to on the day.

@@ -3,12 +3,12 @@ package timeout
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/internal/ctxkit"
+	"github.com/goceleris/celeris/internal/safefmt"
 )
 
 var chanPool = sync.Pool{New: func() any { return make(chan error, 1) }}
@@ -199,7 +199,7 @@ func preemptiveHandler(
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					done <- celeris.NewHTTPError(500, fmt.Sprintf("panic: %v", r))
+					done <- celeris.NewHTTPError(500, "panic: "+safefmt.Sprint(r))
 				}
 			}()
 			done <- c.Next()
