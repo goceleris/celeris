@@ -82,9 +82,14 @@ func second1575Scenario(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if mode == "correct" {
+		// The detached goroutine's writes reached the client: a refused write
+		// would also end with no race report.
+		if string(body) != "goroutine" {
+			t.Fatalf("body %q, want %q", body, "goroutine")
+		}
 		select {
 		case <-returned:
 		case <-time.After(10 * time.Second):
@@ -130,6 +135,12 @@ func TestSecondGoroutineWhileTheHandlerRunsIsARace1575(t *testing.T) {
 	}
 	if !strings.Contains(out, "WARNING: DATA RACE") {
 		t.Fatalf("the misuse child failed without a data race report; output:\n%s", out)
+	}
+	// Any race would satisfy the check above: the report must name the
+	// Context (today (*Context).StreamWriter, read by the goroutine and
+	// written by the handler).
+	if !strings.Contains(out, "celeris.(*Context)") {
+		t.Fatalf("the data race report does not name celeris.(*Context); output:\n%s", out)
 	}
 }
 
