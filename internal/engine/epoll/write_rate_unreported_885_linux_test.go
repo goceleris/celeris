@@ -34,11 +34,18 @@ func TestParkedConnOfAStackThatReportsNoAckedBytesIsJudgedByTheFlushClock885(t *
 	r := parked885(t, resource.Config{ReadTimeout: time.Hour, IdleTimeout: time.Hour, WriteTimeout: wt})
 	r.l.ackedProbe = zeroAcked885
 	start := time.Now()
+	// The flush clock was last restarted inside the final handleWritable below.
+	// lastEdge is taken before each of those calls, so a scheduling pause after
+	// it can only make the lower bound's interval longer than the real one;
+	// stopped is taken after the loop, so the upper bound is measured from no
+	// earlier than the real clock start.
+	lastEdge := time.Now()
 	for time.Since(start) < 5*wt {
 		time.Sleep(100 * time.Millisecond)
 		if r.read(64<<10) == 0 {
 			t.Fatalf("apparatus: the peer read nothing")
 		}
+		lastEdge = time.Now()
 		r.l.handleWritable(r.cs)
 		r.l.checkTimeouts()
 		if !r.open() {
@@ -51,7 +58,7 @@ func TestParkedConnOfAStackThatReportsNoAckedBytesIsJudgedByTheFlushClock885(t *
 		time.Sleep(25 * time.Millisecond)
 		r.l.checkTimeouts()
 		if !r.open() {
-			if gone := time.Since(stopped); gone < wt-100*time.Millisecond || gone > wt+300*time.Millisecond {
+			if gone := time.Since(lastEdge); gone < wt-100*time.Millisecond || time.Since(stopped) > wt+300*time.Millisecond {
 				t.Errorf("a peer that stopped was reaped %v after its last byte, want about one WriteTimeout (%v): the flush clock's", gone.Round(time.Millisecond), wt)
 			}
 			return
@@ -116,6 +123,12 @@ func TestParkedConnIsRateGovernedOnceTheStackReportsAckedBytes885(t *testing.T) 
 // 600 ms: reaped between one and two windows in, by the flush clock.
 func TestParkedConnOfAStackThatReportsNoAckedBytesAndATakesNothingIsReaped885(t *testing.T) {
 	const wt = 600 * time.Millisecond
+	// The flush clock starts inside parked885 (armEpollOut). begun is taken
+	// before it, so a scheduling pause can only make the interval measured for
+	// the lower bound longer than the real one (never an early reap); start is
+	// taken after it, so the upper bound is measured from no earlier than the
+	// real clock start and a pause cannot push it over.
+	begun := time.Now()
 	r := parked885(t, resource.Config{ReadTimeout: -1, IdleTimeout: -1, WriteTimeout: wt})
 	r.l.ackedProbe = zeroAcked885
 	start := time.Now()
@@ -123,7 +136,7 @@ func TestParkedConnOfAStackThatReportsNoAckedBytesAndATakesNothingIsReaped885(t 
 		time.Sleep(25 * time.Millisecond)
 		r.l.checkTimeouts()
 		if !r.open() {
-			if gone := time.Since(start); gone < wt || gone > 2*wt {
+			if gone := time.Since(begun); gone < wt || time.Since(start) > 2*wt {
 				t.Errorf("reaped %v in, want between one and two windows (%v)", gone.Round(time.Millisecond), wt)
 			}
 			return

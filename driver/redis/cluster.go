@@ -47,7 +47,11 @@ type ClusterConfig struct {
 	// Username is the ACL user (Redis 6+).
 	Username string
 
-	PoolSize         int
+	PoolSize int
+	// MaxIdlePerWorker bounds each worker's idle list on every node's client
+	// ([Config].MaxIdlePerWorker). Zero or a negative value leaves the
+	// default: unlike [WithMaxIdlePerWorker], a negative value here does not
+	// lift the cap.
 	MaxIdlePerWorker int
 	// DialTimeout bounds each new node connection's TCP connect and, separately,
 	// its handshake; default 5s. See [Config].DialTimeout.
@@ -842,6 +846,10 @@ func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn 
 		if err == nil {
 			return nil
 		}
+		if n := c.rerouteRefused(slot, node, err); n != nil {
+			node = n
+			continue
+		}
 		var rerr *RedisError
 		if !errors.As(err, &rerr) {
 			// Non-Redis error (network, etc.) on a replica: fall back to
@@ -883,7 +891,7 @@ func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn 
 					}
 				}
 			}
-			return err
+			return c.settle(err)
 		}
 		if rerr.Prefix == "MOVED" {
 			addr := parseRedirectAddr(rerr.Msg)
@@ -918,11 +926,76 @@ func (c *ClusterClient) doWithRetryCmd(ctx context.Context, key, cmd string, fn 
 			if nerr != nil {
 				return err
 			}
-			return c.doASK(ctx, n.client, fn)
+			return c.settle(c.doASK(ctx, n.client, fn))
 		}
 		return err
 	}
 	return ErrClusterMaxRedirects
+}
+
+// rerouteRefused is the node a command goes to when the Client of its node
+// refused it (acquireRefused) while the ClusterClient is open. A topology
+// refresh installs the new slot map and then closes the Clients of the nodes
+// that left the topology (applyTopology), so a command that chose such a node
+// just before finds its pool closed. The command was never sent, so it goes
+// where the slot map the refresh installed routes it, as after a MOVED; in
+// doWithRetryCmd the attempt counts as a redirect. It returns nil when err is
+// not such a refusal, when the ClusterClient is closed, or when there is no
+// other node. It is out of line and called only on error branches.
+//
+//go:noinline
+func (c *ClusterClient) rerouteRefused(slot uint16, node *clusterNode, err error) *clusterNode {
+	if !c.refusedOpen(err) {
+		return nil
+	}
+	n := c.route(slot)
+	if n == nil || n == node {
+		n = c.anyNode()
+	}
+	if n == node {
+		return nil
+	}
+	return n
+}
+
+// rerouteRefusedAny is rerouteRefused for a command with no key, which goes to
+// any node.
+//
+//go:noinline
+func (c *ClusterClient) rerouteRefusedAny(node *clusterNode, err error) *clusterNode {
+	if !c.refusedOpen(err) {
+		return nil
+	}
+	if n := c.anyNode(); n != node {
+		return n
+	}
+	return nil
+}
+
+// settle is the error a command of an open ClusterClient returns when its
+// Client refused it (acquireRefused) and it was not retried, or was retried and
+// refused again (a second refresh closed that node too): the inner pool's own
+// error (refusedCause), which does not match ErrClosed. While the ClusterClient
+// is open, ErrClosed would tell the caller that the client it holds is closed.
+// Any other error, and every error once the ClusterClient is closed, is
+// returned as it is. It is out of line and called only on error branches.
+//
+//go:noinline
+func (c *ClusterClient) settle(err error) error {
+	if err != nil && c.refusedOpen(err) {
+		return refusedCause(err)
+	}
+	return err
+}
+
+// refusedOpen reports whether err is a refusal of an inner Client
+// (acquireRefused) while the ClusterClient is open, so that the command can go
+// to another node. It is out of line: the pipeline's result scan calls it only
+// for a command that failed.
+//
+//go:noinline
+func (c *ClusterClient) refusedOpen(err error) bool {
+	return !c.closed.Load() && acquireRefused(err)
 }
 
 // doASK pins a connection, sends ASKING, then re-executes fn on the same
@@ -967,7 +1040,14 @@ func (c *ClusterClient) Ping(ctx context.Context) error {
 	if node == nil {
 		return errors.New("celeris-redis: no cluster nodes available")
 	}
-	return node.client.Ping(ctx)
+	err := node.client.Ping(ctx)
+	if err != nil {
+		if n := c.rerouteRefusedAny(node, err); n != nil {
+			err = n.client.Ping(ctx)
+		}
+		err = c.settle(err)
+	}
+	return err
 }
 
 func (c *ClusterClient) Get(ctx context.Context, key string) (string, error) {
@@ -1265,7 +1345,14 @@ func (c *ClusterClient) Publish(ctx context.Context, channel, message string) (i
 	if node == nil {
 		return 0, errors.New("celeris-redis: no cluster nodes available")
 	}
-	return node.client.Publish(ctx, channel, message)
+	n, err := node.client.Publish(ctx, channel, message)
+	if err != nil {
+		if next := c.rerouteRefusedAny(node, err); next != nil {
+			n, err = next.client.Publish(ctx, channel, message)
+		}
+		err = c.settle(err)
+	}
+	return n, err
 }
 
 // Subscribe opens a pub/sub connection on any cluster node and subscribes to
@@ -1298,7 +1385,7 @@ func (c *ClusterClient) Subscribe(ctx context.Context, channels ...string) (*Pub
 	}
 	ps, err := c.openPubSub(ctx, node.client, "")
 	if err != nil {
-		return nil, err
+		return nil, c.settle(err)
 	}
 	if len(channels) == 0 {
 		return ps, nil
@@ -1357,7 +1444,7 @@ func (c *ClusterClient) SSubscribe(ctx context.Context, channels ...string) (*Pu
 	}
 	ps, err := c.openPubSub(ctx, node.client, channels[0])
 	if err != nil {
-		return nil, err
+		return nil, c.settle(err)
 	}
 	return ps.firstControl(ps.SSubscribe(ctx, channels...))
 }
@@ -1384,7 +1471,14 @@ func (c *ClusterClient) Do(ctx context.Context, args ...any) (*Value, error) {
 		if node == nil {
 			return nil, errors.New("celeris-redis: no cluster nodes available")
 		}
-		return node.client.Do(ctx, args...)
+		v, err := node.client.Do(ctx, args...)
+		if err != nil {
+			if n := c.rerouteRefusedAny(node, err); n != nil {
+				v, err = n.client.Do(ctx, args...)
+			}
+			err = c.settle(err)
+		}
+		return v, err
 	}
 	key := argify(args[1])
 	cmd := argify(args[0])
@@ -1399,7 +1493,10 @@ func (c *ClusterClient) Do(ctx context.Context, args ...any) (*Value, error) {
 
 // ForEachNode calls fn on every node's Client. Used for cluster-wide
 // operations like FLUSHDB or DBSIZE. The ctx argument is kept for API
-// symmetry; cancellation is not honored.
+// symmetry; cancellation is not honored. Each Client passed to fn belongs to
+// one node: an error from it that matches ErrClosed means that node's client
+// was closed (a topology change removed or replaced it), not the ClusterClient
+// you hold; call ForEachNode again.
 func (c *ClusterClient) ForEachNode(_ context.Context, fn func(*Client) error) error {
 	c.mu.RLock()
 	nodes := make([]*clusterNode, 0, len(c.nodes))
@@ -1591,11 +1688,16 @@ func (cp *ClusterPipeline) execRound(ctx context.Context, cmds []clusterPipeCmd,
 		if errs[i] == nil {
 			continue
 		}
+		// A command whose node's Client refused the batch, because a topology
+		// refresh closed it (see rerouteRefused), was never sent: it is retried
+		// with the MOVED ones, and the retry round routes it by the slot map
+		// that refresh installed.
+		refused := cp.cluster.refusedOpen(errs[i])
 		var rerr *RedisError
-		if !errors.As(errs[i], &rerr) {
+		if !refused && !errors.As(errs[i], &rerr) {
 			continue
 		}
-		if rerr.Prefix == "MOVED" {
+		if refused || rerr.Prefix == "MOVED" {
 			errs[i] = nil
 			retryCmds = append(retryCmds, clusterPipeCmd{
 				slot:    cp.cmds[i].slot,
@@ -1619,7 +1721,7 @@ func (cp *ClusterPipeline) execRound(ctx context.Context, cmds []clusterPipeCmd,
 			// the single-command doASK pattern above).
 			conn, aerr := n.client.pool.acquireCmd(ctx, -1)
 			if aerr != nil {
-				errs[i] = aerr
+				errs[i] = cp.cluster.settle(aerr)
 				continue
 			}
 			req, askErr := conn.exec(ctx, "ASKING")
@@ -1648,6 +1750,14 @@ func (cp *ClusterPipeline) execRound(ctx context.Context, cmds []clusterPipeCmd,
 
 	if len(retryCmds) > 0 {
 		cp.execRound(ctx, retryCmds, results, errs, true)
+		// A retried command refused again (a second refresh closed its new
+		// node too) returns the inner pool's error, not ErrClosed, while the
+		// ClusterClient is open.
+		for _, rc := range retryCmds {
+			if errs[rc.origIdx] != nil {
+				errs[rc.origIdx] = cp.cluster.settle(errs[rc.origIdx])
+			}
+		}
 	}
 }
 

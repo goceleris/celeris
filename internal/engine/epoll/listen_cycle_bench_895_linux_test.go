@@ -30,7 +30,10 @@ func BenchmarkListenCycle895(b *testing.B) {
 			Resources: resource.Resources{Workers: 2},
 		}, respondingHandler{})
 		if err != nil {
-			b.Skipf("New: %v", err)
+			// epoll.New fails on config validation only: a failure here is a
+			// Config the benchmark got wrong, not a host without the engine
+			// (celeris#890 item 95).
+			b.Fatalf("New: %v", err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)

@@ -116,7 +116,11 @@ type Server struct {
 	// io_uring the drain runs in Listen, which returns only after its
 	// workers have closed their connections and joined async dispatch, so
 	// every handler they run has returned; see Shutdown for what that does
-	// not cover. On std, Listen returns when Serve does, as soon as
+	// not cover. When the shutdown's ctx is done first, Listen has not
+	// returned, a handler is still running, and nothing waits for it:
+	// abandoned is closed (abandonListen) and the Start* call returns while
+	// Listen finishes in its own goroutine, and closes listenDone, when the
+	// handler returns. On std, Listen returns when Serve does, as soon as
 	// Engine.Shutdown has closed the listener, at the start of its drain;
 	// Shutdown waits here only after its own Engine.Shutdown call, which is
 	// that drain, has returned. On adaptive, Engine.Shutdown waits for the
@@ -141,6 +145,14 @@ type Server struct {
 	// routesRegistered is set the first time handle() runs. Use() panics if
 	// it sees this true (see Use godoc for rationale).
 	routesRegistered bool
+
+	// abandoned is closed, once (abandonOnce), by a shutdown whose ctx ended
+	// before Listen had returned: the Start* call that is waiting for Listen
+	// stops waiting and returns, once the hooks have run (see listen).
+	// publishEngine makes it together with listenDone. Declared last, cold, so
+	// that no field the request path reads moves.
+	abandoned   chan struct{}
+	abandonOnce sync.Once
 }
 
 // New creates a Server with the given configuration.
@@ -193,10 +205,11 @@ func (s *Server) loadEngine() engine.Engine {
 // ones, and a middleware that serves its own paths, such as swagger, pprof,
 // debug, healthcheck, the metrics endpoint or static, answers them with no
 // route registered for them. Group and route middleware do not run for an
-// unmatched request. Under [Config.AsyncHandlers] an unmatched request is
-// dispatched like a route inheriting that default, one decision for all
-// unmatched requests ([Config.AsyncHandlers] says when a blocking one still
-// runs inline). A middleware that serves its own paths answers them
+// unmatched request. Under [Config.AsyncHandlers], and on a server with an
+// [Route.Async] route, an unmatched request runs inline until a run of its
+// chain blocks, then async, one decision for all unmatched requests
+// ([Config.AsyncHandlers] says when a blocking one still runs inline). A
+// middleware that serves its own paths answers them
 // for every client its AuthFunc admits: pprof's and debug's default admits a
 // loopback peer, which behind a reverse proxy on the same host is every
 // client, and the metrics endpoint has no AuthFunc by default.
@@ -222,7 +235,10 @@ func (s *Server) Pre(middleware ...HandlerFunc) *Server {
 
 // Handle registers a handler for the given HTTP method and path pattern.
 // Use this for non-standard methods (e.g., WebDAV PROPFIND) or when the
-// method is determined at runtime.
+// method is determined at runtime. It panics when the pattern has a repeated
+// slash or a catch-all that is not a whole last segment, or a parameter at a
+// position where a route of the same method has one under another name; see the
+// Routing section of the package documentation.
 func (s *Server) Handle(method, path string, handlers ...HandlerFunc) *Route {
 	return s.handle(method, path, handlers...)
 }
@@ -279,8 +295,13 @@ func (s *Server) OPTIONS(path string, handlers ...HandlerFunc) *Route {
 }
 
 // Any registers a handler for all HTTP methods, returning the [Route] for each.
+// A pattern that cannot be registered for one of the methods (see
+// [Server.Handle]) panics before any method is registered.
 func (s *Server) Any(path string, handlers ...HandlerFunc) []*Route {
 	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+	for _, method := range methods {
+		s.router.checkRoute(method, path)
+	}
 	routes := make([]*Route, len(methods))
 	for i, method := range methods {
 		routes[i] = s.handle(method, path, handlers...)
@@ -352,6 +373,9 @@ func (s *Server) OnShutdown(fn func(ctx context.Context)) *Server {
 // not served, and a path to one, or to a symlink that leads to one, is a 404
 // whether or not it exists; the exact segment ".well-known" is served. There is
 // no opt-out here: use middleware/static with Dotfiles: static.DotfilesAllow.
+// A request for a directory (the prefix itself, "/assets/", included) is a 404,
+// whether or not it holds an index.html: Static serves no index file and no
+// listing, which middleware/static does (Config.Index, Config.Browse).
 //
 //	s.Static("/assets", "./public")
 func (s *Server) Static(prefix, root string) *Route {
@@ -498,10 +522,32 @@ func (s *Server) Start() error {
 // wait on each other.
 func (s *Server) listen(parent context.Context, eng engine.Engine) error {
 	defer s.waitDirectShutdown()
-	defer close(s.listenDone)
 	ctx, cancel := s.listenContext(parent)
 	defer cancel()
-	return eng.Listen(ctx)
+	listenDone, abandoned := s.listenDone, s.abandoned
+	result := make(chan error, 1)
+	go func() {
+		err := eng.Listen(ctx)
+		cancel()
+		close(listenDone)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-abandoned:
+		// The shutdown that stopped the server gave up waiting for Listen at
+		// its deadline (abandonListen): a handler was still running, and no
+		// handler can be stopped. Listen returns when it ends, in the
+		// goroutine above, which nothing waits for. A Listen that returned
+		// at the same instant keeps its result.
+		select {
+		case err := <-result:
+			return err
+		default:
+			return nil
+		}
+	}
 }
 
 // waitDirectShutdown waits for the first direct Shutdown call to return, if
@@ -520,6 +566,7 @@ func (s *Server) waitDirectShutdown() {
 // listenDone channel its Listen will close.
 func (s *Server) publishEngine(eng engine.Engine) {
 	s.listenDone = make(chan struct{})
+	s.abandoned = make(chan struct{})
 	s.engineRef.Store(&eng)
 }
 
@@ -581,13 +628,37 @@ func (s *Server) cancelListen() {
 // registration order with the provided context. The CPUMonitor owned by the
 // Server is closed as part of shutdown.
 //
+// On epoll, io_uring and adaptive, each listener empties its accept queue once
+// before the shutdown closes it (celeris#1589): the connections the kernel had
+// queued on it are accepted and served (their responses say Connection:
+// close) instead of being reset by the close. The drain does not wait for
+// arrivals to stop: it takes at most as many connections as the queue held
+// when it began, and none past [Config.MaxConns] (what is still queued at the
+// limit is reset by the close, as the limit refuses it), then the listener
+// closes at once and leaves the port's
+// SO_REUSEPORT group, so from then on a new connection goes to another server
+// that shares the address ([Config.ReusePort]) or, with none, is refused. So
+// when a new process shares the address, new connections are not refused
+// across the restart; but a request already on its way on a kept-alive
+// connection when the server closes that connection gets no answer and must be
+// sent again, as with any HTTP/1.1 server (celeris#1591), and a handshake
+// still in progress when a listener closes is reset. The Linux kernel setting
+// net.ipv4.tcp_migrate_req (Linux 5.14 and later; a system setting of the
+// host, not a celeris option) hands such a handshake to another listener of
+// the group instead.
+//
 // On every engine Shutdown waits for that drain, bounded by ctx: it runs the
-// hooks, and returns, only once the Listen call of the Start* entry point has
-// returned. If ctx is done first, the hooks still run, with ctx, and Shutdown
-// returns ctx's error (on epoll, io_uring and adaptive a drain that ctx's
-// deadline ends can finish at that same instant, and Shutdown then returns nil:
-// nil at the deadline does not mean nothing was cut, celeris#1225). Because it
-// waits for the requests in flight, a handler
+// hooks, and returns, once the Listen call of the Start* entry point has
+// returned, or when ctx is done, whichever comes first. If ctx is done first
+// (its deadline passed, or it was cancelled), the hooks still run, with ctx,
+// which is done, and Shutdown returns ctx's error (on epoll, io_uring and
+// adaptive a drain that ctx's deadline ends can finish at that same instant,
+// and Shutdown then returns nil: nil at the deadline does not mean nothing was
+// cut, celeris#1225). A handler that is still running keeps running: no engine
+// can stop one. The Start* call that the server was started with returns after
+// the hooks; see [Config.ShutdownTimeout] for what the engines guarantee from
+// then on, which they do once per server, however many times Shutdown is called.
+// Because it waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
 // call it from another goroutine (celeris#703). The Start* call that the
 // server was started with returns only after Shutdown has returned.
@@ -630,8 +701,14 @@ func (s *Server) cancelListen() {
 //
 // The listen context published by the Start* entry points is cancelled AFTER
 // the engine's graceful phase, never before: on std, Engine.Shutdown IS the
-// drain. Listen's own ctx.Done branch drains too, and a cancel of
-// StartWithContext's context reaches it first; since celeris#753 the drain
+// drain. Listen's own ctx.Done branch drains too (an engine whose Listen is
+// cancelled without Shutdown, a Listen caller's own cancel; the native
+// engines' listeners then close at once, with no drain of their accept
+// queues); a cancel of
+// StartWithContext's context goes through Server.Shutdown like a direct call,
+// which cancels Listen's context after the graceful phase (celeris#1589:
+// before, the cancel reached Listen first, and the native engines closed
+// their listeners on what the kernel had queued); since celeris#753 the drain
 // keeps the deadline of every Engine.Shutdown call whichever call started it,
 // where Listen's used to win the drain's sync.Once with no budget at all. On
 // std the shortest budget governs: a call whose own ctx is still live when
@@ -815,8 +892,14 @@ func (s *Server) shutdown(ctx context.Context) error {
 	// for Listen, never for the Start call. The Start call waits for the
 	// watcher, and for a direct Shutdown, only after Listen has returned and
 	// listenDone is closed (see listen).
-	if werr := s.waitListen(ctx); err == nil {
-		err = werr
+	if werr := s.waitListen(ctx); werr != nil {
+		// ctx ended with Listen still running: stop waiting for it, release
+		// what can be released without a handler's help, and let the Start*
+		// call return once the hooks below have run.
+		s.abandonListen(eng)
+		if err == nil {
+			err = werr
+		}
 	}
 	s.closeCPUMonitor()
 	s.gc.restore()
@@ -827,6 +910,31 @@ func (s *Server) shutdown(ctx context.Context) error {
 		}()
 	}
 	return err
+}
+
+// abandonListen is what a shutdown does when its ctx is done and Listen has
+// not returned: the engine releases its listeners and connections without
+// waiting for the handlers still running (engine.Abandoner), then the Start*
+// call is let go, which waits for the hooks as it does after any shutdown. Safe
+// to call more than once: the engine is asked once (abandonOnce).
+func (s *Server) abandonListen(eng engine.Engine) {
+	select {
+	case <-s.listenDone:
+		return // Listen returned while ctx ended: nothing is left running
+	default:
+	}
+	if s.abandoned == nil {
+		return
+	}
+	// Once per server, the engine's part included: a second direct Shutdown
+	// finds nothing more to release, and an engine must not be asked again after
+	// its descriptors have been closed and reissued.
+	s.abandonOnce.Do(func() {
+		if a, ok := eng.(engine.Abandoner); ok {
+			a.Abandon()
+		}
+		close(s.abandoned)
+	})
 }
 
 // waitListen waits for listenDone, bounded by ctx, and returns ctx's error if
@@ -1122,6 +1230,12 @@ func (s *Server) logger() *slog.Logger {
 func (s *Server) prepareWithListener(ln net.Listener) (engine.Engine, error) {
 	eng, err := s.doPrepare(func(cfg *resource.Config) {
 		cfg.Listener = ln
+		// celeris#1589: a listener InheritListener returned, still listening on
+		// its own address, is a hand-off from a process that still listens
+		// there: its address is shared on purpose for this start.
+		if sharedByHandOff(ln) {
+			cfg.ReusePort = true
+		}
 	})
 	// celeris#737: the caller handed ln over and may not close it, so a start
 	// that fails before any engine runs closes it here. Otherwise it stays
@@ -1285,10 +1399,25 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // This enables zero-downtime restarts via socket inheritance (e.g., passing
 // the listener FD to a child process via environment variable).
 //
+// Which listeners: the std engine serves any [net.Listener], wrappers
+// included, so a listener from [crypto/tls.NewListener] gives HTTPS. The
+// epoll, io_uring and adaptive engines (adaptive is the default on Linux)
+// serve the raw TCP socket only, and accept only a *[net.TCPListener], the
+// type [net.Listen] and [net.FileListener] return for TCP: they take its
+// address and never call its Accept. Any other type (a TLS listener, a
+// connection limit or PROXY protocol wrapper, a type that embeds
+// *net.TCPListener, a unix socket) is refused before the server starts, with
+// an error that names the type, and the listener is closed. Socket options set
+// on a *net.TCPListener are not carried over to the engine's own sockets.
+//
 // Listener ownership: on the std engine, the supplied listener is used
 // directly. On the native engines (epoll, io_uring), the address is
 // extracted from ln and the listener is closed so the engine workers can
 // rebind their own SO_REUSEPORT sockets bound to the same (host, port).
+// On epoll, io_uring and adaptive the given listener is closed and the engine
+// binds its own sockets, so for a moment the port is unbound and another
+// socket can take it; [Config.Addr] avoids this, since the engine then holds
+// its own port with no such moment.
 // In both cases, the caller must not Accept on or close the supplied
 // listener after calling this function. If the server fails to start before
 // its engine runs (a configuration error or an engine that cannot be
@@ -1298,9 +1427,19 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 //
 // On the adaptive engine (the default on Linux) the listener goes to whichever
 // sub-engine starts, and a later switch binds the second sub-engine to that
-// same address; ln must therefore be a TCP listener, and the server keeps
-// serving on ln's port across the switch. [Config.Addr] is ignored in favour
-// of ln's address.
+// same address, so the server keeps serving on ln's port across the switch.
+// [Config.Addr] is ignored in favour of ln's address.
+//
+// On the native engines the address is checked after ln is closed, as for
+// [Server.Start]: when another socket still listens on it, the start fails
+// with [ErrAddrInUse] unless [Config.ReusePort] is set. A listener from
+// [InheritListener] is the exception: it is a hand-off, and its address is
+// shared on purpose for the first start on it, while it is a listening socket
+// on that address. Any other listener does not share the address by itself.
+// A listener whose socket is still open elsewhere (a copy the handing process
+// kept, or one [net.TCPListener.File] made) cannot be served by the native
+// engines: the start fails with [ErrAddrInUse] and an error that says so; the
+// descriptor hand-off of [InheritListener] works on the std engine only.
 //
 // As with [Server.Start], when [Server.Shutdown] stops it, StartWithListener
 // returns only after that Shutdown call has returned, hooks included.
@@ -1319,7 +1458,10 @@ func (s *Server) StartWithListener(ln net.Listener) error {
 // down gracefully using [Config.ShutdownTimeout], and this call returns once
 // that shutdown, including the [Server.OnShutdown] hooks, has finished; so it
 // does when a direct [Server.Shutdown] stops it. A hook must therefore not
-// wait for this call to return; see [Server.OnShutdown].
+// wait for this call to return; see [Server.OnShutdown]. As with
+// [Server.StartWithContext], it returns at the shutdown's deadline, plus the
+// time the hooks take, on every engine, whether or not a handler is still
+// running.
 func (s *Server) StartWithListenerAndContext(ctx context.Context, ln net.Listener) error {
 	eng, err := s.prepareWithListener(ln)
 	if err != nil {
@@ -1340,8 +1482,8 @@ func (s *Server) StartWithListenerAndContext(ctx context.Context, ln net.Listene
 //
 // celeris#673: the watcher used to choose between ctx.Done() and listenDone
 // in a single select and to return without shutting down when it got
-// listenDone. The context handed to Listen is derived from ctx, so a cancel
-// also makes Listen return and close listenDone. When the watcher had not yet
+// listenDone. The context handed to Listen was derived from ctx, so a cancel
+// also made Listen return and close listenDone. When the watcher had not yet
 // reached its select by then, both cases were ready and select picked one at
 // random: half the time Shutdown never ran, so the OnShutdown hooks were
 // skipped, the CPU monitor's descriptor stayed open and the settle re-opener
@@ -1354,13 +1496,17 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 30 * time.Second
 	}
-	listenDone := s.listenDone
+	listenDone, abandoned := s.listenDone, s.abandoned
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 		case <-listenDone:
+		case <-abandoned:
+			// A direct Shutdown gave up waiting for Listen at its deadline
+			// (the Start call returns, and waits for this goroutine): ctx is
+			// live, or the cancel that came later finds the shutdown claimed.
 		}
 		// Shut down if the caller cancelled, whichever case woke us, unless
 		// the caller has already called Server.Shutdown: running it a second
@@ -1386,10 +1532,15 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 		close(claimed)
 	}()
 
-	// The listen context is derived from the caller's ctx: cancelling ctx
-	// still stops Listen, and a direct Server.Shutdown (without cancelling
-	// ctx) can stop it too. listen closes listenDone when Listen returns.
-	err := s.listen(ctx, eng)
+	// The listen context keeps ctx's values but not its cancel (celeris#1589):
+	// a cancel of ctx stops Listen through the watcher's Server.Shutdown,
+	// which cancels Listen's context only after the engine's graceful phase
+	// has begun, as a direct Server.Shutdown does. On the native engines a
+	// listener empties its accept queue before it closes only after an
+	// Engine.Shutdown; a cancel that reached the loops first closed it on
+	// whatever the kernel had queued, which StartWithContext's graceful stop
+	// must not do. listen closes listenDone when Listen returns.
+	err := s.listen(context.WithoutCancel(ctx), eng)
 	<-watcherDone
 	return err
 }
@@ -1397,6 +1548,17 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 // InheritListener returns a [net.Listener] from the file descriptor in the
 // named environment variable. Returns nil, nil if the variable is not set.
 // Used for zero-downtime restart patterns.
+//
+// The descriptor hand-off works on the std engine, which serves the inherited
+// socket itself. The epoll, io_uring and adaptive engines close the listener
+// they are given and bind sockets of their own, which cannot share a port with
+// a socket that stays open in the process that handed it over; on them
+// [Server.StartWithListener] refuses such a listener with an error that says
+// so, and a restart starts the new process with [Config.ReusePort] while the
+// old one serves, then stops the old one. A server started on the returned
+// listener through [Server.StartWithListener] treats its address as shared on
+// purpose for that one start, without [Config.ReusePort], while the
+// descriptor is a listening socket on exactly that address.
 func InheritListener(envVar string) (net.Listener, error) {
 	fdStr := os.Getenv(envVar)
 	if fdStr == "" {
@@ -1411,7 +1573,12 @@ func InheritListener(envVar string) (net.Listener, error) {
 		return nil, fmt.Errorf("celeris: invalid fd %d", fd)
 	}
 	defer func() { _ = f.Close() }()
-	return net.FileListener(f)
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return nil, err
+	}
+	recordInherited(ln)
+	return ln, nil
 }
 
 // StartWithContext starts the server with the given context for lifecycle management.
@@ -1420,6 +1587,11 @@ func InheritListener(envVar string) (net.Listener, error) {
 // shutdown, including the [Server.OnShutdown] hooks, has finished; so it does
 // when a direct [Server.Shutdown] stops it. A hook must therefore not wait for
 // StartWithContext to return; see [Server.OnShutdown].
+//
+// On every engine it returns at the deadline of that shutdown, plus the time
+// the hooks take, with a handler still running or not: a handler is not stopped, but the
+// listener is released and the connections are shut down; see
+// [Config.ShutdownTimeout] for what a handler that outlives it can still touch.
 //
 // Returns ErrAlreadyStarted if called more than once. May also return
 // configuration validation errors or engine initialization errors.

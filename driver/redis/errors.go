@@ -3,6 +3,9 @@ package redis
 import (
 	"errors"
 	"fmt"
+
+	"github.com/goceleris/celeris/driver/internal/async"
+	"github.com/goceleris/celeris/driver/internal/eventloop"
 )
 
 // ErrNil is returned by commands whose reply is a null bulk — e.g. GET on a
@@ -73,6 +76,30 @@ func (e *RedisError) Is(target error) bool {
 		return e.Prefix == "WRONGTYPE"
 	}
 	return false
+}
+
+// acquireRefused reports whether err is innerAcquireErr's translation: the pool
+// of the Client a command ran on was closed, or its dial met the event loop
+// that Client released. The refusal comes before anything is written, so the
+// command was never sent. A ClusterClient or SentinelClient that is still open
+// meets it when it closed that inner Client itself under the command: a
+// topology refresh closes the Clients of the nodes that left the topology
+// (applyTopology), and a failover closes the old master's Client
+// (handleSwitchMaster). A bare ErrClosed (a conn closed under a command that
+// may have been sent) is not a refusal.
+func acquireRefused(err error) bool {
+	return errors.Is(err, ErrClosed) && (errors.Is(err, async.ErrPoolClosed) || errors.Is(err, eventloop.ErrLoopClosed))
+}
+
+// refusedCause is the error an open ClusterClient or SentinelClient returns for
+// an acquireRefused error it does not retry: the inner pool's or event loop's
+// own error, without the ErrClosed wrap. ErrClosed means that the client the
+// caller holds was closed, and that client is open.
+func refusedCause(err error) error {
+	if errors.Is(err, async.ErrPoolClosed) {
+		return async.ErrPoolClosed
+	}
+	return eventloop.ErrLoopClosed
 }
 
 // parseError splits a RESP simple/blob error body ("PREFIX message...") into

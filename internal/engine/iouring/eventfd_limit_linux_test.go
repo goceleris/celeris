@@ -44,7 +44,7 @@ func TestLimitRefusesToStartWithoutAWakeEventfd(t *testing.T) {
 			Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
 		}, newCarry543Handler())
 		if err != nil {
-			t.Skipf("iouring engine unavailable: %v", err)
+			skipHost(t, "iouring engine unavailable: %v", err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), wait)
 		defer cancel()

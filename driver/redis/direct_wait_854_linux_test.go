@@ -3,8 +3,10 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -12,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // celeris#854, direct-mode pipeline wait. Each test names the mode it runs
@@ -204,18 +208,26 @@ func TestDirectWaitSilentServerHitsTheDeadline854(t *testing.T) {
 			f.fault.Store(int32(waitFaultSilent))
 			before := directWaitSnapshot()
 			var err error
-			var el time.Duration
+			var el, early time.Duration
 			withWatchdog(t, 5*time.Second, func() {
+				// t0 before the context: the deadline is at or after t0+dline,
+				// so a pause of the runner between the two lines cannot shorten
+				// el (it did by 2.5 ms in CI job 147787777337).
+				t0 := time.Now()
 				ctx, cancel := context.WithTimeout(context.Background(), dline)
 				defer cancel()
-				t0 := time.Now()
+				dl, _ := ctx.Deadline()
 				err = waitExec(ctx, cl, 3)
 				el = time.Since(t0)
+				early = time.Until(dl) // > 0: the Exec returned before the deadline
 			})
 			d := directWaitSnapshot().since(before)
 			t.Logf("mode=%s: err=%v after %v, %+v", m.name, err, el, d)
 			if err == nil || !isDeadlineErr(err) {
 				t.Fatalf("err = %v, want a deadline error", err)
+			}
+			if early > 0 {
+				t.Errorf("returned %v before the ctx deadline", early)
 			}
 			if el < dline-2*time.Millisecond || el > upper {
 				t.Errorf("returned after %v, want %v .. %v", el, dline, upper)
@@ -290,20 +302,111 @@ func TestDirectWaitNoDeadlineStallDoesNotHoldTheThread854(t *testing.T) {
 	}
 }
 
+// threadCPU is the CPU time of the calling OS thread (RUSAGE_THREAD). With the
+// goroutine locked to its thread it is the goroutine's own CPU: the fake
+// server, the GC workers and the race runtime run on other threads.
+func threadCPU() (time.Duration, error) {
+	var ru unix.Rusage
+	if err := unix.Getrusage(unix.RUSAGE_THREAD, &ru); err != nil {
+		return 0, err
+	}
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano()), nil
+}
+
+// settledGoroutines is runtime.NumGoroutine once no withWatchdog helper is
+// alive: execN returns when its helper closes done, in a defer, so right after
+// execN the helper can still be counted and a baseline read then is one high.
+func settledGoroutines(t *testing.T) int {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n := runtime.Stack(buf, true)
+		if !bytes.Contains(buf[:n], []byte("redis.withWatchdog.func")) {
+			return runtime.NumGoroutine()
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a withWatchdog helper is still running 2 s after it returned")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// openFDs counts this process's open descriptors.
+func openFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ents)
+}
+
+// The waiting thread's CPU time for one failed Exec is bounded against its wall
+// time el: at most directWaitSpinFactor * directWaitSpinWorst * (10 ms + el/2),
+// which is 0.871 * (10 ms + el/2) = 8.71 ms + 0.4355 * el.
+//
+// The measured worst case, directWaitSpinWorst = 0.1742: this test alone,
+// -race -cover -count=200, on GitHub-hosted ubuntu-latest (Intel Xeon 6975P-C)
+// and ubuntu-24.04-arm (Neoverse-N2), 1,000 rows each, all passing (run
+// 48113272951, 8 Dec 2026). The highest thread CPU was 2.148 ms in 4.667 ms of
+// wall time (arm64, fin-mid), 0.1742 of 10 ms + el/2; the highest on x86-64
+// was 0.0347, 0.397 ms in 2.898 ms (fin-before-reply). The p99 thread CPU was
+// 0.313 ms (x86-64) and 0.428 ms (arm64).
+// The factor, directWaitSpinFactor = 5: the row below (22.2 ms in 42.4 ms)
+// passes only with a factor of at least about 4.1 (4.08), and a spin through
+// the 20 ms poll budget fails only with a factor of at most about 5.7 (5.74),
+// so 5 sits inside both.
+//
+// A wait that is not a spin makes a few syscalls per chunk of reply
+// (awaitDirectReplies), so its own CPU does not grow with the wall time. The
+// bound still grows with the wall time because a virtual machine charges the
+// time its vCPU was taken away to the guest thread that was running: in a
+// loaded container a wait that polled twice was charged 22.2 ms in 42.4 ms
+// (0.82 of this bound). A flat bound of 5 * 2.148 ms would fail that row.
+//
+// A spin burns CPU at the rate of the wall time (thread CPU = el), so it
+// fails once it lasts more than about 15.4 ms. A spin through the 20 ms poll
+// budget reads 1.15 of the bound; one to the 4 s deadline reads 2.28, and it
+// also fails the 1 s time bound.
+const (
+	directWaitSpinWorst  = 0.1742
+	directWaitSpinFactor = 5
+)
+
+// directWaitSpinLimit is the waiting thread's CPU bound for a wait of el.
+func directWaitSpinLimit(el time.Duration) time.Duration {
+	return time.Duration(directWaitSpinFactor * directWaitSpinWorst * float64(10*time.Millisecond+el/2))
+}
+
 // TestDirectWaitFINAndRSTMidReply854: a server that closes with a FIN or an
-// RST before or in the middle of a reply fails the Exec quickly, without a
-// hang and without a spin: few waits, few slice expiries, little CPU.
+// RST before or in the middle of a reply fails the Exec with that error
+// (io.EOF or ECONNRESET), quickly, without a spin and without leaving a
+// goroutine or a descriptor behind. The test forces no ordering between the
+// close and the client's first peek: a client that is late to its first peek
+// finds the FIN or RST already queued and never waits in poll(2), and a
+// thread scheduled late can use up the poll budget and hand off. Which wait
+// ran is the kernel's timing, so the counters are printed on every row, and
+// only their upper bound, which holds in either ordering, is asserted here.
+//
+// Two spin checks, one for each kind of spin:
+//   - the counters catch a spin that polls: a zero-timeout poll(2) loop counts
+//     a slice expiry per call, far over one per ms, even when it stops at the
+//     FIN or RST;
+//   - the CPU bound catches a spin that does not count: one that ignores the
+//     fault and burns CPU until the 20 ms poll budget or the deadline.
 func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		fault waitFault
-		gap   time.Duration
+		name    string
+		fault   waitFault
+		gap     time.Duration
+		wantErr error
 	}{
-		{"fin-mid", waitFaultFINMid, 0},
-		{"fin-mid-gap", waitFaultFINMid, 2 * time.Millisecond},
-		{"rst-mid", waitFaultRSTMid, 0},
-		{"rst-mid-gap", waitFaultRSTMid, 2 * time.Millisecond},
-		{"fin-before-reply", waitFaultFINPre, 0},
+		{"fin-mid", waitFaultFINMid, 0, io.EOF},
+		{"fin-mid-gap", waitFaultFINMid, 2 * time.Millisecond, io.EOF},
+		{"rst-mid", waitFaultRSTMid, 0, syscall.ECONNRESET},
+		{"rst-mid-gap", waitFaultRSTMid, 2 * time.Millisecond, syscall.ECONNRESET},
+		{"fin-before-reply", waitFaultFINPre, 0, io.EOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startWaitFake(t)
@@ -311,6 +414,7 @@ func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 			cl := newWaitClient(t, f.addr(), 8)
 			setDirectWaitForTest(t, directWaitBlock)
 			execN(t, cl, 2, 10)
+			fds0, gs0 := openFDs(t), settledGoroutines(t)
 			f.fault.Store(int32(tc.fault))
 			if tc.gap > 0 {
 				f.setChunks(tc.gap, 4096)
@@ -318,37 +422,61 @@ func TestDirectWaitFINAndRSTMidReply854(t *testing.T) {
 			before := directWaitSnapshot()
 			cpu0 := cpuTime()
 			var err error
-			var el time.Duration
+			var el, tcpu time.Duration
+			var c0err, c1err error
 			withWatchdog(t, 5*time.Second, func() {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
 				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 				defer cancel()
+				var c0, c1 time.Duration
+				c0, c0err = threadCPU()
 				t0 := time.Now()
 				err = waitExec(ctx, cl, 10)
 				el = time.Since(t0)
+				c1, c1err = threadCPU()
+				tcpu = c1 - c0
 			})
 			cpu := cpuTime() - cpu0
+			if cerr := errors.Join(c0err, c1err); cerr != nil {
+				t.Fatalf("getrusage(RUSAGE_THREAD): %v", cerr)
+			}
 			d := directWaitSnapshot().since(before)
-			t.Logf("%s: err=%v after %v, cpu %v, %+v", tc.name, err, el, cpu, d)
+			t.Logf("%s: err=%v after %v, thread cpu %v, process cpu %v, %+v", tc.name, err, el, tcpu, cpu, d)
 			if err == nil {
 				t.Fatal("Exec succeeded on a truncated reply")
 			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("err = %v, want %v", err, tc.wantErr)
+			}
 			if el > time.Second {
 				t.Errorf("took %v to fail", el)
-			}
-			if d.Blocks < 1 {
-				t.Errorf("blocks = %d, want the wait in poll(2)", d.Blocks)
 			}
 			// A slice lasts 1 ms, so a thread that waits expires at most once per
 			// ms of elapsed time; a spin would expire far more often.
 			if d.Blocks > 6 || d.SliceExpiries > uint64(el/time.Millisecond)+4 {
 				t.Errorf("spin: %+v in %v", d, el)
 			}
-			if cpu > 150*time.Millisecond {
-				t.Errorf("cpu = %v for one failed Exec", cpu)
+			if limit := directWaitSpinLimit(el); tcpu > limit {
+				t.Errorf("spin: the waiting thread used %v of CPU in %v (limit %v)", tcpu, el, limit)
 			}
 			f.fault.Store(int32(waitFaultNone))
 			f.setChunks(0)
-			execN(t, cl, 2, 10)
+			execN(t, cl, 2, 10) // the failed conn is gone; a new one serves
+			// The failed conn and its server side are closed and the new conn
+			// took their place: the same descriptors and goroutines as before.
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				fds, gs := openFDs(t), runtime.NumGoroutine()
+				if fds <= fds0 && gs <= gs0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("left behind: %d descriptors (was %d), %d goroutines (was %d)", fds, fds0, gs, gs0)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 		})
 	}
 }

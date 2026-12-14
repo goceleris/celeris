@@ -660,6 +660,16 @@ type connState struct {
 	// terminal CQE with nothing outstanding (0) are each observable —
 	// see Worker.recvArm (celeris#586). Worker-thread-only.
 	recvOutstanding int8
+
+	// The lingering close (celeris#1695, linger_close_1695.go): linger is its
+	// state (lingerNone, lingerOwed, lingerActive, lingerDone), lingerBytes what
+	// it has discarded, lingerDue the end of its 500 ms once the send queue is
+	// empty. Worker-thread-only; reset on release. Declared last, in what was
+	// the struct's tail padding (linger, lingerBytes) and one word after it: no
+	// field moved (TestConnStateLingerFieldsAreLast1695).
+	linger      uint8
+	lingerBytes uint32
+	lingerDue   int64
 }
 
 var connStatePool = sync.Pool{
@@ -829,6 +839,9 @@ func releaseConnState(cs *connState) {
 	cs.recvArmed = false
 	cs.cancelMissed = false
 	cs.recvOutstanding = 0
+	cs.linger = lingerNone
+	cs.lingerBytes = 0
+	cs.lingerDue = 0
 	cs.fd = 0
 	cs.liveIdx = -1
 	connStatePool.Put(cs)

@@ -27,6 +27,7 @@ var (
 	_ engine.Engine           = (*Engine)(nil)
 	_ engine.SwitchFreezer    = (*Engine)(nil)
 	_ engine.AcceptController = (*Engine)(nil)
+	_ engine.Abandoner        = (*Engine)(nil)
 )
 
 // Engine is an adaptive meta-engine that switches between io_uring and epoll.
@@ -77,6 +78,24 @@ type Engine struct {
 	mu        sync.Mutex
 	switchMu  sync.Mutex // protects evaluate + performSwitch coordination
 	slotsMu   sync.Mutex // leaf: guards the primary/secondary slots against Metrics; see the field comment on primary
+	// abandoned, standbyMu and standbys (celeris#1573). standbys holds every
+	// lazy standby buildAndStartStandby has built, recorded BEFORE its Listen
+	// goroutine starts, so that Abandon reaches a standby a switch is still
+	// starting (not yet in a slot: the switch publishes it only after it has
+	// bound). standbyMu is a leaf of its own, NOT slotsMu: a switch that waits
+	// behind slotsMu to publish (a Metrics poll, a test) must not hold up the
+	// record that precedes its Listen. abandoned goes up FIRST in Abandon, before
+	// any lock; buildAndStartStandby reads it without a lock before it builds
+	// (a cheap early exit) and again under standbyMu where it records, and that
+	// second read decides: Abandon stores the flag and then takes standbyMu to
+	// read the list, the record takes standbyMu and then reads the flag, so a
+	// record that read the flag down finished before Abandon took the lock, and
+	// Abandon's list holds the standby; one that read it up starts nothing. A
+	// standby that bound after the flag is reported as stopped, not published.
+	// Cold: read and written by Abandon and by a standby's build only.
+	abandoned atomic.Bool
+	standbyMu sync.Mutex
+	standbys  []engine.Engine
 	frozen    atomic.Bool
 	logger    *slog.Logger
 
@@ -184,6 +203,10 @@ type Engine struct {
 	// was written for the episode in progress (one line per episode, not one per
 	// recommendation). Cleared once a switch finds headroom.
 	limitDeferLogged atomic.Bool
+
+	// refused is New's address check's refusal (celeris#1589), returned by
+	// Listen before the start engine binds anything; nil otherwise.
+	refused error
 }
 
 // ioUringViable reports whether io_uring is worth running at all on this host:
@@ -395,6 +418,11 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		logger = slog.Default()
 	}
 	var hold *os.File
+	// exclusiveHold: New holds the port with the exclusive hold, which refuses
+	// every later probe, so the start engine need not check again
+	// (celeris#1589).
+	exclusiveHold := false
+	var refused error
 	defer func() {
 		if hold != nil {
 			_ = hold.Close()
@@ -408,7 +436,25 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		}
 		cfg.Addr = lnAddr
 	case cfg.Addr != "":
+		// celeris#1589: refuse an address another socket already listens
+		// on, once, here, before the hold is taken (a probe cannot bind
+		// beside the exclusive hold, nor the hold beside a probe), unless
+		// the config shares it on purpose. Never at a switch or a resume.
+		// The refusal is returned by Listen, before the start engine binds:
+		// an address conflict surfaces from Listen, as it did when the start
+		// engine's bind reported it, and as it does on epoll and io_uring. No
+		// hold is taken, and the address is left as given.
+		unlock := func() {}
+		if !cfg.ReusePort {
+			u, err := checkAddr(cfg.Addr)
+			if err != nil {
+				refused = err
+				break
+			}
+			unlock = u
+		}
 		resolved, h, exclusive, err := holdPort(cfg.Addr)
+		unlock()
 		if err != nil {
 			// The address is left as given, as it was when net.Listen could
 			// not bind it either (see holdPort). The start engine binds that
@@ -424,6 +470,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 				"addr", resolved)
 		}
 		cfg.Addr, hold = resolved, h
+		exclusiveHold = exclusive
 	}
 
 	// probe.Probe() reads kernel version + io_uring setup feature bits WITHOUT
@@ -455,9 +502,36 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// with SO_REUSEPORT (see epoll/iouring createListenSocket). The only
 	// listener shape adaptive genuinely cannot serve is a non-TCP one, and
 	// reusePortAddr above rejects that at New() rather than at switch time.
+	//
+	// The caller's ReusePort turns the capacity weighting off for both
+	// sub-engines: the group may hold other processes' listeners. Read before
+	// the lines below set ReusePort for the adaptive engine's own reasons,
+	// which resource.Config.CapacityWeighted does not count.
+	if cfg.ReusePort {
+		cfg.DisableCapacityWeighting = true
+	}
 	startCfg := cfg
 	standbyCfg := cfg
 	standbyCfg.Listener = nil
+	// celeris#1589: the sub-engines never check the address themselves. New
+	// has checked it above, and a sub-engine that probed would find the other
+	// one's listeners at a switch and refuse to start. The one exception is a
+	// start engine given a pre-bound Listener: New took no hold and ran no
+	// check for it, and the start engine's Listen closes the listener first,
+	// then checks as a standalone engine does, with the caller's ReusePort.
+	//
+	// The other exception closes the gap of a shared hold (or none): taken
+	// beside the TIME_WAIT ends of a listener without SO_REUSEPORT, the hold
+	// has SO_REUSEADDR and does not refuse another server's probe, so a second
+	// server could pass its check between this New and this engine's Listen.
+	// There the start engine checks again in its Listen, under the process's
+	// lock of the port and right before its loops bind (a probe binds beside
+	// the shared hold, so the hold never trips it): another server that
+	// started listening since New is found then, and this start is refused.
+	standbyCfg.ReusePort = true
+	if cfg.Listener == nil && (exclusiveHold || cfg.ReusePort) {
+		startCfg.ReusePort = true
+	}
 
 	// Constructors for each slot. The standby's constructor is stored on the
 	// Engine and only invoked on the first switch. The io_uring constructor
@@ -486,6 +560,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		logger:    logger,
 		startType: startType,
 		limiter:   lim,
+		refused:   refused,
 	}
 
 	var startEngine engine.Engine
@@ -595,6 +670,9 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// and the incoming engine's are not up yet (celeris#886 item 19). A hold
 	// that is a never-listening SO_REUSEPORT socket takes no connection.
 	defer e.releasePortHold()
+	if e.refused != nil {
+		return e.refused
+	}
 
 	innerCtx, innerCancel := context.WithCancel(ctx)
 	defer innerCancel()
@@ -798,6 +876,13 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		return nil, fmt.Errorf("cannot build standby before Listen has started")
 	}
 
+	// celeris#1573: after an Abandon nothing is built (the early exit, without a
+	// lock; the check that decides is the one under standbyMu below, before the
+	// standby's Listen starts).
+	if e.abandoned.Load() {
+		return nil, fmt.Errorf("%s standby not built: the engine was abandoned", wantType.String())
+	}
+
 	built, err := e.buildStandby()
 	if err != nil {
 		return nil, fmt.Errorf("build %s standby: %w", wantType.String(), err)
@@ -818,6 +903,16 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		}
 	}()
 	wg := e.listenWG
+	// celeris#1573: record the standby for Abandon BEFORE its Listen starts, and
+	// start nothing once Abandon has run (standbyMu orders the two: either
+	// Abandon sees this standby and abandons it, or this sees the flag).
+	e.standbyMu.Lock()
+	if e.abandoned.Load() {
+		e.standbyMu.Unlock()
+		return nil, fmt.Errorf("%s standby not started: the engine was abandoned", wantType.String())
+	}
+	e.standbys = append(e.standbys, built)
+	e.standbyMu.Unlock()
 	listenErr := make(chan error, 1)
 	wg.Go(func() {
 		lerr := built.Listen(ctx)
@@ -852,6 +947,12 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 			return nil, fmt.Errorf("%s standby failed to bind within 5s", wantType.String())
 		case <-tick.C:
 		}
+	}
+	// After the bind (celeris#1573): an Abandon that ran meanwhile has abandoned
+	// this standby (it was recorded before its Listen started), so it is not
+	// published and no switch goes on to it.
+	if e.abandoned.Load() {
+		return nil, fmt.Errorf("%s standby stopped after it bound: the engine was abandoned", wantType.String())
 	}
 	started = true
 	e.standbyCancels = append(e.standbyCancels, cancel)
@@ -1182,6 +1283,33 @@ func beginPause(eng engine.Engine) {
 func (e *Engine) maybeThawLocked() {
 	if e.userFreezes.Load() == 0 && e.driverFDs.Load() == 0 && e.cooldownFreezes.Load() == 0 {
 		e.frozen.Store(false)
+	}
+}
+
+// Abandon implements engine.Abandoner: the shutdown has run out of time with
+// handlers still running. It abandons both sub-engines, reading the two slots
+// under slotsMu, the leaf that never waits behind a switch, and every standby a
+// switch has started (recorded under standbyMu before its Listen starts, so one
+// that is still binding and not yet in a slot is reached too, celeris#1573), and
+// releases the port hold, so that the address can be bound at once. From then on
+// a switch builds and starts no standby. It never waits for Listen or a
+// handler. Idempotent.
+func (e *Engine) Abandon() {
+	// First, before any lock (see the field comment on abandoned).
+	e.abandoned.Store(true)
+	e.releasePortHold()
+	e.slotsMu.Lock()
+	primary, secondary := e.primary, e.secondary
+	e.slotsMu.Unlock()
+	e.standbyMu.Lock()
+	subs := make([]engine.Engine, 0, 2+len(e.standbys))
+	subs = append(subs, primary, secondary)
+	subs = append(subs, e.standbys...)
+	e.standbyMu.Unlock()
+	for _, sub := range subs {
+		if a, ok := sub.(engine.Abandoner); ok {
+			a.Abandon()
+		}
 	}
 }
 
