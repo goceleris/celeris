@@ -19,8 +19,12 @@ import (
 // message that says so: Save, Destroy and Regenerate before they change
 // anything, the others after the snapshot's own data has been written; a Delete
 // of a key it does not hold changes nothing and does not panic. To change the
-// session, do it before the handler returns, or through Detach. The values in
-// the data are shared, not cloned (celeris#1575).
+// session, do it before the handler returns, or through Detach. The change is
+// written to the snapshot's map before the panic, and a Copy may be read by
+// several goroutines: another reader can see it, or the runtime can stop the
+// process with "concurrent map read and map write" (misuse only). The values in
+// the data (maps, slices, pointers stored with Set) are shared with the live
+// session, not cloned (celeris#1575).
 func init() {
 	ctxkit.RegisterCopySnapshot(reflect.TypeFor[*Session](), func(v any) any {
 		return snapshotSession(v.(*Session))

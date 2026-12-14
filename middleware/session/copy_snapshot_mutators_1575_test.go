@@ -76,6 +76,8 @@ func TestEveryMutatorPanicsOnACopiedSession1575(t *testing.T) {
 		{"Destroy", func(s *Session) { _ = s.Destroy() }, true, intact},
 		{"Regenerate", func(s *Session) { _ = s.Regenerate() }, true, intact},
 		{"DeleteOfAnAbsentKey", func(s *Session) { s.Delete("absent") }, false, intact},
+		// The reserved key returns before anything is written: no panic, no change.
+		{"SetOfTheReservedKey", func(s *Session) { s.Set(absExpKey, 1) }, false, intact},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

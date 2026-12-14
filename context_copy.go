@@ -74,7 +74,12 @@ type RequestCopy struct {
 // that would change it panics (after the snapshot's own data has been written,
 // or before, for Save, Destroy and Regenerate; a Delete of a key it does not
 // hold changes nothing and does not panic), and the live session is never
-// affected. Change the session before the handler returns, or Detach.
+// affected. The change is written to the snapshot's map before the panic, and a
+// copy may be read by several goroutines, so another reader can see it or the
+// runtime can stop the process with "concurrent map read and map write"
+// (misuse only). The snapshot's map is its own, but the values in it (maps,
+// slices, pointers stored with Set) are shared with the live session, not
+// cloned. Change the session before the handler returns, or Detach.
 // A value you pool yourself and store with Set is held as the same pointer: do
 // not give it back to your pool while a copy that holds it can still be read.
 //

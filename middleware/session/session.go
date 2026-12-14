@@ -654,8 +654,13 @@ func (s *Session) Reset() error {
 // anything; Set, SetIdleTimeout, Clear and Reset (and so Delete of a key the
 // snapshot holds) after the snapshot's own data has been written, which is
 // never saved; a Delete of a key the snapshot does not hold changes nothing and
-// does not panic. To change the session, do it before the handler returns, or
-// through Detach.
+// does not panic. A change on the snapshot writes its map before it panics, and
+// a Copy may be read by several goroutines: another reader can see that write,
+// or the runtime can stop the process with "concurrent map read and map write"
+// (misuse only). The snapshot's map is its own, but the values in it (maps,
+// slices and pointers stored with Set) are shared with the live session, not
+// cloned. To change the session, do it before the handler returns, or through
+// Detach.
 func FromContext(c *celeris.Context) *Session {
 	v, ok := c.Get(ContextKey)
 	if !ok {
