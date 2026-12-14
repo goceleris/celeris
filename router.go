@@ -446,7 +446,7 @@ func (r *router) promoteRoute(fullPath string) {
 }
 
 // promoteRouteImmediate promotes an adaptive route after a single
-// unambiguously-blocking inline run (> adaptiveBlockingThreshold for a route,
+// blocking-length inline run (> adaptiveBlockingThreshold for a route,
 // > unmatchedImmediateThreshold for the unmatched key), skipping the
 // adaptivePromoteStreak hysteresis. The fast streak is cleared so a burst of
 // prior fast runs cannot settle the route once the promotion TTL expires and it

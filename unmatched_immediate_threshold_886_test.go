@@ -17,10 +17,10 @@ import (
 // streak, adaptivePromoteStreak (8) consecutive runs. A route's key keeps 2 ms.
 //
 // The runs are served through HandleStream, the way an engine does, and timed
-// by the chain's own sleep, as in the other 886 tests: handler.go reads the
-// wall clock directly, so there is no clock to step. A sleep is a lower bound
-// (Sleep returns after at least d), which makes every "promotes" assertion
-// hold on any runner. The "does not promote" assertions need the run to stay
+// by the chain's own hold, as in the other 886 tests: handler.go reads the
+// wall clock directly, so there is no clock to step. A hold is a lower bound
+// (a sleep returns after at least d, a spin after d), which makes every
+// "promotes" assertion hold on any runner. The "does not promote" assertions need the run to stay
 // under 10 ms, which a stalled runner can spoil, so the chain measures its own
 // sleeps and an attempt in which one came near the bar is thrown away and
 // repeated on a fresh server (the 852 fast phase does the same); it fails
@@ -40,7 +40,46 @@ type holdRig886 struct {
 	// routeLongest is the longest sleep of GET /r measured among those meant
 	// to stay under the route's 2 ms bar (a hold under 2 ms), in ns.
 	routeLongest atomic.Int64
+	// holdSum is the sum of the sleeps and spins the chain measured on paths
+	// under holdPrefix886 since the rig was built, in ns. holdSumBar, when not
+	// 0, is the sum above which stretched() refuses the attempt: see
+	// guardHoldSum.
+	holdSum    atomic.Int64
+	holdSumBar atomic.Int64
 }
+
+// spinOrSleep886 holds the calling handler for d and returns how long it measured.
+// A hold under 2 ms spins, one of 2 ms or more sleeps. A sleep this short is
+// not reliable on a loaded runner: on the Coverage job (-race, coverage) a
+// 0.7 ms sleep ran 2.5 to 5.4 ms in six attempts in a row, because it wakes
+// through the timer and the netpoller and then waits for a CPU. A spin keeps
+// its CPU, so the run is as long as asked, and one that is much longer needs a
+// real stall, which the stretched guard sees and discards.
+func spinOrSleep886(d time.Duration) time.Duration {
+	start := time.Now()
+	if d < 2*time.Millisecond {
+		for time.Since(start) < d {
+		}
+	} else {
+		time.Sleep(d)
+	}
+	return time.Since(start)
+}
+
+// guardHoldSum makes stretched() refuse an attempt in which the chain's holds
+// add up to more than 8 ms, which is 80 % of unmatchedBudget (10 ms of slow
+// runs within 100 ms on one loop; the 10 ms is written out, as the other bars
+// are). The tests that serve without a worker id share one budget slot, and
+// the product sums the slow runs it measures, which are a little longer than
+// the holds (they include the dispatch around the hold). Seven holds of 0.8 ms
+// come to 5.6 ms, so a run that went 2.5 ms over on one of them would reach
+// the budget and promote "before the streak" with no single hold near 10 ms,
+// which the longest-hold check does not see. The sum counts every hold of the
+// attempt, the streak's eighth run included (6.4 ms at 0.8 ms), so the guard is
+// a little stricter than the hazard. The 20 % left over is for the dispatch
+// time of the runs; it is the margin the guard on one run has (9 ms of 10). Call it at the start of an attempt that asserts, on
+// the real clock, that the budget has not promoted the key.
+func (g *holdRig886) guardHoldSum() { g.holdSumBar.Store(int64(8 * time.Millisecond)) }
 
 func newHoldRig886(t *testing.T) *holdRig886 {
 	t.Helper()
@@ -52,9 +91,9 @@ func newHoldRig886(t *testing.T) *holdRig886 {
 			if err != nil {
 				return err
 			}
-			start := time.Now()
-			time.Sleep(d)
-			if got := int64(time.Since(start)); got > g.longest.Load() {
+			got := int64(spinOrSleep886(d))
+			g.holdSum.Add(got)
+			if got > g.longest.Load() {
 				g.longest.Store(got)
 			}
 		}
@@ -62,19 +101,8 @@ func newHoldRig886(t *testing.T) *holdRig886 {
 	})
 	s.GET("/r", func(c *Context) error {
 		if d := time.Duration(g.routeHold.Load()); d > 0 {
-			start := time.Now()
-			if d < 2*time.Millisecond {
-				// A sleep this short is not reliable on a loaded runner: on the
-				// Coverage job (-race, coverage) a 0.7 ms sleep ran 2.5 to 5.4 ms
-				// in six attempts in a row. Spin to the deadline instead, so the
-				// run is as long as asked and a run over the route's 2 ms bar
-				// needs a real stall (which the stretched guard discards).
-				for time.Since(start) < d {
-				}
-			} else {
-				time.Sleep(d)
-			}
-			if got := int64(time.Since(start)); d < 2*time.Millisecond && got > g.routeLongest.Load() {
+			got := int64(spinOrSleep886(d))
+			if d < 2*time.Millisecond && got > g.routeLongest.Load() {
 				g.routeLongest.Store(got)
 			}
 		}
@@ -101,16 +129,20 @@ func (g *holdRig886) serve(t *testing.T, path string) {
 
 // stretched reports whether a sleep of the chain came within 1 ms of 10 ms, or
 // a sleep of the route meant to stay under its 2 ms bar came within 0.2 ms of
-// it, so a run meant to stay under a bar may not have. The 10 ms and the 2 ms
+// it, or (when guardHoldSum was called) the chain's holds add up to more than
+// 8 ms, so a run meant to stay under a bar may not have. The 10 ms and the 2 ms
 // are written out, not read from the constants: the tests say what the bars
 // must be.
 func (g *holdRig886) stretched() bool {
+	bar := g.holdSumBar.Load()
 	return time.Duration(g.longest.Load()) > 9*time.Millisecond ||
-		time.Duration(g.routeLongest.Load()) > 1800*time.Microsecond
+		time.Duration(g.routeLongest.Load()) > 1800*time.Microsecond ||
+		(bar > 0 && g.holdSum.Load() > bar)
 }
 
 // repeat886 runs attempt on up to six fresh servers. An attempt returns
-// whether a stall stretched its runs, and the problem it found ("" for none).
+// the problem it found ("" for none); g.stretched() says whether a stall
+// stretched its runs.
 // The test passes on the first attempt that was not stretched and found no
 // problem, and fails with the last problem when none did.
 func repeat886(t *testing.T, attempt func(g *holdRig886) (problem string)) {
@@ -121,7 +153,7 @@ func repeat886(t *testing.T, attempt func(g *holdRig886) (problem string)) {
 		problem := attempt(g)
 		switch {
 		case g.stretched():
-			t.Logf("attempt %d: a sleep came near a bar (chain %v of 10 ms, route %v of 2 ms); retrying on a fresh server", n, time.Duration(g.longest.Load()), time.Duration(g.routeLongest.Load()))
+			t.Logf("attempt %d: a hold came near a bar (chain %v of 10 ms, route %v of 2 ms, holds summed %v of 8 ms where guarded); retrying on a fresh server", n, time.Duration(g.longest.Load()), time.Duration(g.routeLongest.Load()), time.Duration(g.holdSum.Load()))
 		case problem == "":
 			return
 		default:
@@ -175,6 +207,10 @@ func TestUnmatchedBlockerPromotesAfterTheStreak886(t *testing.T) {
 	for _, hold := range []string{"500us", "800us"} {
 		t.Run(hold, func(t *testing.T) {
 			repeat886(t, func(g *holdRig886) string {
+				// The first adaptivePromoteStreak-1 runs are served with no
+				// worker id, so they share one budget slot on the real clock:
+				// an attempt whose holds sum near the 10 ms budget is refused.
+				g.guardHoldSum()
 				for run := 1; run < adaptivePromoteStreak; run++ {
 					g.serve(t, holdPrefix886+hold)
 					if g.rt.isPromoted(unmatchedAdaptiveKey) {
@@ -191,6 +227,38 @@ func TestUnmatchedBlockerPromotesAfterTheStreak886(t *testing.T) {
 				return ""
 			})
 		})
+	}
+}
+
+// TestUnmatchedHoldRigRefusesHoldsSummingNearTheBudget886 is the guard of the
+// test above: an attempt that served 17 holds of 0.5 ms (8.5 ms or more, a
+// hold lasts at least what it was asked) is refused by stretched() and
+// repeat886 runs the next attempt on a fresh server, even though no single
+// hold is near 10 ms and the attempt found no problem.
+func TestUnmatchedHoldRigRefusesHoldsSummingNearTheBudget886(t *testing.T) {
+	g := newHoldRig886(t)
+	for range 17 {
+		g.serve(t, holdPrefix886+"500us")
+	}
+	g.guardHoldSum()
+	if !g.stretched() {
+		t.Fatalf("holds that sum %v (over 8 ms) were not refused", time.Duration(g.holdSum.Load()))
+	}
+	attempts := 0
+	repeat886(t, func(g *holdRig886) string {
+		attempts++
+		g.guardHoldSum()
+		n := 1
+		if attempts == 1 {
+			n = 17
+		}
+		for range n {
+			g.serve(t, holdPrefix886+"500us")
+		}
+		return ""
+	})
+	if attempts < 2 {
+		t.Fatalf("an attempt with holds summing over 8 ms was accepted (%d attempts)", attempts)
 	}
 }
 
