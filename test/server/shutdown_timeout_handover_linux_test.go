@@ -499,13 +499,14 @@ func TestShutdownTimeoutBlueGreenStress(t *testing.T) {
 // called (there is no deadline yet), once sr.entered has stayed unchanged for
 // 100 ms. fillHandlers dials again when a handler has not entered within
 // 15 ms, so a request sent before the count can still enter after it, before
-// the deadline: the late write results of a route are checked as inside <=
-// results <= entered, with entered read after the late writes were
-// collected (a handler a worker had already read may still run after the
-// return, with its writes refused: Abandon in
-// internal/engine/iouring/engine.go). What must never happen is a
-// late byte at a caller of any request the test sent, counted or not: that
-// check is exact. The file's body starts with a late- marker, so a file
+// the deadline: the late write results of a route must be at least inside,
+// and every handler that entered reports one. The count of handlers that
+// entered by the time Start returned is logged, not asserted: a handler a
+// worker had already read may still run after the return, with its writes
+// refused (Abandon in internal/engine/iouring/engine.go), and the log shows
+// whether that happened. What must never happen is a late byte at a caller
+// of any request the test sent, counted or not: that check is exact. The
+// file's body starts with a late- marker, so a file
 // response that reaches its caller is seen. A cell with no handler inside did
 // not exercise the case and fails.
 func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
@@ -569,6 +570,10 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			if took := time.Since(begin); took > 3*time.Second {
 				t.Errorf("returned after %v", took)
 			}
+			atReturn := map[string]int64{}
+			for _, route := range stuckRouteNames {
+				atReturn[route] = sr.entered[route].Load()
+			}
 			sr.let()
 			var foreign int
 			for _, c := range stuck {
@@ -579,18 +584,22 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 				}
 				_ = c.Close()
 			}
-			// Poll for every late write: a handler that never reports is a failure.
+			// Poll for every late write of every handler that entered (entered is
+			// read inside the loop, as a handler may still enter after the
+			// release): a handler that never reports is a failure.
 			until := time.Now().Add(10 * time.Second)
+			reported := false
 			for time.Now().Before(until) {
 				sr.mu.Lock()
 				all := true
-				for route, n := range inside {
-					if len(sr.late[route]) < n {
+				for _, route := range stuckRouteNames {
+					if int64(len(sr.late[route])) < sr.entered[route].Load() {
 						all = false
 					}
 				}
 				sr.mu.Unlock()
 				if all {
+					reported = true
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -598,16 +607,17 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			sr.mu.Lock()
 			defer sr.mu.Unlock()
 			for _, route := range stuckRouteNames {
-				t.Logf("%s: route %s: %d handlers inside before the deadline, %d entered in all, late write results %v", cell.name, route, inside[route], sr.entered[route].Load(), sr.late[route])
+				t.Logf("%s: route %s: %d handlers inside before Shutdown, %d entered when Start returned, %d entered in all, late write results %v", cell.name, route, inside[route], atReturn[route], sr.entered[route].Load(), sr.late[route])
+			}
+			for _, route := range stuckRouteNames {
+				if entered := sr.entered[route].Load(); !reported && int64(len(sr.late[route])) < entered {
+					t.Errorf("route %s: %d handlers entered, %d late write results after 10 s", route, entered, len(sr.late[route]))
+				}
 			}
 			for route, n := range inside {
 				got := sr.late[route]
 				if len(got) < n {
 					t.Errorf("route %s: %d late write results, want at least %d (the handlers inside before Shutdown)", route, len(got), n)
-					continue
-				}
-				if entered := int(sr.entered[route].Load()); len(got) > entered {
-					t.Errorf("route %s: %d late write results, but only %d handlers entered", route, len(got), entered)
 					continue
 				}
 				// Fixed results: nil for a buffered response, c.File (sendfile
