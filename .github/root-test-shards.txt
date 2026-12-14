@@ -111,3 +111,80 @@ a TestWaitDrainNativePeerCloses
 a TestWaitDrainNativeStallEndsByWriteTimeout
 b TestWaitDrainNativeBothEndsBlocked
 b TestWaitDrainAdaptiveSwitchMidStream
+
+# ./test/server in shards of its own (celeris#1605). The rest of ./test/server, after shards a, b and c took their tests, still ran as
+# one -race process of 653 to 667 s in the Unit job's root step (limit 870 s: runs 49276841314, 49205475294 and 49186237447, main 733eb3a5,
+# a0eb175a, d30b4deb) and 612 to 632 s in the Coverage job (limit 780 s: runs 49276841437, 49205475145 and 49186237460; the same three commits),
+# 75 to 81 % of the limit. Every top-level test of ./test/server that took 3 s or more there is listed below, except the ones that must stay in the
+# rest: TestShutdownTimeoutLateWriteRoutes (its io_uring and adaptive subtests skip at the runner's 8 MiB memlock, which `tally-shard` forbids; the
+# step "celeris#1573 late writes with io_uring's workers" runs them), the tests whose names end in 1589 or contain 1178 (the rest skips them by name
+# anyway), TestZonedPeerAddressIsStdsOnNativeEngines890 (it needs CELERIS_REQUIRE_ZONED_PEER=1, which only the Unit job's root step sets) and
+# TestInlineHandlerChildKeepsTheProcessMask919 (the Unit job's named tally reads it in the root step's log).
+# The seconds are the mean of the three Unit root-step logs (`go test -v`: the larger of a test's own time and the sum of its direct subtests' times,
+# because a parent's `--- PASS` line leaves out its parallel subtests): d 184.8 s, e 184.8 s, f 187.8 s of CI test time, 58 tests, 557.4 s of the 707.7 s
+# that all 366 tests of the rest summed to. What stays in the rest: 308 tests, about 150 s. Each shard has 660 s: 28 % of it.
+# FIRST-RUN CALIBRATION: these times come from the rest's log, where tests overlap (80 t.Parallel calls) and share a runner with other binaries, so a
+# shard's wall time may differ from its sum. After the first three green runs on main, read each shard's `ok ... test/server` time and each of the Unit
+# job's and the Coverage job's ./test/server step times (timeout-headroom.sh prints them), move names between d, e and f to keep them within ~10 % of each
+# other, and lower the root step's 870 s and the coverage server step's 780 s if the rest is well under half of them.
+
+d TestH2IdleClockDoesNotCutABurstyReader889
+d TestQuietH2StreamIsNotCutByWriteTimeout889
+d TestShutdownTimeoutAbandonLeavesTheNextServerAlone
+d TestShutdownPartialHeadLimits_1225
+d TestSSEIdleBetweenEventsPastWriteTimeoutStd855
+d TestH2IdleCloseSendsGoAway889
+d TestH2UploaderStillSendingAfterTheResetKeepsTheConn889
+d TestShutdownKernelHead_1208_ShapeB
+d TestMaxConnsCountAfterEnds
+d TestMaxConnsDetachedStreams
+d TestLingerByteBoundWaitsForDelivery1695
+d TestUpgradedConnectionLaterStreamBodyLimit889
+d TestChunkedSlowUploadSurvivesReadHeaderTimeout1029
+d TestH2SilentUnfinishedRequestEndsTheConnWithTheReset889
+d TestMaxConnsCrossTogether
+d TestTwoStartsRacingForOnePortEndOnPortsOfTheirOwn1104
+d TestMaxConnsHijack
+d TestH2PoolWaiterWithoutAWriteTimeoutKeepsTheOldClocks1170
+d TestH2RequestDeadlineIsAbsolute889
+
+e TestShutdownTimeoutBlueGreenStress
+e TestH2IdleClockDoesNotCutASlowReader889
+e TestMaxConnsOneAtATime
+e TestIdleServerFirstRequestAndShutdown1381
+e TestH2ReadTimeoutCountsAnyClientFrame889
+e TestProbe761H2
+e TestH2ExpiredRequestThenPingOnlyIsClosedAtIdleTimeout889
+e TestShutdownTimeoutShutdownCall
+e TestH2FlowingDownloadIsNotResetByTheRequestDeadline889
+e TestShutdownTimeoutBlockingHook
+e TestStalledRequestStillBoundedByReadTimeout855
+e TestH2IdleClockDoesNotCutAFinishedResponseOfAPingingClient889
+e TestLingerServerCloseLargeBody1695
+e TestForwardedForLinesOnEveryEngine
+e TestShutdownTimeoutPort0SecondStart
+e TestShutdownTimeoutStartReturnsAtDeadline
+e TestH2HeaderBlockDribbleIsClosedWithEnhanceYourCalm889
+e TestLingerServerCloseSmallBody1695
+e TestH2PingingClientRequestIsAnsweredAndReset889
+
+f TestNonReadingH2ClientIsStillCutByWriteTimeout889
+f TestShutdownPartialHeadHeld_1225
+f TestShutdownTimeoutAbandonBatchResidue
+f TestShutdownPartialHeadCompleted_1225
+f TestLingerShutdownMidDownload1695
+f TestH2IdleClockClosesAConnWhoseClientStopsReadingButPings889
+f TestShutdownTimeoutNoHandlerAfterAbandon
+f TestShutdownTimeoutLateWrite
+f TestShutdownTimeoutSecondStart
+f TestMaxConnsStdDroppedHijack
+f TestMaxConnsLimitN
+f TestChunkedBodySplitAcrossRecvs1029
+f TestStartersForcedOntoOnePortEndOnPortsOfTheirOwn1104
+f TestWaitDrainLargeStreams
+f TestDisableAutoHeadOptionsOnEveryEngine891
+f TestMaxConnsHTTP2Streams
+f TestH2FramesOnAResetStreamAreNotActivity889
+f TestH2BurstOfExpiriesIsAnsweredInOneSweep889
+f TestShutdownTimeoutHooksGetWhatIsLeft
+f TestLargeResponseIsDeliveredH2
