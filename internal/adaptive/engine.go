@@ -691,7 +691,19 @@ func (e *Engine) Listen(ctx context.Context) error {
 
 	// Publish ctx + wg so performSwitch can launch the lazily-built standby's
 	// Listen goroutine under the same lifetime (Shutdown joins it via wg.Wait).
+	//
+	// A Shutdown that has already taken mu is over, or past the point where it
+	// reads Listen's cancel, and nothing would stop what this Listen starts but
+	// a context the caller may never cancel (the sub-engines' own Shutdown only
+	// raises their flags): start nothing and report an ordinary stop, as std's
+	// Listen does after its Shutdown (celeris#886). The cancel was published
+	// above, before mu is taken, so a Shutdown that takes mu after this check
+	// finds it (see Shutdown).
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return nil
+	}
 	e.listenCtx = innerCtx
 	e.listenWG = &wg
 	e.mu.Unlock()
@@ -1358,10 +1370,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	// returns, which this Shutdown makes happen, and also here.
 	e.releasePortHold()
 
-	e.listenMu.Lock()
-	cancel := e.listenCancel
-	done := e.listenDone
-	e.listenMu.Unlock()
+	cancel, done := e.listenHandles()
 
 	// The sub-engines raise their shutdown flags (every HTTP/1 response from then
 	// on carries Connection: close, celeris#884) in their Shutdown below, which
@@ -1383,6 +1392,10 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	e.shuttingDown = true
 	subs := [2]engine.Engine{e.primary, e.secondary}
 	e.mu.Unlock()
+	// Read again what Listen published: a Listen that began after the read
+	// above published its cancel before it took mu, and it took mu before this
+	// Shutdown did, or it will see the flag (celeris#886).
+	cancel, done = e.listenHandles()
 	for _, sub := range subs {
 		if sub != nil {
 			_ = sub.Shutdown(ctx)
@@ -1518,6 +1531,14 @@ func (e *Engine) lockForShutdown(ctx context.Context, cancelListen context.Cance
 	}
 }
 
+// listenHandles returns the cancel and the done channel of the Listen that has
+// published them (nil before one has).
+func (e *Engine) listenHandles() (cancel context.CancelFunc, done chan struct{}) {
+	e.listenMu.Lock()
+	defer e.listenMu.Unlock()
+	return e.listenCancel, e.listenDone
+}
+
 // finishShutdownLate is the part of Shutdown that a Shutdown which gave up on
 // its ctx (lockForShutdown) did not do. The caller holds e.mu and finishShutdownLate
 // releases it: it marks the engine as shutting down and takes the snapshot
@@ -1529,6 +1550,11 @@ func (e *Engine) finishShutdownLate(ctx context.Context) {
 	standbyCancels := e.standbyCancels
 	e.standbyCancels = nil
 	e.mu.Unlock()
+	// The give-up cancelled the Listen it had read; one that published its
+	// cancel after that read is stopped here (celeris#886).
+	if cancel, _ := e.listenHandles(); cancel != nil {
+		cancel()
+	}
 	_ = stopSubEngines(ctx, primary, secondary, standbyCancels)
 
 	e.listenMu.Lock()
