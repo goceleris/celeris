@@ -25,14 +25,9 @@ func TestUncodedTypesIntoStringAreAnError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	for _, c := range []struct{ typ, lit, text string }{
-		{"time", "'12:34:56.789'", "12:34:56.789"},
-		{"timetz", "'12:34:56.789+05:30'", "12:34:56.789+05:30"},
-		{"interval", "'1 day 02:03:04'", "1 day 02:03:04"},
-		{"inet", "'192.168.1.5/24'", "192.168.1.5/24"},
-		{"cidr", "'10.0.0.0/8'", "10.0.0.0/8"},
-		{"macaddr", "'08:00:2b:01:02:03'", "08:00:2b:01:02:03"},
-		{"oid", "4294967295", "4294967295"},
 		{"point", "'(1,2)'", "(1,2)"},
+		{"inet[]", "'{10.0.0.1}'", "{10.0.0.1}"},
+		{"interval[]", "'{\"1 day\"}'", "{\"1 day\"}"},
 		{"numeric[]", "'{1.5,2.50}'", "{1.5,2.50}"},
 		{"date[]", "'{2025-01-15}'", "{2025-01-15}"},
 		{"timestamptz[]", `'{"2025-01-15 12:00:00+00"}'`, `{"2025-01-15 12:00:00+00"}`},
@@ -117,16 +112,9 @@ func TestUncodedTypesOnTheCachedPathAreText(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	for _, c := range []struct{ typ, lit, text string }{
-		{"time", "'12:34:56.789'", "12:34:56.789"},
-		{"timetz", "'12:34:56.789+05:30'", "12:34:56.789+05:30"},
-		{"interval", "'1 day 02:03:04'", "1 day 02:03:04"},
-		{"inet", "'192.168.1.5/24'", "192.168.1.5/24"},
-		{"inet", "'::1'", "::1"},
-		{"cidr", "'10.0.0.0/8'", "10.0.0.0/8"},
-		{"macaddr", "'08:00:2b:01:02:03'", "08:00:2b:01:02:03"},
-		{"macaddr8", "'08:00:2b:01:02:03:04:05'", "08:00:2b:01:02:03:04:05"},
-		{"oid", "4294967295", "4294967295"},
 		{"point", "'(1,2)'", "(1,2)"},
+		{"inet[]", "'{10.0.0.1}'", "{10.0.0.1}"},
+		{"oid[]", "'{1,4294967295}'", "{1,4294967295}"},
 		{"bit(3)", "'101'", "101"},
 		{"tsvector", "'a b'", "'a' 'b'"},
 		{"int4range", "'[1,10)'", "[1,10)"},
@@ -191,6 +179,81 @@ func TestUncodedTypesOnTheCachedPathAreText(t *testing.T) {
 	}
 }
 
+// The eight types with a binary-to-text codec (time, timetz, interval, inet,
+// cidr, macaddr, macaddr8, oid) are asked for in binary on every path, so the
+// cached, the prepared and the unnamed path (auto_cache_statements=false)
+// return the same: a *string and a database/sql *string the server's text, an
+// *any the same text as a string (oid: an int64), and a native *[]byte the
+// value's wire bytes, as in v1.5.11 and as for int4 or numeric. The simple
+// protocol returns the server's text, which the type's text decoder turns into
+// the same value: a *string is the text, an *any the same string (oid: the same
+// int64) as with arguments, and a *[]byte the text.
+func TestTextCodecTypesIntoString(t *testing.T) {
+	cached := openSettingsPool(t, dsnFromEnv(t))
+	unnamed := openSettingsPool(t, withParams(dsnFromEnv(t), "auto_cache_statements=false"))
+	db := openDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, c := range []struct {
+		typ, lit, text string
+		anyWant        any
+		wireLen        int
+	}{
+		{"oid", "4294967295", "4294967295", int64(4294967295), 4},
+		{"time", "'12:34:56.789'", "12:34:56.789", "12:34:56.789", 8},
+		{"timetz", "'12:34:56.789+05:30'", "12:34:56.789+05:30", "12:34:56.789+05:30", 12},
+		{"inet", "'192.168.1.5/24'", "192.168.1.5/24", "192.168.1.5/24", 8},
+		{"inet", "'10.0.0.1/32'", "10.0.0.1", "10.0.0.1", 8},
+		{"inet", "'::1'", "::1", "::1", 20},
+		{"cidr", "'10.0.0.0/8'", "10.0.0.0/8", "10.0.0.0/8", 8},
+		{"cidr", "'10.0.0.1/32'", "10.0.0.1/32", "10.0.0.1/32", 8},
+		{"macaddr", "'08:00:2b:01:02:03'", "08:00:2b:01:02:03", "08:00:2b:01:02:03", 6},
+		{"macaddr8", "'08:00:2b:01:02:03:04:05'", "08:00:2b:01:02:03:04:05", "08:00:2b:01:02:03:04:05", 8},
+		{"interval", "'1 year 2 mons -3 days 04:05:06.789'", "1 year 2 mons -3 days +04:05:06.789", "1 year 2 mons -3 days +04:05:06.789", 16},
+	} {
+		q := "SELECT " + c.lit + "::" + c.typ + " WHERE $1::int = 1"
+		for path, pool := range map[string]*postgres.Pool{"cached": cached, "unnamed": unnamed} {
+			t.Run(c.typ+"/"+c.lit+"/"+path, func(t *testing.T) {
+				var s string
+				if err := pool.QueryRow(ctx, q, 1).Scan(&s); err != nil || s != c.text {
+					t.Errorf("*string: got %q err %v, want %q", s, err, c.text)
+				}
+				var b []byte
+				if err := pool.QueryRow(ctx, q, 1).Scan(&b); err != nil || len(b) != c.wireLen || (c.typ != "oid" && string(b) == c.text) {
+					t.Errorf("*[]byte: got %q (%d bytes) err %v, want the %d wire bytes (as v1.5.11)", b, len(b), err, c.wireLen)
+				}
+				var a any
+				if err := pool.QueryRow(ctx, q, 1).Scan(&a); err != nil || a != c.anyWant {
+					t.Errorf("*any: got %#v err %v, want %#v", a, err, c.anyWant)
+				}
+			})
+		}
+		t.Run(c.typ+"/"+c.lit+"/database-sql", func(t *testing.T) {
+			var s string
+			if err := db.QueryRowContext(ctx, q, 1).Scan(&s); err != nil || s != c.text {
+				t.Errorf("database/sql *string: got %q err %v, want %q", s, err, c.text)
+			}
+		})
+		t.Run(c.typ+"/"+c.lit+"/simple", func(t *testing.T) {
+			var s string
+			if err := cached.QueryRow(ctx, "SELECT "+c.lit+"::"+c.typ).Scan(&s); err != nil || s != c.text {
+				t.Errorf("simple *string: got %q err %v, want %q", s, err, c.text)
+			}
+			var a any
+			if err := cached.QueryRow(ctx, "SELECT "+c.lit+"::"+c.typ).Scan(&a); err != nil {
+				t.Fatalf("simple *any: %v", err)
+			}
+			if a != c.anyWant {
+				t.Errorf("simple *any: got %#v, want %#v, the value a query with arguments gives", a, c.anyWant)
+			}
+			var b []byte
+			if err := cached.QueryRow(ctx, "SELECT "+c.lit+"::"+c.typ).Scan(&b); err != nil || string(b) != c.text {
+				t.Errorf("simple *[]byte: got %q err %v, want the server's text %q", b, err, c.text)
+			}
+		})
+	}
+}
+
 // Statements with no columns, one column and many columns run on the cached and
 // prepared paths: the result formats cover every column count.
 func TestResultFormatsColumnCounts(t *testing.T) {
@@ -217,14 +280,14 @@ func TestResultFormatsColumnCounts(t *testing.T) {
 	var s string
 	var n int64
 	for range 2 {
-		if err := pool.QueryRow(ctx, "SELECT '10.1.2.3'::inet WHERE $1::int = 1", 1).Scan(&s); err != nil || s != "10.1.2.3" {
-			t.Errorf("one inet column: %q err %v", s, err)
+		if err := pool.QueryRow(ctx, "SELECT '(10,1)'::point WHERE $1::int = 1", 1).Scan(&s); err != nil || s != "(10,1)" {
+			t.Errorf("one point column: %q err %v", s, err)
 		}
 		if err := pool.QueryRow(ctx, "SELECT 5::int4 WHERE $1::int = 1", 1).Scan(&n); err != nil || n != 5 {
 			t.Errorf("one int4 column: %d err %v", n, err)
 		}
 	}
-	// 150 columns, an inet at three of them.
+	// 150 columns, a point at three of them.
 	var sel strings.Builder
 	sel.WriteString("SELECT ")
 	for i := range 150 {
@@ -232,7 +295,7 @@ func TestResultFormatsColumnCounts(t *testing.T) {
 			sel.WriteString(", ")
 		}
 		if i == 0 || i == 77 || i == 149 {
-			sel.WriteString("'10.0.0." + strconv.Itoa(i%250) + "'::inet")
+			sel.WriteString("'(10," + strconv.Itoa(i%250) + ")'::point")
 		} else {
 			sel.WriteString(strconv.Itoa(i) + "::int4")
 		}
@@ -262,8 +325,8 @@ func TestResultFormatsColumnCounts(t *testing.T) {
 		}
 		for i := range vals {
 			if i == 0 || i == 77 || i == 149 {
-				if got, _ := vals[i].([]byte); string(got) != "10.0.0."+strconv.Itoa(i%250) {
-					t.Errorf("%s: column %d is %#v, want the text of the inet", run, i, vals[i])
+				if got, _ := vals[i].([]byte); string(got) != "(10,"+strconv.Itoa(i%250)+")" {
+					t.Errorf("%s: column %d is %#v, want the text of the point", run, i, vals[i])
 				}
 			} else if vals[i] != int64(i) {
 				t.Errorf("%s: column %d is %#v, want %d", run, i, vals[i], i)

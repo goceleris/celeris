@@ -208,6 +208,22 @@ func (w *Worker) attachAdoptedFD(newFD int, carry engine.Carryover) {
 	cs.detected = true
 	w.initProtocol(cs)
 
+	// celeris#1573: an adoption is applied after the CQE batch of a serving
+	// iteration (drainDriverActions), so an Engine.Abandon that ran meanwhile has
+	// walked the conn table without this connection: it left the source's table
+	// and is in no table until the registration above. Read the mark after the
+	// registration, before anything is read from the carried bytes or answered:
+	// a marked worker closes the connection (the source already let it go; this
+	// is the close any adoption this worker cannot complete gets) and starts no
+	// handler for it. The load is here and nowhere else: this runs only while a
+	// switch is adopting, and the iteration's common path is untouched. The
+	// registration comes before the load, and Abandon's Store before its walk, so
+	// one of them sees the other.
+	if w.abandoned.Load() {
+		w.closeConn(newFD)
+		return
+	}
+
 	// Replay any carried pipelined NEXT-request bytes through the fresh parser
 	// before arming the steady recv — mirrors handleRecv's process→flush. The
 	// source guaranteed AtRequestBoundary, so these are whole/partial next

@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"log/slog"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ import (
 type SendWait struct {
 	m      *Manager
 	id     uint32
-	start  int64 // when the wait first blocked (internal/mono ns)
+	start  int64 // when the wait first blocked (internal/mono ns); 0 if it never did
 	made   bool  // the record was made (and not just re-made)
 	failed bool  // judged and reset by the loop-blocked fallback
 	// Loops is the server's watch on its event loops, set by the caller (the conn
@@ -61,21 +62,56 @@ type SendWait struct {
 func (w *SendWait) BlockedLoop() bool { return w.failed }
 
 // End ends the wait's record, if it has one still, and notes where the stream's
-// next record's seed counts from. s must be the stream the wait was on, in the use
-// the wait began (gen, from Stream.Gen; the sendRest of a plain handler passes
-// s.Gen()).
+// next record's seed counts from. If the call blocked, it also adds the time
+// from its first block to now to the stream's SendWaited. s must be the stream
+// the wait was on, in the use the wait began (gen, from Stream.Gen; the
+// sendRest of a plain handler passes s.Gen()).
 func (w *SendWait) End(s *Stream, gen uint64) {
-	m := w.m
-	if m == nil {
-		return
+	start := w.start
+	if start == 0 {
+		return // the call never blocked, so it has no record either
 	}
+	w.start = 0
+	waited := mono.Now() - start
+	m := w.m // nil with WriteTimeout off: a wait with no record
 	w.m = nil
 	s.mu.Lock() // the use cannot end, nor the object be reset, while it is held
-	if s.gen.Load() == gen && s.manager == m {
-		m.dropWait(w.id)
-		s.recordEnded()
+	if s.gen.Load() == gen {
+		if c := s.ctx.Load(); c != nil {
+			c.addSendWait(waited)
+		}
+		if m != nil && s.manager == m {
+			m.dropWait(w.id)
+			s.recordEnded()
+		}
 	}
 	s.mu.Unlock()
+}
+
+// addSendWait adds ns nanoseconds to sendWaitUs, which saturates (71 minutes).
+func (c *streamCtx) addSendWait(ns int64) {
+	us := uint64(max(ns, 0)) / uint64(time.Microsecond)
+	for {
+		old := c.sendWaitUs.Load()
+		if c.sendWaitUs.CompareAndSwap(old, uint32(min(uint64(old)+us, math.MaxUint32))) {
+			return
+		}
+	}
+}
+
+// SendWaited is how long the writes of this use of s have spent waiting for the
+// peer's flow-control window: for each write that had to wait (a response a
+// pool handler sends itself, or one StreamWriter Write), the time from its
+// first wait to its return, which is paced by what the peer grants. Zero for a
+// stream none of whose writes waited, and for HTTP/1. The adaptive learner
+// leaves it out of a handler's timed run (celeris#886). Call it from the
+// stream's handler, before the handler returns.
+func (s *Stream) SendWaited() time.Duration {
+	c := s.ctx.Load()
+	if c == nil {
+		return 0
+	}
+	return time.Duration(c.sendWaitUs.Load()) * time.Microsecond
 }
 
 // NoteWaitSent credits the waiting pool handler of stream id with n bytes it has
@@ -286,6 +322,9 @@ func (s *Stream) AwaitSendWindowRateUse(gen uint64, w *SendWait, rest int) error
 // awaitSendWindow (see its notes on lost wakeups) with the timer armed to the
 // record's window end and, when it fires, a verdict instead of an expiry.
 func (s *Stream) awaitSendWindowRate(m *Manager, id uint32, done <-chan struct{}, gen uint64, w *SendWait, rest int) error {
+	if w.start == 0 {
+		w.start = mono.Now() // the call's first block; read with WriteTimeout off too, for End
+	}
 	open := func() bool { return m.WindowsOpen(s) }
 	m.sendWindowWaiters.Add(1)
 	defer m.sendWindowWaiters.Add(-1)
