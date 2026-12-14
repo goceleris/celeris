@@ -266,9 +266,26 @@ func recordError(span trace.Span, err error) {
 	span.SetStatus(codes.Error, truncateString(msg, maxErrorLen))
 }
 
+// markerError is an error that only marks where its cause failed, with the
+// cause's message: the celeris drivers' wrappers of a failed dial
+// (driver/redis). MarkerCause returns the cause.
+type markerError interface {
+	error
+	MarkerCause() error
+}
+
 // errorType names err's type as the OTel SDK's RecordError does: package
 // path and name, or the type's string for an unnamed type such as a pointer.
+// For a markerError it names the type of the cause, once, so that a failed
+// redis dial records the type it recorded before the driver marked it
+// (celeris#1619). An error that wraps a markerError (fmt.Errorf with %w) is
+// named as before: only err itself is looked at.
 func errorType(err error) string {
+	if m, ok := err.(markerError); ok {
+		if cause := m.MarkerCause(); cause != nil {
+			err = cause
+		}
+	}
 	t := reflect.TypeOf(err)
 	if t.PkgPath() == "" && t.Name() == "" {
 		return t.String()
