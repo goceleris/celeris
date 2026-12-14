@@ -155,22 +155,61 @@ func TestKeptStreamWriterRefusedOnEveryWriterKind1598(t *testing.T) {
 	}
 }
 
+// drainWriter1598 is a streamer that reports an unsent count and waits in
+// WaitDrain, as the native engines' adapters do, and counts the calls that
+// reach it.
+type drainWriter1598 struct {
+	*recordingStreamer835
+	unsent   int
+	unsentN  int
+	waitedN  int
+	waitDone error
+}
+
+func (d *drainWriter1598) UnsentUse(*stream.Stream, uint64) int {
+	d.unsentN++
+	return d.unsent
+}
+
+func (d *drainWriter1598) WaitDrainUse(context.Context, *stream.Stream, uint64, int) error {
+	d.waitedN++
+	return d.waitDone
+}
+
+var errWaited1598 = errors.New("waited on the connection")
+
 // Unsent and WaitDrain (celeris#1542) of a writer kept past the release: no
 // unsent count, and the refusal at once, without waiting on the connection.
+// The writer reports a count and waits while its request runs, so a pass after
+// the release is the refusal's doing and not the stand-in of a writer that
+// cannot report one.
 func TestKeptStreamWriterUnsentAndWaitDrain1598(t *testing.T) {
-	rec := &recordingStreamer835{}
-	s := newKeptStream(rec)
+	dw := &drainWriter1598{recordingStreamer835: &recordingStreamer835{}, unsent: 4096, waitDone: errWaited1598}
+	s := newKeptStream(dw.recordingStreamer835)
+	s.ResponseWriter = dw
 	defer s.Release()
 	c := acquireContext(s)
 	sw := c.StreamWriter()
 	if err := sw.WriteHeader(200, nil); err != nil {
 		t.Fatal(err)
 	}
+	// While the request runs the writer reaches the streamer.
+	if u := sw.Unsent(); u != 4096 {
+		t.Fatalf("Unsent while the request runs = %d, want 4096: the writer does not report the streamer's count, so the check below pins nothing", u)
+	}
+	if err := sw.WaitDrain(context.Background(), 0); !errors.Is(err, errWaited1598) {
+		t.Fatalf("WaitDrain while the request runs = %v, want the streamer's error: the writer does not wait on the streamer", err)
+	}
 	releaseContext(c)
+	unsentN, waitedN := dw.unsentN, dw.waitedN
 	if u := sw.Unsent(); u != 0 {
 		t.Errorf("Unsent after the release = %d, want 0", u)
 	}
 	if err := sw.WaitDrain(context.Background(), 0); !errors.Is(err, stream.ErrStreamEnded) {
 		t.Errorf("WaitDrain after the release = %v, want ErrStreamEnded", err)
+	}
+	if dw.unsentN != unsentN || dw.waitedN != waitedN {
+		t.Errorf("after the release Unsent reached the streamer %d times and WaitDrain %d times, want 0 and 0",
+			dw.unsentN-unsentN, dw.waitedN-waitedN)
 	}
 }
