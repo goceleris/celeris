@@ -70,8 +70,11 @@ type RequestCopy struct {
 // it. The in-tree middleware that give what they store back to a pool when the
 // request ends say what a copy holds instead, a snapshot taken at the call:
 // middleware/jwt's token and map claims are cloned, and middleware/session's
-// session is a read-only snapshot of its ID and data (a change made through it
-// is not saved: change the session before the handler returns, or Detach).
+// session is a private snapshot of its ID and data, never saved: a call on it
+// that would change it panics (after the snapshot's own data has been written,
+// or before, for Save, Destroy and Regenerate; a Delete of a key it does not
+// hold changes nothing and does not panic), and the live session is never
+// affected. Change the session before the handler returns, or Detach.
 // A value you pool yourself and store with Set is held as the same pointer: do
 // not give it back to your pool while a copy that holds it can still be read.
 //

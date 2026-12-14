@@ -3,6 +3,7 @@ package session
 import (
 	"maps"
 	"reflect"
+	"runtime"
 	"strings"
 
 	"github.com/goceleris/celeris/internal/ctxkit"
@@ -12,9 +13,12 @@ import (
 // when the request ends (returnToPool), and its data map to another pool, so a
 // [celeris.Context.Copy] holds a read-only snapshot of it, taken at the copy:
 // the session's ID and a copy of its data, as [Handler.GetByID] returns one.
-// The snapshot is a read-only copy: every method that would change it (Set,
-// Delete, Clear, SetIdleTimeout, Save, Destroy, Regenerate and Reset) panics
-// before it changes anything, with a message that says so. To change the
+// The snapshot is private and never saved, and the live session is never
+// affected by it. A call that would change it (Set, Delete of a key it holds,
+// Clear, SetIdleTimeout, Save, Destroy, Regenerate and Reset) panics, with a
+// message that says so: Save, Destroy and Regenerate before they change
+// anything, the others after the snapshot's own data has been written; a Delete
+// of a key it does not hold changes nothing and does not panic. To change the
 // session, do it before the handler returns, or through Detach. The values in
 // the data are shared, not cloned (celeris#1575).
 func init() {
@@ -41,12 +45,49 @@ func snapshotSession(s *Session) *Session {
 	}
 }
 
-// refuseOnCopy panics when s is the read-only copy a Context.Copy holds, before
-// method changes anything. A panic rather than an error: a change made through
-// a copy is never saved, and a Copy is read from goroutines, where an ignored
-// error would lose the write silently.
-func (s *Session) refuseOnCopy(method string) {
-	if s.copySnapshot {
-		panic("session: " + method + " called on a read-only copy of the session taken by Context.Copy; to change the session, do it before the handler returns, or through Detach")
+// The refusal. A mutator of the live session tests nothing for the copy: the
+// copy has readOnly set and no Context, so a change it makes reaches the
+// branches a live session never takes, and the refusal is in them: armBeforeSend
+// (every change that calls markModified: Set, SetIdleTimeout, Clear, Reset and
+// Delete of a key that is there) and the readOnly branches of Save, Destroy and
+// Regenerate. A panic rather than an error: a change made through a copy is
+// never saved, and a Copy is read from goroutines, where an ignored error would
+// lose the write silently.
+const copyRefusedTail = " called on a read-only copy of the session taken by Context.Copy; to change the session, do it before the handler returns, or through Detach"
+
+func refuseCopyMethod(method string) {
+	panic("session: " + method + copyRefusedTail)
+}
+
+// refuseCopyChange is the refusal of a change that reached markModified, which
+// does not know which method the caller called: it reads it from the stack
+// (the outermost exported *Session method of the calls in a row, so Reset and
+// not the Clear it calls). A cold path, taken only by a misuse.
+func refuseCopyChange() {
+	refuseCopyMethod(calledMethod())
+}
+
+var sessionMethodPrefix = reflect.TypeFor[Session]().PkgPath() + ".(*Session)."
+
+func calledMethod() string {
+	var pcs [16]uintptr
+	n := runtime.Callers(3, pcs[:]) // not Callers, calledMethod or refuseCopyChange
+	frames := runtime.CallersFrames(pcs[:n])
+	name := ""
+	for {
+		f, more := frames.Next()
+		m, ok := strings.CutPrefix(f.Function, sessionMethodPrefix)
+		if ok && m != "" && m[0] >= 'A' && m[0] <= 'Z' {
+			name = m
+		} else if !ok && name != "" {
+			break
+		}
+		if !more {
+			break
+		}
 	}
+	if name == "" {
+		return "a method that changes it"
+	}
+	return name
 }
