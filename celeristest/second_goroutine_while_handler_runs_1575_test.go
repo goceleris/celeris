@@ -10,10 +10,11 @@ package celeristest_test
 // two goroutines is misuse, and -race says so.
 //
 // The misuse cannot be a test that passes in the same process (the detector
-// fails the test binary), so the test runs the misuse in a child process, the
-// test binary itself, and requires the detector's report. The correct use (the
-// goroutine is handed the Context through Detach) runs in a child process
-// too, and must end with no report.
+// fails the test binary), so each test runs its scenario in a child process,
+// the test binary itself started with -test.run for that one test and the
+// variable below set, and requires the detector's report for the misuse and
+// none for the correct use (the goroutine is handed the Context through
+// Detach). No test here skips in a normal run.
 
 import (
 	"context"
@@ -32,13 +33,8 @@ import (
 
 const child1575Env = "CELERIS_TEST_1575_SECOND_GOROUTINE"
 
-// TestSecondGoroutineChild1575 is the child of the two tests below. It does
-// nothing unless its parent set the environment variable.
-func TestSecondGoroutineChild1575(t *testing.T) {
-	mode := os.Getenv(child1575Env)
-	if mode == "" {
-		t.Skip("run by TestSecondGoroutineWhileTheHandlerRunsIsARace1575 and TestDetachedSecondGoroutineIsNotARace1575")
-	}
+// second1575Scenario is what the child of each test below runs.
+func second1575Scenario(t *testing.T, mode string) {
 	returned := make(chan struct{})
 	var h celeris.HandlerFunc
 	switch mode {
@@ -97,9 +93,9 @@ func TestSecondGoroutineChild1575(t *testing.T) {
 	}
 }
 
-// second1575Run runs the child in the given mode and returns its output and
-// exit error (nil for exit status 0).
-func second1575Run(t *testing.T, mode string) (string, error) {
+// second1575Run runs the test named test in a child process, in the given
+// mode, and returns its output and exit error (nil for exit status 0).
+func second1575Run(t *testing.T, test, mode string) (string, error) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -107,7 +103,7 @@ func second1575Run(t *testing.T, mode string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestSecondGoroutineChild1575$", "-test.count=1", "-test.v")
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+test+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), child1575Env+"="+mode)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
@@ -119,30 +115,40 @@ func second1575Run(t *testing.T, mode string) (string, error) {
 // The misuse fails under -race: the detector reports the Context used from
 // two goroutines and the child ends with a failure.
 func TestSecondGoroutineWhileTheHandlerRunsIsARace1575(t *testing.T) {
-	out, err := second1575Run(t, "misuse")
+	const name = "TestSecondGoroutineWhileTheHandlerRunsIsARace1575"
+	if os.Getenv(child1575Env) == "misuse" { // the child
+		second1575Scenario(t, "misuse")
+		return
+	}
+	out, err := second1575Run(t, name, "misuse")
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) {
 		t.Fatalf("the misuse child ended without a failure (err %v); output:\n%s", err, out)
 	}
+	if !strings.Contains(out, "=== RUN   "+name) {
+		t.Fatalf("the misuse child did not run its test; output:\n%s", out)
+	}
 	if !strings.Contains(out, "WARNING: DATA RACE") {
 		t.Fatalf("the misuse child failed without a data race report; output:\n%s", out)
-	}
-	if !strings.Contains(out, "=== RUN   TestSecondGoroutineChild1575") || strings.Contains(out, "--- SKIP: TestSecondGoroutineChild1575") {
-		t.Fatalf("the misuse child did not run its test; output:\n%s", out)
 	}
 }
 
 // The correct use passes under -race: the goroutine is handed the Context
 // through Detach, and the child ends with no report.
 func TestDetachedSecondGoroutineIsNotARace1575(t *testing.T) {
-	out, err := second1575Run(t, "correct")
+	const name = "TestDetachedSecondGoroutineIsNotARace1575"
+	if os.Getenv(child1575Env) == "correct" { // the child
+		second1575Scenario(t, "correct")
+		return
+	}
+	out, err := second1575Run(t, name, "correct")
 	if err != nil {
 		t.Fatalf("the correct-use child failed (err %v); output:\n%s", err, out)
 	}
 	if strings.Contains(out, "DATA RACE") {
 		t.Fatalf("the correct-use child reported a data race:\n%s", out)
 	}
-	if !strings.Contains(out, "--- PASS: TestSecondGoroutineChild1575") {
+	if !strings.Contains(out, "--- PASS: "+name) {
 		t.Fatalf("the correct-use child did not pass its test; output:\n%s", out)
 	}
 }
