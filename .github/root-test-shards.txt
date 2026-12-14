@@ -117,8 +117,8 @@ b TestWaitDrainAdaptiveSwitchMidStream
 # a0eb175a, d30b4deb) and 612 to 632 s in the Coverage job (limit 780 s: runs 49276841437, 49205475145 and 49186237460; the same three commits),
 # 75 to 81 % of the limit. Every top-level test of ./test/server that took 3 s or more there is listed below, except the ones that must stay in the
 # rest: TestShutdownTimeoutLateWriteRoutes (its io_uring and adaptive subtests skip at the runner's 8 MiB memlock, which `tally-shard` forbids; the
-# step "celeris#1573 late writes with io_uring's workers" runs them), the tests whose names end in 1589 or contain 1178 (the rest skips them by name
-# anyway), TestZonedPeerAddressIsStdsOnNativeEngines890 (it needs CELERIS_REQUIRE_ZONED_PEER=1, which only the Unit job's root step sets) and
+# step "celeris#1573 late writes with io_uring's workers" runs them),
+# TestZonedPeerAddressIsStdsOnNativeEngines890 (it needs CELERIS_REQUIRE_ZONED_PEER=1, which only the Unit job's root step sets) and
 # TestInlineHandlerChildKeepsTheProcessMask919 (the Unit job's named tally reads it in the root step's log).
 # The seconds are the mean of the three Unit root-step logs (`go test -v`: the larger of a test's own time and the sum of its direct subtests' times,
 # because a parent's `--- PASS` line leaves out its parallel subtests): d 184.8 s, e 184.8 s, f 187.8 s of CI test time, 58 tests, 557.4 s of the 707.7 s
