@@ -331,8 +331,10 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// HTTP/2), whose handler goes on serving the stream inline on the loop
 			// thread after Detach: a blocking run, timed as a plain one.
 		case dur > adaptiveBlockingThreshold:
-			// Unambiguously a blocking I/O round-trip: promote on the first such
-			// run rather than waiting for adaptivePromoteStreak slow runs.
+			// Over the blocking bar, so taken as a blocking I/O round-trip:
+			// promote on the first such run rather than waiting for
+			// adaptivePromoteStreak slow runs (a busy host can push a CPU run
+			// over the bar too: see adaptiveBlockingThreshold).
 			rt.promoteRouteImmediate(fullPath)
 		default:
 			rt.recordInlineRun(fullPath, dur > adaptivePromoteThreshold)
@@ -427,10 +429,11 @@ const adaptivePromoteThreshold = 300 * time.Microsecond
 // instead of adaptivePromoteStreak of them. The bar sits above the wall-clock of
 // a CPU-bound chain on an idle host, but a busy host can push a short run over
 // it (hosted CI measured 2.6 to 6 ms for a handler that holds 0.7 ms), by a
-// GC pause, a preemption or a wait for a CPU. A route promoted that way runs on
-// a worker from then on, which is the designed answer: it costs a dispatch, not
-// a wrong response. The 300µs/streak path still handles the borderline
-// 300µs–2ms band.
+// GC pause, a preemption or a wait for a CPU. A route promoted that way is
+// dispatched to a goroutine until the promotion expires (adaptivePromoteTTL)
+// and is then timed inline again, which is the designed answer: it costs a
+// dispatch, not a wrong response. The 300µs/streak path still handles the
+// borderline 300µs–2ms band.
 const adaptiveBlockingThreshold = 2 * time.Millisecond
 
 // unmatchedImmediateThreshold is adaptiveBlockingThreshold for the unmatched
