@@ -391,16 +391,13 @@ func TestAdaptiveListenAfterShutdownStartsNothing886(t *testing.T) {
 	})
 }
 
-// parkedOnMu886 reports whether a goroutine with all of the given frames in its
-// stack is parked on a mutex: the engine's own state, read from the stacks, with
-// no sleep to stand in for it.
-func parkedOnMu886(frames ...string) bool {
+// parked886 reports whether a goroutine with all of the given frames in its
+// stack exists: the engine's own state, read from the stacks, with no sleep to
+// stand in for it.
+func parked886(frames ...string) bool {
 	var buf bytes.Buffer
 	_ = pprof.Lookup("goroutine").WriteTo(&buf, 2)
 	for _, block := range strings.Split(buf.String(), "\n\n") {
-		if !strings.Contains(block, "sync.(*Mutex).Lock") && !strings.Contains(block, "sync.(*Mutex).lockSlow") {
-			continue
-		}
 		all := true
 		for _, f := range frames {
 			if !strings.Contains(block, f) {
@@ -413,6 +410,20 @@ func parkedOnMu886(frames ...string) bool {
 		}
 	}
 	return false
+}
+
+// waitParked886 waits (up to 10 s: only a rig that does not reach its window
+// runs it out) until parked886(frames...) holds, and fails the test otherwise.
+func waitParked886(t *testing.T, what string, release func(), frames ...string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !parked886(frames...); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			if release != nil {
+				release()
+			}
+			t.Fatalf("not exercised: %s never reached its window", what)
+		}
+	}
 }
 
 // TestAdaptiveListenQueuedBehindShutdown886 is the one interleaving of the race
@@ -429,22 +440,14 @@ func TestAdaptiveListenQueuedBehindShutdown886(t *testing.T) {
 	e.mu.Lock() // a switch's hold of e.mu, in the test's hands
 	shutDone := make(chan error, 1)
 	go func() { shutDone <- e.Shutdown(context.Background()) }()
-	waitFor := func(what string, frames ...string) {
-		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); !parkedOnMu886(frames...); time.Sleep(time.Millisecond) {
-			if time.Now().After(deadline) {
-				e.mu.Unlock()
-				t.Fatalf("not exercised: %s never parked on e.mu", what)
-			}
-		}
-	}
-	waitFor("Shutdown", "(*Engine).lockForShutdown")
+	unlock := func() { e.mu.Unlock() }
+	waitParked886(t, "Shutdown parked on e.mu", unlock, "(*Engine).lockForShutdown", "sync.(*Mutex).")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ch := make(chan error, 1)
 	go func() { ch <- e.Listen(ctx) }()
-	waitFor("Listen", "(*Engine).Listen")
+	waitParked886(t, "Listen parked on e.mu", unlock, "(*Engine).Listen", "sync.(*Mutex).")
 
 	e.mu.Unlock()
 	if err := <-shutDone; err != nil {
@@ -454,6 +457,72 @@ func TestAdaptiveListenQueuedBehindShutdown886(t *testing.T) {
 	if !ok {
 		t.Errorf("Shutdown returned and the Listen that queued behind it runs on with its context live (sub-engine Listens started %d, running %d)",
 			p.started.Load()+s.started.Load(), p.running.Load()+s.running.Load())
+		cancel()
+		<-ch
+		return
+	}
+	if lerr != nil {
+		t.Errorf("Listen returned %v, want nil", lerr)
+	}
+	if n := p.running.Load() + s.running.Load(); n != 0 {
+		t.Errorf("%d sub-engine Listen(s) still running after both returned", n)
+	}
+}
+
+// TestAdaptiveListenStartsBetweenShutdownsReadAndLock886 is the reverse order,
+// made deterministic through lateIdle: Shutdown has read Listen's cancel (none
+// yet) and is held in lockForShutdown; Listen then publishes its cancel, takes
+// e.mu while the flag is still down, and starts its sub-engine; Shutdown goes on,
+// sets the flag and returns with the nil cancel it read. A check inside Listen
+// cannot see this one: Shutdown must find the cancel Listen published after
+// Shutdown's first read.
+func TestAdaptiveListenStartsBetweenShutdownsReadAndLock886(t *testing.T) {
+	p := &liveSub886{Engine: newMockEngine(engine.Epoll)}
+	s := &liveSub886{Engine: newMockEngine(engine.IOUring)}
+	e := newFromEngines(p, s, newSyntheticSampler(), resource.Config{})
+
+	idle := make(chan struct{})
+	e.listenMu.Lock()
+	e.lateIdle = idle // lockForShutdown waits for it before it takes e.mu
+	e.listenMu.Unlock()
+	release := func() {
+		e.listenMu.Lock()
+		e.lateIdle = nil
+		e.listenMu.Unlock()
+		close(idle)
+	}
+	shutDone := make(chan error, 1)
+	go func() { shutDone <- e.Shutdown(context.Background()) }()
+	waitParked886(t, "Shutdown parked before e.mu", release, "(*Engine).lockForShutdown", "[select")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan error, 1)
+	go func() { ch <- e.Listen(ctx) }()
+	for deadline := time.Now().Add(10 * time.Second); p.started.Load() == 0; time.Sleep(time.Millisecond) {
+		select {
+		case lerr := <-ch:
+			// Listen refused to start (its own check of the flag cannot be what
+			// returned: Shutdown has not set it). Not the window under test.
+			release()
+			<-shutDone
+			t.Fatalf("not exercised: Listen returned %v before it started its sub-engine", lerr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("not exercised: Listen never started its sub-engine")
+		}
+	}
+
+	release()
+	if err := <-shutDone; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	ok, lerr := endsOnItsOwn886(ch, 5*time.Second)
+	if !ok {
+		t.Errorf("Shutdown returned and the Listen that started between its read and its lock runs on with its context live (running %d)",
+			p.running.Load()+s.running.Load())
 		cancel()
 		<-ch
 		return
