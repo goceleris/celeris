@@ -3,6 +3,7 @@
 package iouring
 
 import (
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +27,13 @@ type recvArmFixture struct {
 
 func newRecvArmFixture(t *testing.T) *recvArmFixture {
 	t.Helper()
+	// Pinned to its OS thread, as the engine's worker is (single issuer): the
+	// completions an ASYNC_CANCEL causes are posted from the submitting
+	// task's work, and an unpinned test goroutine that moves threads can see
+	// the cancel's own CQE without the cancelled recv's (celeris#1640). The
+	// unlock is registered first, so it runs after the ring's cleanup.
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
 	ring := newTestRing(t)
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 	if err != nil {
@@ -78,6 +86,36 @@ func (f *recvArmFixture) reap(t *testing.T, timeout time.Duration) []completionE
 		out = append(out, *f.ring.cqeAt(head))
 	}
 	f.ring.EndCQ(head)
+	return out
+}
+
+// reapN collects CQEs until it holds at least n or timeout passes, then waits
+// grace more for any CQE beyond them, so a caller can require an exact count.
+// One wait is not enough when a completion is posted from task work after the
+// one that woke it: an ASYNC_CANCEL posts its own CQE at once, and the
+// cancelled recv's -ECANCELED follows when the submitting task next runs its
+// task work (celeris#1635's Coverage job saw the cancel's CQE alone,
+// celeris#1640).
+func (f *recvArmFixture) reapN(t *testing.T, n int, timeout, grace time.Duration) []completionEntry {
+	t.Helper()
+	var out []completionEntry
+	drain := func() {
+		head, tail := f.ring.BeginCQ()
+		for ; head != tail; head++ {
+			out = append(out, *f.ring.cqeAt(head))
+		}
+		f.ring.EndCQ(head)
+	}
+	for dl := time.Now().Add(timeout); len(out) < n && time.Now().Before(dl); {
+		if err := f.ring.WaitCQETimeout(time.Until(dl)); err != nil {
+			t.Fatalf("waiting for CQE %d of %d: %v", len(out)+1, n, err)
+		}
+		drain()
+	}
+	if len(out) >= n && grace > 0 {
+		_ = f.ring.WaitCQETimeout(grace)
+		drain()
+	}
 	return out
 }
 
@@ -166,7 +204,10 @@ func TestResumeBeforeCancelLandsPlacesNoSecondRecv(t *testing.T) {
 	// because handleRecv's -ECANCELED branch reads it to tell a withdrawn
 	// pause (re-arm, the celeris#484 fix) from an I/O error (close).
 	f.submit(t)
-	cqes := f.reap(t, 2*time.Second)
+	// Both completions, in either order and in one reap or two; and nothing
+	// after them: a second recv placed on top of the first would be cancelled
+	// too (IORING_ASYNC_CANCEL_ALL), a third CQE and a cancel reporting 2.
+	cqes := f.reapN(t, 2, 2*time.Second, 10*time.Millisecond)
 	if len(cqes) != 2 {
 		t.Fatalf("expected the cancel's own CQE and the recv's -ECANCELED, got %+v", cqes)
 	}
@@ -179,8 +220,8 @@ func TestResumeBeforeCancelLandsPlacesNoSecondRecv(t *testing.T) {
 			recvCQE = &cqes[i]
 			continue
 		}
-		if cqes[i].Res <= 0 {
-			t.Fatalf("the cancel reported res=%d, want > 0: it was supposed to cancel the armed recv", cqes[i].Res)
+		if cqes[i].Res != 1 {
+			t.Fatalf("the cancel reported res=%d, want 1: it was supposed to cancel the one armed recv (2 would be a second recv)", cqes[i].Res)
 		}
 		w.processCQE(t.Context(), &cqes[i], mono.Now())
 		if cs.recvCancelPending != 1 {

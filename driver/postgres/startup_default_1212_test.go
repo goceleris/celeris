@@ -123,12 +123,22 @@ func TestExplicitConnectTimeoutOverridesTheDefault1212(t *testing.T) {
 					t.Parallel()
 					srv := startStalledPG(t, "silent")
 					dsn := dsnForms(t, srv, tc.extra)[form]
+					// The start is read before the context's own timer starts, so a
+					// pause of the runner between the two cannot shorten elapsed
+					// (#1659); the parallel subtests make such a pause likely.
+					start := time.Now()
 					ctx, cancel := context.WithTimeout(context.Background(), tc.ctxFor)
 					defer cancel()
-					elapsed, err := dialWithin(t, 4*time.Second, func() (*pgConn, error) {
+					dl, _ := ctx.Deadline()
+					_, err := dialWithin(t, 4*time.Second, func() (*pgConn, error) {
 						return m.dial(t, ctx, dsn)
 					})
+					elapsed := time.Since(start)
+					early := time.Until(dl)
 					t.Logf("%s: %v after %v", t.Name(), err, elapsed.Round(10*time.Millisecond))
+					if !tc.wantDriver && early > 0 {
+						t.Errorf("returned %v before the ctx deadline with %q, and no driver bound was set", early, err)
+					}
 					if !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("error %v does not match context.DeadlineExceeded", err)
 					}

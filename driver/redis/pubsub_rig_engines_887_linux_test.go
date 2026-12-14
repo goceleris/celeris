@@ -11,14 +11,12 @@ package redis
 // engine, as a subtest named after it.
 
 import (
-	"context"
-	"net"
 	"testing"
-	"time"
 
 	celeris "github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/driver/internal/eventloop"
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 type rigEngine string
@@ -62,34 +60,17 @@ func rigProvider(t *testing.T, eng rigEngine) engine.EventLoopProvider {
 	default:
 		t.Fatalf("unknown rig engine %q", eng)
 	}
-	srv := celeris.New(celeris.Config{Addr: "127.0.0.1:0", Engine: kind})
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.StartWithListener(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-	})
-	deadline := time.Now().Add(10 * time.Second)
-	for srv.Addr() == nil && time.Now().Before(deadline) {
-		select {
-		case err := <-done:
-			t.Skipf("the %s engine cannot run on this host: %v", eng, err)
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	if srv.Addr() == nil {
-		t.Fatalf("the %s server never bound within 10 s", eng)
-	}
+	// The engine binds 127.0.0.1:0 and holds the port itself
+	// (nativetest.StartAddr, celeris#1653). Any other Start error means this
+	// host cannot run the engine and skips the test; an address refusal is
+	// never read as that (it fails the test after the helper's retries).
+	// A server that does not bind fails the test, as it did (the
+	// helper never asks Skip or Absent about that).
+	srv := nativetest.StartAddr(t, func(addr string) *celeris.Server {
+		return celeris.New(celeris.Config{Addr: addr, Engine: kind})
+	}, nativetest.Options[*celeris.Server]{
+		Skip: func(error) bool { return true },
+	}).Server
 	prov := srv.EventLoopProvider()
 	if prov == nil {
 		t.Skipf("the %s server has no EventLoopProvider", eng)

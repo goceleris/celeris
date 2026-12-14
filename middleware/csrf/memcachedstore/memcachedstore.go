@@ -87,10 +87,22 @@ func (s *Store) GetAndDelete(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A winner's sentinel is already in place (its Delete has not run yet):
+	// that token was consumed, so this redemption loses too. Tokens are never
+	// a single zero byte.
+	if isConsumedSentinel(item.Value) {
+		return nil, store.ErrNotFound
+	}
 	// CAS a single-byte sentinel with 1 second TTL — the CAS protects
 	// against a concurrent winner; the short TTL ensures the slot is
 	// eventually freed even if the follow-up Delete is never reached.
 	ok, err := s.client.CASBytes(ctx, full, []byte{0}, item.CAS, time.Second)
+	// A lost race (ErrCASConflict) and a key that expired between Gets and
+	// CAS (ErrCacheMiss) both mean another redemption got there first, so
+	// the caller gets the documented ErrNotFound, never a driver error.
+	if errors.Is(err, celmc.ErrCASConflict) || errors.Is(err, celmc.ErrCacheMiss) {
+		return nil, store.ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -101,4 +113,12 @@ func (s *Store) GetAndDelete(ctx context.Context, key string) ([]byte, error) {
 	out := make([]byte, len(item.Value))
 	copy(out, item.Value)
 	return out, nil
+}
+
+// consumedSentinel is the single-byte value GetAndDelete CASes over a
+// redeemed token. It lives for one second or until the winner's Delete.
+var consumedSentinel = []byte{0}
+
+func isConsumedSentinel(v []byte) bool {
+	return len(v) == 1 && v[0] == consumedSentinel[0]
 }

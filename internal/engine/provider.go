@@ -69,6 +69,9 @@ type EventLoopProvider interface {
 // when the kernel reports a closed/errored connection. The error argument to
 // onClose is nil on orderly shutdown and non-nil on I/O errors.
 //
+// onRecv and onClose must not block on application code; a worker blocked in
+// one cannot be released by a shutdown timeout.
+//
 // Drivers must not call [WorkerLoop.RegisterConn] / [WorkerLoop.UnregisterConn] / [WorkerLoop.Write] from
 // within an onRecv or onClose callback targeting the same FD; use a separate
 // goroutine if such re-entrance is needed.

@@ -214,19 +214,7 @@ func runStartShutdownCaseCfg(t *testing.T, cfg celeris.Config, withListener bool
 	}
 }
 
-// waitReady polls /ping until the engine answers, failing fast if Start
-// already returned an error (e.g. the engine is unsupported on this kernel —
-// a silent skip would look like a pass).
-func waitReady(t *testing.T, client *http.Client, url string, startDone <-chan error) bool {
-	t.Helper()
-	ok, err := waitReadyErr(client, url, "", startDone)
-	if err != nil {
-		t.Fatalf("Start returned before the server was ready: %v", err)
-	}
-	return ok
-}
-
-// waitReadyErr is waitReady that returns the error Start returned first
+// waitReadyErr polls url until the engine answers 200, and returns the error Start returned first
 // instead of failing, so a caller can retry a ring-setup ENOMEM (celeris#1104).
 // A non-empty want is the body the server's own /ping returns: an answer with
 // another body is another server's (one that holds the port this one failed to

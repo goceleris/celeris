@@ -2541,7 +2541,11 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 	// re-prepare fallback, so a server-side statement loss self-heals.
 	if c.autoCache && len(args) > 0 && isCacheableWrite(query) {
 		if stmt, ok := c.stmtCache.get(query); ok {
-			return c.extendedExec(ctx, stmt.Name, query, args)
+			res, err := c.extendedExec(ctx, stmt.Name, query, args)
+			if err != nil && isCachedPlanChanged(err) {
+				c.dropChangedPlan(query, stmt)
+			}
+			return res, err
 		}
 		name := c.mintStmtName()
 		prep, err := c.prepareStatement(ctx, name, query)
@@ -2553,7 +2557,14 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.extendedExec(ctx, name, query, args)
+			res, err := c.extendedExec(ctx, name, query, args)
+			if err != nil && isCachedPlanChanged(err) {
+				// A schema change committed between the Parse above and the Bind:
+				// the statement just cached is already stale. Drop it as a cached
+				// one is dropped, so the next call does not meet the error again.
+				c.dropChangedPlan(query, prep)
+			}
+			return res, err
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2600,8 +2611,7 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 				// columns and result formats of the new description. This call
 				// returns the server's error, as before; it is not retried (inside a
 				// transaction the error has aborted it).
-				c.stmtCache.remove(query)
-				c.dropPreparedAsync(stmt)
+				c.dropChangedPlan(query, stmt)
 			}
 			return rows, err
 		}
@@ -2616,7 +2626,15 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
+			rows, err := c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
+			if err != nil && isCachedPlanChanged(err) {
+				// A schema change committed between the Parse above and the Bind
+				// (two requests): the statement just cached is already stale. Drop
+				// it as the cache hit above does; the call returns the server's
+				// error, not retried.
+				c.dropChangedPlan(query, prep)
+			}
+			return rows, err
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2796,6 +2814,15 @@ func hasPrefixFold(s, prefix string) bool {
 		}
 	}
 	return true
+}
+
+// dropChangedPlan drops a statement the server refused with SQLSTATE 0A000 (its
+// result type changed): the cache entry of query and the server's copy. The
+// next call prepares the query again and takes the columns and result formats of
+// the new description. Callers have checked isCachedPlanChanged.
+func (c *pgConn) dropChangedPlan(query string, prep *protocol.PreparedStmt) {
+	c.stmtCache.remove(query)
+	c.dropPreparedAsync(prep)
 }
 
 // dropPreparedAsync drops an evicted prepared statement on the server with a
@@ -3278,6 +3305,11 @@ func (c *pgConn) extendedQuery(ctx context.Context, stmtName, query string, args
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
 		rows, err = c.doExtendedQuery(ctx, stmtName, query, args, fresh.Columns, fresh.ResultFormats)
+		if err != nil && isCachedPlanChanged(err) {
+			// The statement cached just above is already stale (a schema change
+			// between its Parse and this Bind): drop it, as the cached path does.
+			c.dropChangedPlan(query, fresh)
+		}
 	}
 	return rows, err
 }
@@ -3449,6 +3481,9 @@ func (c *pgConn) extendedExec(ctx context.Context, stmtName, query string, args 
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
 		result, err = c.doExtendedExec(ctx, stmtName, query, args)
+		if err != nil && isCachedPlanChanged(err) {
+			c.dropChangedPlan(query, prep)
+		}
 	}
 	return result, err
 }

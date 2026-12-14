@@ -50,7 +50,7 @@ func startRevertEngine(t *testing.T, h stream.Handler) *Engine {
 		AsyncHandlers: true,
 	}, h)
 	if err != nil {
-		t.Skipf("iouring engine unavailable: %v", err)
+		skipHost(t, "iouring engine unavailable: %v", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	errCh := make(chan error, 1)

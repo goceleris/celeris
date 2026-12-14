@@ -27,6 +27,9 @@ type pathHandler struct {
 	started chan struct{} // closed when "/held" is entered
 	release chan struct{}
 
+	// extra are fields the handler writes with every answer (celeris#1712).
+	extra [][2]string
+
 	startOnce, releaseOnce sync.Once
 }
 
@@ -56,7 +59,7 @@ func (h *pathHandler) HandleStream(_ context.Context, s *stream.Stream) error {
 			// Safety valve: a failing run must still end.
 		}
 	}
-	return s.ResponseWriter.WriteResponse(s, 200, [][2]string{{"content-type", "text/plain"}}, []byte("ok"))
+	return s.ResponseWriter.WriteResponse(s, 200, append([][2]string{{"content-type", "text/plain"}}, h.extra...), []byte("ok"))
 }
 
 // snapshot returns what the handler has recorded since the last enteredPaths
@@ -422,7 +425,14 @@ func (g *preambleGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // connection). It is sent GOAWAY too, by the first response it gets, and a
 // stream it opens after that is not served.
 func TestH2CConnHandedOverDuringDrainIsSentGoAway(t *testing.T) {
-	h := newPathHandler()
+	testConnHandedOverDuringDrain(t, newPathHandler())
+}
+
+// testConnHandedOverDuringDrain is that test for a handler h, whatever fields
+// h writes (celeris#1712: the GOAWAY is the bridge's own Connection: close and
+// is not the handler's to filter).
+func testConnHandedOverDuringDrain(t *testing.T, h *pathHandler) {
+	t.Helper()
 	t.Cleanup(h.Release)
 	gate := newPreambleGate()
 	t.Cleanup(gate.Release)
