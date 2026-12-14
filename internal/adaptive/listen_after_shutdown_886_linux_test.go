@@ -534,3 +534,50 @@ func TestAdaptiveListenStartsBetweenShutdownsReadAndLock886(t *testing.T) {
 		t.Errorf("%d sub-engine Listen(s) still running after both returned", n)
 	}
 }
+
+// TestAdaptiveLateShutdownStopsAListenThatCameAfterTheGiveUp886 is the give-up
+// path: a Shutdown whose ctx ended in lockForShutdown read no cancel (Listen had
+// not published one) and left a goroutine queued for e.mu; a Listen then
+// publishes its cancel, takes e.mu first (a Go mutex lets a goroutine that
+// arrives take it ahead of the queued one) and starts its sub-engine; the late
+// goroutine finishes the shutdown. finishShutdownLate must stop that Listen: the
+// give-up had nothing to cancel.
+func TestAdaptiveLateShutdownStopsAListenThatCameAfterTheGiveUp886(t *testing.T) {
+	p := &liveSub886{Engine: newMockEngine(engine.Epoll)}
+	s := &liveSub886{Engine: newMockEngine(engine.IOUring)}
+	e := newFromEngines(p, s, newSyntheticSampler(), resource.Config{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan error, 1)
+	go func() { ch <- e.Listen(ctx) }()
+	for deadline := time.Now().Add(10 * time.Second); p.started.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not exercised: Listen never started its sub-engine")
+		}
+	}
+
+	// The state a give-up leaves: one late shutdown counted, its idle channel up.
+	e.listenMu.Lock()
+	e.lateShutdowns = 1
+	e.lateIdle = make(chan struct{})
+	e.listenMu.Unlock()
+	// The late goroutine, now holding e.mu, finishes the shutdown.
+	e.mu.Lock()
+	e.finishShutdownLate(context.Background())
+
+	ok, lerr := endsOnItsOwn886(ch, 5*time.Second)
+	if !ok {
+		t.Errorf("the late shutdown finished and the Listen that started after the give-up runs on with its context live (running %d)",
+			p.running.Load()+s.running.Load())
+		cancel()
+		<-ch
+		return
+	}
+	if lerr != nil {
+		t.Errorf("Listen returned %v, want nil", lerr)
+	}
+	if n := p.running.Load() + s.running.Load(); n != 0 {
+		t.Errorf("%d sub-engine Listen(s) still running after both returned", n)
+	}
+}
