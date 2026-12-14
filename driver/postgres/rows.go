@@ -72,6 +72,9 @@ func acquirePGRows(cols []protocol.ColumnDesc, rows [][][]byte, textFormat bool,
 	for i, c := range cols {
 		r.codecs[i] = protocol.LookupOID(c.TypeOID)
 	}
+	if req != nil && req.conn != nil && req.conn.pre17.Load() {
+		pinPre17Codecs(r.codecs, cols)
+	}
 	return r
 }
 

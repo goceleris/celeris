@@ -48,6 +48,11 @@ func (pe *PreparedEvent) Len() int { return len(pe.bytes) }
 // held by a Send, or the queued drain, that waits, as [Client.Send] does. Call
 // it from a goroutine to fan an event out to Clients that can wait.
 //
+// Before the stream has written its headers its bytes are copied into the
+// Client's hold, up to 64 MiB of held bytes, and written right after them; the
+// write that would pass that returns
+// [celeris.ErrStreamRefused] and ends the stream (see [Config.OnConnect]).
+//
 // Always synchronous (writes to the wire under the lock) — bypasses
 // [Config.MaxQueueDepth]. The [Broker] is the layer above this method:
 // it provides its own per-subscriber queue (sized by
@@ -72,8 +77,8 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.closed {
-		return ErrClientClosed
+	if c.state != clientOpen {
+		return c.writePreparedAtStart(pe)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err
@@ -90,11 +95,22 @@ func (c *Client) writePrepared(pe *PreparedEvent) error {
 	return nil
 }
 
+// writePreparedAtStart is writePrepared for a Client that is not open, with c.mu
+// held: before the start the drain waits for it (awaitStart, celeris#1595) and
+// then writes as writePrepared does. Out of line, so that writePrepared's path
+// for an open Client stays what it was.
+func (c *Client) writePreparedAtStart(pe *PreparedEvent) error {
+	if err := c.awaitStart(); err != nil {
+		return err
+	}
+	return c.writePreparedHeld(pe)
+}
+
 // writePreparedHeld is the write of WritePreparedEvent, with c.mu held.
 func (c *Client) writePreparedHeld(pe *PreparedEvent) error {
 
-	if c.closed {
-		return ErrClientClosed
+	if c.state != clientOpen {
+		return c.holdPrepared(pe)
 	}
 	if err := c.ctx.Err(); err != nil {
 		return err

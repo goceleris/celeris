@@ -88,13 +88,7 @@ func TestDialErrorIsANetError1619(t *testing.T) {
 		t.Error("a failed dial, net.Error or not, is not recognised as one")
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	c, err := NewClient(addr, WithDialTimeout(2*time.Second))
+	c, err := NewClient(refusedAddr1619(t), WithDialTimeout(2*time.Second))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

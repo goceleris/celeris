@@ -339,8 +339,12 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 		return stream.ErrStreamEnded
 	}
 	h := w.ResponseWriter.Header()
-	for _, hdr := range headers {
-		h.Add(hdr[0], hdr[1])
+	if s.ProtoMajor() == 2 {
+		AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
 	}
 	w.ResponseWriter.WriteHeader(status)
 	s.SetHeadersSent()

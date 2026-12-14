@@ -63,6 +63,7 @@ var pinFailures platform.PinFailures
 // NewRingCPU reads as "no SQPOLL thread affinity", and the failure is recorded
 // for the engine to log.
 func (w *Worker) pinOwnThread() {
+	w.registerListenSink()
 	if w.cpuID < 0 {
 		return
 	}
