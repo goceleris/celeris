@@ -1370,7 +1370,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	// returns, which this Shutdown makes happen, and also here.
 	e.releasePortHold()
 
-	cancel, done := e.listenHandles()
+	cancel, _ := e.listenHandles()
 
 	// The sub-engines raise their shutdown flags (every HTTP/1 response from then
 	// on carries Connection: close, celeris#884) in their Shutdown below, which
@@ -1395,7 +1395,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	// Read again what Listen published: a Listen that began after the read
 	// above published its cancel before it took mu, and it took mu before this
 	// Shutdown did, or it will see the flag (celeris#886).
-	cancel, done = e.listenHandles()
+	cancel, done := e.listenHandles()
 	for _, sub := range subs {
 		if sub != nil {
 			_ = sub.Shutdown(ctx)
