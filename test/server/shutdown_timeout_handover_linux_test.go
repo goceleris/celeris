@@ -249,11 +249,33 @@ func fillHandlers(t *testing.T, addr, route string, sr *stuckRoutes, want int) [
 	return conns
 }
 
-func workersOf(s *celeris.Server) int {
-	if ei := s.EngineInfo(); ei != nil {
-		return ei.Metrics.Workers
+// workersOf returns the number of workers of s's engine, once the engine has
+// published it. startPlain returns on the first 200 of /ping, and an io_uring
+// worker answers it before Listen has assigned e.workers and stored the
+// address (it waits for every ring, then does its start-up reports, then
+// assigns the workers, then the address), so Metrics.Workers read at that
+// moment is 0 although the engine runs its full count (celeris#578 documents
+// the gap). The address is stored after the workers, so a non-nil Addr means
+// the count is final. It waits for both, at most 5 s, and fails the test
+// when the engine has published no worker by then: 0 is never a memlock cap
+// (the engine keeps at least one worker).
+func workersOf(t *testing.T, s *celeris.Server) int {
+	t.Helper()
+	end := time.Now().Add(5 * time.Second)
+	for {
+		published := s.Addr() != nil
+		n := 0
+		if ei := s.EngineInfo(); ei != nil {
+			n = ei.Metrics.Workers
+		}
+		if published && n > 0 {
+			return n
+		}
+		if !time.Now().Before(end) {
+			t.Fatalf("the engine published no workers (address published: %v, %d workers) 5 s after /ping answered", published, n)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	return 0
 }
 
 // TestShutdownTimeoutAbandonLeavesTheNextServerAlone: server 1 has idle
@@ -282,7 +304,7 @@ func TestShutdownTimeoutAbandonLeavesTheNextServerAlone(t *testing.T) {
 				// Only blue-green starts server 2 while server 1 listens.
 				reuse := mode == "blue-green"
 				s1, d1 := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 500*time.Millisecond, sr, file, reuse) }, addr)
-				workers := workersOf(s1)
+				workers := workersOf(t, s1)
 				idle := dialServed(addr, 150, 2*time.Second)
 				// A known number of handlers inside before the deadline: one per
 				// route, as many as leave a worker free.
@@ -464,11 +486,12 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 			sr := newStuckRoutes()
 			t.Cleanup(sr.let)
 			s, done := startPlain(t, cell, func() *celeris.Server { return newStuckServer(cell, addr, 6, 400*time.Millisecond, sr, file, false) }, addr)
-			workers := workersOf(s)
+			workers := workersOf(t, s)
 			// An inline cell holds one worker per route and leaves two free, so
 			// it needs at least three. io_uring gets fewer where RLIMIT_MEMLOCK
-			// funds fewer rings (one at a runner's 8 MiB): there the cell skips,
-			// with the skip on the step's allow-list, and the step "celeris#1573
+			// funds fewer rings (one at a runner's 8 MiB): workersOf has waited
+			// for the engine to publish its count, so a count under 3 here is
+			// the engine's own. The cell then skips, and the step "celeris#1573
 			// late writes with io_uring's workers" runs it with memlock raised
 			// and CELERIS_REQUIRE_IOURING_WORKERS=1, where it may not skip.
 			if !cell.async && workers < 3 {
@@ -477,7 +500,7 @@ func TestShutdownTimeoutLateWriteRoutes(t *testing.T) {
 				cancel()
 				<-done
 				if (cell.eng == celeris.IOUring || cell.eng == celeris.Adaptive) && os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") != "1" {
-					t.Skipf("%s runs %d worker(s) here (RLIMIT_MEMLOCK); the inline cell needs 3: the step \"celeris#1573 late writes with io_uring's workers\" runs it with memlock raised", cell.name, workers)
+					t.Skipf("%s: the engine published %d worker(s) (fewer than the 3 the inline cell needs; RLIMIT_MEMLOCK funds fewer rings when the engine logs \"capped by RLIMIT_MEMLOCK\"): the step \"celeris#1573 late writes with io_uring's workers\" runs it with memlock raised", cell.name, workers)
 				}
 				t.Fatalf("not exercised: %d workers, the inline cell needs 3", workers)
 			}
