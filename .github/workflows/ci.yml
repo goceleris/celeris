@@ -2808,9 +2808,11 @@ jobs:
   # plus two more links of the two race binaries, the second call's and the guard's `-list`
   # (the build cache keeps the compile): the job took 25.4 min on main 733eb3a5 (run
   # 49276841314), so about 27 min of its 35 here, and a
-  # hang in one binary ends inside the limit (iouring 679 s, half 1 with its server binary
-  # hung at 660 s, half 2 in full, the builds: about 32 min); only hangs in several binaries
-  # at once are cut by the job limit, after the first one's panic dump is logged. base-tier-split.sh
+  # hang of half 1's server binary ends inside the limit (iouring 679 s, half 1 with its server
+  # binary hung at 660 s, half 2 in full, the builds: about 32 min); a hang of half 1's root
+  # binary does not (the server binary still runs in full after it: about 35.5 min), nor do
+  # hangs in several binaries at once: the job limit cuts them, after the first one's panic
+  # dump is logged (the single call before this change was worse: about 36 min). base-tier-split.sh
   # checks from the two logs and `go test -list` that the halves together are the single call's
   # tests, each once; the tally of the root list (base-tier-tally.sh root) reads the two logs
   # joined, so its min-pass and its allow-list are the figures of the single call.
