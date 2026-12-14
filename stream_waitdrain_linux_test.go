@@ -173,6 +173,9 @@ func (f *wdFirstWait) await(d time.Duration, high int) error {
 	}
 	select {
 	case <-f.ch:
+		if !f.crossed.Load() {
+			return fmt.Errorf("the writer ended without ever having more than %d KiB unsent while the client was not reading (see the writer's error): the engine did not hold back the bytes the kernel refused (a product failure, not pacing)", high>>10)
+		}
 		return nil
 	case <-time.After(d):
 		return fmt.Errorf("the writer never had more than %d KiB unsent within %v although the client was not reading: the engine did not hold back the bytes the kernel refused (a product failure, not pacing)", high>>10, d)

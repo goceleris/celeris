@@ -95,6 +95,7 @@ func TestWaitDrainNativeAsyncModeInlineRouteStalled(t *testing.T) {
 			}
 			got := make(chan outcome, 1)
 			release := make(chan struct{})
+			waited := make(chan struct{}) // closed when the writer's deadline wait is over (or the writer ended)
 			addr, _ := wdStartNative(t, e, Config{WriteTimeout: -1}, func(s *Server) {
 				s.GET("/async", func(c *Context) error { return c.String(200, "ok") }).Async()
 				s.GET("/x", func(c *Context) error { // inline: the handler runs on the loop
@@ -102,7 +103,14 @@ func TestWaitDrainNativeAsyncModeInlineRouteStalled(t *testing.T) {
 					done := c.Detach()
 					go func() {
 						var o outcome
-						defer func() { done(); got <- o }()
+						waitedClosed := false
+						defer func() {
+							if !waitedClosed {
+								close(waited)
+							}
+							done()
+							got <- o
+						}()
 						if o.err = sw.WriteHeader(200, nil); o.err != nil {
 							return
 						}
@@ -113,7 +121,7 @@ func TestWaitDrainNativeAsyncModeInlineRouteStalled(t *testing.T) {
 								break
 							}
 							if time.Now().After(limit) {
-								o.err = fmt.Errorf("the engine never reported more than %d KiB unsent within 30s with a client that reads nothing (max seen %d KiB): a product failure", mark>>10, o.unsentAtMark>>10)
+								o.err = fmt.Errorf("the engine never reported more than %d KiB unsent within 30s with a client that reads nothing (last seen %d KiB): a product failure", mark>>10, o.unsentAtMark>>10)
 								return
 							}
 							if _, o.err = sw.Write(buf); o.err != nil {
@@ -125,6 +133,8 @@ func TestWaitDrainNativeAsyncModeInlineRouteStalled(t *testing.T) {
 						o.deadline = sw.WaitDrain(dctx, 0)
 						o.deadlineIn = time.Since(start)
 						dcancel()
+						waitedClosed = true
+						close(waited)
 						select {
 						case <-release: // the client starts reading now
 						case <-time.After(30 * time.Second):
@@ -141,12 +151,13 @@ func TestWaitDrainNativeAsyncModeInlineRouteStalled(t *testing.T) {
 				})
 			})
 			nc := wdHold(t, addr, "/x")
-			// The writer reaches the mark by itself (no pace of ours is involved);
-			// its deadline wait takes 300 ms. Release the client only after both.
+			// The writer reaches the mark by itself (no pace of ours is involved) and
+			// then waits 300 ms under a deadline: release the client only after the
+			// writer says that wait is over, however long both took on this runner.
 			select {
-			case o := <-got:
-				t.Fatalf("the writer ended before the client was released: %+v", o)
-			case <-time.After(2 * time.Second):
+			case <-waited:
+			case <-time.After(60 * time.Second):
+				t.Fatalf("the writer did not finish its deadline wait within 60s with a client that reads nothing: the mark was not reached or WaitDrain did not end")
 			}
 			close(release)
 			go func() { _, _ = io.Copy(io.Discard, nc) }()
