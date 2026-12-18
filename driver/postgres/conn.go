@@ -1203,7 +1203,7 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 	// is recognised by the clock against the context's deadline, not by ctx.Err(),
 	// which a timer context may not have set yet. The startup is bounded by
 	// startupBound and is left alone.
-	// Where there is no tcpFd peek (Windows) rollingReadDeadline is false: no
+	// Where there is no tcpFd peek (Windows, or a conn whose tcpFd is 0) rolling() is false: no
 	// rolling deadline is put on the socket, and prepareRead does at once what
 	// watchPastBound does after the bound (#1673); the loop below is the same
 	// (rollOn stays false).
@@ -1335,7 +1335,7 @@ func (c *pgConn) closeDirect() error {
 // the stop signal — this avoids needing a separate wakeup path while
 // keeping worst-case shutdown latency bounded.
 //
-// Where rollingReadDeadline is false (Windows, #1673) the reader sets no read
+// Where rolling() is false (Windows, #1673; a conn with no tcpFd) the reader sets no read
 // deadline at all: a read that timed out on a deadline set in the instants before
 // the reply and the reset arrived can leave the reset undelivered by the Go net
 // poller, and a loop that re-arms 50 ms for ever would then time out for ever, a
@@ -1347,7 +1347,7 @@ func (c *pgConn) closeDirect() error {
 func (c *pgConn) startDirectReader() func() {
 	// The reader sets its own deadlines on the socket: the rolling one ends here.
 	c.setReadDeadline(time.Time{})
-	rolling := rollingReadDeadline
+	rolling := c.rolling()
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
