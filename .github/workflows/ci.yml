@@ -345,7 +345,10 @@ jobs:
           # package's share of the timeout and warns above 75% (450 s). Refs #890.
           # ./test/server in this step: 430.7 s on main a8e8de0f (run 47959794093), 560.0 s with #1573's shutdown
           # tests (run 47941407258, 7 % headroom), and an integration draft with #1573 timed out at 600.2 s
-          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix.
+          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix, and it is done:
+          # shards d, e and f of .github/root-test-shards.txt took its 58 slowest tests out of this step (it ran 653 to 667 s here
+          # in runs 49186237447, 49205475294 and 49276841314, 75 to 77 % of 870 s). The limit stays at 870 s until three runs on main
+          # show the step's new time (timeout-headroom.sh below prints it; about 150 s of test time was left in it), then it can be lowered.
           root_timeout=870
           # shellcheck disable=SC2086  # word-splitting is intentional — `go test` wants one package per arg
           # CELERIS_REQUIRE_ZONED_PEER=1: the zoned-peer test of ./test/server fails rather
@@ -711,8 +714,8 @@ jobs:
       # failure: the test must RUN and PASS once with every one of its six
       # cells PASS by name and no SKIP line. The forced-order and batch-residue
       # tests of the abandon at ShutdownTimeout (two workers each, one where
-      # memlock funds one ring, and valid either way, so the root step runs them
-      # too) run beside it, by name, under the same rule.
+      # memlock funds one ring, and valid either way, so they also run in shard f of
+      # .github/root-test-shards.txt, celeris#1605) run beside it, by name, under the same rule.
       - name: celeris#1573 late writes with io_uring's workers (memlock raised, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash
@@ -1841,6 +1844,14 @@ jobs:
   # write-deadline cells (celeris#889, #1170) in a and b they ran at 519 s and 497 s
   # (79% of the timeout); the cells of #1170 have a shard of their own (c) now, and
   # a, b and c are about 360 s each, a margin of 1.8x.
+  #
+  # celeris#1605: d, e and f are the slow tests of ./test/server that still ran in
+  # the `unit` job's root step (653 to 667 s of its 870 s). They are about 185 s
+  # each (28 % of the 660 s), on the same runner type and with the same flags;
+  # the `-run` of a shard names only its own tests, so the root package's test
+  # binary starts and finds nothing to run in the shards that hold only
+  # ./test/server tests. The first three runs on main calibrate them (see the
+  # note in .github/root-test-shards.txt).
   unit-root-shard:
     name: Unit root shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -1850,7 +1861,7 @@ jobs:
       matrix:
         # Every shard named in .github/root-test-shards.txt (the guard in the
         # `unit` job and in test-coverage.yml fails when the two differ).
-        shard: [a, b, c]
+        shard: [a, b, c, d, e, f]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1873,7 +1884,9 @@ jobs:
           .github/scripts/root-shards.sh tally-shard "$SHARD" /tmp/shard.log
 
   # The required check. It carries the name the repository's ruleset requires and
-  # passes only when the `unit` job and every root-package shard passed: a
+  # passes only when the `unit` job and every root-package shard (the whole
+  # `unit-root-shard` matrix, so a shard added to the matrix is covered with no
+  # change to the ruleset, celeris#1605) passed: a
   # skipped or cancelled job is not a pass. `if: always()` makes it run, and
   # fail, when a job it needs failed or the run was cancelled; with the default
   # condition (or `!cancelled()`) the gate would be SKIPPED then, and a skipped

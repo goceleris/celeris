@@ -179,8 +179,11 @@ jobs:
           # ./test/server, below, took 302.6 to 322.8 s when its limit was set at 540 s. By 8 Dec 2026
           # it took 430.3 s on main (0b828e45) and about 534 s with #1573's shutdown tests merged in,
           # so 540 s passed or failed by seconds: the limit is 780 s, about 1.45 times that 534 s.
-          # Sharding ./test/server is the lasting fix (see the issue on it). The step limits still
-          # add up to 44 min (600 + 780 + 780 + 4 x 120 s) inside the job's 45.
+          # Sharding ./test/server (celeris#1605) is the lasting fix, and it is done: shards d, e and f of
+          # .github/root-test-shards.txt took its 58 slowest tests out of the step below (it ran 612 to
+          # 632 s of 780 s, 78 to 81 %, in runs 49186237460, 49205475145 and 49276841437). The limit stays at
+          # 780 s until three runs on main show the new time (timeout-headroom.sh prints it; about 150 s of test
+          # time was left in it). The step limits still add up to 44 min (600 + 780 + 780 + 4 x 120 s) inside the job's 45.
           root_timeout=600
           # shellcheck disable=SC2086  # word-splitting is intentional -- `go test` wants one package per arg
           go test -race -count=1 -timeout="${root_timeout}s" -covermode=atomic -skip "$skip" \
@@ -327,13 +330,17 @@ jobs:
   # own 8 MiB memlock). Each shard writes a profile of the root package for its
   # tests and uploads it under the `root` flag; the `coverage` job uploads the
   # rest under the same flag, and Codecov adds the uploads of a commit together
-  # (codecov.yml waits for all eight). The shard's tests must each run and PASS
+  # (codecov.yml waits for all eleven). The shard's tests must each run and PASS
   # by name, as in ci.yml. Not a required check, like the job above.
   #
   # -timeout=660s: the shards took 215.5 s (a) and 221.2 s (b) under coverage on
   # the runner (run 38348908034). With the write-deadline cells (celeris#889, #1170) in
   # a and b they ran at 523 s and 497 s (79% of the timeout); the cells of #1170 have
   # a shard of their own (c) now, and a, b and c are about 360 s each, a margin of 1.8x.
+  # d, e and f (celeris#1605) are the slow tests of ./test/server that still ran in the
+  # `coverage` job's ./test/server step: about 185 s each of CI test time, 28 % of the 660 s
+  # without coverage, calibrated by the first runs on main. Each is one more upload under
+  # the `root` flag, so codecov.yml's upload count is eleven.
   coverage-root-shard:
     name: Coverage root shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -343,7 +350,7 @@ jobs:
       matrix:
         # Every shard named in .github/root-test-shards.txt (the guard in the
         # `coverage` job's root step fails when the two differ).
-        shard: [a, b, c]
+        shard: [a, b, c, d, e, f]
     permissions:
       contents: read # checkout
       id-token: write # Codecov upload over OIDC, as the job above
