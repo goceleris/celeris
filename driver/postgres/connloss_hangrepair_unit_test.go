@@ -131,7 +131,7 @@ func TestHangSettle(t *testing.T) {
 			}
 			// the block of a refused hang names the reason and the connection
 			if !c.want && o.fired {
-				out := w.render(context.DeadlineExceeded, o.fired, o.ret)
+				out := w.render(context.DeadlineExceeded, o.fired, o.ret, o.late)
 				for _, s := range []string{"HANGDUMP unit iter 7", "driver socket:", "same connection:"} {
 					if !strings.Contains(out, s) {
 						t.Errorf("%q missing from the block:\n%s", s, out)
