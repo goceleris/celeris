@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
@@ -140,6 +141,23 @@ func TestH1FlushBeforeDetachAsksNoQuery1583(t *testing.T) {
 		t.Fatalf("Close on a closed conn: %v, want ErrConnClosed", err)
 	}
 	flushQuietly(ErrConnClosed) // and it is latched now
+
+	// A Flush does not take the gate: while a Detach holds the adapter (the
+	// closing bit set), a call that counted itself would wait for the swap, and
+	// this one returns at once.
+	h := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	h.holdStream()
+	flushed := make(chan error, 1)
+	go func() { flushed <- h.Flush(nil) }()
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Errorf("Flush during a hold: %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("Flush waited for the hold to end: it takes the gate")
+	}
+	h.releaseStream(false)
 
 	// After Detach the same Flush does ask the new query: it returns the close
 	// and latches it, so the next Flush returns it without asking again.
