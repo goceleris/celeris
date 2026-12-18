@@ -66,13 +66,17 @@ Security-relevant changes:
 - **Slow-subscriber DoS posture (SSE)**: `sse.Broker.SubscriberBuffer`
   bounds each subscriber's outbound queue; `sse.BrokerConfig.OnSlowSubscriber`
   decides what happens when a queue fills (`Drop`, `Remove`, or `Close`).
-  Default is `Drop` — leaves the stream coherent (every event is whole),
-  but a dropped event is not recovered by `Last-Event-ID` replay: the next
-  event the subscriber receives moves its cursor past it (`Drop` after the
-  client is live stays lossy by contract). `Close` with a
-  `BrokerConfig.ReplayStore` is the policy whose client reconnects from before
-  the loss and gets it back: no event past the hole reaches it before it is
-  closed. A reconnecting client is caught up from the store, and the events
+  Without a `BrokerConfig.ReplayStore` the default is `Drop`: it leaves the
+  stream coherent (every event is whole), and the event is lost to that
+  subscriber. With a store the default is `Close`: the client reconnects from
+  before the loss and gets it back, because no event past the hole reaches it
+  before it is closed (lossless within the store's retention for a client that
+  has received an event; a client cut before its first event has no
+  `Last-Event-ID` to resume from, see celeris#1733). A callback that returns
+  `Drop` keeps dropping, and a dropped event is not recovered by
+  `Last-Event-ID` replay: the next event the subscriber receives moves its
+  cursor past it (`Drop` after the client is live stays lossy by contract).
+  A reconnecting client is caught up from the store, and the events
   published meanwhile are read from the store too, not queued, so `Drop` does not
   apply to the catch-up. Per-client
   `sse.Config.MaxQueueDepth` + `OnSlowClient` (`Drop`/`Close`/`Block`)
