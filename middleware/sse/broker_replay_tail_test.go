@@ -278,16 +278,18 @@ func TestBrokerReplayTailOverflowSteadyPublisher(t *testing.T) {
 			for range prefill {
 				b.Publish(Event{Data: "x"})
 			}
-			var cp atomic.Pointer[Client]
 			var tails atomic.Int64
+			// The only subscriber, as soon as Subscribe has registered it (before its
+			// drain starts), not once the test has stored the client: the drain's
+			// second read must already find it catching up, or no "after" event is
+			// recorded behind that read and the subscriber goes live with no tail.
 			sub := func() *brokerSubscriber {
-				c := cp.Load()
-				if c == nil {
-					return nil
-				}
 				b.mu.RLock()
 				defer b.mu.RUnlock()
-				return b.subscribers[c]
+				for _, s := range b.subscribers {
+					return s
+				}
+				return nil
 			}
 			h.hook = func(int64) {
 				if s := sub(); s != nil && !s.rs.catchingUp.Load() && tails.Load() < burstTails {
@@ -306,7 +308,6 @@ func TestBrokerReplayTailOverflowSteadyPublisher(t *testing.T) {
 				}
 			}
 			j := join(t, b, "1")
-			cp.Store(<-j.clientPeek())
 			room := func() bool {
 				s := sub()
 				return s != nil && len(s.queue) < cap(s.queue)
@@ -344,6 +345,9 @@ func TestBrokerReplayTailOverflowSteadyPublisher(t *testing.T) {
 			end := storeHead(h)
 			g, ok := waitIDs(j, 10*time.Second, lastIs(end))
 			t.Logf("buffer %d: tails with a burst %d, reads %d, steady %d, %d events on the wire (last %v), dropped %d, replayErrors %d, subs %d", buf, tails.Load(), h.reads.Load(), steady.Load(), len(g), g[max(0, len(g)-1):], b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
+			if tails.Load() < 1 {
+				t.Fatalf("buffer %d: the tail was not set up: tails with a burst %d, reads %d", buf, tails.Load(), h.reads.Load())
+			}
 			if i := firstGap(g); i >= 0 {
 				t.Fatalf("buffer %d: a hole, duplicate or reorder at %d -> %d", buf, g[i-1], g[i])
 			}
@@ -351,7 +355,7 @@ func TestBrokerReplayTailOverflowSteadyPublisher(t *testing.T) {
 				t.Fatalf("buffer %d: the wire is not 2..%d (got %d events, first %v)", buf, end, len(g), g[:min(1, len(g))])
 			}
 			if tails.Load() < burstTails {
-				t.Fatalf("buffer %d: %d fence reads with a burst, want %d", buf, tails.Load(), burstTails)
+				t.Fatalf("buffer %d: the tail was set up %d times, want %d (reads %d)", buf, tails.Load(), burstTails, h.reads.Load())
 			}
 			if b.DroppedEvents() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
 				t.Fatalf("buffer %d: dropped %d, replayErrors %d, subs %d: want 0, 0, 1", buf, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
