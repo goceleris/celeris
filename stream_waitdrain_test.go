@@ -226,7 +226,7 @@ func TestWaitDrainHTTP2Rows(t *testing.T) {
 		}
 	})
 	t.Run("a StreamWriter of a Context detached after its stream ended", func(t *testing.T) {
-		sw := &StreamWriter{refused: stream.ErrStreamEnded}
+		sw := endedStreamWriter(nil)
 		if u := sw.Unsent(); u != 0 {
 			t.Errorf("Unsent = %d, want 0", u)
 		}
