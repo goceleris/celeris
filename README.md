@@ -333,10 +333,12 @@ The bridge buffers the adapted handler's response in memory, capped at a compile
 |--------|----------|----------|
 | `IOUring` | Linux 5.19+ | Lowest latency, highest throughput |
 | `Epoll` | Linux 5.10+ | Broad kernel support, proven stability |
-| `Adaptive` | Linux 5.10+ | Auto-switch between io_uring and epoll on telemetry; epoll only below 5.19 |
+| `Adaptive` | Linux 5.10+ | Auto-switch between io_uring and epoll on telemetry. Runs on epoll unless the kernel and memlock allow io_uring |
 | `Std` | Any OS | Development, compatibility, non-Linux deploys |
 
 The default is **Adaptive** on Linux and **Std** elsewhere. Prefer Adaptive unless you have a specific reason to pin an engine; on non-Linux platforms only Std is available (the native engines return an error).
+
+By default Adaptive uses io_uring only on Linux 6.10+. It also uses it on Linux 6.1+ when the kernel supports DEFER_TASKRUN, SINGLE_ISSUER, multishot recv and provided buffers. In both cases `RLIMIT_MEMLOCK` must cover the workers. Otherwise it runs on epoll. `CELERIS_ADAPTIVE_START=iouring` asks Adaptive to start on io_uring without this check. The io_uring engine still refuses where it cannot run.
 
 io_uring needs Linux 5.19 or later: every cancel the engine submits uses the `IORING_ASYNC_CANCEL` flags that release added, and an older kernel fails each one with `-EINVAL` ([#682](https://github.com/goceleris/celeris/issues/682)). The engine checks it at startup: a kernel version before 5.19 is refused outright (a partial vendor backport can pass a single probe cancel while its other cancel forms still fail), and from 5.19 a probe cancel that the kernel answers decides. Where the kernel version is below 5.19 or the kernel rejects the flags, `IOUring` fails to start with an error that names the requirement, and `Adaptive` runs on epoll (`CELERIS_ADAPTIVE_START=iouring` included).
 
@@ -496,7 +498,7 @@ validation/     Runtime invariant assertions + validation hooks (debug builds)
 ## Requirements
 
 - **Go 1.27.4+** (see the `go` directive in `go.mod`)
-- **Linux** for the io_uring / epoll / adaptive engines (kernel 5.19+ for io_uring; 5.10+ for epoll and adaptive, which runs on epoll below 5.19)
+- **Linux** for the io_uring / epoll / adaptive engines (kernel 5.19+ for io_uring; 5.10+ for epoll and adaptive; see the engine table for when adaptive uses io_uring)
 - **Any OS** for the std engine
 - **Windows**: development and testing only, with the std engine and the portable driver fallback; see [Platform support](#platform-support)
 - Direct runtime dependencies: `golang.org/x/sys` and `golang.org/x/net` only (`golang.org/x/text` is indirect)
