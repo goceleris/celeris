@@ -61,8 +61,9 @@ func TestStreamGateIsBalanced1577(t *testing.T) {
 	}
 }
 
-// rollBackRuns1577 is how many roll-backs each arm of the test below makes. On
-// the code that reopened the gate with a Store(0), this test failed in every run
+// rollBackRuns1577 is how many roll-backs the test below makes. The numbers in
+// this comment were measured when the test also had a Flush arm. On the code
+// that reopened the gate with a Store(0), this test failed in every run
 // within 20 roll-backs under -race (linux/arm64, 4 CPUs) and within 180 without
 // it (darwin/arm64); the review's first reproduction, which started new
 // goroutines for every roll-back, needed about 1,100 and 1,700. 25,000 is over

@@ -1882,10 +1882,6 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // progress for WriteTimeout" on the bytes the engine has queued for the peer
 // (see [Config.WriteTimeout]).
 //
-// On epoll, io_uring and Adaptive over HTTP/1, start the goroutines that write
-// to a [StreamWriter] after Detach: a write that is in flight while Detach runs
-// races with the engine's switch of the write path (celeris#1577).
-//
 // There, a response that is not detached and says Connection: close ends its
 // connection once it has been sent. The connection of a detached stream is
 // closed by its owner, not by that header (celeris#1696). In io_uring's
@@ -2415,7 +2411,8 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 // earlier WriteHeader, Write or Close already returned, such as
 // [ErrStreamRefused] or the close that call reported. It does not ask the
 // engine, so a close made since that call is reported by the next Write or
-// Close. After Detach, Flush reports it too. The engine learns of the close on
+// Close. Only a handler that runs off the engine's thread, as on an Async
+// route, can see the difference. After Detach, Flush reports it too. The engine learns of the close on
 // its own thread, so a Write issued at the moment the peer resets can still
 // return nil, and one made before Detach by a handler that blocks the engine's
 // thread cannot see it at all. A detached connection whose peer stopped reading is closed
