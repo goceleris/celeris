@@ -3583,7 +3583,7 @@ jobs:
           go-version: "1.27.5"
       # WSAEADDRINUSE on a loopback dial in the step below (celeris#1711 once, celeris#1538 twice,
       # failing ports within 7 of 65535): the default dynamic range is 49152-65535 and the
-      # allocator wraps there. IPv4 only, the tests dial 127.0.0.1. The step fails if it is refused.
+      # allocator is inferred to wrap there. IPv4 only, the tests dial 127.0.0.1. The step fails if it is refused.
       - name: Widen the Windows dynamic port range
         if: runner.os == 'Windows'
         shell: bash
