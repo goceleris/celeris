@@ -1820,12 +1820,15 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // route. The adaptive engine runs both and follows the same rule. Errors of a
 // request are the exception: they reach the handler only when the engine's
 // thread read the request. A request that the dispatch goroutine of an async
-// connection read, and that ends in an error, does not call it.
+// connection read, and that ends in an error, does not call it. Nor does a
+// failed write of that goroutine's response.
 //
-// The handler can be called more than once for one connection. When the peer
-// of a detached connection that is not a WebSocket half-closes, epoll calls it
-// without closing the connection, and the read error that follows calls it
-// again. Write the handler so that a second call does no harm.
+// The handler can be called more than once for one connection. For example,
+// when the peer of a detached connection that is not a WebSocket half-closes,
+// epoll calls it without closing the connection, and the read error that
+// follows calls it again. On io_uring a send that fails after the connection
+// has seen a receive end can add a second call. Write the handler so that a
+// second call does no harm.
 //
 // The std engine and HTTP/2 streams have no hook: this call does nothing there
 // and the handler is never called.

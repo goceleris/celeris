@@ -307,7 +307,7 @@ type H1State struct {
 	// one the engine could not serve, or the close verdict of a request or a
 	// response that said Connection: close (errConnectionClose, errServerClose),
 	// which is no failure. A request that an async dispatch goroutine read does
-	// not call it. Set by long-lived-stream middleware: WebSocket surfaces the
+	// not call it, and nor does a failed write of that goroutine's response. Set by long-lived-stream middleware: WebSocket surfaces the
 	// error from the next user-level Read or Write call, SSE cancels its
 	// Client.Context() (celeris#494). The error is the cause: an errno, an EOF,
 	// the request's verdict, or [ErrWriteRefused] when the engine refused bytes
@@ -316,7 +316,8 @@ type H1State struct {
 	// then makes. It is called before the close and before OnDetachClose, and
 	// not for the idle deadline's close. epoll also calls it on the peer's
 	// half-close of a detached conn that is not a WebSocket, without closing, so
-	// a later read error can call it again. It stays set for the life of the
+	// a later read error can call it again; io_uring can call it twice when a
+	// send fails after a receive end. It stays set for the life of the
 	// conn, across requests. Called under cs.detachMu when the conn has one, on
 	// the engine's thread or, for a refused or failed guarded write, on the
 	// goroutine that wrote: it must not block. A conn with no detachMu (sync
