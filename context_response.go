@@ -2411,19 +2411,19 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 //
 // On those engines Write and Close report a connection the engine has torn
 // down, as net/http does: after the peer has gone away they return an error
-// wrapping [net.ErrClosed]. Before Detach, Flush reports only an error that an
-// earlier WriteHeader, Write or Close already returned (such as [ErrStreamRefused]); it does
-// not ask the engine, so the engine's close is reported by the next Write or
-// Close. After Detach, Flush reports it too. The engine learns of the close on
-// its own thread, so a Write issued at the moment the peer resets can still
-// return nil, and one made before Detach by a handler that blocks the engine's
-// thread cannot see it at all. A detached connection whose peer stopped reading is closed
-// once more than 64 MiB are unsent: the Write that finds them over the limit
-// is dropped and returns [ErrStreamRefused] (not an error wrapping
-// [net.ErrClosed]), and so does each one after it. The Write before it, which
-// took them over, was staged and counted, so a detached connection holds at most 64 MiB plus one
-// chunk. The behavior above is HTTP/1.1's; Flush is not a delivery guarantee
-// on HTTP/2 either.
+// wrapping [net.ErrClosed]. Before Detach, Flush returns only an error that an
+// earlier WriteHeader, Write or Close already returned (such as
+// [ErrStreamRefused]), and never a closed connection: the next Write or Close
+// reports that. After Detach, Flush reports it too. The engine learns of the
+// close on its own thread, so a Write issued at the moment the peer resets can
+// still return nil, and one made before Detach by a handler that blocks the
+// engine's thread cannot see it at all. A detached connection whose peer
+// stopped reading is closed once more than 64 MiB are unsent: the Write that
+// finds them over the limit is dropped and returns [ErrStreamRefused] (not an
+// error wrapping [net.ErrClosed]), and so does each one after it. The Write
+// before it, which took them over, was staged and counted, so a detached
+// connection holds at most 64 MiB plus one chunk. The behavior above is
+// HTTP/1.1's; Flush is not a delivery guarantee on HTTP/2 either.
 func (sw *StreamWriter) Flush() error {
 	if sw.refused != nil {
 		return sw.refused
