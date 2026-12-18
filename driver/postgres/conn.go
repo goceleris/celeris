@@ -1203,6 +1203,10 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 	// is recognised by the clock against the context's deadline, not by ctx.Err(),
 	// which a timer context may not have set yet. The startup is bounded by
 	// startupBound and is left alone.
+	// Where there is no tcpFd peek (Windows) rollingReadDeadline is false: no
+	// rolling deadline is put on the socket, and prepareRead does at once what
+	// watchPastBound does after the bound (#1673); the loop below is the same
+	// (rollOn stays false).
 	dl, hasDL := ctx.Deadline()
 	if req.kind != reqStartup {
 		c.prepareRead(ctx, dl, hasDL)

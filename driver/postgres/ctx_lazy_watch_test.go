@@ -188,9 +188,13 @@ func TestACancelAtAnyInstantEndsAWaitingStatementWithinABound(t *testing.T) {
 // them use, as a deadline inside the bound is put on the socket as it is.
 const longBound = 10 * time.Minute
 
-// withBound sets ctxWatchBound for one test.
+// withBound sets ctxWatchBound for one test, and puts the test in the rolling-deadline
+// mode (rollingReadDeadline true) whatever the platform's default: a test that
+// sets a bound asserts the behaviour of the bound, which exists in that mode only
+// (Windows runs the other one in production: ctx_norolling_test.go).
 func withBound(t *testing.T, d time.Duration) {
 	t.Helper()
+	withRolling(t, true)
 	old := ctxWatchBound
 	ctxWatchBound = d
 	t.Cleanup(func() { ctxWatchBound = old })
