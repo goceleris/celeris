@@ -40,6 +40,9 @@ func zeroTCPFd(t *testing.T, p *Pool, zero bool) {
 // and a conn with its handle rolls (it sets the rolling deadline, and arms nothing
 // for a quick statement).
 func TestRollingReadDeadlineNeedsTheConnsTCPFdNoRolling(t *testing.T) {
+	if !platformHasPeek {
+		t.Skip("the platform has no MSG_DONTWAIT peek: tcpFd is always 0 and there is nothing to compare")
+	}
 	for _, zero := range []bool{true, false} {
 		name := "tcpFd>0"
 		if zero {
@@ -85,6 +88,9 @@ func TestRollingReadDeadlineNeedsTheConnsTCPFdNoRolling(t *testing.T) {
 // The COPY reader of a conn with tcpFd 0 sets no deadline either, with the variable
 // true: its 50 ms loop is the conn's rolling mode, and this one does not roll.
 func TestCopyDirectReaderNeedsTheConnsTCPFdNoRolling(t *testing.T) {
+	if !platformHasPeek {
+		t.Skip("the platform has no MSG_DONTWAIT peek: tcpFd is always 0 and there is nothing to compare")
+	}
 	const wait = 260 * time.Millisecond
 	for _, zero := range []bool{true, false} {
 		name := "tcpFd>0"

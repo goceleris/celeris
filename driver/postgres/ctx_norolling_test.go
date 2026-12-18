@@ -25,6 +25,12 @@ func withRolling(t *testing.T, on bool) {
 	t.Helper()
 	old := rollingReadDeadline
 	rollingReadDeadline = on
+	// On a platform with no peek (Windows) rolling() needs the override, or a test
+	// that pins the rolling mode would run the other one.
+	if on && !platformHasPeek {
+		testRollingWithoutPeek.Store(true)
+		t.Cleanup(func() { testRollingWithoutPeek.Store(false) })
+	}
 	t.Cleanup(func() { rollingReadDeadline = old })
 }
 

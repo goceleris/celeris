@@ -184,7 +184,14 @@ var rollingReadDeadline = true
 // the peek whose handle could not be read (SyscallConn failed: tcpFd is 0) has no
 // peek either, and takes the mode without the rolling deadline too. On Windows tcpFd
 // is always 0, so there the answer is false whatever the variable says.
-func (c *pgConn) rolling() bool { return rollingReadDeadline && c.tcpFd > 0 }
+func (c *pgConn) rolling() bool {
+	return rollingReadDeadline && (c.tcpFd > 0 || testRollingWithoutPeek.Load())
+}
+
+// testRollingWithoutPeek lets the tests that pin the rolling mode (withRolling) run on
+// a platform that has no MSG_DONTWAIT peek (Windows: tcpFd is always 0): there rolling()
+// would be false whatever rollingReadDeadline says. It is false in production.
+var testRollingWithoutPeek atomic.Bool
 
 // ctxWatchBound is how long a direct-mode statement may wait before its context is
 // watched. A statement that gets its reply inside half of it never arms anything
