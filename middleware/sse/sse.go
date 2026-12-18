@@ -470,7 +470,7 @@ func (c *Client) leaveStart(s uint8) {
 // held (and held again when it returns): while the Client is starting the
 // drain waits for the start, as for a client that reads nothing, so the
 // subscriber's queue fills and the Broker's slow-subscriber policy (Drop by
-// default, or the OnSlowSubscriber callback) does what it does for such a
+// default, Close by default with a ReplayStore, or the OnSlowSubscriber callback) does what it does for such a
 // client, with the Broker's counters (celeris#1595). The drain runs on its own
 // goroutine, never on OnConnect's thread or a loop's. It returns nil once the
 // Client is open, ErrClientClosed once it is closed, and the context's error

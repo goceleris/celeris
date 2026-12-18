@@ -1222,8 +1222,12 @@ func (b *Broker) ReplayErrors() uint64 { return b.replayErrors.Load() }
 // from successive Publishes can overlap and finish out of order, and a callback
 // can run after [Broker.Close] has returned. A callback can write to its Client,
 // and that write can wait for a client that reads slowly, which a loop thread
-// must not do. A call that finds no slow subscriber, or has no policy set, is
-// the same everywhere.
+// must not do. A call that finds no slow subscriber is the same everywhere. A Broker without a
+// store and without a policy drops, and a call that finds a slow subscriber
+// of a Broker with a store and no policy runs the default Close like any
+// callback: off a loop thread it waits for those Close goroutines (and, past
+// the slow-subscriber concurrency cap, for a free slot), and on a loop thread
+// it hands them to a goroutine of its own.
 //
 // It does not wait for the slow subscriber's client (celeris#926). That
 // client is slow because its writes block: under [BrokerPolicyRemove]
@@ -1352,7 +1356,8 @@ func (b *Broker) publishNoStore(pe *PreparedEvent) {
 // live-only, and no policy may close a client that is being caught up because of
 // it. It is the loop above plus that skip, kept apart so that the loop of a
 // Broker without a store is not changed; it counts and settles as that loop
-// does (DroppedEvents for a full queue with no policy, settleSlow off an event
+// does (DroppedEvents for a full queue with no policy: only a Broker without a
+// store has none, as a store gives the default Close; settleSlow off an event
 // loop thread, a goroutine of its own on one).
 func (b *Broker) publishPreparedStore(pe *PreparedEvent) {
 	policy := b.cfg.OnSlowSubscriber
@@ -1396,8 +1401,8 @@ func (b *Broker) publishPreparedStore(pe *PreparedEvent) {
 // fanOut does PublishPrepared's non-blocking sends for a recorded publish; it
 // is the same loop as there plus the pending mark (see brokerSubscriber), kept
 // apart so that the loop of a Broker without a store is not changed. It counts
-// as that loop does: a full queue with no policy is one event in
-// DroppedEvents. An event it does not offer a subscriber whose callback for an
+// as that loop does: a full queue with an explicit Drop callback is one event in
+// DroppedEvents (a store Broker with no callback closes the subscriber instead). An event it does not offer a subscriber whose callback for an
 // earlier event is still running (pending) is counted in rs.skipped and goes to
 // DroppedEvents with that callback's answer when the answer is Drop (see
 // settleSlow): the subscriber stays and has lost it, as a Broker without a
