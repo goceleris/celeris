@@ -4,6 +4,7 @@ package spec
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/engine"
 	stdengine "github.com/goceleris/celeris/internal/engine/std"
+	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
 )
@@ -69,17 +71,6 @@ type addrGetter interface {
 	Addr() net.Addr
 }
 
-func freePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("find free port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
-}
-
 func startSpecEngine(t *testing.T, se specEngine, proto engine.Protocol) string {
 	t.Helper()
 	return startSpecEngineWithConfig(t, se, func(cfg *resource.Config) {
@@ -92,10 +83,11 @@ func startSpecEngine(t *testing.T, se specEngine, proto engine.Protocol) string 
 // Note: the handler is always the default specHandler (echoes METHOD PATH).
 func startSpecEngineWithConfig(t *testing.T, se specEngine, customize func(*resource.Config)) string {
 	t.Helper()
-	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	// Port 0: the engine picks the port and holds it until its loops bind
+	// it. A port picked here and closed could be taken by another server
+	// first, and the engine's start refused (celeris#1653).
 	cfg := resource.Config{
-		Addr:   addr,
+		Addr:   "127.0.0.1:0",
 		Engine: se.typ,
 		Resources: resource.Resources{
 			Workers: 2,
@@ -113,25 +105,34 @@ func startSpecEngineWithConfig(t *testing.T, se specEngine, customize func(*reso
 	go func() {
 		errCh <- e.Listen(ctx)
 	}()
-	if ag, ok := e.(addrGetter); ok {
-		deadline := time.Now().Add(3 * time.Second)
-		for ag.Addr() == nil && time.Now().Before(deadline) {
-			select {
-			case err := <-errCh:
-				cancel()
-				if err != nil {
-					t.Skipf("engine failed to start (skipping): %v", err)
-				}
-				t.Fatal("engine Listen returned nil without setting addr")
-			default:
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if ag.Addr() == nil {
-			cancel()
-			t.Fatal("engine did not start listening")
-		}
+	ag, ok := e.(addrGetter)
+	if !ok {
+		cancel()
+		<-errCh
+		t.Fatalf("engine %s has no Addr: its port-0 address cannot be read", se.name)
 	}
+	deadline := time.Now().Add(3 * time.Second)
+	for ag.Addr() == nil && time.Now().Before(deadline) {
+		select {
+		case err := <-errCh:
+			cancel()
+			if err != nil {
+				// A refused address is not an engine this host cannot run.
+				if errors.Is(err, portcheck.ErrAddrInUse) {
+					t.Fatalf("engine Listen: %v", err)
+				}
+				t.Skipf("engine failed to start (skipping): %v", err)
+			}
+			t.Fatal("engine Listen returned nil without setting addr")
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ag.Addr() == nil {
+		cancel()
+		t.Fatal("engine did not start listening")
+	}
+	addr := ag.Addr().String()
 
 	// Readiness probe: verify the engine can actually serve a request.
 	// On resource-constrained CI runners io_uring may bind successfully

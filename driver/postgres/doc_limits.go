@@ -32,20 +32,82 @@
 // Workaround: set extra_float_digits to 1 or more on the role or database, or
 // give the statement an argument. Tracked in goceleris/celeris#1364.
 //
+// # Types decoded to their text
+//
+// time, timetz, interval, inet, cidr, macaddr, macaddr8 and oid have a decoder
+// for their binary result form, so the driver asks for them in binary on every
+// path of the extended protocol (cached, prepared, unnamed, RETURNING, with
+// auto_cache_statements off) and decodes them to the text the server prints for
+// the value. A *string, and a database/sql string destination, receive that
+// text; an *any receives it as a string (oid, a number, as an int64); a *[]byte
+// receives the value's wire bytes, as in v1.5.11 and as for every other type
+// with a decoder (scan into a string for text). The text equals the server's
+// ::text for the value, under the default settings, with two named exceptions:
+// inet follows the type's output function, which leaves /32 and /128 off (the
+// text(inet) cast keeps them, and so does cidr's), and interval, which follows
+// this rule: an interval read with query arguments is in the postgres style
+// whatever the session's IntervalStyle; read without arguments it is the
+// server's own text, which follows IntervalStyle. For example, under
+// IntervalStyle=iso_8601 the interval '1 year 2 mons -3 days 04:05:06.789' reads
+// as 1 year 2 mons -3 days +04:05:06.789 with arguments (on every path) and as
+// P1Y2M-3DT4H5M6.789S without; under sql_standard as the same postgres form with
+// arguments and as +1-2 -3 +4:05:06.789 without. Under the default IntervalStyle
+// (postgres) the two are the same string. The binary form carries no style; a
+// decoder that follows the session's IntervalStyle on the path with arguments
+// too is issue #1622 (v1.6.1). The interval with months, days and
+// microseconds all at their largest (smallest) value is infinity (-infinity)
+// on PostgreSQL 17 and later and an ordinary finite interval before: the driver reads the server's
+// version from the connection's own ParameterStatus (the one [Conn.ServerParam]
+// returns, updated by a later report) and prints what that server prints. Behind a
+// connection pooler that is the version the pooler reports at connect (PgBouncer
+// forwards its server's); a server whose version changes behind a pooler while a
+// connection stays open keeps the old reading on that connection, and a report
+// with no leading number (a pooler's own string) leaves the reading as it was (a
+// connection that never had a parsable report reads as 17). Only the
+// all-maximum interval depends on it. None of the eight
+// depends on DateStyle or TimeZone. A statement without arguments (the simple
+// protocol) returns the server's text, and the driver decodes it to the same Go
+// type as on a query with arguments: an *any, a custom sql.Scanner and a
+// database/sql any get a string (oid: an int64, read over the whole unsigned
+// range; a text that is not an oid is an error) on both paths, as for int4 or
+// numeric. A *string gets the text on both; a *[]byte gets the bytes as the
+// server sent them, the wire bytes with arguments and the text without. An
+// interval follows the IntervalStyle rule above. An interval, time or timetz
+// is not decoded to a Go time or duration: scan it into a string, or cast it
+// in the query (EXTRACT(EPOCH FROM ...)). Arrays of these types have no decoder and are
+// read as the types below.
+//
+// Through database/sql, macaddr and macaddr8 are text: scan into a string and
+// parse it.
+//
+//	var s string
+//	err := row.Scan(&s) // then: hw, err := net.ParseMAC(s)
+//
+// Scanning into a net.HardwareAddr (or a net.IP, or any named []byte type) fails
+// in database/sql's own conversion, with its message: sql: Scan error on column
+// index 0, name "macaddr": unsupported Scan, storing driver.Value type string into
+// type *net.HardwareAddr. It returned the address in v1.5.x, when the driver
+// handed database/sql the binary wire bytes; the driver hands database/sql a
+// string now, which is what makes a *string right. A statement without
+// arguments gives the same error now (it stored the text's ASCII bytes, not the
+// address, before). The native Pool has never
+// accepted a *net.HardwareAddr or a *net.IP (unsupported scan dest type), and
+// keeps the wire bytes in a *[]byte.
+//
 // # Types without a codec
 //
-// The driver has no codec for time, timetz, interval, inet, cidr, macaddr,
-// macaddr8, oid, money, bit, the geometric types, tsvector, tsquery, ranges, and
-// the arrays of types without an array codec (the list, generated from the
-// code, is testdata/text_result_types.json). For a statement the driver
-// prepares (the cached path, the default for a statement with arguments, and a
+// The driver has no codec for money, bit, the geometric types, tsvector,
+// tsquery, ranges, and the arrays of types without an array codec (numeric[],
+// date[], timestamp[], time[], interval[], inet[], oid[] ...) (the list,
+// generated from the code, is testdata/text_result_types.json). For a statement
+// the driver prepares (the cached path, the default for a statement with arguments, and a
 // Prepare), the server is asked for these columns in text, and for every other
 // column in binary: the server's own text is the value, in a *string, a
 // *[]byte, an *any (a []byte) and a database/sql string destination. That text
-// follows the session's settings, as the simple protocol's does: an interval
-// follows IntervalStyle, money lc_monetary, and the date, timestamp and
-// timestamptz arrays DateStyle and TimeZone. A v1.5.11 program that decoded the
-// binary bytes of one of these columns by hand must read the text now.
+// follows the session's settings, as the simple protocol's does: money
+// follows lc_monetary, an interval array IntervalStyle, and the date, timestamp
+// and timestamptz arrays DateStyle and TimeZone. A v1.5.11 program that decoded
+// the binary bytes of one of these columns by hand must read the text now.
 //
 // The unnamed path (auto_cache_statements=false, and a statement that is not
 // cached) sends Parse, Bind and Execute in one flight, so the columns are not

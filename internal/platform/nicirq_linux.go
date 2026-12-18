@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/goceleris/celeris/internal/safefmt"
 )
 
 // NIC interrupt report (celeris#1036 item 1). On the one big.LITTLE host it was
@@ -187,7 +189,7 @@ func detectNICIRQs(addr string, src nicSource) (out NICIRQs) {
 	// format nobody anticipated would be worse than the missing warning.
 	defer func() {
 		if r := recover(); r != nil {
-			out = NICIRQs{Reason: fmt.Sprintf("internal error: %v", r)}
+			out = NICIRQs{Reason: "internal error: " + safefmt.Sprint(r)}
 		}
 	}()
 	if src.fs == nil || src.ifaceAddrs == nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
+	"github.com/goceleris/celeris/internal/safefmt"
 )
 
 // Handler is the function signature for SSE endpoint handlers.
@@ -259,7 +260,7 @@ func (c *Client) sendQueued(e Event) (err error) {
 	// callback, which becomes the same error.
 	defer func() {
 		if r := recover(); r != nil {
-			if re, ok := r.(runtime.Error); ok && strings.Contains(re.Error(), "send on closed channel") {
+			if re, ok := r.(runtime.Error); ok && strings.Contains(safefmt.Error(re), "send on closed channel") {
 				err = ErrClientClosed
 				return
 			}

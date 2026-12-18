@@ -66,7 +66,7 @@ const (
 
 var unrouted890 = map[string]unrouted890Entry{
 	"adaptive_hybrid_test.go|adaptive engine not available: %v":       {5, newFails890},
-	"adaptive_hybrid_test.go|engine failed to start: %v":              {2, startFail890},
+	"adaptive_hybrid_test.go|engine failed to start: %v":              {1, startFail890},
 	"adaptive_hybrid_test.go|engine Listen returned nil without addr": {1, startFail890},
 	"adaptive_hybrid_test.go|engine did not start in time":            {1, startFail890},
 	"adaptive_hybrid_test.go|engine not functional: %v":               {1, startFail890},

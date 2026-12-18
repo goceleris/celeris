@@ -3,7 +3,6 @@ package celeris
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/validation"
 )
 
@@ -57,20 +57,24 @@ func newOptionsChain(middleware []HandlerFunc) []HandlerFunc {
 // unmatched requests too, whether or not a NotFound / MethodNotAllowed
 // handler is set (celeris#852).
 //
-// Under the AsyncHandlers default those chains can block an engine worker as
-// a route's can, so when they run more than the built-in answer an
-// unmatched request is dispatched like a route inheriting that default:
-// inline until a run blocks, then async (router.unmatchedAdaptive). Without
-// that, every 404 from a blocking global middleware (a remote session store,
-// an auth upstream) would stall the worker and every connection on it.
+// Those chains can block an engine worker as a route's can. So where the
+// server dispatches async at all (the AsyncHandlers default, or a route that is
+// .Async() under the sync default, celeris#886) and they run more than the
+// built-in answer, an unmatched request is dispatched adaptively: inline until
+// a run blocks, then async (router.unmatchedAdaptive). Without that, every 404
+// from a blocking global middleware (a remote session store, an auth upstream)
+// would stall the worker and every connection on it, and it has no .Async()
+// mark to carry.
 func (a *routerAdapter) buildUnmatchedChains() {
 	s := a.server
 	a.notFoundChain = newUnmatchedChain(s.middleware, s.notFoundHandler, builtinNotFound)
 	a.methodNotAllowedChain = newMethodNotAllowedChain(s.middleware, s.methodNotAllowedHandler)
-	// Written only when true: Server.AsyncHandlers, which a driver opened
-	// WithEngine may call while Start runs, reads the flag only when the
-	// default is sync, and then nothing writes it.
-	if s.router.defaultAsync &&
+	// Written only when true, and only when the default is async or a route is:
+	// Server.AsyncHandlers, which a driver opened WithEngine may call while
+	// Start runs, reads the flag only when neither is so (it returns on the
+	// config flag, and hasAsyncRoutes tests asyncRouteCount before the flag),
+	// and then nothing writes it.
+	if (s.router.defaultAsync || s.router.asyncRouteCount > 0) &&
 		(len(s.middleware) > 0 || s.notFoundHandler != nil || s.methodNotAllowedHandler != nil) {
 		s.router.unmatchedAdaptive = true
 	}
@@ -264,14 +268,25 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			start := time.Now()
 			a.handleUnmatched(c, s)
 			// An upgrade or a detach that left the loop is not a measurement of
-			// a blocking handler; see the route's block below.
-			dur := time.Since(start)
+			// a blocking handler, and a wait for the peer's window is not part
+			// of one; see the route's block below.
+			dur := ownRunTime(c, s, hook, time.Since(start))
 			switch {
 			case c.detached && hook && !c.hijacked:
 				// not classified
-			case dur > adaptiveBlockingThreshold:
+			case dur > unmatchedImmediateThreshold:
+				// One run over unmatchedImmediateThreshold (10 ms, not the
+				// route's 2 ms): see the constant. A run between
+				// adaptivePromoteThreshold and it goes to the streak below.
 				rt.promoteRouteImmediate(unmatchedAdaptiveKey)
 			default:
+				if dur > adaptivePromoteThreshold {
+					// The loop's own budget of slow time (unmatchedBudget): touched
+					// on a slow run only, so a fast run reads nothing new. An HTTP/2
+					// stream carries no worker id, so on HTTP/2 the budget is one
+					// slot for the whole server (the std engine shares one too).
+					rt.recordUnmatchedSlowRun(c.workerID, c.workerIDSet, dur)
+				}
 				rt.recordInlineRun(unmatchedAdaptiveKey, dur > adaptivePromoteThreshold)
 			}
 			return nil
@@ -294,7 +309,7 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		hook := s.OnDetach != nil // a snapshot: the stream is not read after a detach
 		start := time.Now()
 		err := c.Next()
-		dur := time.Since(start)
+		dur := ownRunTime(c, s, hook, time.Since(start))
 		switch {
 		case c.detached && hook && !c.hijacked:
 			// A run that ends in an upgrade or an SSE detach on a native HTTP/1
@@ -316,8 +331,10 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// HTTP/2), whose handler goes on serving the stream inline on the loop
 			// thread after Detach: a blocking run, timed as a plain one.
 		case dur > adaptiveBlockingThreshold:
-			// Unambiguously a blocking I/O round-trip: promote on the first such
-			// run rather than waiting for adaptivePromoteStreak slow runs.
+			// Over the blocking bar, so taken as a blocking I/O round-trip:
+			// promote on the first such run rather than waiting for
+			// adaptivePromoteStreak slow runs (a busy host can push a CPU run
+			// over the bar too: see adaptiveBlockingThreshold).
 			rt.promoteRouteImmediate(fullPath)
 		default:
 			rt.recordInlineRun(fullPath, dur > adaptivePromoteThreshold)
@@ -373,6 +390,24 @@ func emptyAnswerHeaders(c *Context, head bool) [][2]string {
 	return hdrs
 }
 
+// ownRunTime is dur, the duration of a timed run of s's chain, without the
+// time the run's writes waited for the peer's HTTP/2 window (celeris#886). A
+// stream on the worker pool because its connection is over the outbound budget
+// blocks in its response write until the peer grants window (celeris#893):
+// counted as the handler's time, a client that reads late would promote any
+// adaptive route to async dispatch, for every connection.
+//
+// A run no longer than adaptivePromoteThreshold is fast whatever it waited, so
+// the stream is asked only above it. It is not asked either after a hijack, or
+// after a detach that left the loop (hook): the stream is not read then, and
+// the caller does not classify the latter.
+func ownRunTime(c *Context, s *stream.Stream, hook bool, dur time.Duration) time.Duration {
+	if dur <= adaptivePromoteThreshold || c.hijacked || (c.detached && hook) {
+		return dur
+	}
+	return dur - s.SendWaited()
+}
+
 // adaptivePromoteThreshold is the inline handler duration that counts as a
 // "slow" run for adaptive promotion (celeris#356). A non-blocking handler —
 // even a heavy middleware chain — returns in tens of microseconds; a blocking
@@ -386,15 +421,45 @@ func emptyAnswerHeaders(c *Context, head bool) [][2]string {
 // on EVERY request.
 const adaptivePromoteThreshold = 300 * time.Microsecond
 
-// adaptiveBlockingThreshold is the inline duration that is UNAMBIGUOUSLY a
-// blocking I/O round-trip (not CPU work under contention). A single inline run
+// adaptiveBlockingThreshold is the inline duration meant to mark a blocking
+// I/O round-trip rather than CPU work under contention. A single inline run
 // over this bar promotes the route IMMEDIATELY, skipping the
 // adaptivePromoteStreak hysteresis — a genuinely-blocking handler that an
 // operator forgot to mark .Async() then stalls a worker for at most one request
-// instead of adaptivePromoteStreak of them. The bar sits far above any CPU-bound
-// chain's wall-clock (even under GC/scheduling jitter), so it cannot misfire on
-// a CPU route; the 300µs/streak path still handles the borderline 300µs–2ms band.
+// instead of adaptivePromoteStreak of them. The bar sits above the wall-clock of
+// a CPU-bound chain on an idle host, but a busy host can push a short run over
+// it (hosted CI measured 2.6 to 6 ms for a handler that holds 0.7 ms), by a
+// GC pause, a preemption or a wait for a CPU. A route promoted that way is
+// dispatched to a goroutine until the promotion expires (adaptivePromoteTTL)
+// and is then timed inline again, which is the designed answer: it costs a
+// dispatch, not a wrong response. The 300µs/streak path still handles the
+// borderline 300µs–2ms band.
 const adaptiveBlockingThreshold = 2 * time.Millisecond
+
+// unmatchedImmediateThreshold is adaptiveBlockingThreshold for the unmatched
+// key only (celeris#886): one inline run of the unmatched chain over it
+// promotes the key at once. It is 10 ms, not 2 ms, because every request no
+// route matches shares ONE key, and a single run over 2 ms of such a chain is
+// far more often a GC pause or a preemption on a busy loop than a blocking
+// chain. A diagnostic on the hosted runners found that 22 of 22 promotions of
+// the unmatched key in 6 windows were one run of 2.0 to 4.1 ms, each held on
+// the goroutine path for adaptivePromoteTTL. A chain that blocks for 10 ms or
+// more still promotes after one run. One that blocks for 0.3 to 10 ms
+// promotes after adaptivePromoteStreak CONSECUTIVE runs over
+// adaptivePromoteThreshold, as a route in that band does. The streak is one
+// count for the key, and a fast unmatched run resets it, so a chain that
+// blocks only on some unmatched requests, between fast ones, is not promoted
+// by the streak or by one run, and holds the loop for that one run each time
+// (up to 10 ms; up to 2 ms before this constant), unless the per-loop budget
+// of recordUnmatchedSlowRun promotes it (10 ms of slow runs within 100 ms on
+// one loop). A route's key keeps adaptiveBlockingThreshold.
+// Internal: not a Config field, not an option.
+const unmatchedImmediateThreshold = 10 * time.Millisecond
+
+// The budget (unmatchedBudget, router.go) must not be under the single-run
+// bar, or one run between them would promote through the budget and lower the
+// bar: this does not compile if it is. It sits here, with the bar.
+const _ = uint64(unmatchedBudget - unmatchedImmediateThreshold)
 
 // adaptivePromoteStreak is how many CONSECUTIVE slow inline runs promote an
 // adaptive route to async. The consecutive requirement (a fast run resets the
@@ -544,7 +609,7 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 	// and path are views of the connection's receive buffer, which the engine
 	// reuses for the next request (celeris#732).
 	a.server.logger().Error("handler panic recovered",
-		"error", fmt.Sprint(r),
+		"error", safefmt.Sprint(r),
 		"method", strings.Clone(c.method),
 		"path", strings.Clone(c.path),
 		"stack", string(debug.Stack()),

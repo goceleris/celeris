@@ -32,7 +32,7 @@ func BenchmarkListenCycle895(b *testing.B) {
 			Resources: resource.Resources{Workers: 2},
 		}, respondingHandler{})
 		if err != nil {
-			b.Skipf("New: %v", err)
+			skipHost(b, "New: %v", err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
@@ -82,7 +82,7 @@ func BenchmarkPauseResumeCycle896(b *testing.B) {
 		Resources:          resource.Resources{Workers: 2},
 	}, respondingHandler{})
 	if err != nil {
-		b.Skipf("New: %v", err)
+		skipHost(b, "New: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
