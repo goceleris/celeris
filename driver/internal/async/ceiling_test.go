@@ -346,12 +346,12 @@ func TestCeilingGrowsAgain(t *testing.T) {
 	for p.Stats().Open < 5 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	grown := p.Stats().Open
 	close(stop)
 	wg.Wait()
-	if grown != 5 {
-		t.Fatalf("Open = %d 10 s after the limit rose to 5, want 5", grown)
-	}
+	// Open counts a connection from before its dial, so while the callers run
+	// it reads 6 for the moment the ceiling's next probe dials past the limit
+	// and is refused. It is read here, with no dial in flight, where it is 5.
+	grown := p.Stats().Open
 	if pk := srv.peak.Load(); pk > 5 {
 		t.Fatalf("server peak %d, want <= 5", pk)
 	}
@@ -359,6 +359,9 @@ func TestCeilingGrowsAgain(t *testing.T) {
 		t.Fatalf("%d calls failed, first: %v", n, firstErr.Load())
 	}
 	checkTokens(t, p, 0)
+	if grown != 5 {
+		t.Fatalf("Open = %d 10 s after the limit rose to 5, want 5", grown)
+	}
 	t.Logf("dials %d, refusals %d", srv.dials.Load(), srv.refusals.Load())
 }
 
