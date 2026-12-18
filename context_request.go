@@ -50,7 +50,14 @@ func (c *Context) RawQuery() string { return c.rawQuery }
 
 // SetRawQuery overrides the raw query string. Any cached query parameters
 // from a previous call to Query/QueryValues/QueryParams are invalidated.
+//
+// On a released Context (a goroutine kept it past its handler) it does
+// nothing: the next request's acquire sets the query only when its path has
+// one, so the value would reach that request (celeris#1598).
 func (c *Context) SetRawQuery(q string) {
+	if c.released() {
+		return
+	}
 	c.rawQuery = q
 	if c.queryCached {
 		c.extended = true
