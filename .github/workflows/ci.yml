@@ -3581,6 +3581,18 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
+      # WSAEADDRINUSE on a loopback dial in the step below (celeris#1711 once, celeris#1538 twice,
+      # failing ports within 7 of 65535): the default dynamic range is 49152-65535 and the
+      # allocator wraps there. IPv4 only, the tests dial 127.0.0.1. The step fails if it is refused.
+      - name: Widen the Windows dynamic port range
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          netsh int ipv4 show dynamicport tcp
+          netsh int ipv4 set dynamicport tcp start=10000 num=55536
+          netsh int ipv4 show dynamicport tcp | tee "$RUNNER_TEMP/dynamicport-after.txt"
+          grep -Eq 'Start Port[[:space:]]*:[[:space:]]*10000' "$RUNNER_TEMP/dynamicport-after.txt"
+          grep -Eq 'Number of Ports[[:space:]]*:[[:space:]]*55536' "$RUNNER_TEMP/dynamicport-after.txt"
       - name: Fallback and driver tests
         shell: bash
         env:
