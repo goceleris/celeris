@@ -41,28 +41,34 @@ type BrokerConfig struct {
 	SubscriberBuffer int
 
 	// OnSlowSubscriber is consulted when a subscriber's queue is full at
-	// Publish time. When nil, [BrokerPolicyDrop] is used. The Drop
-	// default is deliberate for SSE: dropping one event from one slow
-	// subscriber leaves the stream coherent, since every event is whole.
-	// Drop does not make the loss recoverable, though: with a
-	// [BrokerConfig.ReplayStore] the next event the subscriber does
-	// receive moves its Last-Event-ID past the one it missed, so a
-	// reconnect replays from after the hole. [BrokerPolicyClose] is the
-	// policy that loses nothing within the store's retention: the client's
-	// last id is the one before the hole, and its reconnect replays the
-	// rest. websocket.HubConfig.OnSlowConn defaults to Close instead — a
-	// dropped WS frame would corrupt the message-boundary contract,
-	// so the safer default is to evict the bad peer.
+	// Publish time. When it is nil, the policy depends on the store. A Broker
+	// with a [BrokerConfig.ReplayStore] uses [BrokerPolicyClose]: the client is
+	// closed, reconnects with its Last-Event-ID, and is caught up from the
+	// store. A Broker without a store uses [BrokerPolicyDrop]: dropping one
+	// event from one slow subscriber leaves the stream coherent, since every
+	// event is whole.
+	//
+	// With a store, Close loses nothing within the store's retention for a
+	// client that has received an event. A client that is cut before its first
+	// event has no Last-Event-ID, and its reconnect gets live events only (see
+	// celeris#1733). Drop does not make the loss recoverable: the next event the
+	// subscriber does receive moves its Last-Event-ID past the one it missed, so
+	// a reconnect replays from after the hole. To keep Drop on a Broker with a
+	// store, set a callback that returns [BrokerPolicyDrop]. The callback then
+	// runs for every full queue, and the Drop is counted in
+	// [Broker.DroppedEvents]. websocket.HubConfig.OnSlowConn defaults to Close
+	// too, because a dropped WS frame would corrupt the message boundary.
 	//
 	// On epoll, io_uring and Adaptive over HTTP/1.1 the callback now runs for a
 	// subscriber whose client is more than 4 MiB behind: the subscriber's drain
 	// waits for the client, so its queue fills (see [Broker]). Before, those
 	// engines took every write at once and the callback ran only for a queue
 	// that filled before the engine cut the stream at 64 MiB unsent. With no
-	// callback the Drop default applies to such a client too: on those engines
-	// it discards events, and the Broker keeps no count of them. A callback
-	// that writes to its Client (Send, SendComment, WritePreparedEvent) queues
-	// behind the drain's wait for the client, which can last until the client
+	// callback the default applies to such a client too: on those engines a
+	// Broker without a store discards events, and the Broker keeps no count of
+	// them, and a Broker with a store closes the client. A callback that writes
+	// to its Client (Send, SendComment, WritePreparedEvent) queues behind the
+	// drain's wait for the client, which can last until the client
 	// has read down to 1 MiB, until WriteTimeout ends it (60 s by default;
 	// unbounded with WriteTimeout -1) or until the context ends, and a Publish
 	// off an event loop thread waits for the callback for that long (measured:
@@ -189,34 +195,40 @@ type BrokerConfig struct {
 	// already had. A second Subscribe of the same stream, after an unsubscribe,
 	// replays again from the Last-Event-ID of the request.
 	//
-	// Slow subscribers. With a replay store, Drop still loses events for a client
-	// that cannot keep up; only Close (the client reconnects and is caught up)
-	// loses nothing, within the store's retention. The catch-up is not charged to
-	// [BrokerConfig.SubscriberBuffer], and no policy applies to it: the Drop of
-	// the default policy cannot lose an event that arrives during a catch-up,
-	// because the subscriber is not offered it. The catch-up ends with a last
-	// read of the store, up to the event recorded last when the subscriber went
-	// live, while the publishers already queue for it; if its queue fills then,
-	// nothing is dropped and no policy runs: the queue is discarded and the
-	// subscriber catches up again from the store, which holds what the queue
-	// held. A client slower than the publishers may stay in the catch-up for as
-	// long as that lasts, reading the store; that is not an error and is not
-	// counted. An event without an id ([Broker.PublishPrepared], a Publish whose
-	// Append failed) may be skipped for a client that is being caught up; one that
-	// is delivered is in order. Once the subscriber is live it is
-	// an ordinary subscriber: Drop after the client is live stays lossy by
-	// contract (the event is lost to that client for good: the next one it
-	// receives moves its Last-Event-ID past the hole, so no reconnect recovers
-	// it, although it is in the store). A client whose cost per write is high
-	// keeps up during the catch-up, which writes 64 events at a time, and not live,
-	// where the queue is written one event per write: it loses events under Drop
-	// right after the switch to live, as it would on any live subscription. A
-	// Broker with a store wants [BrokerPolicyClose] for such a client (it
-	// reconnects from the last id it received and is caught up from the store) or
-	// a SubscriberBuffer sized for the burst. With a store, while a policy callback for a subscriber is
+	// Slow subscribers. With a replay store and no OnSlowSubscriber, the default
+	// policy is [BrokerPolicyClose]: a client that cannot keep up is closed, and
+	// it reconnects from the last id it received and is caught up from the
+	// store. That loses nothing within the store's retention for a client that
+	// has received an event. A client that is cut before its first event has no
+	// Last-Event-ID, and its reconnect gets live events only (see celeris#1733).
+	// Without a store the default is [BrokerPolicyDrop]. To keep Drop with a
+	// store, set OnSlowSubscriber to a callback that returns [BrokerPolicyDrop]:
+	// Drop after the client is live stays lossy (the event is lost to that
+	// client for good: the next one it receives moves its Last-Event-ID past the
+	// hole, so no reconnect recovers it, although it is in the store). The
+	// catch-up is not charged to [BrokerConfig.SubscriberBuffer], and no policy
+	// applies to it: neither Drop nor Close can lose an event that arrives
+	// during a catch-up, because the subscriber is not offered it. The catch-up
+	// ends with a last read of the store, up to the event recorded last when the
+	// subscriber went live, while the publishers already queue for it; if its
+	// queue fills then, nothing is dropped and no policy runs: the queue is
+	// discarded and the subscriber catches up again from the store, which holds
+	// what the queue held. A client slower than the publishers may stay in the
+	// catch-up for as long as that lasts, reading the store; that is not an
+	// error and is not counted. An event without an id ([Broker.PublishPrepared],
+	// a Publish whose Append failed) may be skipped for a client that is being
+	// caught up; one that is delivered is in order. A client whose cost per
+	// write is high keeps up during the catch-up, which writes 64 events at a
+	// time, and not live, where the queue is written one event per write: with
+	// the default it is closed right after the switch to live, and reconnects
+	// from the last id it received. A SubscriberBuffer sized for the burst
+	// avoids that. With a store, while a policy callback for a subscriber is
 	// pending, the later events are not offered to that subscriber either, so
 	// that none can overtake the one that did not fit; with Close the client then
-	// never receives an event past the hole, and its reconnect replays it.
+	// never receives an event past the hole, and its reconnect replays it. A
+	// closed client costs a reconnect, and a Close for every full queue also
+	// takes the slow path: a goroutine per slow subscriber, under
+	// [BrokerConfig.SlowSubscriberConcurrency].
 	//
 	// Memory and reconnect waves. A catch-up reads the store in pieces of at most
 	// 256 events when the store can limit a read (the in-tree stores can), and
@@ -303,8 +315,9 @@ func DefaultBrokerSlowConcurrency() int { return runtime.GOMAXPROCS(0) * 4 }
 // megabyte it writes (not per event) it looks at how much of the response is
 // unsent, and when that is more than 4 MiB it waits until the client has read
 // it down to 1 MiB, the marks of [Client.Send]. The queue then fills and the
-// policy runs (the default, no OnSlowSubscriber, is [BrokerPolicyDrop]); what
-// the engine holds for one subscriber is the 4 MiB mark plus the megabyte
+// policy runs (the default, no OnSlowSubscriber, is [BrokerPolicyClose] with a
+// store and [BrokerPolicyDrop] without one: see [BrokerConfig.OnSlowSubscriber]);
+// what the engine holds for one subscriber is the 4 MiB mark plus the megabyte
 // between two looks and an event or two, not the 64 MiB at which it cuts a
 // stream (celeris.ErrStreamRefused). The wait is in the drain, not in Publish:
 // there is no block policy, and [Broker.Publish] does not wait for a drain or a
@@ -318,8 +331,9 @@ func DefaultBrokerSlowConcurrency() int { return runtime.GOMAXPROCS(0) * 4 }
 // lock: off an event loop thread a [Client.Send], [Client.SendComment],
 // [Client.WritePreparedEvent] or heartbeat write of that Client queues behind
 // it, and on one they return [celeris.ErrWaitOnLoop]. On the native engines the
-// default Drop discards the events of a client that cannot keep up, silently.
-// On std and over HTTP/2 the drain adds no wait.
+// default of a Broker without a store, Drop, discards the events of a client
+// that cannot keep up, silently; a Broker with a store closes that client, and
+// it reconnects and is caught up. On std and over HTTP/2 the drain adds no wait.
 //
 // A Broker is resumable when [BrokerConfig.ReplayStore] is set: a client that
 // reconnects with a Last-Event-ID gets what it missed, once, however many
@@ -493,7 +507,15 @@ func (s *brokerSubscriber) closeQueue() {
 	close(s.queue)
 }
 
-// NewBroker constructs a Broker with the provided config.
+// closeSlowSubscriber is the default OnSlowSubscriber of a Broker with a
+// ReplayStore. It is a package-level function, so setting it allocates nothing.
+func closeSlowSubscriber(*Client, *PreparedEvent) BrokerPolicy {
+	return BrokerPolicyClose
+}
+
+// NewBroker constructs a Broker with the provided config. A Broker with a
+// [BrokerConfig.ReplayStore] and no [BrokerConfig.OnSlowSubscriber] closes a
+// slow subscriber by default; one without a store drops.
 func NewBroker(cfg BrokerConfig) *Broker {
 	if cfg.SubscriberBuffer <= 0 {
 		cfg.SubscriberBuffer = DefaultBrokerSubscriberBuffer
@@ -505,6 +527,13 @@ func NewBroker(cfg BrokerConfig) *Broker {
 	var sema chan struct{}
 	if maxConc > 0 {
 		sema = make(chan struct{}, maxConc)
+	}
+	if cfg.ReplayStore != nil && cfg.OnSlowSubscriber == nil {
+		// A Broker with a store closes a slow subscriber by default: the client
+		// reconnects with its Last-Event-ID and is caught up from the store.
+		// The callback is set here, before the config is copied, so that the
+		// fan-out loops see an ordinary policy.
+		cfg.OnSlowSubscriber = closeSlowSubscriber
 	}
 	b := &Broker{
 		cfg:         brokerSettings{cfg.SubscriberBuffer, cfg.OnSlowSubscriber, cfg.SlowSubscriberConcurrency},
@@ -551,7 +580,9 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // apply to the catch-up (the last read of the catch-up, while the publishers
 // already queue for c, included: if the queue fills then, c is caught up again
 // from the store). What holds after c is live is the policy as for any
-// subscriber: Drop after the client is live stays lossy by contract. An id the
+// subscriber: with a store the default is [BrokerPolicyClose], which loses
+// nothing within the store's retention for a client that has received an event,
+// and Drop after the client is live stays lossy by contract. An id the
 // store does not know ([ErrLastIDUnknown]) is a fresh start: live events only;
 // a store read that fails otherwise ends the stream (see
 // [BrokerConfig.ReplayStore]), and nothing is subscribed. Without a store the
@@ -1210,9 +1241,10 @@ func (b *Broker) ReplayErrors() uint64 { return b.replayErrors.Load() }
 // honoured); the panic is otherwise swallowed because the publisher
 // has no error channel to surface it on.
 //
-// Default OnSlowSubscriber == nil short-circuits without spawning
-// any slow-path goroutines: events were already dropped at the
-// non-blocking-send branch and no cleanup is required.
+// Default OnSlowSubscriber == nil, on a Broker without a store, short-circuits
+// without spawning any slow-path goroutines: events were already dropped at the
+// non-blocking-send branch and no cleanup is required. A Broker with a store
+// has a policy (Close) when none is set, and takes the slow path.
 func (b *Broker) PublishPrepared(pe *PreparedEvent) {
 	if pe == nil {
 		return
@@ -1541,12 +1573,15 @@ func (b *Broker) CallbackPanics() uint64 {
 }
 
 // DroppedEvents returns the cumulative number of events the Broker's
-// subscribers' queues refused under [BrokerPolicyDrop]: the default, when
-// [BrokerConfig.OnSlowSubscriber] is nil, and each time the callback answered
-// Drop. It is the Broker-wide counterpart of [Client.DroppedEvents]: one count
-// for every subscriber, one per event and subscriber. On the native engines a
-// client that cannot keep up is dropped for exactly this way (see [Broker]), so
-// a rising count is the operator's sign of such a client. An event refused
+// subscribers' queues refused under [BrokerPolicyDrop]: the default of a Broker
+// without a [BrokerConfig.ReplayStore], when [BrokerConfig.OnSlowSubscriber] is
+// nil, and each time the callback answered Drop. A Broker with a store closes
+// instead when the callback is nil (see [Broker.ClosedSubscribers]). It is the
+// Broker-wide counterpart of [Client.DroppedEvents]: one count for every
+// subscriber, one per event and subscriber. On the native engines a Broker
+// without a store drops the events of a client that cannot keep up in exactly
+// this way (see [Broker]), so a rising count is the operator's sign of such a
+// client; with a store the sign is [Broker.ClosedSubscribers]. An event refused
 // while the callback answered [BrokerPolicyRemove] or [BrokerPolicyClose], or
 // panicked ([Broker.CallbackPanics]), is not counted here.
 //
@@ -1570,8 +1605,9 @@ func (b *Broker) RemovedSubscribers() uint64 {
 	return b.removedSubscribers.Load()
 }
 
-// ClosedSubscribers returns the cumulative number of subscribers the
-// OnSlowSubscriber callback closed ([BrokerPolicyClose]).
+// ClosedSubscribers returns the cumulative number of subscribers closed under
+// [BrokerPolicyClose]: by the OnSlowSubscriber callback, or by the default of a
+// Broker with a [BrokerConfig.ReplayStore] when no callback is set.
 func (b *Broker) ClosedSubscribers() uint64 {
 	return b.closedSubscribers.Load()
 }

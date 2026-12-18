@@ -136,9 +136,10 @@ type Config struct {
 	//
 	//   - a [Broker]'s events: the subscriber's drain waits for the start, so
 	//     its queue ([BrokerConfig.SubscriberBuffer]) fills and
-	//     [BrokerConfig.OnSlowSubscriber] runs (by default Drop, counted in
-	//     [Broker.DroppedEvents]). What the queue holds is written after the
-	//     headers, in publish order. A subscriber of a Broker with a
+	//     [BrokerConfig.OnSlowSubscriber] runs (by default Close when the Broker
+	//     has a [BrokerConfig.ReplayStore], counted in [Broker.ClosedSubscribers],
+	//     and Drop otherwise, counted in [Broker.DroppedEvents]). What the queue
+	//     holds is written after the headers, in publish order. A subscriber of a Broker with a
 	//     [BrokerConfig.ReplayStore] that is caught up from its Last-Event-ID
 	//     waits for the start too: the publishers skip it while it catches up
 	//     (its events are in the store), and its replay is written after the
