@@ -1194,14 +1194,18 @@ func runStall589(t *testing.T, engName string, engType EngineType, mode stall589
 			if err = get589(c, br, "/ping"); err == nil {
 				// A served /ping is NOT full readiness: the native engines
 				// rebind per-worker SO_REUSEPORT sockets, so the FIRST worker
-				// answers requests while EngineInfo().Metrics.Workers is still
-				// 0 or 1. Measured once in 40 io_uring runs of the 20-run
-				// celeris#592 campaign, where the worker-count precondition
-				// below aborted a run on an engine that was in fact fine. Wait
-				// for the whole worker set to be published before the run
-				// starts; a genuine memlock cap still runs the deadline out
-				// and fails the precondition.
-				if info := s.EngineInfo(); info != nil && info.Metrics.Workers == workers {
+				// answers requests before the rest of the worker set is ready.
+				// Measured once in 40 io_uring runs of the 20-run celeris#592
+				// campaign, when EngineInfo().Metrics.Workers was still 0 or 1
+				// and the worker-count precondition below aborted a run on an
+				// engine that was in fact fine. The count now reads the number
+				// of workers constructed, from the moment the first one can
+				// answer, so it no longer says that the rest are ready: the
+				// engine publishes its address once every worker is ready, so
+				// wait for the address too before the run starts. A genuine
+				// memlock cap still runs the deadline out and fails the
+				// precondition.
+				if info := s.EngineInfo(); info != nil && info.Metrics.Workers == workers && s.Addr() != nil {
 					ready = true
 				}
 			}
