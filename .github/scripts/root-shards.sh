@@ -26,7 +26,9 @@
 #   root-shards.sh check               the guard: every listed name is a test of
 #                                      the root packages (`pkgs`), listed once, defined
 #                                      once there and in no other package, -run selects exactly the
-#                                      listed set of each shard, and every shard has
+#                                      listed set of each shard, every test of the root
+#                                      packages runs exactly once (in one shard through -run, or
+#                                      in the rest through -skip, celeris#1605), and every shard has
 #                                      a job in ci.yml and test-coverage.yml (a workflow's
 #                                      `shard: [...]` matrix equals the file's shards exactly)
 #   root-shards.sh tally-shard <shard> <log>
@@ -91,6 +93,7 @@ case "$cmd" in
   check)
     all=$(entries) || exit 1
     [ -n "$all" ] || die "$file lists no tests"
+    listed_n=$(grep -c . <<<"$all" || true)
     dups=$(awk '{print $2}' <<<"$all" | sort | uniq -d)
     [ -z "$dups" ] || die "listed more than once: $(paste -sd' ' - <<<"$dups")$hint"
     # The tests of the root packages as the CI run sees them (-race, linux).
@@ -124,12 +127,30 @@ case "$cmd" in
     fi
     [ -z "$clash" ] || die "a listed name is also defined outside the root package, so -skip would skip that one too:$clash$hint"
     # -run with each shard's regex selects exactly that shard's names.
+    covered=""
     for s in $(entries | awk '{print $1}' | sort -u); do
       want=$(awk -v s="$s" '$1 == s {print $2}' <<<"$all" | sort)
       # shellcheck disable=SC2086
       got=$(go test ${ROOT_TEST_FLAGS:--race} -list "$("$0" run-regex "$s")" $root_pkgs | grep -E '^(Test|Example|Fuzz|Benchmark)' | sort)
       [ "$want" = "$got" ] || die "shard $s: -run selects [$(tr '\n' ' ' <<<"$got")], the file lists [$(tr '\n' ' ' <<<"$want")]$hint"
+      covered="$covered$want"$'\n'
     done
+    # Every test of the root packages runs exactly once (celeris#1605): the shards' -run sets
+    # (covered) and the rest, which is what the `-skip` regex of every listed name leaves, are
+    # disjoint and together are every Test/Fuzz/Example of the packages. `go test -list` takes no
+    # -skip, so the rest is what the same regex leaves of the names above (grep -E reads a
+    # `^(A|B)$` of plain names as -skip does). The checks above already force this (listed once,
+    # each a test, each shard's -run exact); this prints the accounting and fails if one of
+    # them is ever loosened. The workflows add `-skip` names of their own to the rest
+    # (1178, 1589), which run in steps of their own and are counted in the rest here.
+    skip_re=$("$0" skip-regex)
+    rest=$(comm -23 <(echo "$have_run") <(grep -E "$skip_re" <<<"$have_run" | sort || true))
+    covered=$(grep . <<<"$covered" | sort)
+    both=$(comm -12 <(echo "$covered") <(echo "$rest"))
+    [ -z "$both" ] || die "a test runs in a shard and in the rest (-skip does not drop it): $(paste -sd' ' - <<<"$both")$hint"
+    n_covered=$(grep -c . <<<"$covered" || true); n_rest=$(grep -c . <<<"$rest" || true); n_have=$(grep -c . <<<"$have_run" || true)
+    [ "$n_covered" -eq "$listed_n" ] || die "the shards' -run sets hold $n_covered tests, the file lists $listed_n (a name selected by two shards?)$hint"
+    [ $((n_covered + n_rest)) -eq "$n_have" ] || die "shards ($n_covered) + rest ($n_rest) != the root packages' tests ($n_have): some test would run twice or not at all$hint"
     # Every shard of the file has a job: each workflow's matrix names exactly the
     # file's shards, else a listed test would run nowhere (a silent drop).
     file_shards=$(entries | awk '{print $1}' | sort -u | paste -sd' ' -)
@@ -143,7 +164,7 @@ case "$cmd" in
     done
     listed=$(wc -l <<<"$all")
     kinds=$(grep -oE '^(Test|Example|Fuzz|Benchmark)' <<<"$have" | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')
-    echo "root-shards: ok: ${kinds%, } names in the root packages (Benchmarks are never run here), $listed Tests in shards ($(entries | awk '{print $1}' | sort | uniq -c | awk '{printf "%s=%s ", $2, $1}')), $(( $(wc -l <<<"$have_run") - listed )) Test/Fuzz/Example names run by the rest (-skip)"
+    echo "root-shards: ok: ${kinds%, } names in the root packages (Benchmarks are never run here), every Test/Fuzz/Example runs once ($n_covered in shards + $n_rest in the rest = $n_have), $listed Tests in shards ($(entries | awk '{print $1}' | sort | uniq -c | awk '{printf "%s=%s ", $2, $1}')), $(( $(wc -l <<<"$have_run") - listed )) Test/Fuzz/Example names run by the rest (-skip)"
     ;;
   tally-shard)
     s=${2:?shard}; log=${3:?log}
