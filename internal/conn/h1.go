@@ -301,15 +301,23 @@ type H1State struct {
 	// therefore does NOT mean the conn is a WebSocket.
 	WSReady atomic.Bool
 
-	// OnError is called by the engine when an I/O failure occurs on a
-	// detached connection (read error, write error, EPIPE, ECONNRESET, etc).
-	// Set by long-lived-stream middleware: WebSocket surfaces the error from
-	// the next user-level Read or Write call, SSE cancels its
-	// Client.Context() (celeris#494). The error is the cause: an errno, an
-	// EOF, or [ErrWriteRefused] when the engine refused bytes of a detached
+	// OnError is called by the engine when an error ends the connection (a read
+	// or send error such as EPIPE or ECONNRESET, the peer's EOF, the verdict of
+	// a request the engine could not serve, or [ErrWriteRefused]). Set by
+	// long-lived-stream middleware: WebSocket surfaces the error from the next
+	// user-level Read or Write call, SSE cancels its Client.Context()
+	// (celeris#494). The error is the cause: an errno, an EOF, the request's
+	// error, or [ErrWriteRefused] when the engine refused bytes of a detached
 	// connection whose unsent backlog was over its limit, which it reports at
 	// once, from the write that was refused, ahead of the close it then makes.
-	// Called under cs.detachMu — must not block.
+	// It is called before the close and before OnDetachClose, and not for a
+	// close that is no error (the idle deadline). It stays set for the life of
+	// the conn, across requests. Called under cs.detachMu when the conn has
+	// one, on the engine's thread or, for a refused or failed guarded write, on
+	// the goroutine that wrote: it must not block. Whether a conn with no
+	// detachMu (sync mode, no Detach) gets it differs by engine: see
+	// endH1Verdict in internal/engine/epoll and internal/engine/iouring
+	// (celeris#886).
 	OnError func(err error)
 
 	// PauseRecv and ResumeRecv are set by the engine in OnDetach. The
