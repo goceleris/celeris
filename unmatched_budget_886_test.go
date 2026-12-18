@@ -317,8 +317,16 @@ func TestUnmatchedSingleRunBarsHold886(t *testing.T) {
 				g.step(3 * time.Millisecond)
 			}
 			if g.rt.isPromoted("/r") || g.promoted() {
+				// routeLongest stays: stretched() refuses the attempt when a
+				// hold came near the route's 2 ms bar, which explains the
+				// promotion of the route.
 				return "the budget promoted a route, or the unmatched key, through a route's runs"
 			}
+			// Nothing was promoted: a stall can only make a run longer, so it
+			// can only cause a promotion, never hide one. The attempt is valid
+			// whatever the longest hold was (the 1.8 ms bar left 1.1 ms for
+			// each of the 20 holds: one stall of the runner is more).
+			g.routeLongest.Store(0)
 			return ""
 		})
 	})
