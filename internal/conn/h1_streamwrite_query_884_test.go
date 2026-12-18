@@ -140,6 +140,24 @@ func TestH1FlushBeforeDetachAsksNoQuery1583(t *testing.T) {
 		t.Fatalf("Close on a closed conn: %v, want ErrConnClosed", err)
 	}
 	flushQuietly(ErrConnClosed) // and it is latched now
+
+	// After Detach the same Flush does ask the new query: it returns the close
+	// and latches it, so the next Flush returns it without asking again.
+	dq := &fakeQuery884{staged: &staged, limit: 100}
+	d := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	d.holdStream()
+	d.switchStream(func(p []byte) { staged += len(p) }, dq)
+	d.releaseStream(true)
+	if err := d.Flush(nil); err != nil || len(dq.asked) != 1 {
+		t.Fatalf("Flush after Detach on a healthy conn: %v after %d queries, want nil and one", err, len(dq.asked))
+	}
+	dq.closed = true
+	if err := d.Flush(nil); !errors.Is(err, ErrConnClosed) || len(dq.asked) != 2 {
+		t.Fatalf("Flush after Detach on a closed conn: %v after %d queries, want ErrConnClosed and two in all", err, len(dq.asked))
+	}
+	if err := d.Flush(nil); !errors.Is(err, ErrConnClosed) || len(dq.asked) != 2 {
+		t.Fatalf("second Flush after Detach: %v after %d queries, want the latched ErrConnClosed and no new query", err, len(dq.asked))
+	}
 }
 
 // The last chunk is asked for like any other write, so the edge is exact: a
