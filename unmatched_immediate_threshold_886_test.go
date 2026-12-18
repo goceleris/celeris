@@ -72,13 +72,15 @@ func spinOrSleep886(d time.Duration) time.Duration {
 // are). The tests that serve without a worker id share one budget slot, and
 // the product sums the slow runs it measures, which are a little longer than
 // the holds (they include the dispatch around the hold). Seven holds of 0.8 ms
-// come to 5.6 ms, so a run that went 2.5 ms over on one of them would reach
-// the budget and promote "before the streak" with no single hold near 10 ms,
-// which the longest-hold check does not see. The sum counts every hold of the
-// attempt, the streak's eighth run included (6.4 ms at 0.8 ms), so the guard is
-// a little stricter than the hazard. The 20 % left over is for the dispatch
-// time of the runs; it is the margin the guard on one run has (9 ms of 10). Call it at the start of an attempt that asserts, on
-// the real clock, that the budget has not promoted the key.
+// come to 5.6 ms, so a stall of about 4.4 ms less the dispatch time on them
+// would reach the budget and promote "before the streak" with no single hold
+// near 10 ms, which the longest-hold check does not see. The 20 % left over is
+// for the dispatch time of the runs; it is the margin the guard on one run has
+// (9 ms of 10). Call it only when the attempt is about to report such an early
+// promotion: a stall can only add one, never hide one, so an attempt that did
+// not promote is valid however long its holds were (an 8 ms bar over the eight
+// holds of the 800us case, 6.4 ms, left 1.6 ms, less than one stall of the
+// Coverage runner: main 45d173f0 went red on it).
 func (g *holdRig886) guardHoldSum() { g.holdSumBar.Store(int64(8 * time.Millisecond)) }
 
 func newHoldRig886(t *testing.T) *holdRig886 {
@@ -208,16 +210,24 @@ func TestUnmatchedBlockerPromotesAfterTheStreak886(t *testing.T) {
 		t.Run(hold, func(t *testing.T) {
 			repeat886(t, func(g *holdRig886) string {
 				// The first adaptivePromoteStreak-1 runs are served with no
-				// worker id, so they share one budget slot on the real clock:
-				// an attempt whose holds sum near the 10 ms budget is refused.
-				g.guardHoldSum()
+				// worker id, so they share one budget slot on the real clock.
 				for run := 1; run < adaptivePromoteStreak; run++ {
 					g.serve(t, holdPrefix886+hold)
 					if g.rt.isPromoted(unmatchedAdaptiveKey) {
+						// A stall can only make runs longer, so it can only cause
+						// this promotion (the budget reaching 10 ms), never hide
+						// one: the attempt is refused here only, when the holds
+						// served so far sum near the budget, and the runs that
+						// stayed unpromoted are valid on a stalled runner.
+						g.guardHoldSum()
 						return fmt.Sprintf("promoted after %d runs of %s, before the streak of %d", run, hold, adaptivePromoteStreak)
 					}
 				}
-				g.serve(t, holdPrefix886+hold)
+				// The streak's run is served on loop 1, a budget slot of its own
+				// (the others went to the slot of a stream with no worker id):
+				// the budget is per slot but the streak is one count for the key,
+				// so a promotion on this run is the streak's, not the budget's.
+				(&budgetRig886{holdRig886: g}).serveOn(t, 1, holdPrefix886+hold)
 				if !g.rt.isPromoted(unmatchedAdaptiveKey) {
 					return fmt.Sprintf("not promoted after the streak of %d runs of %s", adaptivePromoteStreak, hold)
 				}
