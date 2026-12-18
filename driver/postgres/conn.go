@@ -1334,9 +1334,20 @@ func (c *pgConn) closeDirect() error {
 // The reader uses a short read deadline (50ms) to periodically check
 // the stop signal — this avoids needing a separate wakeup path while
 // keeping worst-case shutdown latency bounded.
+//
+// Where rollingReadDeadline is false (Windows, #1673) the reader sets no read
+// deadline at all: a read that timed out on a deadline set in the instants before
+// the reply and the reset arrived can leave the reset undelivered by the Go net
+// poller, and a loop that re-arms 50 ms for ever would then time out for ever, a
+// COPY that waits for its end without one. It blocks in a plain read instead, which
+// the reset ends. Nothing needs the deadline: the context is watched by the caller's
+// own select (copyFrom, awaitDirectWithCancel), which fails the conn or runs the
+// cancel exchange on its own, and the returned stop func sets the deadline to now
+// to end the read.
 func (c *pgConn) startDirectReader() func() {
 	// The reader sets its own deadlines on the socket: the rolling one ends here.
 	c.setReadDeadline(time.Time{})
+	rolling := rollingReadDeadline
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -1348,13 +1359,17 @@ func (c *pgConn) startDirectReader() func() {
 				return
 			default:
 			}
-			_ = c.tcp.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			if rolling {
+				setCtxReadDeadline(c.tcp, time.Now().Add(50*time.Millisecond))
+			}
 			n, err := c.tcp.Read(buf)
 			if n > 0 {
 				c.onRecv(buf[:n])
 			}
 			if err != nil {
 				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					// With the 50 ms loop: the period ended. Without it: the stop
+					// func's deadline, which the check of stop above ends.
 					continue
 				}
 				c.failAll(err)

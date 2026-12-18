@@ -689,11 +689,10 @@ func TestEveryReadDeadlineIsSetThroughTheMethods(t *testing.T) {
 		t.Fatal(err)
 	}
 	allowed := []string{
-		"_ = tcp.SetReadDeadline(t)",                                       // setCtxReadDeadline, the callback's and the methods' one call
-		"_ = c.tcp.SetReadDeadline(t)",                                     // setReadDeadline
-		"_ = c.tcp.SetReadDeadline(time.Now().Add(50 * time.Millisecond))", // the COPY reader's own loop, flag off from startDirectReader on
-		"_ = b.c.tcp.SetDeadline(time.Now())",                              // startupBound.abort: the conn is failed
-		"_ = conn.SetDeadline(deadline)",                                   // sendCancelRequest: another socket
+		"_ = tcp.SetReadDeadline(t)",          // setCtxReadDeadline, the callback's and the methods' one call
+		"_ = c.tcp.SetReadDeadline(t)",        // setReadDeadline
+		"_ = b.c.tcp.SetDeadline(time.Now())", // startupBound.abort: the conn is failed
+		"_ = conn.SetDeadline(deadline)",      // sendCancelRequest: another socket
 	}
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
