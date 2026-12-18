@@ -112,6 +112,12 @@ jobs:
       # (celeris#890 item 87).
       - name: base-tier-tally.sh self-test
         run: .github/scripts/base-tier-tally-test.sh
+      # The guard of the job's two root calls (base-tier-split.sh): the two halves
+      # together run exactly the tests the single call ran, each once, on fixture lists
+      # and logs: a test in neither half, in both, in the wrong half, run twice, a half
+      # with no test or no log (celeris#1605).
+      - name: base-tier-split.sh self-test
+        run: .github/scripts/base-tier-split-test.sh
       # timeout-headroom.sh (the steps that run the io_uring package and the root set
       # call it on their log) reads the longest `ok <package> <seconds>s` line of a
       # step and warns above 75% of its `go test -timeout`. The self-test runs it on
@@ -2772,14 +2778,19 @@ jobs:
   # (TestShutdownDetachedPartialWriteIsFlushed806), a state the other tiers do
   # not reach the same way. Until this job only local runs covered it.
   #
-  # Two steps, each with memlock raised (the tests that ask for several workers
+  # Three steps, each with memlock raised (the tests that ask for several workers
   # need it) and the cap in the environment:
   #   * ./internal/engine/iouring under -race. The cap must have taken effect:
   #     TestReportTier844 must print io_uring_tier=base for the capped probe
   #     and no engine arm may report tier=high (a misspelled value counts as
   #     "none" and would skip everything, which the tally also refuses);
   #   * the root package and ./test/server, the tests whose names say Shutdown,
-  #     Detach, SSE, Stream, WebSocket, Hijack or Drain, under -race.
+  #     Detach, SSE, Stream, WebSocket, Hijack or Drain, under -race, in two steps
+  #     (two `go test` calls over the same two packages, celeris#1605): half 1 runs
+  #     the tests whose names say Shutdown (-run), half 2 the others (the same -run
+  #     list with -skip Shutdown). Both patterns are in the job's env, so they
+  #     cannot drift apart: -run and -skip read the top-level name with the same
+  #     regular expression, so a test is in one half and in no other.
   # The -timeout of each step was about twice its measured time (473 s and 239 s), so a
   # run with the cap lost (a misspelled value made 47 tests fail slowly and kept the
   # second step busy for 23 minutes before it was cancelled, run 40416230192) ends
@@ -2788,14 +2799,36 @@ jobs:
   # main from 5aecd53 (2026-10-31, #1188) to 64fe9e5 (2026-11-01; 602.1 s in run
   # 41262675961), so 900 s is 49% over the longest; the second step went from 239 s to
   # 417.1 to 447.9 s (median 436.5 s) in the same runs, which left 600 s 34% over the
-  # longest, and is now 660 s (47% over 447.9 s). Both steps run timeout-headroom.sh
-  # after their tally: a package above 75% of its timeout (675 s and 495 s) carries a
-  # warning annotation. -timeout is per test binary: the second step runs two of them, one
-  # after the other (-p 1), each with its own 660 s, so the two steps' limits do not add up
-  # to a bound of the job's 30 minutes (900 + 2 x 660 = 2220 s). In practice the root
-  # binary takes 4.3 to 5.3 s, the job 17.4 to 18.5 min, and a hang in one binary still
-  # ends inside the 30 minutes (606 + 660 + 450 s and the builds); only a hang in two
+  # longest, and was later raised (820 s in the one-call form, see below). Every `go test` step
+  # runs timeout-headroom.sh after its tally: a package above 75% of its timeout carries a
+  # warning annotation. -timeout is per test binary: a call over the root package and
+  # ./test/server runs two of them, one after the other (-p 1), each with its own timeout,
+  # so the limits of the steps do not add up to a bound of the job's 35 minutes; a hang in one
+  # binary still ends inside them (the arithmetic is below), and only a hang in several
   # binaries at once is cut by the job limit, after the first one's panic dump is logged.
+  # The root step was one call until celeris#1605: ./test/server alone took 641.7 to 655.2 s of
+  # its 820 s (80 %, the headroom warning) in the four CI runs on main of 14 Dec 2026, its
+  # history 488 -> 561 -> 655 s. Per top-level test (the wall time between its RUN and PASS
+  # lines, which add up to the package's `ok` time to 0.1 s; the time a parent prints is 0.0
+  # s when its subtests are parallel) the same four runs give, for the Shutdown tests and the
+  # others, ./test/server 381.1 to 387.5 s (48 tests) and 259.4 to 266.4 s (82), the root
+  # package 29.8 to 30.6 s (20) and 102.5 to 109.4 s (74): half 1 about 411 to 418 s, half 2
+  # about 362 to 376 s of tests, 10 % apart, and the largest binary of each half 388 s and 266 s
+  # instead of 655 s. The timeouts are 660 s for half 1 (70 % over 388 s, the warning at 495 s)
+  # and 450 s for half 2 (69 % over 266 s, the warning at 338 s), each per binary. The growth of
+  # the last months was Shutdown tests, so half 1 is the one to watch. The two calls run one
+  # after the other (the job's one memlock budget), so the wall time of the step is the sum
+  # plus two more links of the two race binaries, the second call's and the guard's `-list`
+  # (the build cache keeps the compile): the job took 25.4 min on main 733eb3a5 (run
+  # 49276841314), so about 27 min of its 35 here, and a
+  # hang of half 1's server binary ends inside the limit (iouring 679 s, half 1 with its server
+  # binary hung at 660 s, half 2 in full, the builds: about 32 min); a hang of half 1's root
+  # binary does not (the server binary still runs in full after it: about 35.5 min), nor do
+  # hangs in several binaries at once: the job limit cuts them, after the first one's panic
+  # dump is logged (the single call before this change was worse: about 36 min). base-tier-split.sh
+  # checks from the two logs and `go test -list` that the halves together are the single call's
+  # tests, each once; the tally of the root list (base-tier-tally.sh root) reads the two logs
+  # joined, so its min-pass and its allow-list are the figures of the single call.
   # CELERIS_REQUIRE_ZONED_PEER=1, as in the unit job: the zoned link-local tests (celeris#885,
   # #1127) fail rather than skip on a runner without an fe80:: address, so they need no
   # allow-list entry.
@@ -2822,6 +2855,10 @@ jobs:
     timeout-minutes: 35
     env:
       CELERIS_MAX_IOURING_TIER: base
+      # The tests the root step runs (-run), and the part of them that half 1 runs (its -run and
+      # half 2's -skip). The second must be one of the alternatives of the first.
+      BASE_TIER_RUN: Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain
+      BASE_TIER_HALF1: Shutdown
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2843,7 +2880,7 @@ jobs:
           # The two host-dependent skips the data file allows (base-tier-skips-iouring.txt) must carry their reason.
           .github/scripts/host-skip-reason.sh /tmp/base-iouring.log
           .github/scripts/timeout-headroom.sh /tmp/base-iouring.log "$iouring_timeout"
-      - name: Root package and test/server, Shutdown/Detach/SSE/Stream/WebSocket/Hijack/Drain tests at the base tier (race)
+      - name: Root package and test/server, half 1 of 2, the Shutdown tests at the base tier (race)
         if: ${{ !cancelled() }}
         shell: bash
         run: |
@@ -2852,14 +2889,31 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # -p 1: one test process at a time, so the runner's one memlock budget never funds two.
-          # ./test/server here: 487.8 s on main a8e8de0f (run 47959794093), 561.4 s with #1573's shutdown tests
-          # (run 47941407258, 18 % headroom). 820 s is about 1.45 times that 561.4 s. With the iouring step's 900 s
-          # the two limits add up to 28.7 min, so the job's limit is 35 min (it was 30).
-          root_timeout=820
-          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${root_timeout}s" -v -run 'Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain' . ./test/server 2>&1 | tee /tmp/base-root.log
-          echo "root and test/server at the base tier took $((SECONDS - start)) s"
+          # The timeout is per binary: ./test/server takes 381 to 388 s here (celeris#1605), so 660 s is 70 % over it.
+          half1_timeout=660
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half1_timeout}s" -v -run "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-1.log
+          echo "root and test/server, half 1 (-run '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
+          .github/scripts/timeout-headroom.sh /tmp/base-root-1.log "$half1_timeout"
+      - name: Root package and test/server, half 2 of 2, the other tests of the list at the base tier (race, tally of both halves)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          # Half 1's log is the other half of the tally: a step that did not run must not pass here.
+          [ -s /tmp/base-root-1.log ] || { echo "half 1's log /tmp/base-root-1.log is missing or empty: its step did not run"; exit 1; }
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
+          start=$SECONDS
+          # The same -run as the single call, and -skip of half 1's pattern: the tests of the single call that half 1 did not run.
+          # ./test/server takes 259 to 266 s here and the root package 103 to 109 s; 450 s is 69 % over the first.
+          half2_timeout=450
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half2_timeout}s" -v -run "$BASE_TIER_RUN" -skip "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-2.log
+          echo "root and test/server, half 2 (-run '$BASE_TIER_RUN' -skip '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
+          # The tally reads the two halves as one log: its min-pass and allow-list are the single call's.
+          cat /tmp/base-root-1.log /tmp/base-root-2.log >/tmp/base-root.log
           .github/scripts/base-tier-tally.sh root /tmp/base-root.log
-          .github/scripts/timeout-headroom.sh /tmp/base-root.log "$root_timeout"
+          .github/scripts/base-tier-split.sh check "$BASE_TIER_RUN" "$BASE_TIER_HALF1" /tmp/base-root-1.log /tmp/base-root-2.log
+          .github/scripts/timeout-headroom.sh /tmp/base-root-2.log "$half2_timeout"
 
   # NOT a required check for merging, but a gate of releases (release.yml calls this
   # workflow and tag-submodules needs its result to be success). celeris#890 item 92: the large-response tests of
