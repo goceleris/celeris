@@ -57,7 +57,7 @@ relevant:
 
 ### v1.4.2 Security Improvements
 
-v1.4.2 ships SSE fan-out (`Broker` + `PreparedEvent` + `ReplayStore`),
+v1.4.2 ships SSE fan-out (`Broker` + `PreparedEvent`) and the `ReplayStore` types (the Broker records and replays through one since v1.6.0),
 WebSocket fan-out (`Hub` + `PreparedMessage`), per-client SSE
 `MaxQueueDepth` + `OnSlowClient` policy, an engine-side bind retry
 on transient `EADDRINUSE`, and a Go 1.26.3 toolchain bump.
@@ -66,8 +66,15 @@ Security-relevant changes:
 - **Slow-subscriber DoS posture (SSE)**: `sse.Broker.SubscriberBuffer`
   bounds each subscriber's outbound queue; `sse.BrokerConfig.OnSlowSubscriber`
   decides what happens when a queue fills (`Drop`, `Remove`, or `Close`).
-  Default is `Drop` — leaves the stream coherent (the next event's id
-  carries enough state for `Last-Event-ID` replay to resync). Per-client
+  Default is `Drop` — leaves the stream coherent (every event is whole),
+  but a dropped event is not recovered by `Last-Event-ID` replay: the next
+  event the subscriber receives moves its cursor past it (`Drop` after the
+  client is live stays lossy by contract). `Close` with a
+  `BrokerConfig.ReplayStore` is the policy whose client reconnects from before
+  the loss and gets it back: no event past the hole reaches it before it is
+  closed. A reconnecting client is caught up from the store, and the events
+  published meanwhile are read from the store too, not queued, so `Drop` does not
+  apply to the catch-up. Per-client
   `sse.Config.MaxQueueDepth` + `OnSlowClient` (`Drop`/`Close`/`Block`)
   sit one layer below for direct `Client.Send` callers. The slow-path
   goroutine fan-out is bounded by `SlowSubscriberConcurrency` so a
@@ -98,7 +105,8 @@ Security-relevant changes:
   instance ID monotonicity uses `store.Counter` (Redis `INCR`,
   Postgres `RETURNING id`); when the KV doesn't implement Counter,
   the store falls back to a per-process counter and multi-instance
-  setups will see ID collisions across instances on reconnect.
+  setups will see ID collisions across instances on reconnect. The KV
+  store's `Since` lists only the events this process appended.
 
 - **Engine bind retry on `EADDRINUSE`**: `engine/{epoll,iouring}`
   retry `unix.Bind` up to 9 times with exponential-jittered backoff

@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goceleris/celeris/celeristest"
 	"github.com/goceleris/celeris/middleware/store"
 )
 
@@ -176,89 +175,6 @@ func TestNewKVReplayStoreReturnsErrOnNilKV(t *testing.T) {
 	}
 }
 
-// TestReplayMiddlewareReplaysMissedEvents — end-to-end exit criterion
-// from issue #250: client connects with Last-Event-ID, receives only
-// the events appended AFTER that ID, then any new events from Send.
-func TestReplayMiddlewareReplaysMissedEvents(t *testing.T) {
-	r := NewRingBuffer(16)
-	ctx := context.Background()
-
-	// Pre-populate the store as if a previous session had sent these.
-	ids := make([]string, 0, 3)
-	for i := 0; i < 3; i++ {
-		id, err := r.Append(ctx, Event{Data: "old-" + string(rune('a'+i))})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, id)
-	}
-
-	reqCtx, ms := newSSEContext(t, celeristest.WithHeader("last-event-id", ids[1]))
-
-	handler := New(Config{
-		HeartbeatInterval: -1,
-		ReplayStore:       r,
-		Handler: func(client *Client) {
-			_ = client.Send(Event{Data: "fresh-1"})
-		},
-	})
-	if err := handler(reqCtx); err != nil {
-		t.Fatal(err)
-	}
-	wire := ms.allData()
-	// Replay phase: only id 3 should appear (events appended after id 2).
-	if !strings.Contains(wire, "data: old-c\n\n") {
-		t.Errorf("missing replay event %q in wire %q", "old-c", wire)
-	}
-	if strings.Contains(wire, "data: old-a\n\n") || strings.Contains(wire, "data: old-b\n\n") {
-		t.Errorf("wire replayed already-acked events: %q", wire)
-	}
-	// Fresh send: must carry the next sequential ID.
-	if !strings.Contains(wire, "data: fresh-1\n\n") {
-		t.Errorf("missing fresh event in wire %q", wire)
-	}
-	if !strings.Contains(wire, "id: 4\n") {
-		t.Errorf("fresh event missing canonical id 4 in wire %q", wire)
-	}
-}
-
-// TestReplayMiddlewareUnknownLastIDFallsThrough — the ErrLastIDUnknown
-// path: middleware does NOT abort, it still invokes Handler. The
-// original header value remains observable via client.LastEventID().
-func TestReplayMiddlewareUnknownLastIDFallsThrough(t *testing.T) {
-	r := NewRingBuffer(2)
-	ctx := context.Background()
-	for i := 0; i < 4; i++ {
-		_, _ = r.Append(ctx, Event{Data: "x"})
-	}
-
-	reqCtx, ms := newSSEContext(t, celeristest.WithHeader("last-event-id", "1"))
-
-	var sawHandlerCall bool
-	var sawHeader string
-	handler := New(Config{
-		HeartbeatInterval: -1,
-		ReplayStore:       r,
-		Handler: func(client *Client) {
-			sawHandlerCall = true
-			sawHeader = client.LastEventID()
-			_ = client.Send(Event{Data: "fresh"})
-		},
-	})
-	if err := handler(reqCtx); err != nil {
-		t.Fatal(err)
-	}
-	if !sawHandlerCall {
-		t.Errorf("Handler not invoked after ErrLastIDUnknown")
-	}
-	if sawHeader != "1" {
-		t.Errorf("Client.LastEventID() = %q, want %q", sawHeader, "1")
-	}
-	if !strings.Contains(ms.allData(), "data: fresh\n\n") {
-		t.Errorf("fresh event not on wire: %q", ms.allData())
-	}
-}
-
 // TestKVReplayStoreCounterFallback — when the supplied KV does not
 // implement [store.Counter], NewKVReplayStore falls back to a per-
 // process atomic counter; IDs still come from a strictly increasing
@@ -336,74 +252,6 @@ func (k *countingCounterKV) Increment(ctx context.Context, key string, ttl time.
 	k.incrCalls.Add(1)
 	return k.inner.(store.Counter).Increment(ctx, key, ttl)
 }
-
-// TestKVReplayStoreAsyncAppendBackpressure — when AsyncAppend is on,
-// Append returns immediately while the KV.Set is in flight. With a
-// gated KV the test asserts (a) the first N concurrent Appends return
-// in microseconds even though the KV has not completed any Set, and
-// (b) the (N+1)th Append blocks on the asyncSlots semaphore until a
-// slot frees.
-func TestKVReplayStoreAsyncAppendBackpressure(t *testing.T) {
-	const slots = 4
-	gate := make(chan struct{})
-	gk := &gateKV{gate: gate}
-
-	r, err := NewKVReplayStore(KVReplayStoreConfig{
-		KV:                     gk,
-		Prefix:                 "async:",
-		AsyncAppend:            true,
-		AsyncAppendConcurrency: slots,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	// First slots Appends fill the semaphore but each returns fast
-	// because the goroutine takes the slot, not Append.
-	start := time.Now()
-	for range slots {
-		if _, err := r.Append(ctx, Event{Data: "x"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if d := time.Since(start); d > 50*time.Millisecond {
-		t.Errorf("first %d Appends took %v, want <50ms", slots, d)
-	}
-
-	// Now spawn the (slots+1)th Append in a goroutine; assert it
-	// remains blocked until the gate releases.
-	blockedDone := make(chan struct{})
-	go func() {
-		_, _ = r.Append(ctx, Event{Data: "x"})
-		close(blockedDone)
-	}()
-	select {
-	case <-blockedDone:
-		t.Fatalf("Append #%d returned before gate released — semaphore not enforcing backpressure", slots+1)
-	case <-time.After(50 * time.Millisecond):
-		// expected: still blocked
-	}
-	close(gate) // release every gated KV.Set
-	select {
-	case <-blockedDone:
-	case <-time.After(time.Second):
-		t.Fatalf("Append #%d still blocked 1s after gate released", slots+1)
-	}
-}
-
-// gateKV is a minimal store.KV whose Set blocks until gate is closed.
-// Used to probe AsyncAppend backpressure deterministically.
-type gateKV struct {
-	gate chan struct{}
-}
-
-func (g *gateKV) Get(ctx context.Context, key string) ([]byte, error) { return nil, store.ErrNotFound }
-func (g *gateKV) Set(_ context.Context, _ string, _ []byte, _ time.Duration) error {
-	<-g.gate
-	return nil
-}
-func (g *gateKV) Delete(_ context.Context, _ string) error { return nil }
 
 // TestRingBufferZeroSize — pin the clamp behavior when caller passes 0
 // or negative. The constructor must produce a usable store, not panic.

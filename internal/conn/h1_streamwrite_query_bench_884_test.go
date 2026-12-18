@@ -79,7 +79,9 @@ func (q *benchAtomicQuery) StreamWriteErr(int) error {
 // on every call, kept as the reference), and "atomic" (a detached conn's query
 // now: two atomic loads). "twin" is the plain arm again, the A/A floor of the
 // comparison inside one binary. The Write calls the query twice (the size
-// before the chunk is staged, then the state after the hook) and Flush once.
+// before the chunk is staged, then the state after the hook). These adapters are
+// not detached, and a Flush before Detach asks no query, so a "+flush" arm adds
+// only Flush's load of the gate and of the latched error.
 func BenchmarkH1StreamWriteQuery884(b *testing.B) {
 	chunk := make([]byte, 1024)
 	for _, arm := range []struct {
