@@ -3,15 +3,18 @@
 package celeris_test
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,13 +27,14 @@ import (
 //
 //   - the handler gets the cause, and gets it before the detach-close function
 //     runs (a peer that closes: the cause matches io.EOF);
-//   - a close that is no error (the idle deadline) does not call it, and runs
+//   - the close at the idle deadline does not call it, and runs
 //     the detach-close function;
 //   - a write the engine refuses calls it on the goroutine that wrote, with an
 //     error that matches celeris.ErrStreamRefused.
 //
-// The no-detach difference between epoll and io_uring is pinned in
-// internal/engine/epoll and internal/engine/iouring (the 908 and 886 tests).
+// The delivery to a conn with no detach mutex, one rule on both engines, is
+// pinned in internal/engine/epoll and internal/engine/iouring (the 908 and 886
+// tests), and for a peer close on a sync route at the end of this file.
 // These run on linux only. They were vetted for linux/amd64 and linux/arm64 on
 // a laptop and are first run by CI.
 
@@ -183,7 +187,7 @@ func TestWSErrorHandlerGetsPeerCloseBeforeDetachClose886(t *testing.T) {
 	}
 }
 
-// A close that is no error, the idle deadline, runs the detach-close function
+// The close at the idle deadline runs the detach-close function
 // and does not call the error handler.
 func TestWSErrorHandlerNotCalledOnIdleClose886(t *testing.T) {
 	for _, e := range engines886 {
@@ -267,6 +271,76 @@ func TestWSErrorHandlerRefusedWriteRunsOnWritersGoroutine886(t *testing.T) {
 				}
 				if r.errGid[0] != o.writerGid {
 					t.Errorf("the handler ran on goroutine %d, the write was on goroutine %d: the godoc says a refused write calls it on the writer's goroutine", r.errGid[0], o.writerGid)
+				}
+			})
+		}
+	}
+}
+
+// A sync route that installs the handler and does not detach has no detach
+// mutex. The engine still calls the handler when the peer ends the connection,
+// inline on its own thread, on epoll and on io_uring alike: a close is an error
+// that matches io.EOF, a reset one that matches ECONNRESET (or io.EOF, by kernel
+// timing).
+func TestWSErrorHandlerSyncNoDetachGetsPeerEnd886(t *testing.T) {
+	for _, e := range engines886 {
+		for _, mode := range []string{"close", "reset"} {
+			t.Run(fmt.Sprintf("%s/%s", e.name, mode), func(t *testing.T) {
+				errs := make(chan error, 8)
+				addr := startServerConfig761(t, celeris.Config{Engine: e.eng, Protocol: celeris.HTTP1}, func(s *celeris.Server) {
+					s.GET("/sync886", func(c *celeris.Context) error {
+						c.SetWSErrorHandler(func(err error) {
+							select {
+							case errs <- err:
+							default:
+							}
+						})
+						return c.String(http.StatusOK, "ok")
+					})
+				})
+				conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				if _, err := conn.Write([]byte("GET /sync886 HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+					t.Fatal(err)
+				}
+				// Read the whole response, so that the close that follows has no
+				// unread bytes behind it and is a FIN, not a reset of its own.
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("read the response: %v", err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status %d, want 200", resp.StatusCode)
+				}
+				select {
+				case err := <-errs:
+					t.Fatalf("the handler was called with %v while the peer was still connected", err)
+				default:
+				}
+				if mode == "reset" {
+					_ = conn.(*net.TCPConn).SetLinger(0)
+				}
+				_ = conn.Close()
+				select {
+				case err := <-errs:
+					switch mode {
+					case "close":
+						if !errors.Is(err, io.EOF) {
+							t.Errorf("the peer closed, the handler got %v, want one that matches io.EOF", err)
+						}
+					default:
+						if !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, io.EOF) {
+							t.Errorf("the peer reset, the handler got %v, want one that matches ECONNRESET or io.EOF", err)
+						}
+					}
+				case <-time.After(8 * time.Second):
+					t.Fatal("the peer ended a sync connection with no detach mutex and the handler was never called within 8s")
 				}
 			})
 		}

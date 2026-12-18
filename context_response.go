@@ -1791,38 +1791,49 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 //
 // The handler receives the cause. It is an error that matches [io.EOF] when
 // the peer closed the connection, a [syscall.Errno] when a read or a send
-// failed (a reset, a broken pipe), the engine's error for a request it could
-// not read, or an error that matches [ErrStreamRefused] when the engine
-// refused bytes of a write because too much was unsent. Test for these with
+// failed (a reset, a broken pipe), or an error that matches [ErrStreamRefused]
+// when the engine refused bytes of a write because too much was unsent. When
+// the connection ends after a request, the cause is the verdict of that
+// request. It is the engine's error for a request it could not read, or the
+// close verdict of a request that asked for Connection: close, or of a
+// response that said it, such as the server's own close at shutdown. That close
+// is no failure and the handler is still called. Test for these with
 // [errors.Is] and [errors.As], not on the concrete type.
 //
 // The engine calls it before it closes the connection, and before the function
-// given to [Context.SetWSDetachClose] runs. It does not call it on every
-// close. A close that is not an error, such as the idle deadline set with
-// [Context.SetWSIdleDeadline], runs the detach-close function only. The
-// handler stays installed for the rest of the connection, across the requests
-// of a keep-alive connection.
+// given to [Context.SetWSDetachClose] runs. The close at the idle deadline set
+// with [Context.SetWSIdleDeadline] does not call it and runs the detach-close
+// function only. The handler stays installed for the rest of the connection,
+// across the requests of a keep-alive connection.
 //
-// The call holds the connection's detach mutex when the connection has one. It
+// The call holds the connection's detach mutex when the connection has one.
+// A connection that has not detached and is served without async handlers has
+// none, and the call runs on the engine's loop thread. Otherwise the call
 // comes from the engine's thread, or from the goroutine that wrote, such as
 // when the engine refuses that write. The handler must not block, take
 // middleware locks, or call back into the StreamWriter or the raw write
 // function.
 //
-// The std engine and HTTP/2 streams have no hook: this call does nothing
-// there and the handler is never called. On epoll and io_uring a connection
-// that has called [Context.Detach], or that is served with
-// [Config.AsyncHandlers] or a [Route.Async] route, gets the call from both
-// engines. A connection that has not detached, and is served without them, is
-// treated differently by the two. One case, pinned by tests: for the error of
-// a request, epoll calls the handler and io_uring does not. Other errors of
-// such a connection can differ in the same way. The adaptive engine runs both,
-// so it can do either. Install the handler just before Detach, as the
-// middleware do, and the difference does not arise.
+// On epoll and io_uring the handler is called for a receive error, the peer's
+// EOF and a send error. This holds whether or not the connection has called
+// [Context.Detach], or is served with [Config.AsyncHandlers] or a [Route.Async]
+// route. The adaptive engine runs both and follows the same rule. Errors of a
+// request are the exception: they reach the handler only when the engine's
+// thread read the request. A request that the dispatch goroutine of an async
+// connection read, and that ends in an error, does not call it.
 //
-// May be called either before or after [Context.Detach]. Installing it before
-// Detach is preferred so a pre-existing peer RST landing in the Detach race
-// window is not lost.
+// The handler can be called more than once for one connection. When the peer
+// of a detached connection that is not a WebSocket half-closes, epoll calls it
+// without closing the connection, and the read error that follows calls it
+// again. Write the handler so that a second call does no harm.
+//
+// The std engine and HTTP/2 streams have no hook: this call does nothing there
+// and the handler is never called.
+//
+// Call it on the handler's own goroutine and before [Context.Detach], as the
+// middleware do. A call from another goroutine, or after Detach, can race with
+// the engine's reads of the handler, and an error that arrives before the
+// handler is installed is not reported.
 func (c *Context) SetWSErrorHandler(fn func(error)) {
 	if c.stream.OnWSSetError != nil {
 		c.stream.OnWSSetError(fn)
