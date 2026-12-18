@@ -3,6 +3,7 @@ package celeris
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -305,28 +306,65 @@ func TestUnmatchedSingleRunBarsHold886(t *testing.T) {
 		// The hold is over adaptivePromoteThreshold (300 us), so every slow run
 		// would feed a budget that counted a route's runs: 20 of them within
 		// 60 ms of the stubbed clock sum to 14 ms, over the 10 ms budget. It is
-		// well under the route's 2 ms bar, 1.3 ms below it: a sleep of 1.5 ms
-		// left only 0.5 ms and a loaded CI runner stretched it past the bar in
-		// every attempt, which promotes the route on its own.
+		// well under the route's 2 ms bar, 1.3 ms below it.
+		//
+		// The stub clock cannot time these runs: handler.go measures a run with
+		// time.Now and time.Since, not with nowNano, which only the windows and
+		// the promotion stamps read. So a stall of the runner stretches a hold
+		// (a loaded runner stretched one past 2 ms in every attempt of six,
+		// which promotes the route on its own). Each run is therefore timed
+		// from outside: the router's own measure is inside this one, so a run
+		// that took under 2 ms here was under the 2 ms bar there, and a route
+		// promoted by such a run is promoted by the code under test. A run
+		// that took 2 ms or more was stalled: that run alone is undone (the
+		// promotion and the slow streak it left are dropped) and served again,
+		// and the other runs, and the budget the stubbed clock holds, stay.
 		withBudgetRig886(t, func(g *budgetRig886) string {
-			for range 20 {
-				g.routeHold.Store(int64(700 * time.Microsecond))
+			// serveRoute serves GET /r with the route holding for hold, and
+			// reports whether the runner stalled it, after undoing what that
+			// run could have left.
+			serveRoute := func(hold time.Duration) bool {
+				g.routeHold.Store(int64(hold))
+				start := time.Now()
 				g.serveOn(t, 1, "/r")
+				took := time.Since(start)
 				g.routeHold.Store(0)
-				g.serveOn(t, 1, "/r")
+				if took < 2*time.Millisecond {
+					return false
+				}
+				g.rt.promoted.Delete("/r")
+				if v, ok := g.rt.slowStreak.Load("/r"); ok {
+					v.(*atomic.Int32).Store(0)
+				}
+				return true
+			}
+			// stretched() would refuse the attempt for a hold near the 2 ms
+			// bar: those holds were served again above, so it is not asked.
+			defer g.routeLongest.Store(0)
+			stalls := 0
+			for held := 0; held < 20; {
+				if stalls > 200 {
+					return fmt.Sprintf("the runner stalled %d runs of 2 ms or more", stalls)
+				}
+				if serveRoute(700 * time.Microsecond) {
+					stalls++
+					continue
+				}
+				// A run that was not stalled is the code under test: a promotion
+				// standing now is a real one, and the undo of a later stall
+				// must not erase it.
+				if g.rt.isPromoted("/r") || g.promoted() {
+					return "a route run of 0.7 ms promoted the route, or the unmatched key"
+				}
+				if serveRoute(0) {
+					stalls++
+				}
+				held++
 				g.step(3 * time.Millisecond)
 			}
 			if g.rt.isPromoted("/r") || g.promoted() {
-				// routeLongest stays: stretched() refuses the attempt when a
-				// hold came near the route's 2 ms bar, which explains the
-				// promotion of the route.
 				return "the budget promoted a route, or the unmatched key, through a route's runs"
 			}
-			// Nothing was promoted: a stall can only make a run longer, so it
-			// can only cause a promotion, never hide one. The attempt is valid
-			// whatever the longest hold was (the 1.8 ms bar left 1.1 ms for
-			// each of the 20 holds: one stall of the runner is more).
-			g.routeLongest.Store(0)
 			return ""
 		})
 	})
