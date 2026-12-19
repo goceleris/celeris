@@ -330,6 +330,12 @@ func TestReportWorkerExitLeavesTheKernelGroupBeforeTheFlag884(t *testing.T) {
 	for round := range rounds {
 		ring, err := NewRing(64, 0, 0)
 		if err != nil {
+			if round > 0 {
+				// A ring that failed after the first round is an environment fault (memlock
+				// shared with another test binary), not "io_uring unavailable": a SKIP line
+				// here would be an unlisted skip in a CI step that fails on one.
+				t.Fatalf("round %d: NewRing: %v", round, err)
+			}
 			skipOrFail656(t, "io_uring unavailable: %v", err)
 		}
 		ringFD := ring.fd

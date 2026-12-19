@@ -21,8 +21,8 @@ import (
 // IORING_ASYNC_CANCEL_ALL, its CQE kept), and does two things.
 //
 // It asserts what every kernel must satisfy for the wait to be correct at all:
-// the cancel is answered once, with 1 (the accept it cancelled) or -EALREADY
-// (the accept is being completed); the accept ends exactly once, with a CQE
+// the cancel is answered once, with 1 (the accept it cancelled), 0 or -ENOENT
+// (nothing armed any more) or -EALREADY (the accept is being completed); the accept ends exactly once, with a CQE
 // that has F_MORE clear, whose result is -ECANCELED when nothing was delivered;
 // and nothing else arrives on the ring. And it logs, per tier and per state,
 // which of the two CQEs came first and whether they came out of the same ring
@@ -161,11 +161,11 @@ func TestListenCancelOrderOfTheTwoCQEsOnThisKernel884(t *testing.T) {
 					// engine's gate (requireAsyncCancelFlags) refuses such a kernel too.
 					t.Logf("this kernel does not take the cancel by descriptor with ALL (%d): nothing to judge", res)
 					return
-				} else if res != 1 && res != 0 && res != -int32(unix.EALREADY) {
+				} else if res != 1 && res != 0 && res != -int32(unix.EALREADY) && res != -int32(unix.ENOENT) {
 					// 0 is allowed: a single-shot accept that had already completed with a
 					// connection (the waiting-connection state, base tier) leaves nothing
 					// armed to cancel.
-					t.Errorf("the cancel answered %d, want 1 (cancelled), 0 (nothing armed any more) or -EALREADY", res)
+					t.Errorf("the cancel answered %d, want 1 (cancelled), 0 or -ENOENT (nothing armed any more) or -EALREADY", res)
 				}
 				if len(ends) != 1 {
 					t.Errorf("the accept ended %d times (F_MORE clear), want exactly once: %v", len(ends), recs)

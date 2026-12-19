@@ -3,8 +3,8 @@
 package epoll
 
 import (
-	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -53,17 +53,24 @@ func (id sockID884) listening(fd int) bool {
 
 // TestReportLoopExitLeavesTheGroupBeforeTheFlag884: reportLoopExit on a loop
 // that holds a listening socket in its epoll set, with one goroutine spinning on
-// exited and one woken by the pause's notify. Each reads at once whether the
+// exited and one parked on the pause's notify. Each reads at once whether the
 // listener still LISTENs; either finding it so is a loop marked exited, and a
-// pause notified, before it left the group. The listener holds 48 connections
-// in its accept queue, which the close resets one by one, so the close takes
-// long enough for the spinning goroutine to be in time. Red with
-// closeListenerNow moved after l.exited.Store or l.pause.Notify in
-// reportLoopExit (the listener then still LISTENs when the flag is seen). A
-// watcher that must win a race against the close is a probabilistic detector
-// when the process has one CPU: the queue makes a miss unlikely, not
-// impossible. Green on the order as it is, by construction: the close
-// precedes the flag in the same goroutine.
+// pause notified, before it left the group. Red with closeListenerNow moved
+// after l.exited.Store or l.pause.Notify in reportLoopExit (the listener then
+// still LISTENs when the flag is seen). Green on the order as it is, by
+// construction: the close precedes the flag in the same goroutine.
+//
+// HOW RELIABLE (stated, not measured): this is a race between a watcher and one
+// close(2). close takes the descriptor number out of the table first, and a
+// watcher that reads after that gets EBADF, which counts as "left"; the window
+// the mutant opens between the flag and the close is on the order of
+// microseconds. The spinner (started before the call, no yielding) can land in
+// it; the parked notify watcher almost never does. So the epoll order is
+// guarded probabilistically, more reliably with more than one CPU, and a miss
+// is a missed detection, never a false red. The io_uring half is more reliable
+// because its ring stays open through the shutdown. A deterministic guard
+// would need a test seam inside reportLoopExit (a production-file edit), which
+// this change does not make.
 func TestReportLoopExitLeavesTheGroupBeforeTheFlag884(t *testing.T) {
 	const rounds, queued = 60, 48
 	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
@@ -116,9 +123,11 @@ func TestReportLoopExitLeavesTheGroupBeforeTheFlag884(t *testing.T) {
 		l := &Loop{id: round, epollFD: epfd, listenFD: lfd, pause: &deferlinger.PauseState{}}
 		changed := l.pause.Changed()
 		saw := make(chan bool, 1)
+		started := make(chan struct{})
 		go func() {
+			close(started)
 			for !l.exited.Load() {
-				runtime.Gosched()
+				// A bare spin: a yield here would let the call finish first.
 			}
 			saw <- id.listening(lfd)
 		}()
@@ -127,6 +136,9 @@ func TestReportLoopExitLeavesTheGroupBeforeTheFlag884(t *testing.T) {
 			<-changed
 			notified <- id.listening(lfd)
 		}()
+		<-started
+		// Let the notify watcher park and the spinner reach its loop.
+		time.Sleep(time.Millisecond)
 		e.reportLoopExit(l)
 		if <-saw {
 			early++
