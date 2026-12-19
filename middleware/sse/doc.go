@@ -42,7 +42,7 @@
 //
 // An SSE stream is a detached stream, so the server's ReadTimeout does not end
 // it as a whole on any engine (HTTP/1) and neither does WriteTimeout
-// (celeris#855): it stays open for as long as the client keeps reading,
+// (celeris#855): it stays open for as long as the client reads as data arrives,
 // without setting WriteTimeout to -1. A client that stays connected and stops
 // reading is dealt with per engine:
 //
@@ -66,7 +66,7 @@
 //     [ClientPolicyClose] ends it only earlier, when the queue overflows (a
 //     drain goroutine that lags behind the producer).
 //     WriteTimeout is the bound when it does not, as "no progress for
-//     WriteTimeout": a client that takes none of the bytes the engine has
+//     WriteTimeout": a client that acknowledges none of the bytes the engine has
 //     queued for it for WriteTimeout is disconnected, which cancels
 //     [Client.Context], and [Config.OnDisconnect] runs. The engine queues only
 //     what the kernel's send buffer for the connection did not take, so that
@@ -81,12 +81,16 @@
 //     subscribes to a [Broker] with a [BrokerConfig.ReplayStore] resumes from its
 //     Last-Event-ID), or have the
 //     page send a request now and then and close the stream of a client that
-//     has not. A client that keeps reading, however slowly (there is no
-//     minimum rate), is not disconnected, and neither is one with nothing
-//     queued for it (WriteTimeout -1 sets no such bound). A handler that
+//     has not. The bound watches what the client's TCP stack
+//     acknowledges, not what the client reads. A client that reads as data
+//     arrives is not disconnected (there is no minimum rate). A client whose
+//     receive buffer has filled acknowledges nothing until it has read enough
+//     for its kernel to reopen the window, so one that keeps reading in smaller
+//     pieces is disconnected like one that has stopped. A client with nothing
+//     queued for it is not disconnected. WriteTimeout -1 sets no such bound. A handler that
 //     returns (its own bound, or its context) ends the stream sooner, and so
 //     does Shutdown. Once the clock runs, the disconnect comes between about
-//     3/4 and 5/4 of WriteTimeout after the client last took a byte (its
+//     3/4 and 5/4 of WriteTimeout after the client last acknowledged a byte (its
 //     progress is sampled every quarter of WriteTimeout; on io_uring a send
 //     completion that took bytes restarts the clock at once), plus the
 //     engine's sweep interval (up to about 0.1 s on epoll, up to 2 s on
