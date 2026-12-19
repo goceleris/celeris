@@ -20,8 +20,10 @@ var ErrDynamicLimitersExhausted = errors.New("ratelimit: dynamic limiter map ful
 
 // limiter is an interface that both shardedLimiter and slidingWindowLimiter satisfy.
 type limiter interface {
-	allow(key string, now int64) (bool, int, int64)
-	undo(key string)
+	// allow returns the start of the window that counted the request (the
+	// token bucket returns 0); undo takes that value back.
+	allow(key string, now int64) (bool, int, int64, int64)
+	undo(key string, token int64)
 }
 
 // stoppableLimiter wraps a limiter with a cancel function so its cleanup
@@ -189,7 +191,7 @@ func New(config ...Config) celeris.HandlerFunc {
 		}
 
 		now := time.Now().UnixNano()
-		allowed, remaining, resetNano := activeLim.allow(key, now)
+		allowed, remaining, resetNano, token := activeLim.allow(key, now)
 
 		activeLimitStr := limitStr
 		if activeBurst != defaultBurst {
@@ -219,7 +221,7 @@ func New(config ...Config) celeris.HandlerFunc {
 			// (celeris#921).
 			defer func() {
 				if r := recover(); r != nil {
-					activeLim.undo(key)
+					activeLim.undo(key, token)
 					panic(r)
 				}
 			}()
@@ -230,7 +232,7 @@ func New(config ...Config) celeris.HandlerFunc {
 		if skipFailed || skipSuccess {
 			status := responseStatus(c, err)
 			if (skipFailed && status >= 400) || (skipSuccess && status < 400) {
-				activeLim.undo(key)
+				activeLim.undo(key, token)
 			}
 		}
 
