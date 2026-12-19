@@ -818,7 +818,7 @@ type Worker struct {
 	// zcHolds are the send buffers the pendingRelease backstop holds past
 	// its deadline for a SEND_ZC still owed on them (celeris#812), keyed by
 	// the closed identity (connOpKey) whose CQEs settle them
-	// (settleZCHolds, from noteStaleTerminalOp). Kept off pendingRelease,
+	// (settleZCHolds, from staleConnCQE). Kept off pendingRelease,
 	// which the loop walks every pass, because a hold lasts as long as the
 	// peer keeps its orphaned socket alive (see zc_send_buffer.go).
 	// zcHoldCount and zcHoldBytes are what they hold: the worker's share of
@@ -2394,7 +2394,7 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 	// A stale recv that read bytes threw away bytes some client sent
 	// (for a handed-off conn, a request that client is still waiting
 	// on; see handoffLossStats for what each class means). Count it by
-	// its identity's class BEFORE noteStaleTerminalOp can retire that
+	// its identity's class BEFORE retireStaleTerminalOp can retire that
 	// identity (celeris#657).
 	if op == udRecv && c.Res > 0 {
 		w.noteStaleRecvData(ud)
@@ -2407,7 +2407,17 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 	if terminalOp {
 		// A notification ends an op that named no descriptor any more
 		// (celeris#798); every other terminal CQE ends one that did.
-		w.noteStaleTerminalOp(ud, !cqeIsNotif(c.Flags))
+		// Three steps, in this order: the CQE comes off the identity's
+		// counts, the holds past the backstop are settled (the one call here
+		// that is not inlined, made only while some hold exists), and the
+		// identity is retired once it owes nothing.
+		if e := w.noteStaleTerminalOp(ud, !cqeIsNotif(c.Flags)); e != nil {
+			key := connOpKey(ud)
+			if len(w.zcHolds) > 0 {
+				w.settleZCHolds(key, e)
+			}
+			w.retireStaleTerminalOp(key, e)
+		}
 	} else if op == udSend {
 		// F_MORE on a send is a SEND_ZC's first CQE: the send is done, so it
 		// names the descriptor no more, and its notification is still owed.
@@ -2422,9 +2432,14 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 
 // noteStaleTerminalOp attributes a terminal recv/send CQE that arrived
 // after its conn closed to the closed connState(s) registered under the
-// CQE's (fd, generation) identity, releasing them for drainPendingRelease
-// once the kernel owes them nothing. No-op when the identity is unknown
-// (conn closed with zero in-flight ops, or already backstop-released).
+// CQE's (fd, generation) identity: it takes the CQE off the entry's counts and
+// returns the entry. No-op, returning nil, when the identity is unknown (conn
+// closed with zero in-flight ops, or already backstop-released). It is the
+// first of the three steps staleConnCQE takes for the CQE, in this order: this
+// one, settleZCHolds while some hold exists, and retireStaleTerminalOp, which
+// releases the connState(s) for drainPendingRelease once the kernel owes them
+// nothing. The first and the last are inlined into staleConnCQE, which a call
+// to settleZCHolds inside either would prevent (celeris#884).
 // namedFD says whether the op still named the descriptor until this CQE
 // (closedOpsEntry.fdOps): false only for a SEND_ZC notification.
 //
@@ -2439,14 +2454,14 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 // connection's bytes. Whatever the CQE changed, the send buffers held for the
 // identity past the backstop are then settled (settleZCHolds): the lookup
 // that costs is paid only while some hold exists.
-func (w *Worker) noteStaleTerminalOp(ud uint64, namedFD bool) {
+func (w *Worker) noteStaleTerminalOp(ud uint64, namedFD bool) *closedOpsEntry {
 	if len(w.closedOps) == 0 {
-		return
+		return nil
 	}
 	key := connOpKey(ud)
 	e := w.closedOps[key]
 	if e == nil {
-		return
+		return nil
 	}
 	e.inflight--
 	if namedFD && e.fdOps > 0 {
@@ -2455,9 +2470,14 @@ func (w *Worker) noteStaleTerminalOp(ud uint64, namedFD bool) {
 	if ud&udMask == udSend && e.zcOwed > 0 && (!namedFD || len(e.conns) == 1) {
 		e.zcOwed--
 	}
-	if len(w.zcHolds) > 0 {
-		w.settleZCHolds(key, e)
-	}
+	return e
+}
+
+// retireStaleTerminalOp is the last step of the operation noteStaleTerminalOp
+// begins: once the identity's entry e owes nothing, the connState(s) it holds
+// are released for drainPendingRelease and the entry is deleted. Worker
+// thread only.
+func (w *Worker) retireStaleTerminalOp(key uint64, e *closedOpsEntry) {
 	if e.inflight > 0 {
 		return
 	}
@@ -5835,7 +5855,32 @@ func (w *Worker) getCancelSQE() unsafe.Pointer {
 // attributed back to cs (noteStaleTerminalOp) and unblock its release.
 // Must be called by every close path that queues cs for deferred release,
 // after the last arm/cancel decision for cs has been made.
+//
+// It is small enough to be inlined into its callers: the registration itself
+// is registerClosedInflight, and a conn with nothing owed registers nothing.
+// The close paths that are hot (finishClose, finishCloseDetached) go further
+// and register a conn with no SEND_ZC and no held send completion inline,
+// with noteClosedInflightIdle (celeris#884 box 2).
 func (w *Worker) noteClosedInflight(cs *connState) {
+	if cs.kernelInflight <= 0 {
+		return
+	}
+	w.registerClosedInflight(cs)
+}
+
+// closedInflightIdle reports whether cs has no SEND_ZC armed or pending
+// (sendIsZC, zcNotifPending) and no send completion held for its dispatch
+// goroutine (celeris#750): then noteClosedInflightIdle registers it exactly as
+// noteClosedInflight does.
+func closedInflightIdle(cs *connState) bool {
+	return !cs.sendIsZC && !cs.zcNotifPending && len(cs.heldSends) == 0
+}
+
+// noteClosedInflightIdle is noteClosedInflight for a conn that
+// closedInflightIdle accepts, with no call in it, so that it is inlined where
+// it is used. For such a conn fdOps(cs) is the count of kernel ops and
+// zcSendOwed(cs) is false, which is all that differs from the body below.
+func (w *Worker) noteClosedInflightIdle(cs *connState) {
 	if cs.kernelInflight <= 0 {
 		return
 	}
@@ -5849,11 +5894,50 @@ func (w *Worker) noteClosedInflight(cs *connState) {
 		w.closedOps[key] = e
 	}
 	e.inflight += cs.kernelInflight
-	e.fdOps += int16(fdOps(cs))
+	e.fdOps += int16(cs.kernelInflight)
+	e.conns = append(e.conns, cs)
+}
+
+// registerClosedInflight is the registration of noteClosedInflight, for a conn
+// with kernel ops owed (cs.kernelInflight > 0, which its one caller has
+// tested).
+func (w *Worker) registerClosedInflight(cs *connState) {
+	if w.closedOps == nil {
+		w.closedOps = make(map[uint64]*closedOpsEntry)
+	}
+	key := encodeConnOpKey(cs.fd, cs.generation)
+	e := w.closedOps[key]
+	if e == nil {
+		e = &closedOpsEntry{}
+		w.closedOps[key] = e
+	}
+	e.inflight += cs.kernelInflight
+	if len(cs.heldSends) != 0 {
+		noteClosedInflightHeld(cs, e)
+	} else {
+		// fdOps(cs) with no send completion held: the count of kernel ops,
+		// less a SEND_ZC whose first CQE has come and whose notification,
+		// naming no descriptor, is still owed.
+		e.fdOps += int16(cs.kernelInflight)
+		if cs.zcNotifPending {
+			e.fdOps--
+		}
+	}
 	if zcSendOwed(cs) {
 		e.zcOwed++
 	}
 	e.conns = append(e.conns, cs)
+}
+
+// noteClosedInflightHeld adds to e, cs's entry in closedOps, the ops that
+// still name the descriptor (celeris#798) of a conn with a send completion
+// held for its dispatch goroutine (celeris#750), which fdOps counts with a
+// walk of them. Kept apart so that the conns with none, which are nearly all,
+// pay a test and not the walk (celeris#884 box 2). Worker thread only.
+//
+//go:noinline
+func noteClosedInflightHeld(cs *connState, e *closedOpsEntry) {
+	e.fdOps += int16(fdOps(cs))
 }
 
 // dropClosedOps removes cs's identity from Worker.closedOps when the
@@ -6130,7 +6214,11 @@ func (w *Worker) finishClose(fd int) {
 			}
 		}
 		cs.cancelMissed = w.cancelConnOps(fd, cs)
-		w.noteClosedInflight(cs)
+		if closedInflightIdle(cs) {
+			w.noteClosedInflightIdle(cs)
+		} else {
+			w.noteClosedInflight(cs)
+		}
 		w.queuePendingReleaseFD(cs, false, keptFD(fd, owed))
 		if recvtheft.Enabled && recvtheft.SubmitBeforeClose() {
 			_, _ = w.ring.Submit()
@@ -6275,7 +6363,11 @@ func (w *Worker) finishCloseDetached(fd int, cs *connState) {
 		}
 	}
 	cs.cancelMissed = w.cancelConnOps(fd, cs)
-	w.noteClosedInflight(cs)
+	if closedInflightIdle(cs) {
+		w.noteClosedInflightIdle(cs)
+	} else {
+		w.noteClosedInflight(cs)
+	}
 	w.queuePendingReleaseFD(cs, true, keptFD(fd, owed))
 	if recvtheft.Enabled && recvtheft.SubmitBeforeClose() {
 		_, _ = w.ring.Submit()
