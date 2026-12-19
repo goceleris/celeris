@@ -134,3 +134,7 @@ func dialConn(ctx context.Context, prov engine.EventLoopProvider, closeLoop func
 	}
 	return c, nil
 }
+
+// platformHasPeek: the platform reads the conn's raw socket handle (tcpFd) for driveDirect's
+// MSG_DONTWAIT peek.
+const platformHasPeek = true

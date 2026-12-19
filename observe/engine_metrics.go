@@ -123,7 +123,8 @@ type EngineMetrics struct {
 	// pure-sync inline fast path.
 	AsyncPromotedConns uint64
 	// Workers is the number of I/O workers (io_uring) or event loops
-	// (epoll) the engine is running. Static after Listen. The adaptive
+	// (epoll) the engine is running. Static after Listen, and set before the
+	// engine serves its first request. Always 0 on the std engine. The adaptive
 	// controller divides ActiveConnections by it to derive the
 	// conns-per-worker load signal that drives engine selection — and it
 	// reads that pair off the ACTIVE sub-engine, not off the adaptive

@@ -20,7 +20,7 @@ var paceHigh, paceLow atomic.Int64
 // paceDefaultPolicy is the one switch of the Broker drain's pacing. True: the
 // drain of every subscriber on a paced stream waits for a client that is behind,
 // so the slow-subscriber policy runs for it, and so does the default one (no
-// OnSlowSubscriber: Drop). False: only a Broker with OnSlowSubscriber set paces
+// OnSlowSubscriber: Drop, or Close for a Broker with a ReplayStore). False: only a Broker with OnSlowSubscriber set paces
 // its drains, and one without it is as it was before the wait existed. The
 // condition is in Broker.drain and nowhere else.
 const paceDefaultPolicy = true
@@ -100,8 +100,8 @@ func (c *Client) lockContended() error {
 // is about to write, and once per paceEvery (1 MiB) of them it takes the same
 // look as a paced Send does (waitRoom): when more than paceHigh are unsent it
 // waits for the engine to send the backlog down to paceLow. The queue behind
-// it then fills, and the policy chosen for the Broker (Drop by default, Remove,
-// Close) does its work. What the engine holds for one subscriber is bounded by
+// it then fills, and the policy chosen for the Broker (Drop by default, Close by
+// default with a ReplayStore, Remove) does its work. What the engine holds for one subscriber is bounded by
 // paceHigh plus paceEvery plus an event, a few MiB, not by the 64 MiB at which
 // it cuts a stream. A subscriber that keeps up pays, per event, one subtraction
 // and one branch on a local counter; nothing is added to the subscriber or the
