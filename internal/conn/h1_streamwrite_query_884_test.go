@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
@@ -88,18 +89,92 @@ func TestH1StreamWriteQuery884(t *testing.T) {
 		t.Fatalf("a Write of the next response: %v", err)
 	}
 
-	// A conn that has been torn down: every call reports it, and Write
-	// stages nothing.
+	// A conn that has been torn down: a Flush before Detach asks nothing and
+	// reports nothing (no call has latched an error), and the next Write
+	// reports it and stages nothing.
 	q.closed = true
-	before := staged
-	if err := a.Flush(s); !errors.Is(err, ErrConnClosed) {
-		t.Fatalf("Flush on a closed conn: %v", err)
+	before, asked := staged, len(q.asked)
+	if err := a.Flush(s); err != nil || len(q.asked) != asked {
+		t.Fatalf("Flush on a closed conn before Detach: %v after %d queries, want nil and none", err, len(q.asked)-asked)
 	}
 	if err := a.Write(s, []byte("late")); !errors.Is(err, ErrConnClosed) {
 		t.Fatalf("Write on a closed conn: %v", err)
 	}
 	if staged != before {
 		t.Fatalf("a Write on a closed conn was staged")
+	}
+}
+
+// Before Detach a Flush returns only the error an earlier Write or Close
+// latched and asks the engine nothing, so a close the engine made since the last
+// Write is reported by the next Write or Close, and the gate is never taken.
+func TestH1FlushBeforeDetachAsksNoQuery1583(t *testing.T) {
+	staged := 0
+	q := &fakeQuery884{staged: &staged, limit: 100}
+	a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	flushQuietly := func(want error) {
+		t.Helper()
+		asked := len(q.asked)
+		if err := a.Flush(nil); !errors.Is(err, want) {
+			t.Fatalf("Flush = %v, want %v", err, want)
+		}
+		if len(q.asked) != asked || a.gate.Load() != 0 {
+			t.Fatalf("Flush asked %d queries and left the gate at %#x, want none and 0", len(q.asked)-asked, a.gate.Load())
+		}
+	}
+
+	flushQuietly(nil)
+	if err := a.Write(nil, make([]byte, 40)); err != nil {
+		t.Fatal(err)
+	}
+	flushQuietly(nil)
+	if err := a.Write(nil, make([]byte, 60)); !errors.Is(err, ErrWriteRefused) {
+		t.Fatalf("a chunk over the limit: %v", err)
+	}
+	flushQuietly(ErrWriteRefused) // the refusal is latched
+
+	// The engine closes the conn: Flush does not see it, Close does.
+	a = &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	q.closed = true
+	flushQuietly(nil)
+	if err := a.Close(nil); !errors.Is(err, ErrConnClosed) {
+		t.Fatalf("Close on a closed conn: %v, want ErrConnClosed", err)
+	}
+	flushQuietly(ErrConnClosed) // and it is latched now
+
+	// A Flush does not take the gate: while a Detach holds the adapter (the
+	// closing bit set), a call that counted itself would wait for the swap, and
+	// this one returns at once.
+	h := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	h.holdStream()
+	flushed := make(chan error, 1)
+	go func() { flushed <- h.Flush(nil) }()
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Errorf("Flush during a hold: %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("Flush waited for the hold to end: it takes the gate")
+	}
+	h.releaseStream(false)
+
+	// After Detach the same Flush does ask the new query: it returns the close
+	// and latches it, so the next Flush returns it without asking again.
+	dq := &fakeQuery884{staged: &staged, limit: 100}
+	d := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	d.holdStream()
+	d.switchStream(func(p []byte) { staged += len(p) }, dq)
+	d.releaseStream(true)
+	if err := d.Flush(nil); err != nil || len(dq.asked) != 1 {
+		t.Fatalf("Flush after Detach on a healthy conn: %v after %d queries, want nil and one", err, len(dq.asked))
+	}
+	dq.closed = true
+	if err := d.Flush(nil); !errors.Is(err, ErrConnClosed) || len(dq.asked) != 2 {
+		t.Fatalf("Flush after Detach on a closed conn: %v after %d queries, want ErrConnClosed and two in all", err, len(dq.asked))
+	}
+	if err := d.Flush(nil); !errors.Is(err, ErrConnClosed) || len(dq.asked) != 2 {
+		t.Fatalf("second Flush after Detach: %v after %d queries, want the latched ErrConnClosed and no new query", err, len(dq.asked))
 	}
 }
 

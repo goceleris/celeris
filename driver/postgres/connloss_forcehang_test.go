@@ -27,6 +27,10 @@ const arForceHangFor = 8 * time.Second
 
 var arForceHang, arForceShadowHang atomic.Int32
 
+// arNoHang is the knob of the replay clients' servers: it is never set, so they
+// never hang on purpose.
+var arNoHang atomic.Int32
+
 func init() {
 	for env, knob := range map[string]*atomic.Int32{"CELERIS_FORCE_HANG": &arForceHang, "CELERIS_FORCE_SHADOW_HANG": &arForceShadowHang} {
 		if n, err := strconv.Atoi(os.Getenv(env)); err == nil && n > 0 {

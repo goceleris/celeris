@@ -77,7 +77,7 @@ func TestSlidingWindowBoundaryBurstBound(t *testing.T) {
 		sort.Slice(constructed, func(i, j int) bool { return constructed[i] < constructed[j] })
 		var admC []int64
 		for _, now := range constructed {
-			if ok, _, _ := l.allow("constructed", now); ok {
+			if ok, _, _, _ := l.allow("constructed", now); ok {
 				admC = append(admC, now)
 			}
 		}
@@ -99,7 +99,7 @@ func TestSlidingWindowBoundaryBurstBound(t *testing.T) {
 			l2 := newSlidingWindowLimiter(ctx2, 1, rps, limit, time.Hour)
 			var adm []int64
 			for _, now := range boundaryStream(start, W, limit, 8, frac) {
-				if ok, _, _ := l2.allow("boundary", now); ok {
+				if ok, _, _, _ := l2.allow("boundary", now); ok {
 					adm = append(adm, now)
 				}
 			}

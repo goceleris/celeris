@@ -16,12 +16,16 @@ import (
 // continues. The returned-500 arm is the control. Both limiters, the
 // in-memory one and a Store with Undo.
 func TestSkipFailedRefundsAPanic921(t *testing.T) {
-	for _, backend := range []string{"memory", "store"} {
+	for _, backend := range []string{"memory", "store", "sliding"} {
 		for _, mode := range []string{"returns-500", "panics"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				cfg := Config{RPS: 0.0001, Burst: 2, SkipFailedRequests: true, KeyFunc: func(*celeris.Context) string { return "k" }}
-				if backend == "store" {
+				switch backend {
+				case "store":
 					cfg.Store = newMockStore(2)
+				case "sliding":
+					// The deferred refund of a panic must carry the window token.
+					cfg.SlidingWindow = true
 				}
 				mw := New(cfg)
 				failing := func(c *celeris.Context) error {

@@ -29,7 +29,7 @@ func inmemRun(t *testing.T, lim *shardedLimiter, offsets []time.Duration, d time
 			defer wg.Done()
 			for time.Now().Before(deadline) {
 				now := time.Now().Add(off).UnixNano()
-				if ok, _, _ := lim.allow("sustained", now); ok {
+				if ok, _, _, _ := lim.allow("sustained", now); ok {
 					admitted.Add(1)
 				}
 			}

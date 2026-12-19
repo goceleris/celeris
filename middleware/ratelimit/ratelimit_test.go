@@ -215,16 +215,16 @@ func TestShardedLimiterRefillIsExact(t *testing.T) {
 	const key = "1.2.3.4"
 	t0 := time.Now().UnixNano()
 
-	if ok, _, _ := lim.allow(key, t0); !ok {
+	if ok, _, _, _ := lim.allow(key, t0); !ok {
 		t.Fatal("the first request must spend the burst token")
 	}
-	if ok, _, _ := lim.allow(key, t0); ok {
+	if ok, _, _, _ := lim.allow(key, t0); ok {
 		t.Fatal("a second request at the same instant must be refused")
 	}
 	// One nanosecond before the boundary the bucket still holds less than a
 	// whole token. This is the assertion the wall-clock version could never
 	// make, and the one that catches a wrong refill rate.
-	if ok, _, _ := lim.allow(key, t0+int64(time.Millisecond)-1); ok {
+	if ok, _, _, _ := lim.allow(key, t0+int64(time.Millisecond)-1); ok {
 		t.Fatal("a request 1ns before the refill boundary must still be refused")
 	}
 	// Just past it, the token is there. The 1 microsecond margin -- a
@@ -235,15 +235,15 @@ func TestShardedLimiterRefillIsExact(t *testing.T) {
 	// hair under one token exactly at the boundary. Measured drift was 0 ns
 	// for up to 100 intermediate polls and 1 ns at 1000, so asserting ON the
 	// boundary would pin a rounding artefact rather than the refill rate.
-	if ok, _, _ := lim.allow(key, t0+int64(time.Millisecond)+int64(time.Microsecond)); !ok {
+	if ok, _, _, _ := lim.allow(key, t0+int64(time.Millisecond)+int64(time.Microsecond)); !ok {
 		t.Fatal("a request past the refill boundary must be allowed")
 	}
 	// The bucket caps at burst, so a long idle period grants one token, not a
 	// thousand.
-	if ok, _, _ := lim.allow(key, t0+int64(time.Second)); !ok {
+	if ok, _, _, _ := lim.allow(key, t0+int64(time.Second)); !ok {
 		t.Fatal("a request after a full second must be allowed")
 	}
-	if ok, _, _ := lim.allow(key, t0+int64(time.Second)); ok {
+	if ok, _, _, _ := lim.allow(key, t0+int64(time.Second)); ok {
 		t.Fatal("burst is 1, so a second request at that instant must be refused: the bucket must cap at burst, not accumulate a second's worth of tokens")
 	}
 }
@@ -1113,16 +1113,16 @@ func TestShardedLimiterUndo(t *testing.T) {
 	l.allow("k", now)
 
 	// Should be denied.
-	allowed, _, _ := l.allow("k", now)
+	allowed, _, _, _ := l.allow("k", now)
 	if allowed {
 		t.Fatal("expected denial after consuming all tokens")
 	}
 
 	// Undo one token.
-	l.undo("k")
+	l.undo("k", undoToken(l, "k"))
 
 	// Should be allowed again.
-	allowed, _, _ = l.allow("k", now)
+	allowed, _, _, _ = l.allow("k", now)
 	if !allowed {
 		t.Fatal("expected allow after undo")
 	}
@@ -1138,18 +1138,18 @@ func TestShardedLimiterUndoCapsAtBurst(t *testing.T) {
 	l.allow("k", now)
 
 	// Undo twice — should cap at burst (2).
-	l.undo("k")
-	l.undo("k")
+	l.undo("k", undoToken(l, "k"))
+	l.undo("k", undoToken(l, "k"))
 
 	// Consume 2 tokens — both should succeed.
-	allowed1, _, _ := l.allow("k", now)
-	allowed2, _, _ := l.allow("k", now)
+	allowed1, _, _, _ := l.allow("k", now)
+	allowed2, _, _, _ := l.allow("k", now)
 	if !allowed1 || !allowed2 {
 		t.Fatal("expected both allows after capped undo")
 	}
 
 	// 3rd should fail (only had burst=2).
-	allowed3, _, _ := l.allow("k", now)
+	allowed3, _, _, _ := l.allow("k", now)
 	if allowed3 {
 		t.Fatal("expected denial — undo should not exceed burst")
 	}
@@ -1161,7 +1161,7 @@ func TestShardedLimiterUndoNonexistentKey(t *testing.T) {
 	l := newShardedLimiter(ctx, 4, 10, 5, time.Hour)
 
 	// Undo on nonexistent key should not panic.
-	l.undo("nonexistent")
+	l.undo("nonexistent", undoToken(l, "nonexistent"))
 }
 
 func FuzzConcurrentAccess(f *testing.F) {
@@ -1381,13 +1381,13 @@ func TestSlidingWindowLimiterAllow(t *testing.T) {
 
 	now := time.Now().UnixNano()
 	for range 5 {
-		allowed, _, _ := l.allow("k", now)
+		allowed, _, _, _ := l.allow("k", now)
 		if !allowed {
 			t.Fatal("expected allow within limit")
 		}
 	}
 
-	allowed, _, _ := l.allow("k", now)
+	allowed, _, _, _ := l.allow("k", now)
 	if allowed {
 		t.Fatal("expected denial over limit")
 	}
@@ -1402,14 +1402,14 @@ func TestSlidingWindowLimiterUndo(t *testing.T) {
 	l.allow("k", now)
 	l.allow("k", now)
 
-	allowed, _, _ := l.allow("k", now)
+	allowed, _, _, _ := l.allow("k", now)
 	if allowed {
 		t.Fatal("expected denial after consuming all tokens")
 	}
 
-	l.undo("k")
+	l.undo("k", undoToken(l, "k"))
 
-	allowed, _, _ = l.allow("k", now)
+	allowed, _, _, _ = l.allow("k", now)
 	if !allowed {
 		t.Fatal("expected allow after undo")
 	}
@@ -1419,7 +1419,7 @@ func TestSlidingWindowLimiterUndoNonexistent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	l := newSlidingWindowLimiter(ctx, 4, 10, 5, time.Hour)
-	l.undo("nonexistent") // should not panic
+	l.undo("nonexistent", undoToken(l, "nonexistent")) // should not panic
 }
 
 func TestSlidingWindowLimiterWindowAdvance(t *testing.T) {
@@ -1430,14 +1430,14 @@ func TestSlidingWindowLimiterWindowAdvance(t *testing.T) {
 
 	now := time.Now().UnixNano()
 	for range 5 {
-		allowed, _, _ := l.allow("k", now)
+		allowed, _, _, _ := l.allow("k", now)
 		if !allowed {
 			t.Fatal("expected allow within first window")
 		}
 	}
 
 	// Denied in same window.
-	allowed, _, _ := l.allow("k", now)
+	allowed, _, _, _ := l.allow("k", now)
 	if allowed {
 		t.Fatal("expected denial at limit")
 	}
@@ -1445,7 +1445,7 @@ func TestSlidingWindowLimiterWindowAdvance(t *testing.T) {
 	// Advance well past two windows — should reset.
 	futureNow := now + 2*l.windowNano + int64(time.Second)
 	for range 5 {
-		allowed, _, _ := l.allow("k", futureNow)
+		allowed, _, _, _ := l.allow("k", futureNow)
 		if !allowed {
 			t.Fatal("expected allow after window reset")
 		}
@@ -1681,7 +1681,7 @@ func TestSlidingWindowRemainingZeroOnDeny(t *testing.T) {
 	l.allow("k", now) // 2 of 2
 
 	// Denied: remaining must be 0, not 1.
-	allowed, remaining, _ := l.allow("k", now)
+	allowed, remaining, _, _ := l.allow("k", now)
 	if allowed {
 		t.Fatal("expected denial")
 	}
@@ -1756,7 +1756,7 @@ func TestSlidingWindowFloorConsistency(t *testing.T) {
 	halfWindow := now + l.windowNano + l.windowNano/2
 	// prevCount=5, fraction=0.5, weight=5*0.5+0 = 2.5
 	// math.Floor(2.5) = 2, so remaining = 5 - 2 - 1 = 2
-	allowed, remaining, _ := l.allow("k", halfWindow)
+	allowed, remaining, _, _ := l.allow("k", halfWindow)
 	if !allowed {
 		t.Fatal("expected allow at half-window")
 	}
