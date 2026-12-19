@@ -92,7 +92,11 @@ type BrokerConfig struct {
 	//
 	// The callback must not call [Broker.Publish] or [Broker.PublishPrepared].
 	// It should not end the subscription with the function [Broker.Subscribe]
-	// returned: it should answer Close or Remove. A callback that publishes
+	// returned: it should answer Close or Remove. That function waits for the
+	// subscriber's drain, which first writes out its queue at the client's pace,
+	// while the callback holds its slot and the publisher waits for it; and a
+	// subscription ended that way is not counted in [Broker.ClosedSubscribers]
+	// or [Broker.RemovedSubscribers]. A callback that publishes
 	// can find another slow subscriber, and its
 	// settling waits for a free [BrokerConfig.SlowSubscriberConcurrency] slot.
 	// When every slot is held by a callback that waits like that, none ever
@@ -252,8 +256,11 @@ type BrokerConfig struct {
 	// backlog, plus as many reads as the backlog took after the first. With a
 	// backlog of one read it is 32. When that many reads past the backlog have
 	// been made and the subscriber is not live, the slow-subscriber policy runs
-	// before the next one. A client that is only slow is not closed for the size
-	// of its backlog. With no callback the policy is Close: the client is closed
+	// before the next one. So the length of a backlog alone does not close a
+	// client. A client is not closed for its backlog while the publishers record
+	// fewer than about 128 events (half a read) during each read of the store
+	// and the write of what it returned. A client closer to the publishers' pace
+	// than that can be closed after a long backlog. With no callback the policy is Close: the client is closed
 	// and reconnects from the last id it received. With a callback it is the
 	// callback's answer, and the callback gets the last event the catch-up read,
 	// which the client has already received. Close and Remove end the
