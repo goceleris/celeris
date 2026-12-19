@@ -70,7 +70,7 @@ type arShadow struct {
 // driver's cell configuration) and starts it. The result is read with result.
 func startArShadow(t *testing.T, cfg arCfg, exec bool, wait time.Duration) *arShadow {
 	sh := &arShadow{log: newHangLog(), done: make(chan arShadowResult, 1)}
-	cfg.rec, cfg.shadow = sh.log, true
+	cfg.rec, cfg.shadow, cfg.cap = sh.log, true, nil
 	var served atomic.Int32
 	addr := startFakePG(t, arServer(t, cfg, &served))
 	go func() { sh.done <- arShadowRun(addr, exec, wait) }()
@@ -129,14 +129,17 @@ func arShadowRun(addr string, exec bool, wait time.Duration) (res arShadowResult
 // failing), the plain client connections, their misses, and the repaired calls.
 var connlossCount struct {
 	driverCalls, driverHangs, shadowConns, shadowMisses, repaired atomic.Int64
+	// The replay clients (connloss_replay_test.go): connections that sent the
+	// driver's request, misses, and the ones that could not start, by arm.
+	replayPieceConns, replayPieceMisses, replayWholeConns, replayWholeMisses, replaySetupErrs atomic.Int64
 }
 
 // arShadowStats counts, for one run of a test, the plain clients that missed
 // their reset, the ones that could not start, and the calls the repair let pass.
 type arShadowStats struct {
-	runs, setupErrs, misses, repairs atomic.Int32
-	mu                               sync.Mutex
-	first                            []string
+	runs, setupErrs, misses, repairs, replayMisses atomic.Int32
+	mu                                             sync.Mutex
+	first                                          []string
 }
 
 func (s *arShadowStats) note(label string, iter int, r arShadowResult) {
@@ -159,12 +162,12 @@ func (s *arShadowStats) note(label string, iter int, r arShadowResult) {
 // summary is the one line logged at the end of the test; empty when there is
 // nothing to say.
 func (s *arShadowStats) summary() string {
-	m, e, r := s.misses.Load(), s.setupErrs.Load(), s.repairs.Load()
-	if m == 0 && e == 0 && r == 0 {
+	m, e, r, rm := s.misses.Load(), s.setupErrs.Load(), s.repairs.Load(), s.replayMisses.Load()
+	if m == 0 && e == 0 && r == 0 && rm == 0 {
 		return ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fmt.Sprintf("SHADOW plain client: %d of %d resets missed within %v, %d could not start; driver calls passed by the repair: %d; first: %s",
-		m, s.runs.Load(), arShadowWait, e, r, strings.Join(s.first, ", "))
+	return fmt.Sprintf("SHADOW plain client: %d of %d resets missed within %v, %d could not start; driver calls passed by the repair: %d; replay client misses: %d; first: %s",
+		m, s.runs.Load(), arShadowWait, e, r, rm, strings.Join(s.first, ", "))
 }
