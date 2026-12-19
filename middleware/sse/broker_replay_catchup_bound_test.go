@@ -180,7 +180,10 @@ func TestBrokerCatchUpBoundDropGoesLiveWithALoss(t *testing.T) {
 // so a constant of 7 closes A and one of 9 leaves C open. Subscriber A has
 // seven overflows and goes live from an eighth tail that does not overflow: not closed, every event once and in order, and
 // a later live event reaches it. B, on the same Broker, does the same: its count
-// does not start from A's. C has eight and is closed.
+// does not start from A's. C has eight and is closed. The reset when a
+// subscriber goes live cannot be tested: a live subscriber never enters a tail
+// again (inTail is set only in catchUp, which runs once per subscription), so
+// the resets are defensive and "in a row" is "in one subscription" today.
 func TestBrokerCatchUpBoundSevenIsNotEnoughAndTheCountIsPerSubscriber(t *testing.T) {
 	for _, st := range tailStores(t) {
 		t.Run(st.name, func(t *testing.T) {

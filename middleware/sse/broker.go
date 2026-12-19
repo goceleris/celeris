@@ -65,8 +65,9 @@ type BrokerConfig struct {
 	// [BrokerConfig.ReplayStore], "Slow subscribers"). The first seven
 	// overflows send the subscriber back to the catch-up and run no callback.
 	// After an answer of Close or Remove the callback has run once for that
-	// subscriber. After an answer of Drop it runs again for each later event
-	// that finds the queue full before the last read ends.
+	// subscriber. After an answer of Drop it runs again for a later event that
+	// finds the queue full before the last read ends, when no callback for that
+	// subscriber is running.
 	//
 	// On epoll, io_uring and Adaptive over HTTP/1.1 the callback now runs for a
 	// subscriber whose client is more than 4 MiB behind: the subscriber's drain
@@ -238,15 +239,20 @@ type BrokerConfig struct {
 	// callback it is the callback's answer. Remove ends the subscription. Drop
 	// keeps the subscriber and loses events. The event that did not fit is lost
 	// to it, and so is every later event that finds the queue full before the
-	// tail ends. Each is counted in [Broker.DroppedEvents]. The subscriber then
+	// tail ends, and every event published while the callback runs. Each is
+	// counted in [Broker.DroppedEvents]. The subscriber then
 	// goes live: it receives the events up to the fence, the events its queue
 	// held, and the events published after the loss, with a hole between the last
-	// two that a reconnect does not repair. Eight overflows in a row bound the
-	// time a subscriber can read the store because the publishers outpace it: a
-	// subscriber that never goes live is a slow subscriber. The count is per
-	// subscriber. A client slower than the publishers may still stay in the
-	// catch-up before the tail, reading the store; that is not an error and is
-	// not counted. An event without an id ([Broker.PublishPrepared],
+	// two that a reconnect does not repair. Eight overflows in a row end a
+	// catch-up that cannot go live. That happens when the client is slower than
+	// the publishers. It also happens, however fast the client, when
+	// SubscriberBuffer holds fewer events than are published during one read of
+	// the store and the write of what it returned. Give a Broker whose store
+	// answers in a time L a SubscriberBuffer of at least the publish rate times L.
+	// The count is per subscriber. A subscriber may still stay in the catch-up
+	// before the tail, reading the store: when its client is slower than the
+	// publishers, or when a read of the store takes longer than the publishers
+	// need to record 64 events. That is not an error and is not counted. An event without an id ([Broker.PublishPrepared],
 	// a Publish whose Append failed) may be skipped for a client that is being
 	// caught up; one that is delivered is in order. A client whose cost per
 	// write is high keeps up during the catch-up, which writes 64 events at a

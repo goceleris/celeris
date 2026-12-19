@@ -25,7 +25,8 @@
 // queued for it, so the slow-subscriber policy does not apply to the catch-up,
 // except to its last read: a queue that overflows eight times in a row there goes
 // to the policy, which closes the client by default, and the client's reconnect
-// is caught up again).
+// is caught up again; while the publish rate times the store's read time stays
+// above SubscriberBuffer, each reconnect ends the same way).
 // After the client is live, a Broker with a store closes a slow subscriber by
 // default ([BrokerPolicyClose]): the client reconnects and is caught up, and
 // loses nothing within the store's retention once it has received an event. A
