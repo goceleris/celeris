@@ -3442,7 +3442,7 @@ jobs:
             exit 1
           fi
 
-  # The live-backend tests no other job ran: the 17 store tests of
+  # The live-backend tests no other job ran: the 20 store tests of
   # middleware/{ratelimit,csrf,session,jwt} behind -tags integration (each skips
   # when its server variable is unset) and the three shared-loop tests of
   # test/integration (no tag; they skip without their variable or a server that
@@ -3508,13 +3508,15 @@ jobs:
           go-version: "1.27.5"
       # -p 1: the packages share one Redis and one Memcached, so they run one
       # after another.
-      - name: Store tests against live servers (17 by name, -tags integration, skipping forbidden)
+      - name: Store tests against live servers (20 by name, -tags integration, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -o pipefail
           names=(
             TestRatelimitMemcachedLive_TokenBucket TestRatelimitMemcachedLive_ConcurrentRespectsBurst
+            TestRatelimitMemcachedLive_ConcurrentNoErrorUnderCAS
+            TestRatelimitMemcachedLive_SustainedRateBounds TestRatelimitMemcachedLive_SustainedBurstOneUpperBound
             TestRatelimitRedisLive_TokenBucket TestRatelimitRedisLive_Undo
             TestRatelimitRedisLive_LastNeverMovesBackward TestRatelimitRedisLive_SustainedRateBounds
             TestRatelimitRedisLive_SustainedBurstOneUpperBound TestRatelimitRedisLive_SkewThreeClients
