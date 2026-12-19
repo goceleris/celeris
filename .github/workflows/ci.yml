@@ -86,6 +86,13 @@ jobs:
         run: .github/scripts/inline-guard.sh
       - name: Inlining guard's own test
         run: .github/scripts/inline-guard-test.sh
+      # The close-retire bookkeeping of the io_uring engine is inlined again
+      # (celeris#884 box 2: it cost 5 to 11 % on a closed connection when it was
+      # not). noteClosedInflightIdle sits at 76 of the 80; this step reads the
+      # compiler's -m output for linux/amd64 and linux/arm64 and fails when a
+      # function or a call site named in the script is no longer inlined.
+      - name: Inlining guard, io_uring close-retire (celeris#884)
+        run: .github/scripts/inline-guard-884.sh
       # `mage tools` keeps an h2spec on PATH that says 2.6.0 unless its build
       # info names another version of h2spec's module (celeris#890). No go
       # test reaches magefiles, so this runs the real target on stand-ins.
