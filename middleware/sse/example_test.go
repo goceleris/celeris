@@ -81,51 +81,50 @@ func ExampleBroker() {
 	// Output: broker installed at /events
 }
 
-// Persist events through a ReplayStore so a reconnecting client can
+// Persist the events a Broker publishes so a reconnecting client can
 // resume from its Last-Event-ID without losing in-flight events. The
 // in-memory ring buffer keeps the last 256 events; swap to
 // NewKVReplayStore for durability across restarts.
 func ExampleNewRingBuffer() {
 	store := sse.NewRingBuffer(256)
 
+	news := sse.NewBroker(sse.BrokerConfig{ReplayStore: store})
 	s := celeris.New(celeris.Config{})
 	s.GET("/events", sse.New(sse.Config{
-		ReplayStore: store,
 		Handler: func(c *sse.Client) {
-			_ = c.Send(sse.Event{Data: "hello"})
+			defer news.Subscribe(c)() // replays what the client missed, then live events
+			<-c.Context().Done()
 		},
 	}))
+	_ = news.Publish // news.Publish(sse.Event{Data: "hello"}) from anywhere
 
 	fmt.Println("replay-enabled SSE handler installed at /events")
 	// Output: replay-enabled SSE handler installed at /events
 }
 
-// Persist events through a KV-backed ReplayStore for durability across
-// restarts. With a [store.Counter]-aware KV (e.g. Redis INCR), multiple
-// processes share a single monotonic ID space so reconnects survive
-// load-balancer reshuffles. With AsyncAppend, the wire-write path
-// returns as soon as the local ID is allocated; the KV.Set fires in
-// the background, bounded by AsyncAppendConcurrency.
+// Persist the events a Broker publishes in a KV for durability across
+// restarts of the KV. Append runs inside Publish's critical section, so a slow
+// KV delays every publisher (see BrokerConfig.ReplayStore); the store lists
+// for a reconnecting client only the events this process appended.
 func ExampleNewKVReplayStore() {
 	kv := store.NewMemoryKV()
 	defer kv.Close()
 
 	replay, err := sse.NewKVReplayStore(sse.KVReplayStoreConfig{
-		KV:                     kv,
-		Prefix:                 "myapp/sse/",
-		TTL:                    10 * time.Minute,
-		AsyncAppend:            true,
-		AsyncAppendConcurrency: 32,
+		KV:     kv,
+		Prefix: "myapp/sse/",
+		TTL:    10 * time.Minute,
 	})
 	if err != nil {
 		panic(err)
 	}
 
+	news := sse.NewBroker(sse.BrokerConfig{ReplayStore: replay})
 	s := celeris.New(celeris.Config{})
 	s.GET("/events", sse.New(sse.Config{
-		ReplayStore: replay,
 		Handler: func(c *sse.Client) {
-			_ = c.Send(sse.Event{Data: "hello"})
+			defer news.Subscribe(c)()
+			<-c.Context().Done()
 		},
 	}))
 

@@ -100,6 +100,13 @@ jobs:
       # counts less.
       - name: skip-count.sh self-test
         run: .github/scripts/skip-count-test.sh
+      # The EXPECTED SKIPS check of the Drivers workflow (expected-skips.sh, the
+      # list .github/expected-skips.txt) on fixture logs: a skip the list does
+      # not name fails, a listed every-run skip that passed, failed or is gone
+      # fails, and a malformed list fails. It also checks that every job and
+      # step the real list names has a step in drivers.yml that reads it.
+      - name: expected-skips.sh self-test
+        run: .github/scripts/expected-skips-test.sh
       # The by-name tally of the step "celeris#890 by-name tally" (named-tally.sh)
       # on a captured log of the tests it counts: complete, with one test renamed,
       # removed, skipped (at the top level and as a subtest), failed or run twice,
@@ -112,6 +119,12 @@ jobs:
       # (celeris#890 item 87).
       - name: base-tier-tally.sh self-test
         run: .github/scripts/base-tier-tally-test.sh
+      # The guard of the job's two root calls (base-tier-split.sh): the two halves
+      # together run exactly the tests the single call ran, each once, on fixture lists
+      # and logs: a test in neither half, in both, in the wrong half, run twice, a half
+      # with no test or no log (celeris#1605).
+      - name: base-tier-split.sh self-test
+        run: .github/scripts/base-tier-split-test.sh
       # timeout-headroom.sh (the steps that run the io_uring package and the root set
       # call it on their log) reads the longest `ok <package> <seconds>s` line of a
       # step and warns above 75% of its `go test -timeout`. The self-test runs it on
@@ -345,7 +358,10 @@ jobs:
           # package's share of the timeout and warns above 75% (450 s). Refs #890.
           # ./test/server in this step: 430.7 s on main a8e8de0f (run 47959794093), 560.0 s with #1573's shutdown
           # tests (run 47941407258, 7 % headroom), and an integration draft with #1573 timed out at 600.2 s
-          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix.
+          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix, and it is done:
+          # shards d, e and f of .github/root-test-shards.txt took its 58 slowest tests out of this step (it ran 653 to 667 s here
+          # in runs 49186237447, 49205475294 and 49276841314, 75 to 77 % of 870 s). The limit stays at 870 s until three runs on main
+          # show the step's new time (timeout-headroom.sh below prints it; about 150 s of test time was left in it), then it can be lowered.
           root_timeout=870
           # shellcheck disable=SC2086  # word-splitting is intentional — `go test` wants one package per arg
           # CELERIS_REQUIRE_ZONED_PEER=1: the zoned-peer test of ./test/server fails rather
@@ -711,8 +727,8 @@ jobs:
       # failure: the test must RUN and PASS once with every one of its six
       # cells PASS by name and no SKIP line. The forced-order and batch-residue
       # tests of the abandon at ShutdownTimeout (two workers each, one where
-      # memlock funds one ring, and valid either way, so the root step runs them
-      # too) run beside it, by name, under the same rule.
+      # memlock funds one ring, and valid either way, so they also run in shard f of
+      # .github/root-test-shards.txt, celeris#1605) run beside it, by name, under the same rule.
       - name: celeris#1573 late writes with io_uring's workers (memlock raised, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash
@@ -1264,14 +1280,18 @@ jobs:
       # owned label values. And the handler's error: the span records a copy
       # of its message, and singleflight waiters and cache followers get the
       # leader's error and panic value handed off. And what outlives a
-      # request in two more places: a BindError's Value, and the SSE event a
-      # handler sends to a connected Client (the queued event and the ring
-      # replay store's entry). Same shape as the step above: by name, one
-      # package at a time, CELERIS_REQUIRE_IOURING_WORKERS=1, and an exact
-      # tally: the ten top-level tests and all 105 arms (std, and epoll,
-      # io_uring and Adaptive with sync and async handlers, per mode; 30 of
-      # them io_uring and 30 Adaptive) must PASS, with no SKIP line, and every
-      # go test must exit 0.
+      # request in two more places: a BindError's Value, and the SSE events a
+      # handler hands over: the event a handler sends to a connected Client
+      # (the queued event), and the event it publishes to a Broker with a replay
+      # store (the ring's entry; replay is configured on the Broker, so the
+      # Client's own store, and the test that pinned it, are gone). Same shape
+      # as the step above: by name, one package at a time,
+      # CELERIS_REQUIRE_IOURING_WORKERS=1, and an exact tally: the eleven
+      # top-level tests (the two SSE ones replace the one that covered the
+      # Client's store and its queue, with the same 14 arms between them: std,
+      # and epoll, io_uring and Adaptive with sync and async handlers, per test)
+      # and all 105 arms (30 of them io_uring and 30 Adaptive) must PASS, with
+      # no SKIP line, and every go test must exit 0.
       - name: celeris#742 request strings kept by slog, OTel attributes and errors, singleflight waiters, cache followers, BindError, SSE events (io_uring arms required)
         if: ${{ !cancelled() }}
         shell: bash
@@ -1284,12 +1304,12 @@ jobs:
           failed=0
           go test -race -count=1 -timeout=300s -v -run '^(TestHandlerPanicLogSurvivesNextRequest|TestBindErrorValueSurvivesNextRequest)$' ./test/server/ 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
           go test -race -count=1 -timeout=300s -v -run '^TestPanicRecordsSurviveNextRequest$' ./middleware/recovery/ 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
-          go test -race -count=1 -timeout=300s -v -run '^TestSentEventSurvivesSendersNextRequest$' ./middleware/sse/ 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
+          go test -race -count=1 -timeout=300s -v -run '^(TestPublishedEventSurvivesSendersNextRequest|TestQueuedSendEventSurvivesSendersNextRequest)$' ./middleware/sse/ 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
           go test -race -count=1 -timeout=300s -v -run '^(TestWaiterResponseHeadersSurviveLeaderNextRequest|TestWaiterErrorAndPanicSurviveLeaderNextRequest)$' ./middleware/singleflight/ 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
           go test -race -count=1 -timeout=300s -v -run '^TestFollowerErrorSurvivesLeaderNextRequest$' ./middleware/cache/ 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
           (cd middleware/otel && go test -race -count=1 -timeout=300s -v -run '^(TestCustomSliceMapAttributesSurviveNextRequest|TestHandlerErrorSurvivesNextRequest)$' .) 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
           (cd middleware/metrics && go test -race -count=1 -timeout=300s -v -run '^TestRequestSizeLabelsSurviveNextRequest$' .) 2>&1 | tee -a /tmp/c742.log || failed=$((failed + 1))
-          tests='TestHandlerPanicLogSurvivesNextRequest|TestBindErrorValueSurvivesNextRequest|TestPanicRecordsSurviveNextRequest|TestSentEventSurvivesSendersNextRequest|TestWaiterResponseHeadersSurviveLeaderNextRequest|TestWaiterErrorAndPanicSurviveLeaderNextRequest|TestFollowerErrorSurvivesLeaderNextRequest|TestCustomSliceMapAttributesSurviveNextRequest|TestHandlerErrorSurvivesNextRequest|TestRequestSizeLabelsSurviveNextRequest'
+          tests='TestHandlerPanicLogSurvivesNextRequest|TestBindErrorValueSurvivesNextRequest|TestPanicRecordsSurviveNextRequest|TestPublishedEventSurvivesSendersNextRequest|TestQueuedSendEventSurvivesSendersNextRequest|TestWaiterResponseHeadersSurviveLeaderNextRequest|TestWaiterErrorAndPanicSurviveLeaderNextRequest|TestFollowerErrorSurvivesLeaderNextRequest|TestCustomSliceMapAttributesSurviveNextRequest|TestHandlerErrorSurvivesNextRequest|TestRequestSizeLabelsSurviveNextRequest'
           # An arm's name is the engine arm, or "<mode>/<arm>" for the tests
           # that run every arm per mode.
           top=$(grep -cE "^--- PASS: (${tests}) \(" /tmp/c742.log || true)
@@ -1297,9 +1317,9 @@ jobs:
           uring=$(grep -cE "^    --- PASS: (${tests})/([a-z-]+/)?io_uring" /tmp/c742.log || true)
           adaptive=$(grep -cE "^    --- PASS: (${tests})/([a-z-]+/)?adaptive" /tmp/c742.log || true)
           skipped=$(grep -cE '^[[:space:]]*--- SKIP' /tmp/c742.log || true)
-          echo "celeris#742 tests: top-level PASS $top (want 10), arm PASS $arms (want 105), io_uring arm PASS $uring (want 30), adaptive arm PASS $adaptive (want 30), SKIP lines $skipped, go test runs failed $failed (want 0)"
-          if [ "$top" -ne 10 ] || [ "$arms" -ne 105 ] || [ "$uring" -ne 30 ] || [ "$adaptive" -ne 30 ] || [ "$skipped" -ne 0 ] || [ "$failed" -ne 0 ]; then
-            echo "expected all ten tests and all 105 arms (30 io_uring, 30 Adaptive) to PASS with no SKIP line"
+          echo "celeris#742 tests: top-level PASS $top (want 11), arm PASS $arms (want 105), io_uring arm PASS $uring (want 30), adaptive arm PASS $adaptive (want 30), SKIP lines $skipped, go test runs failed $failed (want 0)"
+          if [ "$top" -ne 11 ] || [ "$arms" -ne 105 ] || [ "$uring" -ne 30 ] || [ "$adaptive" -ne 30 ] || [ "$skipped" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            echo "expected all eleven tests and all 105 arms (30 io_uring, 30 Adaptive) to PASS with no SKIP line"
             exit 1
           fi
       - name: middleware/protobuf
@@ -1638,6 +1658,10 @@ jobs:
             'middleware/timeout TestNoTimeoutCommonPathSingleAlloc'
             'middleware/sse TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888'
             'middleware/websocket TestHubBroadcastFormatsOnce'
+            # celeris#1598: not an allocation guard. The kept-Context wire test is
+            # built without -race only (context_gap_1598_linux_norace_test.go says
+            # why), so it runs here, where a skip fails the step.
+            '. TestKeptContextGapCallLeavesTheNextRequestExact1598'
           )
           # Discovery: the list above is fixed, so a new `//go:build !race` test file in a
           # package that is not listed, or a Test function in a listed package's
@@ -1691,9 +1715,9 @@ jobs:
           done
           skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/allocguard.log)
           faillines=$(grep -cE '^[[:space:]]*--- FAIL' /tmp/allocguard.log || true)
-          echo "alloc guards: top-level PASS $total (want 18), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
-          if [ "$total" -ne 18 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
-            echo "expected the 18 guard tests of 11 packages to run and PASS with no SKIP or FAIL line --"
+          echo "alloc guards: top-level PASS $total (want 19), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
+          if [ "$total" -ne 19 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            echo "expected the 19 tests of 12 packages to run and PASS with no SKIP or FAIL line --"
             echo "was one renamed or removed, did one skip (alloc counts are skipped under -race, coverage and -short), or did one fail?"
             exit 1
           fi
@@ -1841,6 +1865,14 @@ jobs:
   # write-deadline cells (celeris#889, #1170) in a and b they ran at 519 s and 497 s
   # (79% of the timeout); the cells of #1170 have a shard of their own (c) now, and
   # a, b and c are about 360 s each, a margin of 1.8x.
+  #
+  # celeris#1605: d, e and f are the slow tests of ./test/server that still ran in
+  # the `unit` job's root step (653 to 667 s of its 870 s). They are about 185 s
+  # each (28 % of the 660 s), on the same runner type and with the same flags;
+  # the `-run` of a shard names only its own tests, so the root package's test
+  # binary starts and finds nothing to run in the shards that hold only
+  # ./test/server tests. The first three runs on main calibrate them (see the
+  # note in .github/root-test-shards.txt).
   unit-root-shard:
     name: Unit root shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -1850,7 +1882,7 @@ jobs:
       matrix:
         # Every shard named in .github/root-test-shards.txt (the guard in the
         # `unit` job and in test-coverage.yml fails when the two differ).
-        shard: [a, b, c]
+        shard: [a, b, c, d, e, f]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1873,7 +1905,9 @@ jobs:
           .github/scripts/root-shards.sh tally-shard "$SHARD" /tmp/shard.log
 
   # The required check. It carries the name the repository's ruleset requires and
-  # passes only when the `unit` job and every root-package shard passed: a
+  # passes only when the `unit` job and every root-package shard (the whole
+  # `unit-root-shard` matrix, so a shard added to the matrix is covered with no
+  # change to the ruleset, celeris#1605) passed: a
   # skipped or cancelled job is not a pass. `if: always()` makes it run, and
   # fail, when a job it needs failed or the run was cancelled; with the default
   # condition (or `!cancelled()`) the gate would be SKIPPED then, and a skipped
@@ -2759,14 +2793,19 @@ jobs:
   # (TestShutdownDetachedPartialWriteIsFlushed806), a state the other tiers do
   # not reach the same way. Until this job only local runs covered it.
   #
-  # Two steps, each with memlock raised (the tests that ask for several workers
+  # Three steps, each with memlock raised (the tests that ask for several workers
   # need it) and the cap in the environment:
   #   * ./internal/engine/iouring under -race. The cap must have taken effect:
   #     TestReportTier844 must print io_uring_tier=base for the capped probe
   #     and no engine arm may report tier=high (a misspelled value counts as
   #     "none" and would skip everything, which the tally also refuses);
   #   * the root package and ./test/server, the tests whose names say Shutdown,
-  #     Detach, SSE, Stream, WebSocket, Hijack or Drain, under -race.
+  #     Detach, SSE, Stream, WebSocket, Hijack or Drain, under -race, in two steps
+  #     (two `go test` calls over the same two packages, celeris#1605): half 1 runs
+  #     the tests whose names say Shutdown (-run), half 2 the others (the same -run
+  #     list with -skip Shutdown). Both patterns are in the job's env, so they
+  #     cannot drift apart: -run and -skip read the top-level name with the same
+  #     regular expression, so a test is in one half and in no other.
   # The -timeout of each step was about twice its measured time (473 s and 239 s), so a
   # run with the cap lost (a misspelled value made 47 tests fail slowly and kept the
   # second step busy for 23 minutes before it was cancelled, run 40416230192) ends
@@ -2775,14 +2814,36 @@ jobs:
   # main from 5aecd53 (2026-10-31, #1188) to 64fe9e5 (2026-11-01; 602.1 s in run
   # 41262675961), so 900 s is 49% over the longest; the second step went from 239 s to
   # 417.1 to 447.9 s (median 436.5 s) in the same runs, which left 600 s 34% over the
-  # longest, and is now 660 s (47% over 447.9 s). Both steps run timeout-headroom.sh
-  # after their tally: a package above 75% of its timeout (675 s and 495 s) carries a
-  # warning annotation. -timeout is per test binary: the second step runs two of them, one
-  # after the other (-p 1), each with its own 660 s, so the two steps' limits do not add up
-  # to a bound of the job's 30 minutes (900 + 2 x 660 = 2220 s). In practice the root
-  # binary takes 4.3 to 5.3 s, the job 17.4 to 18.5 min, and a hang in one binary still
-  # ends inside the 30 minutes (606 + 660 + 450 s and the builds); only a hang in two
+  # longest, and was later raised (820 s in the one-call form, see below). Every `go test` step
+  # runs timeout-headroom.sh after its tally: a package above 75% of its timeout carries a
+  # warning annotation. -timeout is per test binary: a call over the root package and
+  # ./test/server runs two of them, one after the other (-p 1), each with its own timeout,
+  # so the limits of the steps do not add up to a bound of the job's 35 minutes; a hang in one
+  # binary still ends inside them (the arithmetic is below), and only a hang in several
   # binaries at once is cut by the job limit, after the first one's panic dump is logged.
+  # The root step was one call until celeris#1605: ./test/server alone took 641.7 to 655.2 s of
+  # its 820 s (80 %, the headroom warning) in the four CI runs on main of 14 Dec 2026, its
+  # history 488 -> 561 -> 655 s. Per top-level test (the wall time between its RUN and PASS
+  # lines, which add up to the package's `ok` time to 0.1 s; the time a parent prints is 0.0
+  # s when its subtests are parallel) the same four runs give, for the Shutdown tests and the
+  # others, ./test/server 381.1 to 387.5 s (48 tests) and 259.4 to 266.4 s (82), the root
+  # package 29.8 to 30.6 s (20) and 102.5 to 109.4 s (74): half 1 about 411 to 418 s, half 2
+  # about 362 to 376 s of tests, 10 % apart, and the largest binary of each half 388 s and 266 s
+  # instead of 655 s. The timeouts are 660 s for half 1 (70 % over 388 s, the warning at 495 s)
+  # and 450 s for half 2 (69 % over 266 s, the warning at 338 s), each per binary. The growth of
+  # the last months was Shutdown tests, so half 1 is the one to watch. The two calls run one
+  # after the other (the job's one memlock budget), so the wall time of the step is the sum
+  # plus two more links of the two race binaries, the second call's and the guard's `-list`
+  # (the build cache keeps the compile): the job took 25.4 min on main 733eb3a5 (run
+  # 49276841314), so about 27 min of its 35 here, and a
+  # hang of half 1's server binary ends inside the limit (iouring 679 s, half 1 with its server
+  # binary hung at 660 s, half 2 in full, the builds: about 32 min); a hang of half 1's root
+  # binary does not (the server binary still runs in full after it: about 35.5 min), nor do
+  # hangs in several binaries at once: the job limit cuts them, after the first one's panic
+  # dump is logged (the single call before this change was worse: about 36 min). base-tier-split.sh
+  # checks from the two logs and `go test -list` that the halves together are the single call's
+  # tests, each once; the tally of the root list (base-tier-tally.sh root) reads the two logs
+  # joined, so its min-pass and its allow-list are the figures of the single call.
   # CELERIS_REQUIRE_ZONED_PEER=1, as in the unit job: the zoned link-local tests (celeris#885,
   # #1127) fail rather than skip on a runner without an fe80:: address, so they need no
   # allow-list entry.
@@ -2809,6 +2870,10 @@ jobs:
     timeout-minutes: 35
     env:
       CELERIS_MAX_IOURING_TIER: base
+      # The tests the root step runs (-run), and the part of them that half 1 runs (its -run and
+      # half 2's -skip). The second must be one of the alternatives of the first.
+      BASE_TIER_RUN: Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain
+      BASE_TIER_HALF1: Shutdown
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2830,7 +2895,7 @@ jobs:
           # The two host-dependent skips the data file allows (base-tier-skips-iouring.txt) must carry their reason.
           .github/scripts/host-skip-reason.sh /tmp/base-iouring.log
           .github/scripts/timeout-headroom.sh /tmp/base-iouring.log "$iouring_timeout"
-      - name: Root package and test/server, Shutdown/Detach/SSE/Stream/WebSocket/Hijack/Drain tests at the base tier (race)
+      - name: Root package and test/server, half 1 of 2, the Shutdown tests at the base tier (race)
         if: ${{ !cancelled() }}
         shell: bash
         run: |
@@ -2839,14 +2904,31 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # -p 1: one test process at a time, so the runner's one memlock budget never funds two.
-          # ./test/server here: 487.8 s on main a8e8de0f (run 47959794093), 561.4 s with #1573's shutdown tests
-          # (run 47941407258, 18 % headroom). 820 s is about 1.45 times that 561.4 s. With the iouring step's 900 s
-          # the two limits add up to 28.7 min, so the job's limit is 35 min (it was 30).
-          root_timeout=820
-          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${root_timeout}s" -v -run 'Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain' . ./test/server 2>&1 | tee /tmp/base-root.log
-          echo "root and test/server at the base tier took $((SECONDS - start)) s"
+          # The timeout is per binary: ./test/server takes 381 to 388 s here (celeris#1605), so 660 s is 70 % over it.
+          half1_timeout=660
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half1_timeout}s" -v -run "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-1.log
+          echo "root and test/server, half 1 (-run '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
+          .github/scripts/timeout-headroom.sh /tmp/base-root-1.log "$half1_timeout"
+      - name: Root package and test/server, half 2 of 2, the other tests of the list at the base tier (race, tally of both halves)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          # Half 1's log is the other half of the tally: a step that did not run must not pass here.
+          [ -s /tmp/base-root-1.log ] || { echo "half 1's log /tmp/base-root-1.log is missing or empty: its step did not run"; exit 1; }
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
+          start=$SECONDS
+          # The same -run as the single call, and -skip of half 1's pattern: the tests of the single call that half 1 did not run.
+          # ./test/server takes 259 to 266 s here and the root package 103 to 109 s; 450 s is 69 % over the first.
+          half2_timeout=450
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half2_timeout}s" -v -run "$BASE_TIER_RUN" -skip "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-2.log
+          echo "root and test/server, half 2 (-run '$BASE_TIER_RUN' -skip '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
+          # The tally reads the two halves as one log: its min-pass and allow-list are the single call's.
+          cat /tmp/base-root-1.log /tmp/base-root-2.log >/tmp/base-root.log
           .github/scripts/base-tier-tally.sh root /tmp/base-root.log
-          .github/scripts/timeout-headroom.sh /tmp/base-root.log "$root_timeout"
+          .github/scripts/base-tier-split.sh check "$BASE_TIER_RUN" "$BASE_TIER_HALF1" /tmp/base-root-1.log /tmp/base-root-2.log
+          .github/scripts/timeout-headroom.sh /tmp/base-root-2.log "$half2_timeout"
 
   # NOT a required check for merging, but a gate of releases (release.yml calls this
   # workflow and tag-submodules needs its result to be success). celeris#890 item 92: the large-response tests of
@@ -3360,6 +3442,143 @@ jobs:
             exit 1
           fi
 
+  # The live-backend tests no other job ran: the 13 store tests of
+  # middleware/{ratelimit,csrf,session,jwt} behind -tags integration (each skips
+  # when its server variable is unset) and the three shared-loop tests of
+  # test/integration (no tag; they skip without their variable or a server that
+  # answers). Here Postgres, Redis and Memcached all run, every test must run and
+  # PASS by name, and a SKIP line fails the step.
+  #
+  # The shared-loop tests run twice, with the server on epoll and on io_uring
+  # (CELERIS_SHARED_LOOP_ENGINE; unset they use the std engine, which is not the
+  # event-loop path they are for). The io_uring engine has no fallback: a server
+  # that cannot create it does not start, and the three tests FAIL ("create
+  # engine: io_uring not available on this system"). A PASS there means the
+  # io_uring engine ran.
+  #
+  # A job of its own, not steps of Driver Conformance: that check is required
+  # already, and this one is added to the required list after three green runs
+  # on main. Not in the Drivers workflow either: its path filter leaves out
+  # middleware/, where the stores are.
+  live-backends:
+    name: Live backend stores and shared loop (Postgres + Redis + Memcached)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: celeris
+          POSTGRES_USER: celeris
+          POSTGRES_DB: celeristest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U celeris -d celeristest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      memcached:
+        image: memcached:1.6-alpine
+        ports:
+          - 11211:11211
+        options: >-
+          --health-cmd "echo version | nc -w 1 localhost 11211 || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CELERIS_PG_DSN: postgres://celeris:celeris@127.0.0.1:5432/celeristest?sslmode=disable
+      CELERIS_REDIS_ADDR: 127.0.0.1:6379
+      CELERIS_MEMCACHED_ADDR: 127.0.0.1:11211
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+      # -p 1: the packages share one Redis and one Memcached, so they run one
+      # after another.
+      - name: Store tests against live servers (13 by name, -tags integration, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          names=(
+            TestRatelimitMemcachedLive_TokenBucket TestRatelimitMemcachedLive_ConcurrentRespectsBurst
+            TestRatelimitRedisLive_TokenBucket TestRatelimitRedisLive_Undo
+            TestCSRFMemcachedLive_GetAndDelete TestCSRFMemcachedLive_CASProtectsSingleUse
+            TestCSRFRedisLive_GetDelAtomic TestCSRFRedisLive_OldRedisCompatFallback
+            TestSessionMemcachedLive_RoundTrip TestSessionMemcachedLive_TTLExpiry TestSessionMemcachedLive_TypedGettersRoundTrip
+            TestJWTCacheLive_RoundTrip
+            TestJWTMCCacheLive_RoundTrip
+          )
+          failed=0
+          go test -tags integration -race -count=1 -p 1 -timeout=300s -v \
+            ./middleware/ratelimit/memcachedstore/ ./middleware/ratelimit/redisstore/ \
+            ./middleware/csrf/memcachedstore/ ./middleware/csrf/redisstore/ \
+            ./middleware/session/memcachedstore/ \
+            ./middleware/jwt/jwtcache/ ./middleware/jwt/jwtmccache/ 2>&1 | tee /tmp/live-stores.log || failed=1
+          bad=0
+          .github/scripts/named-tally.sh 'live store tests' /tmp/live-stores.log "${names[@]}" || bad=1
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/live-stores.log)
+          echo "go test failed $failed (want 0), tally failed $bad (want 0), SKIP lines $skipped (want 0)"
+          if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- (FAIL|SKIP): ' /tmp/live-stores.log || true
+            echo "expected all ${#names[@]} live store tests to run and PASS, and no SKIP line -- a skip is not coverage"
+            exit 1
+          fi
+      - name: Shared-loop tests, server on epoll (3 by name, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_SHARED_LOOP_ENGINE: epoll
+        run: |
+          set -o pipefail
+          names=(TestSharedLoopPostgres TestSharedLoopRedis TestSharedLoopMemcached)
+          failed=0
+          go test -race -count=1 -timeout=300s -v -run '^(TestSharedLoopPostgres|TestSharedLoopRedis|TestSharedLoopMemcached)$' ./test/integration/ 2>&1 | tee /tmp/live-sharedloop-epoll.log || failed=1
+          bad=0
+          .github/scripts/named-tally.sh 'shared loop, epoll' /tmp/live-sharedloop-epoll.log "${names[@]}" || bad=1
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/live-sharedloop-epoll.log)
+          echo "go test failed $failed (want 0), tally failed $bad (want 0), SKIP lines $skipped (want 0)"
+          if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- (FAIL|SKIP): ' /tmp/live-sharedloop-epoll.log || true
+            echo "expected the three shared-loop tests to run and PASS on epoll, and no SKIP line"
+            exit 1
+          fi
+      - name: Shared-loop tests, server on io_uring (3 by name, memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          CELERIS_SHARED_LOOP_ENGINE: io_uring
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)  kernel: $(uname -r)"
+          names=(TestSharedLoopPostgres TestSharedLoopRedis TestSharedLoopMemcached)
+          failed=0
+          go test -race -count=1 -timeout=300s -v -run '^(TestSharedLoopPostgres|TestSharedLoopRedis|TestSharedLoopMemcached)$' ./test/integration/ 2>&1 | tee /tmp/live-sharedloop-iouring.log || failed=1
+          bad=0
+          .github/scripts/named-tally.sh 'shared loop, io_uring' /tmp/live-sharedloop-iouring.log "${names[@]}" || bad=1
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/live-sharedloop-iouring.log)
+          echo "go test failed $failed (want 0), tally failed $bad (want 0), SKIP lines $skipped (want 0)"
+          if [ "$failed" -ne 0 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            grep -E '^[[:space:]]*--- (FAIL|SKIP): |create engine' /tmp/live-sharedloop-iouring.log || true
+            echo "expected the three shared-loop tests to run and PASS on io_uring, and no SKIP line"
+            echo "(a server that cannot create the io_uring engine does not start: that is a FAIL, not a skip)"
+            exit 1
+          fi
+
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -3581,6 +3800,32 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
+      # The Windows runner's CPU model, printed before the tests so a run that
+      # dies with a runtime fatal still records the machine it ran on
+      # (celeris#1620). A diagnostic only: it never fails the job.
+      - name: Runner CPU model
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          try {
+            $cpu = Get-CimInstance -ClassName Win32_Processor
+            foreach ($p in $cpu) { Write-Output "CPU model: $($p.Name) ($($p.NumberOfCores) cores, $($p.NumberOfLogicalProcessors) logical)" }
+          } catch {
+            Write-Output "CPU model: not read ($($_.Exception.Message))"
+          }
+      # WSAEADDRINUSE on a loopback dial in the step below (celeris#1711 once, celeris#1538 twice,
+      # failing ports within 7 of 65535): the default dynamic range is 49152-65535 and the
+      # allocator is inferred to wrap there. IPv4 only, the tests dial 127.0.0.1. The step fails if it is refused.
+      - name: Widen the Windows dynamic port range
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          netsh int ipv4 show dynamicport tcp
+          netsh int ipv4 set dynamicport tcp start=10000 num=55536
+          netsh int ipv4 show dynamicport tcp | tee "$RUNNER_TEMP/dynamicport-after.txt"
+          grep -Eq 'Start Port[[:space:]]*:[[:space:]]*10000' "$RUNNER_TEMP/dynamicport-after.txt"
+          grep -Eq 'Number of Ports[[:space:]]*:[[:space:]]*55536' "$RUNNER_TEMP/dynamicport-after.txt"
       - name: Fallback and driver tests
         shell: bash
         env:

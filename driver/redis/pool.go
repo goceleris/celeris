@@ -86,7 +86,7 @@ func newDirectCmdPool(cfg Config, provider engine.EventLoopProvider, engineFallb
 	dialCmdDirect := func(ctx context.Context, workerID int) (*redisConn, error) {
 		c, err := dialDirectRedisConn(ctx, cfg)
 		if err != nil {
-			return nil, err
+			return nil, dialFailed(err)
 		}
 		c.maxLifetime = life
 		c.maxIdleTime = idleT
@@ -107,7 +107,7 @@ func newDirectCmdPool(cfg Config, provider engine.EventLoopProvider, engineFallb
 	dialPubsub := func(ctx context.Context, workerID int) (*redisConn, error) {
 		c, err := dialRedisConn(ctx, provider, cfg, workerID)
 		if err != nil {
-			return nil, err
+			return nil, dialFailed(err)
 		}
 		c.maxLifetime = life
 		c.maxIdleTime = idleT
@@ -172,7 +172,7 @@ func newPool(cfg Config, provider engine.EventLoopProvider, ownsLoop bool) *redi
 	dialCmd := func(ctx context.Context, workerID int) (*redisConn, error) {
 		c, err := dialRedisConn(ctx, provider, cfg, workerID)
 		if err != nil {
-			return nil, err
+			return nil, dialFailed(err)
 		}
 		c.maxLifetime = life
 		c.maxIdleTime = idleT
