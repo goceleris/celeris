@@ -22,7 +22,12 @@
 // reconnects with a Last-Event-ID the events it missed, once and in order,
 // ahead of the live ones, however many clients are connected and however many
 // events are published while it catches up (they are read from the store, not
-// queued for it, so the slow-subscriber policy does not apply to the catch-up).
+// queued for it, so the slow-subscriber policy does not apply to the catch-up,
+// except to a catch-up that cannot go live: 32 reads of the store past the
+// backlog (and past as many reads as the backlog took), or a queue that
+// overflows eight times in a row in its last read, go to the policy, which closes the client by default, and the client's reconnect
+// is caught up again; while the publish rate times the store's read time stays
+// above SubscriberBuffer, each reconnect ends the same way).
 // After the client is live, a Broker with a store closes a slow subscriber by
 // default ([BrokerPolicyClose]): the client reconnects and is caught up, and
 // loses nothing within the store's retention once it has received an event. A
