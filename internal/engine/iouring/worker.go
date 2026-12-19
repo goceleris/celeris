@@ -4252,9 +4252,10 @@ func (w *Worker) switchToH2Local(cs *connState) error {
 	return processErr
 }
 
-// closeOnRecvEnd is handleRecv's peer-FIN and recv-error tail: tell a
-// detached middleware (OnError), then close. OnError runs under detachMu:
-// cs.h1State is read under it because the async dispatch goroutine's
+// closeOnRecvEnd is handleRecv's peer-FIN and recv-error tail: tell the
+// registered OnError, then close. A conn with a detachMu runs it under that
+// lock, and one without runs it inline here, as epoll does (celeris#886 item 9).
+// cs.h1State is read under the lock because the async dispatch goroutine's
 // switchToH2Local nils cs.h1State under the same lock, so reading it before
 // acquiring detachMu is a TOCTOU that the race detector flags (#256
 // regression class).
@@ -4298,6 +4299,11 @@ func (w *Worker) closeOnRecvEnd(fd int, cs *connState, err error) {
 			cs.h1State.OnError(err)
 		}
 		mu.Unlock()
+	} else if cs.h1State != nil && cs.h1State.OnError != nil {
+		// No detachMu: no other goroutine touches this conn, and the worker is
+		// the thread that runs the handler, so the callback runs here, as
+		// epoll's closeOnReadEnd does (celeris#886 item 9).
+		cs.h1State.OnError(err)
 	}
 	w.closeConn(fd)
 }
