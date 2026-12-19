@@ -225,6 +225,7 @@ func TestPrimaryLostHerdSharesOneTopologyRead1214(t *testing.T) {
 		t.Fatalf("GET before the failure = %q, %v", v, err)
 	}
 	from.sever()
+	onlyDialsLeft1619(t, cc, from.addr)
 	cl.failover(from, to, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -284,6 +285,7 @@ func TestMovedCommandDoesNotAdoptARunningReadOlderThanItsMoved1214(t *testing.T)
 
 			if tc == "primary-lost" {
 				from.kill()
+				onlyDialsLeft1619(t, cc, from.addr)
 				cl.failover(from, to, 0)
 			} else {
 				cl.moveSlot(slot, to, 0)
@@ -619,6 +621,7 @@ func TestLostPrimaryDoesNotTakeAReadHeldForAMoved1214(t *testing.T) {
 	}()
 	waitHeld()
 	x.kill()
+	onlyDialsLeft1619(t, cc, x.addr)
 	cl.failover(x, o1, 0)
 	before := cl.slotsReplies.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
