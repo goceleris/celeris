@@ -78,12 +78,11 @@ Security-relevant changes:
   cursor past it (`Drop` after the client is live stays lossy by contract).
   A reconnecting client is caught up from the store, and the events
   published meanwhile are read from the store too, not queued, so the policy does
-  not apply to the catch-up, except to a catch-up that cannot go live. After 32
-  reads of the store past the backlog, plus as many reads as the backlog took,
-  the policy runs. If the queue overflows
-  in the last read (the tail), the first seven times the subscriber goes back to
-  the store, and the eighth time in a row the policy runs: `Close` by default, or
-  the callback's answer. Per-client
+  not apply to the catch-up, except when the catch-up cannot go live because
+  the publishers outpace it. Then the policy runs as for a live client: `Close`
+  by default, and the client reconnects from its last id. Give `SubscriberBuffer`
+  at least the publish rate times the store's read time. The limits are in the
+  `BrokerConfig.ReplayStore` godoc. Per-client
   `sse.Config.MaxQueueDepth` + `OnSlowClient` (`Drop`/`Close`/`Block`)
   sit one layer below for direct `Client.Send` callers. The slow-path
   goroutine fan-out is bounded by `SlowSubscriberConcurrency` so a
