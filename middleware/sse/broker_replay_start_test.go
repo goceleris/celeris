@@ -121,8 +121,10 @@ func TestBrokerReplayFailedReadBeforeTheStart(t *testing.T) {
 		OnConnect: func(_ *celeris.Context, c *Client) error {
 			b.Subscribe(c)
 			// The catch-up's read up to the fence runs in the drain now, before
-			// the start, and fails.
-			for end := time.Now().Add(5 * time.Second); b.ReplayErrors() == 0 && time.Now().Before(end); {
+			// the start, and fails. The drain counts the error first and then ends
+			// the stream (cancel, Close), so the counter alone does not say that the
+			// stream has ended: wait for the Client's context to end as well.
+			for end := time.Now().Add(5 * time.Second); (b.ReplayErrors() == 0 || c.Context().Err() == nil) && time.Now().Before(end); {
 				time.Sleep(time.Millisecond)
 			}
 			if n := b.ReplayErrors(); n != 1 {
