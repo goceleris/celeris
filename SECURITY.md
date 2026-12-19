@@ -77,8 +77,11 @@ Security-relevant changes:
   `Last-Event-ID` replay: the next event the subscriber receives moves its
   cursor past it (`Drop` after the client is live stays lossy by contract).
   A reconnecting client is caught up from the store, and the events
-  published meanwhile are read from the store too, not queued, so `Drop` does not
-  apply to the catch-up. Per-client
+  published meanwhile are read from the store too, not queued, so the policy does
+  not apply to the catch-up, except to its last read (the tail). If the queue
+  overflows there, the first seven times the subscriber goes back to the store.
+  The eighth time in a row the policy runs: `Close` by default, or the callback's
+  answer. Per-client
   `sse.Config.MaxQueueDepth` + `OnSlowClient` (`Drop`/`Close`/`Block`)
   sit one layer below for direct `Client.Send` callers. The slow-path
   goroutine fan-out is bounded by `SlowSubscriberConcurrency` so a
