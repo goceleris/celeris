@@ -23,7 +23,8 @@
 // ahead of the live ones, however many clients are connected and however many
 // events are published while it catches up (they are read from the store, not
 // queued for it, so the slow-subscriber policy does not apply to the catch-up,
-// except to its last read: a queue that overflows eight times in a row there goes
+// except to a catch-up that cannot go live: 32 reads of the store past the
+// backlog, or a queue that overflows eight times in a row in its last read, go
 // to the policy, which closes the client by default, and the client's reconnect
 // is caught up again; while the publish rate times the store's read time stays
 // above SubscriberBuffer, each reconnect ends the same way).

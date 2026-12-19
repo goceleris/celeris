@@ -268,3 +268,220 @@ func TestBrokerCatchUpBoundRemove(t *testing.T) {
 		})
 	}
 }
+
+// Tests for the cap on the reads of a catch-up past its backlog (the part of the
+// catch-up before the tail). The numbers 32 and 33 are literals on purpose: they
+// pin catchUpReadCap, so that a cap of 31 or 33 fails a test.
+//
+// The rig: a store of 1..5, Last-Event-ID 3, SubscriberBuffer 2. Read 1 is
+// Subscribe's: it reaches the end of the store, so the backlog is consumed by it.
+// Every read up to read upTo has 70 events published by its own hook, before it
+// runs: more than a chunk of 64, so it is never short, and the subscriber never
+// goes live. The reads past the backlog are reads 2, 3 and so on.
+func armPreTail(h *hookPager, b *Broker, upTo int64) {
+	base := h.reads.Load()
+	h.after = nil
+	h.hook = func(n int64) {
+		if k := n - base; k >= 1 && k <= upTo {
+			publishN(b, 70)
+		}
+	}
+}
+
+// (a) A publisher that keeps the catch-up from ever being short closes the
+// subscriber after 32 reads past the backlog: 33 reads in all (Subscribe's and
+// 32). Default Close and a callback that answers Close.
+func TestBrokerCatchUpCapCloses(t *testing.T) {
+	for _, pol := range []string{"default", "callback-close"} {
+		for _, st := range tailStores(t) {
+			t.Run(pol+"/"+st.name, func(t *testing.T) {
+				var policyRuns atomic.Int64
+				var lastSeen atomic.Value
+				cfg := BrokerConfig{ReplayStore: st.h, SubscriberBuffer: tailBuf}
+				if pol == "callback-close" {
+					cfg.OnSlowSubscriber = func(_ *Client, pe *PreparedEvent) BrokerPolicy {
+						policyRuns.Add(1)
+						lastSeen.Store(pe != nil)
+						return BrokerPolicyClose
+					}
+				}
+				b := NewBroker(cfg)
+				publishN(b, 5)
+				before := runtime.NumGoroutine()
+				armPreTail(st.h, b, 1000) // never stops
+				j := join(t, b, "3")
+				waitDone(t, j, pol+"/"+st.name)
+				g := rvIDs(j.wire())
+				reads := st.h.reads.Load()
+				t.Logf("%s/%s: reads %d wire %d..%d closed %d dropped %d policy runs %d subs %d", pol, st.name, reads, g[0], g[len(g)-1], b.ClosedSubscribers(), b.DroppedEvents(), policyRuns.Load(), b.SubscriberCount())
+				if reads != 33 {
+					t.Fatalf("%d store reads, want 33: Subscribe's and 32 past the backlog", reads)
+				}
+				if b.ClosedSubscribers() != 1 || b.SubscriberCount() != 0 || b.DroppedEvents() != 0 || b.RemovedSubscribers() != 0 || b.ReplayErrors() != 0 || j.ctx.Err() == nil {
+					t.Fatalf("closed %d, subs %d, dropped %d, removed %d, replayErrors %d, ctx err %v: want 1, 0, 0, 0, 0, a cancelled context", b.ClosedSubscribers(), b.SubscriberCount(), b.DroppedEvents(), b.RemovedSubscribers(), b.ReplayErrors(), j.ctx.Err())
+				}
+				if pol == "callback-close" && (policyRuns.Load() != 1 || lastSeen.Load() != true) {
+					t.Fatalf("the callback ran %d times (want once, with an event)", policyRuns.Load())
+				}
+				if len(g) == 0 || g[0] != 4 || firstGap(g) >= 0 {
+					t.Fatalf("wire %d..%d: want each event once and in order from 4", g[0], g[len(g)-1])
+				}
+				time.Sleep(30 * time.Millisecond)
+				if st.h.reads.Load() != reads {
+					t.Fatalf("the store was read again after the close")
+				}
+				b.Close()
+				j.finish()
+				goroutinesSettleTo(t, before)
+			})
+		}
+	}
+}
+
+// (b) A backlog alone, with nobody publishing, is never closed, however many
+// reads it needs: 64 pages of 64 events and 40 pages of 256 (more than the cap).
+func TestBrokerCatchUpCapBacklogAloneIsNotClosed(t *testing.T) {
+	for _, events := range []int{64 * 40, 256 * 40} {
+		for _, kind := range []string{"ring", "kv"} {
+			t.Run(strconv.Itoa(events)+"/"+kind, func(t *testing.T) {
+				var h *hookPager
+				if kind == "ring" {
+					h = newHookPager(NewRingBuffer(events + 10))
+				} else {
+					h = newHookPager(newKVStoreT(t, events+10))
+				}
+				b := NewBroker(BrokerConfig{ReplayStore: h})
+				defer b.Close()
+				publishN(b, events)
+				j := join(t, b, "0")
+				g, ok := waitIDs(j, 20*time.Second, lastIs(events))
+				t.Logf("%d/%s: reads %d wire %d events closed %d subs %d", events, kind, h.reads.Load(), len(g), b.ClosedSubscribers(), b.SubscriberCount())
+				if !ok || len(g) != events || g[0] != 1 || firstGap(g) >= 0 {
+					t.Fatalf("wire has %d events (ok %v), want 1..%d once and in order", len(g), ok, events)
+				}
+				if b.ClosedSubscribers() != 0 || b.RemovedSubscribers() != 0 || b.DroppedEvents() != 0 || b.SubscriberCount() != 1 || j.ctx.Err() != nil {
+					t.Fatalf("closed %d, removed %d, dropped %d, subs %d, ctx err %v: want 0, 0, 0, 1, nil", b.ClosedSubscribers(), b.RemovedSubscribers(), b.DroppedEvents(), b.SubscriberCount(), j.ctx.Err())
+				}
+				if events == 256*40 && h.reads.Load() <= 33 {
+					t.Fatalf("%d reads: the backlog was meant to need more than the cap of 32", h.reads.Load())
+				}
+			})
+		}
+	}
+}
+
+// (c) The same cap with the answer Remove: the subscription ends, the client's
+// connection stays open.
+func TestBrokerCatchUpCapRemove(t *testing.T) {
+	for _, st := range tailStores(t) {
+		t.Run(st.name, func(t *testing.T) {
+			var policyRuns atomic.Int64
+			b := NewBroker(BrokerConfig{ReplayStore: st.h, SubscriberBuffer: tailBuf, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy {
+				policyRuns.Add(1)
+				return BrokerPolicyRemove
+			}})
+			defer b.Close()
+			publishN(b, 5)
+			before := runtime.NumGoroutine()
+			armPreTail(st.h, b, 1000)
+			j := join(t, b, "3")
+			deadline := time.Now().Add(5 * time.Second)
+			for b.RemovedSubscribers() == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(30 * time.Millisecond)
+			reads := st.h.reads.Load()
+			if reads != 33 || b.RemovedSubscribers() != 1 || b.ClosedSubscribers() != 0 || b.DroppedEvents() != 0 || policyRuns.Load() != 1 || b.SubscriberCount() != 0 || b.ReplayErrors() != 0 {
+				t.Fatalf("reads %d, removed %d, closed %d, dropped %d, policy runs %d, subs %d, replayErrors %d: want 33, 1, 0, 0, 1, 0, 0", reads, b.RemovedSubscribers(), b.ClosedSubscribers(), b.DroppedEvents(), policyRuns.Load(), b.SubscriberCount(), b.ReplayErrors())
+			}
+			if g := rvIDs(j.wire()); len(g) == 0 || g[0] != 4 || firstGap(g) >= 0 {
+				t.Fatalf("wire %v: want each event once and in order from 4", g)
+			}
+			j.finish()
+			b.Close()
+			goroutinesSettleTo(t, before)
+		})
+	}
+}
+
+// (d) With the answer Drop the catch-up goes on: nothing is lost, nothing is
+// counted in DroppedEvents, and the callback runs again after another 32 reads.
+// The publishing stops at read 70; the callback has then run before reads 34
+// and 66 (twice), the subscriber goes live from read 71 and keeps receiving.
+func TestBrokerCatchUpCapDropGoesOn(t *testing.T) {
+	for _, st := range tailStores(t) {
+		t.Run(st.name, func(t *testing.T) {
+			var policyRuns atomic.Int64
+			b := NewBroker(BrokerConfig{ReplayStore: st.h, SubscriberBuffer: tailBuf, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy {
+				policyRuns.Add(1)
+				return BrokerPolicyDrop
+			}})
+			defer b.Close()
+			publishN(b, 5)
+			armPreTail(st.h, b, 70)
+			j := join(t, b, "3")
+			head := 5 + 70*70
+			g, ok := waitIDs(j, 10*time.Second, lastIs(head))
+			if !ok {
+				t.Fatalf("wire ends at %d, want %d (reads %d, policy runs %d, closed %d)", g[len(g)-1], head, st.h.reads.Load(), policyRuns.Load(), b.ClosedSubscribers())
+			}
+			b.Publish(Event{Data: "end"})
+			g, ok = waitIDs(j, 5*time.Second, lastIs(head+1))
+			t.Logf("%s: reads %d wire %d..%d policy runs %d dropped %d closed %d subs %d", st.name, st.h.reads.Load(), g[0], g[len(g)-1], policyRuns.Load(), b.DroppedEvents(), b.ClosedSubscribers(), b.SubscriberCount())
+			if !ok || g[0] != 4 || firstGap(g) >= 0 {
+				t.Fatalf("wire %d..%d: want each event once and in order from 4 to %d", g[0], g[len(g)-1], head+1)
+			}
+			if policyRuns.Load() != 2 || b.DroppedEvents() != 0 || b.ClosedSubscribers() != 0 || b.RemovedSubscribers() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 || j.ctx.Err() != nil {
+				t.Fatalf("policy runs %d, dropped %d, closed %d, removed %d, replayErrors %d, subs %d, ctx err %v: want 2, 0, 0, 0, 0, 1, nil", policyRuns.Load(), b.DroppedEvents(), b.ClosedSubscribers(), b.RemovedSubscribers(), b.ReplayErrors(), b.SubscriberCount(), j.ctx.Err())
+			}
+		})
+	}
+}
+
+// (e) The count of reads past the backlog and the count of tail overflows are
+// independent. The subscriber makes 31 reads past the backlog (reads 2 to 32),
+// then reaches a tail, and has 7 tail overflows in a row (the 8 would close it),
+// each followed by a catch-up read. With one count shared by the two (or a read
+// count that survives the tail) read 33 or 35 would be over the cap. It goes
+// live from an eighth tail that does not overflow: not closed.
+func TestBrokerCatchUpCapAndTailCountsAreIndependent(t *testing.T) {
+	for _, st := range tailStores(t) {
+		t.Run(st.name, func(t *testing.T) {
+			b := NewBroker(BrokerConfig{ReplayStore: st.h, SubscriberBuffer: tailBuf})
+			defer b.Close()
+			publishN(b, 5)
+			base := st.h.reads.Load()
+			st.h.hook = func(n int64) {
+				switch k := n - base; {
+				case k >= 1 && k <= 32:
+					publishN(b, 70) // reads 2 to 32 are 31 reads past the backlog, never short
+				case k >= 34 && k <= 46 && k%2 == 0:
+					publishN(b, tailBuf+3) // seven fence reads overflow the queue
+				}
+			}
+			st.h.after = func(n int64, _ context.Context, _ string, _ error) {
+				if k := n - base; k >= 33 && k <= 47 && k%2 == 1 {
+					publishN(b, 2) // behind a short read: the catch-up goes live with a tail
+				}
+			}
+			j := join(t, b, "3")
+			deadline := time.Now().Add(10 * time.Second)
+			for st.h.reads.Load() < base+48 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			b.Publish(Event{Data: "end"})
+			end := storeHead(st.h)
+			g, ok := waitIDs(j, 10*time.Second, lastIs(end))
+			t.Logf("%s: reads %d wire %d..%d closed %d dropped %d subs %d", st.name, st.h.reads.Load(), g[0], g[len(g)-1], b.ClosedSubscribers(), b.DroppedEvents(), b.SubscriberCount())
+			if !ok || g[0] != 4 || firstGap(g) >= 0 {
+				t.Fatalf("wire %d..%d: want each event once and in order from 4 to %d", g[0], g[len(g)-1], end)
+			}
+			if b.ClosedSubscribers() != 0 || b.DroppedEvents() != 0 || b.RemovedSubscribers() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 || j.ctx.Err() != nil {
+				t.Fatalf("closed %d, dropped %d, removed %d, replayErrors %d, subs %d, ctx err %v: want 0, 0, 0, 0, 1, nil", b.ClosedSubscribers(), b.DroppedEvents(), b.RemovedSubscribers(), b.ReplayErrors(), b.SubscriberCount(), j.ctx.Err())
+			}
+			if r := st.h.reads.Load() - base; r != 48 {
+				t.Fatalf("%d reads, want 48 (Subscribe's, 31 past the backlog, 8 tails with 8 fence reads and 7 catch-ups)", r)
+			}
+		})
+	}
+}
