@@ -118,16 +118,20 @@ type Config struct {
 	//
 	// One server timeout does apply to a detached connection on the native
 	// engines: WriteTimeout, as "no progress for WriteTimeout" (celeris#888
-	// items 38 and 39). A peer that takes none of the bytes the engine has
+	// items 38 and 39). A peer that acknowledges none of the bytes the engine has
 	// queued for it for WriteTimeout is closed, whatever it sends meanwhile
 	// and whatever this field says. The bytes the engine has queued are the
 	// ones the kernel's send buffer for the connection did not take: a write
 	// the kernel takes is not queued, so a peer that reads nothing is first
 	// noticed when that buffer is full. The buffer grows on its own up to the
 	// maximum of net.ipv4.tcp_wmem (4 MiB by default); the server's
-	// SocketSendBuf fixes its size. A peer that reads, however slowly, and a
-	// connection with nothing queued are not closed; the server's
-	// WriteTimeout -1 sets no such bound.
+	// SocketSendBuf fixes its size. The bound watches what the peer's TCP
+	// stack acknowledges, not what the peer reads. A peer that reads as data
+	// arrives is not closed. A peer whose receive buffer has filled
+	// acknowledges nothing until it has read enough for its kernel to reopen
+	// its TCP receive window, so one that keeps reading in smaller pieces is closed like
+	// one that has stopped. A connection with nothing queued is not closed.
+	// The server's WriteTimeout -1 sets no such bound.
 	//
 	// Worth setting anyway if you want a backstop. A connection that is
 	// WEDGED rather than merely idle is indistinguishable from a healthy
