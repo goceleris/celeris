@@ -129,7 +129,7 @@ type Config struct {
 	// stack acknowledges, not what the peer reads. A peer that reads as data
 	// arrives is not closed. A peer whose receive buffer has filled
 	// acknowledges nothing until it has read enough for its kernel to reopen
-	// the window, so one that keeps reading in smaller pieces is closed like
+	// its TCP receive window, so one that keeps reading in smaller pieces is closed like
 	// one that has stopped. A connection with nothing queued is not closed.
 	// The server's WriteTimeout -1 sets no such bound.
 	//

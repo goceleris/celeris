@@ -85,7 +85,7 @@
 //     acknowledges, not what the client reads. A client that reads as data
 //     arrives is not disconnected (there is no minimum rate). A client whose
 //     receive buffer has filled acknowledges nothing until it has read enough
-//     for its kernel to reopen the window, so one that keeps reading in smaller
+//     for its kernel to reopen its TCP receive window, so one that keeps reading in smaller
 //     pieces is disconnected like one that has stopped. A client with nothing
 //     queued for it is not disconnected. WriteTimeout -1 sets no such bound. A handler that
 //     returns (its own bound, or its context) ends the stream sooner, and so

@@ -406,9 +406,9 @@ type Config struct {
 	// fixes its size. The bound watches what the peer's TCP stack
 	// acknowledges, not what the peer reads. A peer that reads as data arrives
 	// is not closed. A peer whose receive buffer has filled acknowledges
-	// nothing until it has read enough for its kernel to reopen the window, so
-	// one that keeps reading in smaller pieces is closed like one that has
-	// stopped. A connection with nothing queued is not closed. There is no
+	// nothing until it has read enough for its kernel to reopen its TCP receive
+	// window, so one that keeps reading in smaller pieces is closed like one
+	// that has stopped. A connection with nothing queued is not closed. There is no
 	// minimum rate. An HTTP/2 stream whose client lets its flow-control window
 	// run out is bounded by the minimum rate described below. -1 sets no such
 	// bound. Once the clock runs, the close comes between about 3/4
@@ -597,13 +597,13 @@ type Config struct {
 	// max(5s, WriteTimeout) (io_uring), and for 5 s on either when WriteTimeout
 	// is -1. A byte taken is a flush or send completion that moved the
 	// response, or bytes the client acknowledged (tcp_info, sampled about every
-	// quarter of that bound). That bound watches what the client's TCP stack
-	// acknowledges, not what the client reads. A client that reads as data
-	// arrives is not cut, and holds the connection and the unsent response for
-	// as long as it does. A client whose receive buffer has filled acknowledges
-	// nothing until it has read enough for its kernel to reopen the window, so
-	// one that reads in smaller pieces is cut like one that has stopped. Each byte taken restarts that clock: there is no absolute
-	// limit on such a connection.
+	// quarter of that bound). Both signs follow the client's TCP stack, not what
+	// the client reads. A client that reads as data arrives is not cut, and
+	// holds the connection and the unsent response for as long as it does. A
+	// client whose receive buffer has filled acknowledges nothing until it has
+	// read enough for its kernel to reopen its TCP receive window, so one that
+	// reads in smaller pieces is cut like one that has stopped. Each byte taken
+	// restarts that clock: there is no absolute limit on such a connection.
 	//
 	// With -1, an HTTP/2 response that has to wait for the client's
 	// flow-control window has no deadline either on epoll, io_uring and
@@ -634,7 +634,7 @@ type Config struct {
 	// trip leave it; so is one that has acknowledged nothing at all. A client that
 	// reads as data arrives acknowledges more. One whose receive buffer has
 	// filled acknowledges nothing until it has read enough for its kernel to
-	// reopen the window. Where the bytes the peer has
+	// reopen its TCP receive window. Where the bytes the peer has
 	// acknowledged cannot be read (a host whose TCP stack does not report them, a
 	// failed getsockopt) the period is always extended. A frame for a stream the server reset moves the period only for a
 	// request that expired at ReadTimeout, for the 2 x ReadTimeout its late DATA may
