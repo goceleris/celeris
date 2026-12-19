@@ -41,14 +41,22 @@ func zeroTCPFd(t *testing.T, p *Pool, zero bool) {
 // rolling deadline: its statements arm the watch at once and set no read deadline,
 // and a conn with its handle rolls (it sets the rolling deadline, and arms nothing
 // for a quick statement).
+//
+// The bound is tcpFdBound (withBound), not the default 2 ms: what is asserted is
+// that a conn that rolls arms nothing for a statement answered inside the bound,
+// not how fast a loaded machine answers. With 2 ms, a runner that did not run the
+// client for 1 to 2 ms between the write and the reply (the Coverage job of
+// 8c58a060: -race, atomic coverage, 4 CPUs) made a quick statement a waiting one.
+// A reply held past tcpFdBound is still seen armed.
 func TestRollingReadDeadlineNeedsTheConnsTCPFdNoRolling(t *testing.T) {
+	const tcpFdBound = time.Second
 	for _, zero := range []bool{true, false} {
 		name := "tcpFd>0"
 		if zero {
 			name = "tcpFd==0"
 		}
 		t.Run(name, func(t *testing.T) {
-			withRolling(t, true)
+			withBound(t, tcpFdBound)
 			f := startMarkerPG(t)
 			p := openMarkerPool(t, f)
 			if _, err := marker(context.Background(), p, "warm"); err != nil {
