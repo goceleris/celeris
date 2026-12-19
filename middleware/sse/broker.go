@@ -86,6 +86,12 @@ type BrokerConfig struct {
 	// [BrokerConfig.SlowSubscriberConcurrency] slot meanwhile. That is what std
 	// does for such a callback.
 	//
+	// The callback must not call [Broker.Publish] or [Broker.PublishPrepared].
+	// A callback that publishes can find another slow subscriber, and its
+	// settling waits for a free [BrokerConfig.SlowSubscriberConcurrency] slot.
+	// When every slot is held by a callback that waits like that, none ever
+	// returns.
+	//
 	// From a handler running on the event loop a removed or closed subscriber
 	// may still be registered for a moment after Publish returns (see
 	// [Broker.PublishPrepared]).
