@@ -188,9 +188,13 @@ func TestACancelAtAnyInstantEndsAWaitingStatementWithinABound(t *testing.T) {
 // them use, as a deadline inside the bound is put on the socket as it is.
 const longBound = 10 * time.Minute
 
-// withBound sets ctxWatchBound for one test.
+// withBound sets ctxWatchBound for one test, and puts the test in the rolling-deadline
+// mode (rollingReadDeadline true) whatever the platform's default: a test that
+// sets a bound asserts the behaviour of the bound, which exists in that mode only
+// (Windows runs the other one in production: ctx_norolling_test.go).
 func withBound(t *testing.T, d time.Duration) {
 	t.Helper()
+	withRolling(t, true)
 	old := ctxWatchBound
 	ctxWatchBound = d
 	t.Cleanup(func() { ctxWatchBound = old })
@@ -685,11 +689,10 @@ func TestEveryReadDeadlineIsSetThroughTheMethods(t *testing.T) {
 		t.Fatal(err)
 	}
 	allowed := []string{
-		"_ = tcp.SetReadDeadline(t)",                                       // setCtxReadDeadline, the callback's and the methods' one call
-		"_ = c.tcp.SetReadDeadline(t)",                                     // setReadDeadline
-		"_ = c.tcp.SetReadDeadline(time.Now().Add(50 * time.Millisecond))", // the COPY reader's own loop, flag off from startDirectReader on
-		"_ = b.c.tcp.SetDeadline(time.Now())",                              // startupBound.abort: the conn is failed
-		"_ = conn.SetDeadline(deadline)",                                   // sendCancelRequest: another socket
+		"_ = tcp.SetReadDeadline(t)",          // setCtxReadDeadline, the callback's and the methods' one call
+		"_ = c.tcp.SetReadDeadline(t)",        // setReadDeadline
+		"_ = b.c.tcp.SetDeadline(time.Now())", // startupBound.abort: the conn is failed
+		"_ = conn.SetDeadline(deadline)",      // sendCancelRequest: another socket
 	}
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {

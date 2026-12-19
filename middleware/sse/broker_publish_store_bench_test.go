@@ -8,12 +8,14 @@ import (
 	"github.com/goceleris/celeris/middleware/store"
 )
 
-// The cost of a Broker with a ReplayStore, at 0, 100 and 1000 subscribers (full
-// queues, as in BenchmarkBrokerPublishNoStore), for the ring and the KV store
-// (in-memory KV: this is the cost of the store's own work and the publish lock;
-// a KV over a network adds its round trip to every Publish, and nothing else
-// can publish meanwhile). The Parallel variant has GOMAXPROCS publishers: they
-// serialise on the publish lock, so it shows what the lock costs when it is
+// The cost of a Broker with a ReplayStore, at 0, 100 and 1000 subscribers whose
+// queues are full, for the ring and the KV store (in-memory KV: a KV over a
+// network adds its round trip to every Publish, and nothing else can publish
+// meanwhile). A Broker with a store has a slow-subscriber policy, so each full
+// queue takes the slow path: a goroutine per subscriber on every Publish, with an
+// explicit Drop that keeps the subscriber (BenchmarkBrokerPublishRoom has the
+// cost with room in the queues). The Parallel variant has GOMAXPROCS publishers:
+// they serialise on the publish lock, so it shows what the lock costs when it is
 // contended.
 //
 //	go test ./middleware/sse -run '^$' -bench 'BenchmarkBrokerPublishStore' -count 10
@@ -35,7 +37,11 @@ func benchStores(b *testing.B) map[string]func() ReplayStore {
 // fullQueueStoreBroker is fullQueueBroker for a Broker with a store: its
 // subscribers carry the replay state every subscriber of such a Broker has.
 func fullQueueStoreBroker(st ReplayStore, n int) *Broker {
-	br := fullQueueBroker(BrokerConfig{ReplayStore: st}, n)
+	// A Broker with a store closes a slow subscriber by default, which the
+	// zero Clients of this benchmark cannot take, and a nil callback is no longer
+	// possible: an explicit Drop keeps the benchmark on a full queue. The queue
+	// is full, so every send takes the slow path (a goroutine per subscriber).
+	br := fullQueueBroker(BrokerConfig{ReplayStore: st, OnSlowSubscriber: func(*Client, *PreparedEvent) BrokerPolicy { return BrokerPolicyDrop }}, n)
 	for _, s := range br.subscribers {
 		s.rs = &replayState{}
 	}

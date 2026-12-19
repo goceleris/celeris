@@ -8,10 +8,11 @@ import (
 
 // TestBrokerReplayPolicyCounters is TestBrokerPolicyCounters (celeris#1567) on a
 // Broker with a ReplayStore, whose publishes run their own fan-out loops: a
-// recorded Publish runs fanOut, a PublishPrepared runs publishPreparedStore. Each
-// feeds DroppedEvents for a full queue under the default policy, and settleSlow
-// feeds DroppedEvents, RemovedSubscribers and ClosedSubscribers with the
-// callback's answer, by exactly what the loop of a Broker without a store does.
+// recorded Publish runs fanOut, a PublishPrepared runs publishPreparedStore. The
+// default policy of a Broker with a store is Close, so a full queue with no
+// callback feeds ClosedSubscribers, and settleSlow feeds DroppedEvents,
+// RemovedSubscribers and ClosedSubscribers with the callback's answer, by exactly
+// what the loop of a Broker without a store does.
 func TestBrokerReplayPolicyCounters(t *testing.T) {
 	const subs, extra = 3, 5
 	for _, pub := range []struct {
@@ -24,18 +25,19 @@ func TestBrokerReplayPolicyCounters(t *testing.T) {
 		newBroker := func(policy func(*Client, *PreparedEvent) BrokerPolicy) *Broker {
 			return NewBroker(BrokerConfig{SubscriberBuffer: 1, OnSlowSubscriber: policy, ReplayStore: NewRingBuffer(1024)})
 		}
-		t.Run(pub.name+"/default-drop", func(t *testing.T) {
+		// With a store the default policy is Close: every slow subscriber is
+		// closed by the first publish that finds its queue full, and nothing is
+		// dropped. The Drop that this subtest asserted before the default changed
+		// is asserted by callback-drop, with the callback that keeps it.
+		t.Run(pub.name+"/default-close", func(t *testing.T) {
 			b := newBroker(nil)
 			defer b.Close()
 			defer subscribeGatedSlow(t, b, subs)()
 			for range extra {
 				pub.do(b)
 			}
-			if got := b.DroppedEvents(); got != subs*extra {
-				t.Fatalf("DroppedEvents %d, want %d", got, subs*extra)
-			}
-			if b.RemovedSubscribers() != 0 || b.ClosedSubscribers() != 0 || b.SubscriberCount() != subs {
-				t.Fatalf("removed %d closed %d subscribers %d, want 0 0 %d", b.RemovedSubscribers(), b.ClosedSubscribers(), b.SubscriberCount(), subs)
+			if b.ClosedSubscribers() != subs || b.RemovedSubscribers() != 0 || b.DroppedEvents() != 0 || b.SubscriberCount() != 0 {
+				t.Fatalf("closed %d removed %d dropped %d registered %d, want %d 0 0 0", b.ClosedSubscribers(), b.RemovedSubscribers(), b.DroppedEvents(), b.SubscriberCount(), subs)
 			}
 		})
 		t.Run(pub.name+"/callback-drop", func(t *testing.T) {
