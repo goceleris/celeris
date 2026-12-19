@@ -18,9 +18,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris"
 	pg "github.com/goceleris/celeris/driver/postgres"
+	celerisengine "github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/probe"
 )
 
 // The database/sql Connector opened WithEngine, called from a handler that runs
@@ -107,29 +112,115 @@ func cseDSN(t *testing.T) string {
 	return dsn
 }
 
-// cseStart starts srv in the background and waits until it listens (and, for a
-// native engine, until its event loops are visible to drivers). A start error
-// that names io_uring skips the test: the kernel or the container lacks it.
-func cseStart(t *testing.T, srv *celeris.Server, wantProvider bool) string {
+// startRetryWindow is how long cseStart retries a Start that failed for want of
+// RLIMIT_MEMLOCK (the rule is in start_retry_888_linux_test.go, classifyStart).
+const startRetryWindow = 10 * time.Second
+
+// ioUringExists reports whether io_uring exists on this host: a raw
+// io_uring_setup answers ENOMEM (it exists, and is short of memory), or the
+// probe finds a tier of High or better with provided buffers (it works).
+func ioUringExists(tb testing.TB) bool {
+	if ioUringSetupErrno() == unix.ENOMEM {
+		return true
+	}
+	return probeIOUring(tb)
+}
+
+// probeIOUring probes the kernel's io_uring support as middleware/websocket's
+// probeIOUring does: with CELERIS_REQUIRE_IOURING_WORKERS=1 a probe that finds no
+// usable ring is retried for up to 10 s, because the probe's own ring can fail
+// with ENOMEM against RLIMIT_MEMLOCK while the rings of engines stopped moments
+// ago, or of another test binary of the same user, are still charged. Without it
+// a flaky probe would make the helper skip a cell where io_uring works.
+func probeIOUring(tb testing.TB) bool {
+	usable := func() bool {
+		p := probe.Probe()
+		return p.IOUringTier >= celerisengine.High && p.ProvidedBuffers
+	}
+	ok := usable()
+	if os.Getenv("CELERIS_REQUIRE_IOURING_WORKERS") != "1" {
+		return ok
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for round := 1; !ok && time.Now().Before(deadline); round++ {
+		tb.Logf("probeIOUring: retry round %d, no usable io_uring ring yet", round)
+		time.Sleep(10 * time.Millisecond)
+		ok = usable()
+	}
+	return ok
+}
+
+// ioUringSetupErrno makes one io_uring_setup call and returns its errno, 0 when
+// it worked (the ring is closed again).
+func ioUringSetupErrno() unix.Errno {
+	var params [120]byte // sizeof(struct io_uring_params)
+	fd, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP, 4, uintptr(unsafe.Pointer(&params[0])), 0)
+	if errno == 0 {
+		_ = unix.Close(int(fd))
+	}
+	return errno
+}
+
+// cseStart starts the server that build makes in the background and waits until
+// it listens (and, for a native engine, until its event loops are visible to
+// drivers). build is called once per try and returns the new server and a discard
+// function for what it bound to that server before Start (a DB, connections), or
+// nil: after a failed Start discard runs and the next try builds everything
+// again, so no server or DB is reused after a failed Start. A Start that fails is
+// classified (classifyStart): it is retried inside startRetryWindow, skips the
+// test where io_uring does not exist, and fails it otherwise.
+func cseStart(t *testing.T, build func() (*celeris.Server, func()), wantProvider bool) (*celeris.Server, string) {
+	t.Helper()
+	began := time.Now()
+	deadline := began.Add(startRetryWindow)
+	for retries := 0; ; retries++ {
+		srv, discard := build()
+		addr, err := cseStartTry(t, srv, wantProvider)
+		if err == nil {
+			if retries > 0 {
+				t.Logf("cseStart: started after %d retries in %v", retries, time.Since(began).Round(time.Millisecond))
+			}
+			return srv, addr
+		}
+		if discard != nil {
+			discard()
+		}
+		switch classifyStart(err.Error(), func() bool { return ioUringExists(t) }, time.Now().Before(deadline)) {
+		case startRetry:
+			if retries == 0 {
+				t.Logf("cseStart: retrying a Start that failed: %v", err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		case startSkip:
+			t.Skipf("io_uring is not available here (%v); the cell needs it", err)
+		default:
+			t.Fatalf("server start (after %d retries): %v", retries, err)
+		}
+	}
+}
+
+// cseStartTry is one attempt of cseStart: it returns Start's error, or the
+// address once the server listens.
+func cseStartTry(t *testing.T, srv *celeris.Server, wantProvider bool) (string, error) {
 	t.Helper()
 	startErr := make(chan error, 1)
 	go func() { startErr <- srv.Start() }()
 	for i := 0; i < 500; i++ {
 		select {
 		case err := <-startErr:
-			if err != nil && strings.Contains(strings.ToLower(err.Error()), "io_uring") {
-				t.Skipf("io_uring is not available here (%v); the cell needs it", err)
+			if err == nil {
+				err = errors.New("Start returned before the server listened")
 			}
-			t.Fatalf("server start: %v", err)
+			return "", err
 		default:
 		}
 		if a := srv.Addr(); a != nil && (!wantProvider || srv.EventLoopProvider() != nil) {
-			return a.String()
+			return a.String(), nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the server never listened")
-	return ""
+	return "", nil
 }
 
 func TestConnectorStartedEngine(t *testing.T) {
@@ -254,14 +345,26 @@ func runCSECell(t *testing.T, dsn string, c cseCell) {
 	if c.adaptStart != "" {
 		t.Setenv("CELERIS_ADAPTIVE_START", c.adaptStart)
 	}
-	srv := celeris.New(celeris.Config{Engine: c.engine, Addr: "127.0.0.1:0", Workers: 2, AsyncHandlers: c.handler == "async-config"})
-
 	// The handler reads the query through a pointer set once the DB is built, which for
 	// a started server is after the handlers can run: the race detector sees no
 	// ordering through the network.
 	var qp atomic.Pointer[cseQuery]
 	var closeDB func()
-	build := func() {
+	// newServer makes a server with its route; cseStart calls it once per try.
+	newServer := func() *celeris.Server {
+		srv := celeris.New(celeris.Config{Engine: c.engine, Addr: "127.0.0.1:0", Workers: 2, AsyncHandlers: c.handler == "async-config"})
+		route := srv.GET("/q", func(ctx *celeris.Context) error {
+			if err := (*qp.Load())(ctx.Context(), c.nested); err != nil {
+				return ctx.String(500, "err: %v", err)
+			}
+			return ctx.String(200, "ok")
+		})
+		if c.handler == "async-route" {
+			route.Async()
+		}
+		return srv
+	}
+	build := func(srv *celeris.Server) {
 		var q cseQuery
 		switch c.kind {
 		case "pool":
@@ -287,29 +390,24 @@ func runCSECell(t *testing.T, dsn string, c cseCell) {
 		}
 		qp.Store(&q)
 	}
-	route := srv.GET("/q", func(ctx *celeris.Context) error {
-		if err := (*qp.Load())(ctx.Context(), c.nested); err != nil {
-			return ctx.String(500, "err: %v", err)
-		}
-		return ctx.String(200, "ok")
-	})
-	if c.handler == "async-route" {
-		route.Async()
-	}
+	var srv *celeris.Server
 	var addr string
 	if c.started {
-		addr = cseStart(t, srv, c.engine != celeris.Std)
-		build()
+		srv, addr = cseStart(t, func() (*celeris.Server, func()) { return newServer(), nil }, c.engine != celeris.Std)
+		build(srv)
 	} else {
-		build()
-		// A connection dialled before Start stays on the driver's own loop.
-		pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		err := (*qp.Load())(pctx, false)
-		cancel()
-		if err != nil {
-			t.Fatalf("query before Start: %v", err)
-		}
-		addr = cseStart(t, srv, false)
+		srv, addr = cseStart(t, func() (*celeris.Server, func()) {
+			srv := newServer()
+			build(srv)
+			// A connection dialled before Start stays on the driver's own loop.
+			pctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			err := (*qp.Load())(pctx, false)
+			cancel()
+			if err != nil {
+				t.Fatalf("query before Start: %v", err)
+			}
+			return srv, func() { closeDB() }
+		}, false)
 	}
 
 	total := 120
@@ -397,53 +495,60 @@ func TestConnectorDialledBeforeStart(t *testing.T) {
 			if testing.Short() && e.et == celeris.IOUring {
 				t.Skip("short mode")
 			}
-			srv := celeris.New(celeris.Config{Engine: e.et, Addr: "127.0.0.1:0", Workers: 2})
-			cn, err := pg.NewConnector(dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
 			const pre = 4
-			db := sql.OpenDB(cn.WithStreaming().WithEngine(srv))
-			db.SetMaxOpenConns(pre)
-			db.SetMaxIdleConns(pre)
-
-			// Open `pre` connections at once, before Start.
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			conns := make([]*sql.Conn, pre)
-			prePIDs := map[int]bool{}
-			for i := range conns {
-				c, err := db.Conn(ctx)
-				if err != nil {
-					t.Fatalf("connection %d before Start: %v", i, err)
-				}
-				conns[i] = c
-				var pid int
-				if err := c.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-					t.Fatal(err)
-				}
-				prePIDs[pid] = true
-			}
-			for _, c := range conns {
-				_ = c.Close()
-			}
-			if len(prePIDs) != pre {
-				t.Fatalf("expected %d distinct backends before Start, got %d", pre, len(prePIDs))
-			}
-
 			var mu sync.Mutex
 			seen := map[int]bool{}
-			srv.GET("/q", func(c *celeris.Context) error {
-				var pid int
-				if err := db.QueryRowContext(c.Context(), "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-					return c.String(500, "err: %v", err)
+			var db *sql.DB
+			prePIDs := map[int]bool{}
+			// Everything bound to the server is made per try (cseStart): the
+			// DB, its connections opened before Start, and the route.
+			srv, addr := cseStart(t, func() (*celeris.Server, func()) {
+				srv := celeris.New(celeris.Config{Engine: e.et, Addr: "127.0.0.1:0", Workers: 2})
+				cn, err := pg.NewConnector(dsn)
+				if err != nil {
+					t.Fatal(err)
 				}
-				mu.Lock()
-				seen[pid] = true
-				mu.Unlock()
-				return c.String(200, "%d", pid)
-			})
-			addr := cseStart(t, srv, e.et != celeris.Std)
+				try := sql.OpenDB(cn.WithStreaming().WithEngine(srv))
+				try.SetMaxOpenConns(pre)
+				try.SetMaxIdleConns(pre)
+
+				// Open `pre` connections at once, before Start.
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				conns := make([]*sql.Conn, pre)
+				pids := map[int]bool{}
+				for i := range conns {
+					c, err := try.Conn(ctx)
+					if err != nil {
+						t.Fatalf("connection %d before Start: %v", i, err)
+					}
+					conns[i] = c
+					var pid int
+					if err := c.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+						t.Fatal(err)
+					}
+					pids[pid] = true
+				}
+				for _, c := range conns {
+					_ = c.Close()
+				}
+				if len(pids) != pre {
+					t.Fatalf("expected %d distinct backends before Start, got %d", pre, len(pids))
+				}
+				db, prePIDs = try, pids
+
+				srv.GET("/q", func(c *celeris.Context) error {
+					var pid int
+					if err := try.QueryRowContext(c.Context(), "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+						return c.String(500, "err: %v", err)
+					}
+					mu.Lock()
+					seen[pid] = true
+					mu.Unlock()
+					return c.String(200, "%d", pid)
+				})
+				return srv, func() { _ = try.Close() }
+			}, e.et != celeris.Std)
 
 			const total = 200
 			var done, bad atomic.Int64
@@ -531,17 +636,27 @@ func TestConnectorResultCapPerMode(t *testing.T) {
 	}
 	for _, mode := range []string{"default", "no-engine", "unstarted", "started"} {
 		t.Run(mode, func(t *testing.T) {
-			srv := celeris.New(celeris.Config{Engine: celeris.Epoll, Addr: "127.0.0.1:0", Workers: 2})
-			srv.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
+			var db *sql.DB
+			// The "unstarted" DB is bound to the server before Start, so it is
+			// made per try (cseStart) and discarded after a failed Start.
+			srv, _ := cseStart(t, func() (*celeris.Server, func()) {
+				srv := celeris.New(celeris.Config{Engine: celeris.Epoll, Addr: "127.0.0.1:0", Workers: 2})
+				srv.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
+				if mode != "unstarted" {
+					return srv, nil
+				}
+				cn, err := pg.NewConnector(dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				try := sql.OpenDB(cn.WithStreaming().WithEngine(srv))
+				db = try
+				return srv, func() { _ = try.Close() }
+			}, true)
 			cn, err := pg.NewConnector(dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var db *sql.DB
-			if mode == "unstarted" {
-				db = sql.OpenDB(cn.WithStreaming().WithEngine(srv))
-			}
-			cseStart(t, srv, true)
 			switch mode {
 			case "started":
 				db = sql.OpenDB(cn.WithStreaming().WithEngine(srv))
@@ -597,9 +712,11 @@ func TestConnectorAfterServerShutdown(t *testing.T) {
 	}{{"epoll", celeris.Epoll}, {"adaptive", celeris.Adaptive}} {
 		et := e.et
 		t.Run(e.name, func(t *testing.T) {
-			srv := celeris.New(celeris.Config{Engine: et, Addr: "127.0.0.1:0", Workers: 2})
-			srv.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
-			cseStart(t, srv, true)
+			srv, _ := cseStart(t, func() (*celeris.Server, func()) {
+				srv := celeris.New(celeris.Config{Engine: et, Addr: "127.0.0.1:0", Workers: 2})
+				srv.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
+				return srv, nil
+			}, true)
 			cn, err := pg.NewConnector(dsn)
 			if err != nil {
 				t.Fatal(err)
@@ -636,9 +753,11 @@ func TestConnectorStartedServerKeepsTheCapThroughTheChain(t *testing.T) {
 	const capBytes = 8 << 20
 	for _, order := range []string{"streaming-then-cap", "cap-then-streaming"} {
 		t.Run(order, func(t *testing.T) {
-			srv := celeris.New(celeris.Config{Engine: celeris.Epoll, Addr: "127.0.0.1:0", Workers: 2})
-			srv.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
-			cseStart(t, srv, true)
+			srv, _ := cseStart(t, func() (*celeris.Server, func()) {
+				srv := celeris.New(celeris.Config{Engine: celeris.Epoll, Addr: "127.0.0.1:0", Workers: 2})
+				srv.GET("/", func(c *celeris.Context) error { return c.String(200, "ok") })
+				return srv, nil
+			}, true)
 			cn, err := pg.NewConnector(dsn)
 			if err != nil {
 				t.Fatal(err)

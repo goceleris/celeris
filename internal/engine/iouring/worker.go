@@ -113,6 +113,11 @@ const envPbufCount = "CELERIS_IOURING_PBUF_COUNT"
 // the feature is incomplete (celeris#541) and the default single-shot recv
 // omits IOSQE_FIXED_FILE, so enabling it makes connections read from
 // unrelated descriptors.
+//
+// A stated limit (celeris#884 item 69, gap 3): a fixed-file connection has no
+// tcp_info sample, so the stall bound of a detached connection (a WebSocket or
+// an SSE stream whose peer takes nothing for WriteTimeout) counts only a
+// completed send as progress, and no test drives such a connection.
 const envFixedFiles = "CELERIS_IOURING_FIXED_FILES"
 
 // fixedFilesEnabled reports whether the registered-file path should actually
