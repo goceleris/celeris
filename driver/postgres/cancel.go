@@ -160,6 +160,39 @@ func setCtxReadDeadline(tcp *net.TCPConn, t time.Time) {
 	_ = tcp.SetReadDeadline(t)
 }
 
+// rollingReadDeadline selects how a direct conn's read wakes on the end of a
+// statement's context. True: the rolling read deadline of prepareRead (now +
+// ctxWatchBound before every statement's read) and the watch armed only once a read
+// has timed out on it (watchPastBound). False: the context's own deadline is put on
+// the socket once, and the watch is armed, when the statement starts (prepareRead),
+// and no rolling deadline exists.
+//
+// It is true wherever driveDirect peeks at the socket without the poller (a
+// non-blocking recvfrom with MSG_DONTWAIT before every blocking read, conn_unix.go
+// sets tcpFd), because that peek finds a reset that a read timing out on the rolling
+// deadline can leave behind. It is false where there is no peek (conn_other.go, tag
+// !unix, Windows): there a read that timed out on the rolling deadline when the reply
+// and the reset arrived within its last instants left the Go net poller without the
+// reset (the socket stays ESTABLISHED), and a call under a context that never ends
+// waited for ever (#1673). A plain var so that the tests exercise both modes on
+// any platform.
+var rollingReadDeadline = true
+
+// rolling reports whether this conn takes the rolling read deadline: the mode of
+// the platform (rollingReadDeadline) and a conn whose raw socket handle was read, so
+// that driveDirect's MSG_DONTWAIT peek runs (tcpFd > 0). A conn on a platform with
+// the peek whose handle could not be read (SyscallConn failed: tcpFd is 0) has no
+// peek either, and takes the mode without the rolling deadline too. On Windows tcpFd
+// is always 0, so there the answer is false whatever the variable says.
+func (c *pgConn) rolling() bool {
+	return rollingReadDeadline && (c.tcpFd > 0 || testRollingWithoutPeek.Load())
+}
+
+// testRollingWithoutPeek lets the tests that pin the rolling mode (withRolling) run on
+// a platform that has no MSG_DONTWAIT peek (Windows: tcpFd is always 0): there rolling()
+// would be false whatever rollingReadDeadline says. It is false in production.
+var testRollingWithoutPeek atomic.Bool
+
 // ctxWatchBound is how long a direct-mode statement may wait before its context is
 // watched. A statement that gets its reply inside half of it never arms anything
 // (no context.AfterFunc, no per-statement socket deadline); one that waits longer
@@ -306,12 +339,31 @@ func (c *pgConn) armCtxWatch(ctx context.Context) bool {
 //     statement that gets its reply in under half the bound never reaches it.
 //
 // A read that times out on the rolling deadline is handled by watchPastBound.
+//
+// With rolling() false none of this applies: after the Background case
+// the context's own deadline (none for a stdlib timer context, whose Done closes at
+// its deadline) and the watch are put in place at once, as watchPastBound does.
 func (c *pgConn) prepareRead(ctx context.Context, dl time.Time, hasDL bool) {
 	w := &c.cw
 	if ctx == context.Background() {
 		if w.rollOn {
 			c.setCtxDeadline(time.Time{})
 		}
+		return
+	}
+	if !c.rolling() {
+		// No rolling deadline: do at the start of the statement what watchPastBound
+		// does after a first timeout, except the clear (nothing is on the socket: a
+		// statement leaves none behind, and rollOn is false unless a test changed the
+		// mode between two statements, which the clear below ends).
+		if w.rollOn {
+			c.setCtxDeadline(time.Time{})
+		}
+		if hasDL && !endsAtItsDeadline(ctx) {
+			c.setCtxDeadline(dl)
+			w.deadlineSet = true
+		}
+		c.armCtxWatch(ctx)
 		return
 	}
 	now := time.Now()
