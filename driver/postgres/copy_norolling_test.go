@@ -71,7 +71,7 @@ func copyCall(ctx context.Context, p *Pool, dir string) error {
 
 // copyWithin runs copyCall and fails the test, with every stack, if it does not
 // return within d.
-func copyWithin(t *testing.T, ctx context.Context, p *Pool, dir string, d time.Duration) error {
+func copyWithin(ctx context.Context, t *testing.T, p *Pool, dir string, d time.Duration) error {
 	t.Helper()
 	errc := make(chan error, 1)
 	go func() { errc <- copyCall(ctx, p, dir) }()
@@ -127,7 +127,7 @@ func TestCopyDirectReaderGetsTheResetNoRollingAndRolling(t *testing.T) {
 			} {
 				for _, dir := range []string{"to", "from"} {
 					for i := range 40 {
-						err := copyWithin(t, tc.ctx, p, dir, 3*time.Second)
+						err := copyWithin(tc.ctx, t, p, dir, 3*time.Second)
 						if err == nil || !errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 							t.Fatalf("%s COPY %s, iteration %d: got %v, want a connection-loss error (ErrClosed)", tc.name, dir, i, err)
 						}
@@ -224,7 +224,7 @@ func TestCopyDirectReaderSetsNoDeadlineWhileItWaitsNoRolling(t *testing.T) {
 						defer cancel()
 					}
 					got := deadlineLog(t)
-					if err := copyWithin(t, ctx, p, dir, 5*time.Second); err != nil {
+					if err := copyWithin(ctx, t, p, dir, 5*time.Second); err != nil {
 						t.Fatalf("COPY %s: %v", dir, err)
 					}
 					n := len(got())
@@ -253,7 +253,7 @@ func TestCopyDirectContextEndsNoRolling(t *testing.T) {
 				defer cancel()
 				got := deadlineLog(t)
 				start := time.Now()
-				err := copyWithin(t, ctx, p, "from", 3*time.Second)
+				err := copyWithin(ctx, t, p, "from", 3*time.Second)
 				want := context.DeadlineExceeded
 				if kind == "cancel" {
 					want = context.Canceled

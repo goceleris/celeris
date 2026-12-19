@@ -1,3 +1,5 @@
+//go:build unix
+
 package postgres
 
 import (
@@ -10,7 +12,8 @@ import (
 // platform (cancel.go, pgConn.rolling): a conn whose raw socket handle could not be
 // read (tcpFd == 0) has no peek and takes the mode without the rolling deadline,
 // whatever rollingReadDeadline says. These tests force the platform's variable to
-// true and the conn's tcpFd to 0 on a platform that has the handle (unix).
+// true and the conn's tcpFd to 0. The file is built on unix only: Windows has no handle,
+// so there is nothing to compare there (a skip would be a CI failure, not coverage).
 
 // zeroTCPFd makes the conn p holds (it dials one, then keeps it: the pool has a
 // single slot) one whose handle could not be read, or leaves it as dialed.
@@ -22,9 +25,8 @@ func zeroTCPFd(t *testing.T, p *Pool, zero bool) {
 		t.Fatal(err)
 	}
 	if !zero && c.tcpFd == 0 {
-		// A platform without the peek (Windows): there is nothing to compare with.
 		p.release(c)
-		t.Skip("the platform has no handle for the MSG_DONTWAIT peek (tcpFd is always 0)")
+		t.Fatal("a conn dialed on unix has no raw socket handle (tcpFd 0): the peek is missing")
 	}
 	if zero {
 		c.tcpFd = 0
@@ -40,9 +42,6 @@ func zeroTCPFd(t *testing.T, p *Pool, zero bool) {
 // and a conn with its handle rolls (it sets the rolling deadline, and arms nothing
 // for a quick statement).
 func TestRollingReadDeadlineNeedsTheConnsTCPFdNoRolling(t *testing.T) {
-	if !platformHasPeek {
-		t.Skip("the platform has no MSG_DONTWAIT peek: tcpFd is always 0 and there is nothing to compare")
-	}
 	for _, zero := range []bool{true, false} {
 		name := "tcpFd>0"
 		if zero {
@@ -88,9 +87,6 @@ func TestRollingReadDeadlineNeedsTheConnsTCPFdNoRolling(t *testing.T) {
 // The COPY reader of a conn with tcpFd 0 sets no deadline either, with the variable
 // true: its 50 ms loop is the conn's rolling mode, and this one does not roll.
 func TestCopyDirectReaderNeedsTheConnsTCPFdNoRolling(t *testing.T) {
-	if !platformHasPeek {
-		t.Skip("the platform has no MSG_DONTWAIT peek: tcpFd is always 0 and there is nothing to compare")
-	}
 	const wait = 260 * time.Millisecond
 	for _, zero := range []bool{true, false} {
 		name := "tcpFd>0"
@@ -102,7 +98,7 @@ func TestCopyDirectReaderNeedsTheConnsTCPFdNoRolling(t *testing.T) {
 			p := openDirectPoolCapped(t, slowCopyServer(t, wait, false))
 			zeroTCPFd(t, p, zero)
 			got := deadlineLog(t)
-			if err := copyWithin(t, context.Background(), p, "to", 5*time.Second); err != nil {
+			if err := copyWithin(context.Background(), t, p, "to", 5*time.Second); err != nil {
 				t.Fatalf("COPY to: %v", err)
 			}
 			n := len(got())

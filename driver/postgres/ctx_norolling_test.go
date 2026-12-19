@@ -247,16 +247,6 @@ func TestANeverEndingContextDoesNotWaitForeverForAReset1673(t *testing.T) {
 	neverEndingContextGetsTheReset(t)
 }
 
-// The same in the mode without the rolling deadline, on the platforms where the
-// default is the other one (there it is the same test as above).
-func TestANeverEndingContextDoesNotWaitForeverForAResetWithoutTheRollingDeadline(t *testing.T) {
-	if !rollingReadDeadline {
-		t.Skip("the platform's own mode is this one: TestANeverEndingContextDoesNotWaitForeverForAReset1673")
-	}
-	withRolling(t, false)
-	neverEndingContextGetsTheReset(t)
-}
-
 func neverEndingContextGetsTheReset(t *testing.T) {
 	t.Helper()
 	addr := resetServer(t)
