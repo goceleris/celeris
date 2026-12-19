@@ -409,9 +409,9 @@ type Config struct {
 	// nothing until it has read enough for its kernel to reopen its TCP receive
 	// window, so one that keeps reading in smaller pieces is closed like one
 	// that has stopped. A connection with nothing queued is not closed. There is no
-	// minimum rate. An HTTP/2 stream whose client lets its flow-control window
-	// run out is bounded by the minimum rate described below. -1 sets no such
-	// bound. Once the clock runs, the close comes between about 3/4
+	// minimum rate. WriteTimeout -1 sets no stall bound at all. An HTTP/2 stream
+	// whose client lets its flow-control window run out is bounded by the
+	// minimum rate described below. Once the clock runs, the close comes between about 3/4
 	// and 5/4 of WriteTimeout after the peer last acknowledged a byte (its progress
 	// is sampled every quarter of WriteTimeout; on io_uring a send completion
 	// that took bytes restarts the clock at once), plus the engine's sweep interval (25 ms on

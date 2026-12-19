@@ -71,7 +71,7 @@ func staleRecv(fd int, gen uint32, res int32) *completionEntry {
 // bytes. The CQE is stale (the slot is empty), its identity was registered by
 // the hand-off, so it must count as Transplanted — and as nothing else. The
 // CQE is terminal and the identity owes exactly one op, so
-// noteStaleTerminalOp retires the identity on this very CQE: the count must
+// retireStaleTerminalOp retires the identity on this very CQE: the count must
 // be taken before that, or it reads Unattributed.
 func TestStaleRecvDataCountsATransplantedConn(t *testing.T) {
 	fd, other := socketPairFDs(t)
