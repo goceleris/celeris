@@ -79,7 +79,8 @@ Security-relevant changes:
   A reconnecting client is caught up from the store, and the events
   published meanwhile are read from the store too, not queued, so the policy does
   not apply to the catch-up, except to a catch-up that cannot go live. After 32
-  reads of the store past the backlog the policy runs. If the queue overflows
+  reads of the store past the backlog, plus as many reads as the backlog took,
+  the policy runs. If the queue overflows
   in the last read (the tail), the first seven times the subscriber goes back to
   the store, and the eighth time in a row the policy runs: `Close` by default, or
   the callback's answer. Per-client
