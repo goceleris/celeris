@@ -193,7 +193,10 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // most 2 ms of waiting, plus the platform's timer latency: a read waits at most
 // that long before the watch of the context is armed. A statement that
 // finishes in that window returns its result (a result that arrived is a
-// result). A deadline is not delayed: it is noticed at the deadline.
+// result). A deadline is not delayed: it is noticed at the deadline. On a
+// platform without a non-blocking peek of the socket (Windows) the watch is
+// armed when the statement starts and the 2 ms wait does not exist: a cancel
+// is noticed at once.
 //
 // Once the context has ended, the driver sends the cancel request on a
 // connection of its own and waits for the server to close it (dial, write and
