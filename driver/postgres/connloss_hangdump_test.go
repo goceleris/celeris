@@ -256,9 +256,6 @@ type hangOutcome struct {
 // received no reset.
 func (w *hangWatch) settle(err error, failed bool) hangOutcome {
 	o := hangOutcome{fired: w.fired}
-	if w.fired2 {
-		o.late = w.late
-	}
 	if w.fired || failed {
 		o.ret = w.take()
 	}
@@ -266,7 +263,11 @@ func (w *hangWatch) settle(err error, failed bool) hangOutcome {
 		<-w.done
 	}
 	if w.fired2 {
+		// The second timer function writes w.late before it closes done2: the copy
+		// is read after the wait (a copy before it raced with the netstat the
+		// function was still running when the call returned, and was empty).
 		<-w.done2
+		o.late = w.late
 	}
 	if w.rst && w.fired && errors.Is(err, context.DeadlineExceeded) {
 		o.repaired, w.why = hangDecide(w.mid, w.listen)
