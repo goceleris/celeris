@@ -391,11 +391,11 @@ type Config struct {
 	//
 	// A detached stream (see [Context.Detach]; the SSE middleware detaches)
 	// is not cut at ReadTimeout or WriteTimeout as a whole on any engine, so
-	// an SSE stream stays open for as long as its client keeps reading,
+	// an SSE stream stays open for as long as its client reads as data arrives,
 	// without setting WriteTimeout to -1. The native engines (epoll, io_uring,
 	// adaptive) apply ReadTimeout and IdleTimeout to a detached connection
 	// not at all, and WriteTimeout as "no progress for WriteTimeout": a
-	// detached connection with bytes queued for its peer, which takes none of
+	// detached connection with bytes queued for its peer, which acknowledges none of
 	// them for WriteTimeout, is closed (the stream's context ends and its
 	// OnDisconnect runs), whatever the middleware's idle deadline or the last
 	// read of the connection. "Queued" means bytes the engine holds because
@@ -403,12 +403,16 @@ type Config struct {
 	// takes is not queued, so a client that reads nothing is first noticed
 	// when that buffer is full, and the buffer grows on its own up to the
 	// maximum of net.ipv4.tcp_wmem (4 MiB by default); [Config.SocketSendBuf]
-	// fixes its size. A peer that reads, however slowly, and a
-	// connection with nothing queued are not closed (there is no minimum
-	// rate; an HTTP/2 stream whose client lets its flow-control window run out
-	// is bounded by the minimum rate described below); -1 sets no such bound. Once the
-	// clock runs, the close comes between about 3/4
-	// and 5/4 of WriteTimeout after the peer last took a byte (its progress
+	// fixes its size. The bound watches what the peer's TCP stack
+	// acknowledges, not what the peer reads. A peer that reads as data arrives
+	// is not closed. A peer whose receive buffer has filled acknowledges
+	// nothing until it has read enough for its kernel to reopen its TCP receive
+	// window, so one that keeps reading in smaller pieces is closed like one
+	// that has stopped. A connection with nothing queued is not closed. There is no
+	// minimum rate. An HTTP/2 stream whose client lets its flow-control window
+	// run out is bounded by the minimum rate described below. -1 sets no such
+	// bound. Once the clock runs, the close comes between about 3/4
+	// and 5/4 of WriteTimeout after the peer last acknowledged a byte (its progress
 	// is sampled every quarter of WriteTimeout; on io_uring a send completion
 	// that took bytes restarts the clock at once), plus the engine's sweep interval (25 ms on
 	// epoll, up to 2 s on io_uring; a WriteTimeout shorter than that can
@@ -593,10 +597,13 @@ type Config struct {
 	// max(5s, WriteTimeout) (io_uring), and for 5 s on either when WriteTimeout
 	// is -1. A byte taken is a flush or send completion that moved the
 	// response, or bytes the client acknowledged (tcp_info, sampled about every
-	// quarter of that bound), so a client that reads steadily, however slowly,
-	// is not cut, and holds the connection and the unsent response for as long
-	// as it does. Each byte taken restarts that clock: there is no absolute
-	// limit on such a connection.
+	// quarter of that bound). Both signs follow the client's TCP stack, not what
+	// the client reads. A client that reads as data arrives is not cut, and
+	// holds the connection and the unsent response for as long as it does. A
+	// client whose receive buffer has filled acknowledges nothing until it has
+	// read enough for its kernel to reopen its TCP receive window, so one that
+	// reads in smaller pieces is cut like one that has stopped. Each byte taken
+	// restarts that clock: there is no absolute limit on such a connection.
 	//
 	// With -1, an HTTP/2 response that has to wait for the client's
 	// flow-control window has no deadline either on epoll, io_uring and
@@ -625,7 +632,9 @@ type Config struct {
 	// (PING and SETTINGS acknowledgements, WINDOW_UPDATEs) the server sent it, as a
 	// client that has stopped reading and one that pings faster than its round
 	// trip leave it; so is one that has acknowledged nothing at all. A client that
-	// reads, however slowly, acknowledges more. Where the bytes the peer has
+	// reads as data arrives acknowledges more. One whose receive buffer has
+	// filled acknowledges nothing until it has read enough for its kernel to
+	// reopen its TCP receive window. Where the bytes the peer has
 	// acknowledged cannot be read (a host whose TCP stack does not report them, a
 	// failed getsockopt) the period is always extended. A frame for a stream the server reset moves the period only for a
 	// request that expired at ReadTimeout, for the 2 x ReadTimeout its late DATA may

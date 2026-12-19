@@ -1272,8 +1272,11 @@ func (s *H2State) NextDeadline(now int64) int64 {
 // at the pace of its round trip, and that must not count as taking the response.
 // A client that has stopped reading (a closed window) acknowledges nothing, one
 // that pings faster than its round trip acknowledges about what it is sent, and
-// neither is closed later than a few periods; a reader that is slow but reading
-// acknowledges its bytes at every period and is never cut. The bytes held are not
+// neither is closed later than a few periods; a reader that reads as data arrives
+// acknowledges its bytes at every period and is never cut. A client whose receive
+// buffer has filled acknowledges nothing until it has read enough for its kernel
+// to reopen its TCP receive window, so one that reads in smaller pieces is cut
+// like one that has stopped. The bytes held are not
 // the measure: on io_uring the SEND in flight and the kernel's queue hold the same
 // bytes, and the count went up while the client read (celeris#889, review r5).
 // Any stream activity clears the baseline.
