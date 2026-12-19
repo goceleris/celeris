@@ -24,8 +24,8 @@
 // events are published while it catches up (they are read from the store, not
 // queued for it, so the slow-subscriber policy does not apply to the catch-up,
 // except to a catch-up that cannot go live: 32 reads of the store past the
-// backlog, or a queue that overflows eight times in a row in its last read, go
-// to the policy, which closes the client by default, and the client's reconnect
+// backlog (and past as many reads as the backlog took), or a queue that
+// overflows eight times in a row in its last read, go to the policy, which closes the client by default, and the client's reconnect
 // is caught up again; while the publish rate times the store's read time stays
 // above SubscriberBuffer, each reconnect ends the same way).
 // After the client is live, a Broker with a store closes a slow subscriber by
