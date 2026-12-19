@@ -59,6 +59,15 @@ type BrokerConfig struct {
 	// [Broker.DroppedEvents]. websocket.HubConfig.OnSlowConn defaults to Close
 	// too, because a dropped WS frame would corrupt the message boundary.
 	//
+	// With a store the callback also runs for a subscriber that is being caught
+	// up, from the fourth time in a row that its queue overflows during the last
+	// read of the catch-up, with no going live between (see
+	// [BrokerConfig.ReplayStore], "Slow subscribers"). The first three
+	// overflows send the subscriber back to the catch-up and run no callback.
+	// After an answer of Close or Remove the callback has run once for that
+	// subscriber. After an answer of Drop it runs again for each later event
+	// that finds the queue full before the last read ends.
+	//
 	// On epoll, io_uring and Adaptive over HTTP/1.1 the callback now runs for a
 	// subscriber whose client is more than 4 MiB behind: the subscriber's drain
 	// waits for the client, so its queue fills (see [Broker]). Before, those
@@ -125,15 +134,22 @@ type BrokerConfig struct {
 	//     subscriber's queue, the slow-subscriber policy does not apply to it, and
 	//     however many events are published meanwhile, however long the client
 	//     takes, each recorded event after its id reaches it once and in order:
-	//     none missing, none twice. When a read has reached the head of the store
+	//     none missing, none twice, unless the last read of the catch-up
+	//     overflows four times in a row and the policy answers Drop (see "Slow
+	//     subscribers" below). When a read has reached the head of the store
 	//     and was short (fewer than 64 events), or nothing was recorded while it
 	//     ran, the subscriber goes live under the publish lock, noting the id of
 	//     the last event recorded (the fence): from then on the publishers enqueue
 	//     to it, and the drain reads the store once more, outside the lock, up to
 	//     the fence, and then goes on with the queue, which holds exactly what
-	//     follows the fence. Under the lock there is a compare and a flag, never a
-	//     store call. A client that takes events faster than they are recorded
-	//     reaches a short read after a number of reads that grows with the
+	//     follows the fence. If that queue fills during the last read, the
+	//     subscriber catches up again from the store; the fourth time in a row it
+	//     goes to the slow-subscriber policy instead (see "Slow subscribers"
+	//     below). A subscriber that is not closed, removed or dropped gets each
+	//     event once and in order. A policy answer of Drop is the exception: it
+	//     loses events (see "Slow subscribers" below). Under the lock there is a
+	//     compare and a flag, never a store call. A client that takes events
+	//     faster than they are recorded reaches a short read after a number of reads that grows with the
 	//     logarithm of its backlog, since each pass finds only what was recorded
 	//     during the last (measured: 2 to 8 reads, live within 10 ms, with
 	//     publishers at 5,000 to 100,000 events a second and a write of 50 us); one
@@ -208,14 +224,29 @@ type BrokerConfig struct {
 	// hole, so no reconnect recovers it, although it is in the store). The
 	// catch-up is not charged to [BrokerConfig.SubscriberBuffer], and no policy
 	// applies to it: neither Drop nor Close can lose an event that arrives
-	// during a catch-up, because the subscriber is not offered it. The catch-up
-	// ends with a last read of the store, up to the event recorded last when the
-	// subscriber went live, while the publishers already queue for it; if its
-	// queue fills then, nothing is dropped and no policy runs: the queue is
-	// discarded and the subscriber catches up again from the store, which holds
-	// what the queue held. A client slower than the publishers may stay in the
-	// catch-up for as long as that lasts, reading the store; that is not an
-	// error and is not counted. An event without an id ([Broker.PublishPrepared],
+	// during a catch-up, because the subscriber is not offered it. The one
+	// exception is the last read, described next.
+	//
+	// The catch-up ends with a last read of the store, up to the event recorded
+	// last when the subscriber went live (the tail). The publishers already queue
+	// for the subscriber then. If its queue fills during the tail, the first
+	// three times nothing is dropped and no policy runs. The queue is discarded
+	// and the subscriber catches up again from the store, which holds what the
+	// queue held. The fourth time in a row, with the subscriber not live in
+	// between, the slow-subscriber policy runs. With no callback that is Close:
+	// the client is closed and reconnects from the last id it received. With a
+	// callback it is the callback's answer. Remove ends the subscription. Drop
+	// keeps the subscriber and loses events. The event that did not fit is lost
+	// to it, and so is every later event that finds the queue full before the
+	// tail ends. Each is counted in [Broker.DroppedEvents]. The subscriber then
+	// goes live: it receives the events up to the fence, the events its queue
+	// held, and the events published after the loss, with a hole between the last
+	// two that a reconnect does not repair. Four overflows in a row bound the
+	// time a subscriber can read the store because the publishers outpace it: a
+	// subscriber that never goes live is a slow subscriber. The count is per
+	// subscriber. A client slower than the publishers may still stay in the
+	// catch-up before the tail, reading the store; that is not an error and is
+	// not counted. An event without an id ([Broker.PublishPrepared],
 	// a Publish whose Append failed) may be skipped for a client that is being
 	// caught up; one that is delivered is in order. A client whose cost per
 	// write is high keeps up during the catch-up, which writes 64 events at a
@@ -435,6 +466,12 @@ type brokerSubscriber struct {
 	rs *replayState
 }
 
+// catchUpTailOverflows is the number of consecutive tail overflows, with no
+// going live between them, at which the subscriber goes to the slow-subscriber
+// policy. The first catchUpTailOverflows-1 send it back to the catch-up; the
+// catchUpTailOverflows-th is the policy's.
+const catchUpTailOverflows = 4
+
 // replayState is what a subscriber of a Broker with a store carries. Every such
 // subscriber has one (the publishers read catchingUp and pending on all of them);
 // only a replaying one has a stopCh.
@@ -443,6 +480,18 @@ type replayState struct {
 	// store gave a first read: the drain first catches the client up from the
 	// store (catchUp), then reads the queue. Immutable after the subscriber is made.
 	replay bool
+
+	// tailOverflows counts the tail overflows of this catch-up since the
+	// subscriber was last live: the times a recorded publish found the queue
+	// full during a tail and sent the subscriber back to catching up (fanOut).
+	// At catchUpTailOverflows-1 the next one goes to the slow-subscriber policy
+	// instead, so the count stops there. It is written by fanOut under pubMu
+	// exclusive and reset by the drain, under pubMu shared, when the subscriber
+	// goes live (the catch-up has no tail, or endTail finds no overflow). A plain
+	// field: the live publish path never touches it. It sits in the padding
+	// after replay, the only padding in the record: the record stays 96 bytes
+	// and no other field moves.
+	tailOverflows uint8
 
 	// first and seen are the first read of the store, made by Subscribe: the
 	// events after the client's Last-Event-ID and the value of Broker.recorded
@@ -455,9 +504,10 @@ type replayState struct {
 	// drain has written everything the store holds and goes live. While it is
 	// set, recorded publishes skip the subscriber (their events are in the
 	// store, which the drain reads), so the replay never takes a slot of the
-	// live queue and the slow-subscriber policy does not apply to it. It is
-	// set before the subscriber is registered and cleared only under
-	// pubMu.RLock, which excludes the publishers that read it.
+	// live queue and the slow-subscriber policy does not apply to it (it
+	// applies in the tail, see inTail). It is set before the subscriber is
+	// registered and cleared only under pubMu.RLock, which excludes the
+	// publishers that read it.
 	catchingUp atomic.Bool
 
 	// stopped is set, and stopCh closed, when a replaying subscriber is removed
@@ -478,7 +528,9 @@ type replayState struct {
 	// live with a fence ahead of its cursor: the drain still reads the store up
 	// to the fence (readToFence) while the publishers queue for it. A recorded
 	// publish that finds its queue full then neither drops the event nor runs
-	// the policy: it sets catchingUp again (fanOut, under pubMu), and the drain,
+	// the policy, the first catchUpTailOverflows-1 times in a row (the next one
+	// runs the policy, see tailOverflows): it sets catchingUp again (fanOut,
+	// under pubMu), and the drain,
 	// once at the fence, discards the queue and catches up from the fence
 	// (endTail). Set and cleared by the drain under pubMu shared (cleared after
 	// endTail's barrier once catchingUp is set again); read by the publishers
@@ -577,9 +629,10 @@ func NewBroker(cfg BrokerConfig) *Broker {
 // duplicate however many events are published while it is written, and the
 // live events that arrive meanwhile are not queued for c (they are in the
 // store, which the catch-up reads), so the slow-subscriber policy does not
-// apply to the catch-up (the last read of the catch-up, while the publishers
-// already queue for c, included: if the queue fills then, c is caught up again
-// from the store). What holds after c is live is the policy as for any
+// apply to the catch-up. The last read of the catch-up, while the publishers
+// already queue for c, is the exception: if the queue fills then, c is caught
+// up again from the store, and the fourth time in a row the policy runs (Close
+// by default, which ends the stream; Drop loses events). What holds after c is live is the policy as for any
 // subscriber: with a store the default is [BrokerPolicyClose], which loses
 // nothing within the store's retention for a client that has received an event,
 // and Drop after the client is live stays lossy by contract. An id the
@@ -890,7 +943,7 @@ func (b *Broker) writeEvents(c *Client, s *brokerSubscriber, w *replayWriter, ev
 // catchUp brings a reconnected client up to date from the store, then lets the
 // drain go on with the live queue. The publishers skip a catching-up subscriber
 // (what they publish is in the store), so the catch-up takes nothing from its
-// queue and no policy applies to it. The drain loops: write the events read (the
+// queue and no policy applies to it, except in the tail (below). The drain loops: write the events read (the
 // first read was Subscribe's, the later ones are made here, outside every lock),
 // read again from the last one. Reads are pieces of at most replayPageSize events
 // when the store can limit a read, so the memory a subscriber holds does not
@@ -902,13 +955,17 @@ func (b *Broker) writeEvents(c *Client, s *brokerSubscriber, w *replayWriter, ev
 // after the fence. It then reads the store, outside the lock, up to the fence,
 // writes that, and goes on with the queue. Each recorded event after the
 // client's id reaches it once, from the store or from the queue, never both and
-// never neither, and no publisher waits for a store read or a wire write: under
+// never neither (unless the fourth tail overflow in a row meets a policy answer
+// of Drop, which loses the events that do not fit), and no publisher waits for a store read or a wire write: under
 // the lock there is a compare and a flag.
 //
 // While the drain reads up to the fence (the tail, rs.inTail), a recorded publish
 // that finds the queue full sets catchingUp again instead of dropping or running
 // the policy; the drain then discards the queue (endTail) and goes on catching
-// up from the fence, as many times as that happens.
+// up from the fence. That happens at most catchUpTailOverflows-1 times in a row
+// (rs.tailOverflows). The next publish that finds the queue full in a tail is
+// handled as one for a live subscriber: the slow-subscriber policy runs (Close
+// by default with a store). The count is reset when the subscriber goes live.
 //
 // A subscriber that takes events faster than they are recorded gets a short read
 // after a number of reads that grows with the logarithm of its backlog (each pass
@@ -965,6 +1022,9 @@ func (b *Broker) catchUp(c *Client, s *brokerSubscriber) bool {
 			tail := fence != "" && cursor != fence
 			s.rs.inTail.Store(tail)
 			s.rs.catchingUp.Store(false)
+			if !tail {
+				s.rs.tailOverflows = 0 // live with nothing to read up to
+			}
 			b.pubMu.RUnlock()
 			if !tail {
 				return !s.rs.stopped.Load() // caught up: nothing recorded by this Broker, or all of it written
@@ -1012,6 +1072,7 @@ func (b *Broker) endTail(s *brokerSubscriber) bool {
 	back := s.rs.catchingUp.Load()
 	if !back {
 		s.rs.inTail.Store(false)
+		s.rs.tailOverflows = 0 // live: the count of consecutive tail overflows starts again
 	}
 	b.pubMu.RUnlock()
 	if !back {
@@ -1114,6 +1175,7 @@ func (b *Broker) catchUpFailed(ctx context.Context, c *Client, s *brokerSubscrib
 func (b *Broker) goLive(s *brokerSubscriber) bool {
 	b.pubMu.RLock()
 	s.rs.catchingUp.Store(false)
+	s.rs.tailOverflows = 0
 	b.pubMu.RUnlock()
 	return !s.rs.stopped.Load()
 }
@@ -1425,11 +1487,16 @@ func (b *Broker) fanOut(pe *PreparedEvent) (slowClients []*Client, slowStates []
 		select {
 		case s.queue <- pe:
 		default:
-			if s.rs.inTail.Load() {
+			if s.rs.inTail.Load() && s.rs.tailOverflows < catchUpTailOverflows-1 {
 				// The drain is still writing the replay up to the fence: the
 				// subscriber is caught up again from the store (endTail), so
 				// nothing is dropped and no policy runs, and nothing later is
-				// offered to it.
+				// offered to it. The catchUpTailOverflows-th overflow in a row
+				// is not sent back: it goes to the policy below, as a full
+				// queue of a live subscriber does, so that a subscriber that
+				// never gets live is closed and does not read the store for as
+				// long as the publishers keep their rate.
+				s.rs.tailOverflows++
 				s.rs.catchingUp.Store(true)
 				continue
 			}
@@ -1598,8 +1665,10 @@ func (b *Broker) CallbackPanics() uint64 {
 // subscriber that is catching up from the store is not offered live events
 // either, but it reads them from the store: they are not dropped and not
 // counted. Nor is an event that found the queue full while the drain read the
-// store up to the fence (see [BrokerConfig.ReplayStore], "Slow subscribers"):
-// it is read from the store again, or, with no id, skipped.
+// store up to the fence, the first three times in a row (see
+// [BrokerConfig.ReplayStore], "Slow subscribers"): it is read from the store
+// again, or, with no id, skipped. The fourth time the policy runs, and under
+// Drop the events that do not fit are counted here.
 func (b *Broker) DroppedEvents() uint64 {
 	return b.droppedEvents.Load()
 }
@@ -1612,7 +1681,9 @@ func (b *Broker) RemovedSubscribers() uint64 {
 
 // ClosedSubscribers returns the cumulative number of subscribers closed under
 // [BrokerPolicyClose]: by the OnSlowSubscriber callback, or by the default of a
-// Broker with a [BrokerConfig.ReplayStore] when no callback is set.
+// Broker with a [BrokerConfig.ReplayStore] when no callback is set. With a
+// store that includes a subscriber whose catch-up overflowed its queue four
+// times in a row (see [BrokerConfig.ReplayStore], "Slow subscribers").
 func (b *Broker) ClosedSubscribers() uint64 {
 	return b.closedSubscribers.Load()
 }
