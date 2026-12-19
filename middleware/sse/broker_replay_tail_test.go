@@ -193,7 +193,19 @@ func TestBrokerReplayTailOverflowGoesBackToCatchingUp(t *testing.T) {
 					}
 				})
 				j := join(t, b, "3")
-				waitIDs(j, 5*time.Second, func(g []int) bool { return len(g) >= 8 || b.SubscriberCount() == 0 })
+				// The end event is published once the subscriber is live: published during the
+				// last catch-up (between its read and its check) it is another tail and another
+				// read, which is right, but not this interleaving (celeris c1301e56, the sibling
+				// TestBrokerReplayTailSecondOverflow).
+				live := func() bool {
+					b.mu.RLock()
+					defer b.mu.RUnlock()
+					for _, s := range b.subscribers {
+						return !s.rs.catchingUp.Load() && !s.rs.inTail.Load()
+					}
+					return false
+				}
+				waitIDs(j, 5*time.Second, func(g []int) bool { return (len(g) >= 8 && live()) || b.SubscriberCount() == 0 })
 				b.Publish(Event{Data: "end"}) // 18
 				g, ok := waitIDs(j, 5*time.Second, lastIs(18))
 				t.Logf("%s/%s: reads %d wire %v dropped %d closed %d removed %d policy runs %d replayErrors %d subs %d", pol, arm.name, arm.reads(), g, b.DroppedEvents(), b.ClosedSubscribers(), b.RemovedSubscribers(), policyRuns.Load(), b.ReplayErrors(), b.SubscriberCount())
@@ -214,7 +226,11 @@ func TestBrokerReplayTailOverflowGoesBackToCatchingUp(t *testing.T) {
 // A second overflow during the second tail: SubscriberBuffer 2, store 1..5,
 // Last-Event-ID 3. The first tail (fence 7) overflows with 8..12; the catch-up
 // from the fence reads 8..12, goes live with fence 14 and that tail overflows
-// with 15..20; the third catch-up reads 15..20 and goes live. Five reads.
+// with 15..20; the third catch-up reads 15..20 and goes live. Five reads, and
+// each burst finds the subscriber in its tail and sends it back. The end event
+// is published once the subscriber is live: published during the last catch-up
+// (between its read and its check) it is a third tail and a sixth read, which
+// is right, but not this interleaving.
 func TestBrokerReplayTailSecondOverflow(t *testing.T) {
 	for _, arm := range tailArms(t) {
 		t.Run(arm.name, func(t *testing.T) {
@@ -223,16 +239,31 @@ func TestBrokerReplayTailSecondOverflow(t *testing.T) {
 			for range 5 {
 				b.Publish(Event{Data: "x"})
 			}
+			sub := func() *brokerSubscriber {
+				b.mu.RLock()
+				defer b.mu.RUnlock()
+				for _, s := range b.subscribers {
+					return s
+				}
+				return nil
+			}
+			var overflows atomic.Int64
+			burst := func(k int) { // k events at a fence read: an overflow if it sends the subscriber back
+				s := sub()
+				inTail := s != nil && s.rs.inTail.Load() && !s.rs.catchingUp.Load()
+				for range k {
+					b.Publish(Event{Data: "x"})
+				}
+				if inTail && s.rs.catchingUp.Load() {
+					overflows.Add(1)
+				}
+			}
 			arm.set(func(n int64) {
 				switch n {
 				case 2: // first fence read: 8..12 into a queue of 2
-					for range 5 {
-						b.Publish(Event{Data: "x"})
-					}
+					burst(5)
 				case 4: // second fence read: 15..20 into a queue of 2
-					for range 6 {
-						b.Publish(Event{Data: "x"})
-					}
+					burst(6)
 				}
 			}, func(n int64) {
 				switch n {
@@ -243,15 +274,22 @@ func TestBrokerReplayTailSecondOverflow(t *testing.T) {
 				}
 			})
 			j := join(t, b, "3")
-			waitIDs(j, 5*time.Second, func(g []int) bool { return len(g) >= 17 || b.SubscriberCount() == 0 })
+			live := func() bool {
+				s := sub()
+				return s != nil && !s.rs.catchingUp.Load() && !s.rs.inTail.Load()
+			}
+			waitIDs(j, 5*time.Second, func(g []int) bool { return (len(g) >= 17 && live()) || b.SubscriberCount() == 0 })
 			b.Publish(Event{Data: "end"}) // 21
 			g, ok := waitIDs(j, 5*time.Second, lastIs(21))
-			t.Logf("%s: reads %d wire %v dropped %d replayErrors %d subs %d", arm.name, arm.reads(), g, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
+			t.Logf("%s: reads %d tail overflows %d wire %v dropped %d replayErrors %d subs %d", arm.name, arm.reads(), overflows.Load(), g, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
 			if !ok || !slices.Equal(g, seq(4, 21)) {
 				t.Fatalf("%s: wire %v, want 4..21 once each and in order (dropped %d)", arm.name, g, b.DroppedEvents())
 			}
+			if o := overflows.Load(); o != 2 {
+				t.Fatalf("%s: %d tail overflows, want 2: the second tail did not overflow", arm.name, o)
+			}
 			if r := arm.reads(); r != 5 {
-				t.Fatalf("%s: %d store reads, want 5: the second tail did not overflow", arm.name, r)
+				t.Fatalf("%s: %d store reads, want 5", arm.name, r)
 			}
 			if b.DroppedEvents() != 0 || b.ReplayErrors() != 0 || b.SubscriberCount() != 1 {
 				t.Fatalf("%s: dropped %d, replayErrors %d, subs %d: want 0, 0, 1", arm.name, b.DroppedEvents(), b.ReplayErrors(), b.SubscriberCount())
