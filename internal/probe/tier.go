@@ -49,8 +49,9 @@ const (
 //     SINGLE_ISSUER) gives a more modest gain not worth the kernel-
 //     thread CPU overhead, and unprivileged SQPOLL in the 5.13–5.x
 //     range has been the source of several upstream CVE backports.
-//     Bundling SQPOLL into the 6.0+ Optional tier keeps the supported
-//     configuration sharp.
+//     The probe reports SQPOLL as available only in the 6.0+ Optional
+//     tier, which keeps the supported configuration sharp; no tier uses
+//     it (SQPollIdle is 0 in every tier, celeris#377).
 //   - 6.0 SEND_ZC:  the IORING_OP_SEND_ZC opcode landed in 6.0.
 //   - 6.1 SETUP_DEFER_TASKRUN:  landed in 6.1; replaces COOP_TASKRUN
 //     in the setup flags on the High and Optional tiers.
@@ -66,7 +67,8 @@ const (
 //	           CELERIS_MAX_IOURING_TIER caps it.
 //	High     — 5.19 ≤ kernel < 6.0. Adds multishot accept/recv, provided
 //	           buffers, fixed files, COOP_TASKRUN, SINGLE_ISSUER.
-//	Optional — kernel ≥ 6.0. Adds SQPOLL and SEND_ZC. With kernel ≥ 6.1,
+//	Optional - kernel ≥ 6.0. Adds SEND_ZC; SQPOLL is reported available
+//	           here, but no tier uses it (celeris#377). With kernel ≥ 6.1,
 //	           DEFER_TASKRUN replaces COOP_TASKRUN in setup flags.
 func determineTier(kv KernelVersion, features uint32, _ []uint8) (tier engine.Tier, multishotAccept, multishotRecv, providedBuffers, sqpoll, coopTaskrun, singleIssuer, linkedSQEs, deferTaskrun, fixedFiles, sendZC bool) {
 	if !kv.AtLeast(5, 10) {
