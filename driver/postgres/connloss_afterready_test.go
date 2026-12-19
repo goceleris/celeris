@@ -53,6 +53,12 @@ type arCfg struct {
 	// shadow marks the server of the plain client of connloss_shadow_test.go; only
 	// the forced-hang knobs tell the two servers apart.
 	shadow bool
+	// cap, when set, receives the messages the first accepted connection (the
+	// driver's) sends, for the replay clients of connloss_replay_test.go; the
+	// server only reads them into it. replay marks the server of a replay client:
+	// it takes neither forced-hang knob.
+	cap    *arCapture
+	replay bool
 }
 
 // arCallTimeout is the context of every call arRun makes.
@@ -68,6 +74,9 @@ func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 			rec.add(id, "accept", 0, 0, nil, c.RemoteAddr().String())
 		}
 		defer rec.add(id, "handler ended", 0, 0, nil, "")
+		if cfg.cap != nil && id == 1 {
+			defer cfg.cap.finish()
+		}
 		fakePGTrustStartupB(tb, c, 1, 2, func(c net.Conn) {
 			status := byte('I')
 			var buf []byte
@@ -85,6 +94,9 @@ func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 				knob := &arForceHang
 				if cfg.shadow {
 					knob = &arForceShadowHang
+				}
+				if cfg.replay {
+					knob = &arNoHang
 				}
 				if arForceTake(knob) {
 					rec.add(id, "FORCED HANG: no reply, no close", 0, 0, nil, "")
@@ -146,6 +158,9 @@ func arServer(tb testing.TB, cfg arCfg, served *atomic.Int32) func(net.Conn) {
 				rec.add(id, "readMsg", int(typ), len(body), err, string(rune(typ)))
 				if err != nil {
 					return
+				}
+				if cfg.cap != nil && id == 1 {
+					cfg.cap.add(typ, body)
 				}
 				switch typ {
 				case protocol.MsgTerminate:
@@ -433,6 +448,15 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								hw := newHangWatch(name, i)
 								hw.rst = rst
 								cfg := arCfg{end: end, n: rn, rst: rst, exec: shape == "exec", delay: time.Duration(i) * 400 * time.Microsecond, rec: hw.log}
+								// The requests the driver sends are handed to the replay clients
+								// that run beside its call (celeris#1673); the servers of the
+								// plain client and of the replays are built from a copy of cfg
+								// that has no capture.
+								var capt *arCapture
+								if rst {
+									capt = &arCapture{}
+									cfg.cap = capt
+								}
 								var served atomic.Int32
 								addr := startFakePG(t, arServer(t, cfg, &served))
 								var db *sql.DB
@@ -448,6 +472,10 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 								var sh *arShadow
 								if rst {
 									sh = startArShadow(t, cfg, shape == "exec", arShadowWait)
+								}
+								var reps []*arReplay
+								if rst {
+									reps = startArReplays(t, cfg, capt, car)
 								}
 								hw.arm(arCallTimeout, addr, func() string {
 									if db != nil {
@@ -471,6 +499,14 @@ func TestConnLossPartialReadyIsError(t *testing.T) {
 										connlossCount.shadowMisses.Add(1)
 									}
 									hw.shadow, hw.shadowLog = &r, sh.log
+								}
+								if rst {
+									// The replay clients: the driver's exact requests and read
+									// pattern against the same fake server code, started beside
+									// the driver's call and fed by its server. Counted, printed,
+									// never asserted.
+									capt.finish()
+									hw.replays = joinArReplays(t, name, i, reps, &stats)
 								}
 								if hw.finish(t, err, err == nil || errors.Is(err, context.DeadlineExceeded) ||
 									!errors.Is(err, ErrClosed) || !errors.Is(err, io.ErrUnexpectedEOF)) {
