@@ -226,3 +226,175 @@ func TestReportWorkerExitLeavesTheGroupBeforeTheFlag884(t *testing.T) {
 		t.Errorf("%d of %d observations (the flag, the notify) found the worker's listener not yet closed: the worker is marked exited and the pause notified before it has left the SO_REUSEPORT group", early, 2*rounds)
 	}
 }
+
+// celeris#884 item 71, the two gaps the tests above leave. They watch
+// listenFDClosed, a proxy: leaveGroupAfterExit stores it after its
+// shutdown(SHUT_RD) and its closes, and a watcher that reads it learns nothing
+// about the kernel's state if the order inside the exit path changes. The first
+// test below shows the SHUT_RD, which nothing armed hides behind the close. The
+// second looks at the kernel instead: the socket (is it still LISTENing) and
+// the ring (does its number still name the ring), read at the instant the
+// watcher sees exited or the pause is notified.
+
+// queueConns884 connects n clients to addr and leaves them waiting in the
+// listener's accept queue (nothing accepts). Closing a listener with a full
+// queue makes the kernel reset every queued connection, which lengthens the
+// close and the shutdown(SHUT_RD) from microseconds to a window a spinning
+// watcher can land in; the queue changes nothing else the tests judge. The
+// returned function closes the clients.
+func queueConns884(t *testing.T, addr *unix.SockaddrInet4, n int) (closeAll func()) {
+	t.Helper()
+	fds := make([]int, 0, n)
+	closeAll = func() {
+		for _, fd := range fds {
+			_ = unix.Close(fd)
+		}
+		fds = nil
+	}
+	for range n {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			closeAll()
+			t.Fatalf("queue client socket: %v", err)
+		}
+		fds = append(fds, fd)
+		if err := unix.Connect(fd, addr); err != nil {
+			closeAll()
+			t.Fatalf("queue client connect: %v", err)
+		}
+	}
+	return closeAll
+}
+
+// TestLeaveGroupAfterExitUnhashesAnArmedListenerAtOnce884 is the SHUT_RD half
+// of the unit test above, which arms no accept: with nothing armed the close
+// alone releases the socket before it returns, so a connect is refused whether
+// or not the shutdown(SHUT_RD) ran. With the multishot accept armed (the
+// serving state of every worker) the accept holds a reference to the socket's
+// file, and the ring's teardown, which drops it, runs on a work queue after the
+// ring's close has returned (celeris#896, TestArmedAcceptHoldsTheClosedListenSocket896),
+// so only the shutdown keeps the socket from taking connections in that gap.
+// The first connect after leaveGroupAfterExit must be refused. Red with both
+// shutdown(SHUT_RD) calls removed from leaveGroupAfterExit (it needs the
+// accept armed). Linux only, a real ring, the three tiers' ring kinds.
+func TestLeaveGroupAfterExitUnhashesAnArmedListenerAtOnce884(t *testing.T) {
+	const rounds = 8
+	for _, tc := range tiers896 {
+		t.Run(tc.name, func(t *testing.T) {
+			connected := 0
+			for round := range rounds {
+				r := newAcceptRig896(t, tc.tier(), true)
+				w := r.w
+				w.pause = &deferlinger.PauseState{}
+				e := &Engine{}
+				e.reportWorkerExit(w)
+				r.ringClosed = true // reportWorkerExit's leaveGroupAfterExit closed it
+				c, err := net.DialTimeout("tcp", r.addr, time.Second)
+				switch {
+				case err == nil:
+					_ = c.Close()
+					connected++
+				case !errors.Is(err, syscall.ECONNREFUSED):
+					t.Fatalf("round %d: connect after the exit gave %v, want connection refused", round, err)
+				}
+			}
+			if connected > 0 {
+				t.Errorf("%d of %d connects right after the worker left were accepted by its listener: "+
+					"with the accept armed, only shutdown(SHUT_RD) takes the socket out of the group before the ring's teardown", connected, rounds)
+			}
+		})
+	}
+}
+
+// TestReportWorkerExitLeavesTheKernelGroupBeforeTheFlag884 is
+// TestReportWorkerExitLeavesTheGroupBeforeTheFlag884 with the kernel's word in
+// place of listenFDClosed. A goroutine spinning on exited, and one woken by the
+// pause's notify, each read at once whether the listener still LISTENs
+// (SO_ACCEPTCONN, with the number still naming the socket the test took) and
+// whether the ring's number still names the ring; either is a worker marked
+// exited, and a pause notified, before it left the group. The listener holds
+// 48 queued connections, so its shutdown and close take long enough for the
+// watcher to be in time. Red with the shutdown and the closes moved after
+// exited.Store or pause.Notify (leaveGroupAfterExit called after them). Not
+// red with only listenFDClosed moved up inside leaveGroupAfterExit: exited is
+// stored after that function returns, so the kernel is already shed when a
+// watcher can see it. A watcher that has to
+// win a race against the close is a probabilistic detector when the process
+// has one CPU; the queued connections make a miss unlikely, not impossible.
+func TestReportWorkerExitLeavesTheKernelGroupBeforeTheFlag884(t *testing.T) {
+	tr := installFDTrap1242(t)
+	t.Cleanup(func() { tr.verdict(t) })
+	const rounds, queued = 60, 48
+	e := &Engine{}
+	var socketEarly, ringEarly int
+	for round := range rounds {
+		ring, err := NewRing(64, 0, 0)
+		if err != nil {
+			skipOrFail656(t, "io_uring unavailable: %v", err)
+		}
+		ringFD := ring.fd
+		lfd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			_ = ring.Close()
+			t.Fatal(err)
+		}
+		if err := unix.Bind(lfd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+			_ = unix.Close(lfd)
+			_ = ring.Close()
+			t.Fatal(err)
+		}
+		if err := unix.Listen(lfd, 128); err != nil {
+			_ = unix.Close(lfd)
+			_ = ring.Close()
+			t.Fatal(err)
+		}
+		sa, _ := unix.Getsockname(lfd)
+		closeClients := queueConns884(t, sa.(*unix.SockaddrInet4), queued)
+		lfdID, ringID := fdIdentity1242(t, lfd), fdIdentity1242(t, ringFD)
+		// What each watcher reads. A number that no longer names a socket was
+		// closed (the trap holds it, so nothing else takes it): left. The
+		// kernel call comes before the identity check so that a close between
+		// the two reads as left, never as still listening.
+		left := func() (sock, ringGone bool) {
+			acc, err := unix.GetsockoptInt(lfd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+			sock = err != nil || acc == 0 || !lfdID.names(lfd)
+			return sock, !ringNamed1242(ringID, ringFD)
+		}
+		w := &Worker{id: round, ring: ring, listenFD: lfd, handoffLoss: &handoffLossStats{}, pause: &deferlinger.PauseState{}}
+		changed := w.pause.Changed()
+		type view struct{ sock, ring bool }
+		saw := make(chan view, 1)
+		go func() {
+			for !w.exited.Load() {
+				runtime.Gosched()
+			}
+			s, r := left()
+			saw <- view{s, r}
+		}()
+		notified := make(chan view, 1)
+		go func() {
+			<-changed
+			s, r := left()
+			notified <- view{s, r}
+		}()
+		e.reportWorkerExit(w)
+		for _, v := range []view{<-saw, <-notified} {
+			if !v.sock {
+				socketEarly++
+			}
+			if !v.ring {
+				ringEarly++
+			}
+		}
+		closeClients()
+		if w.listenFD != -1 || w.ring != nil {
+			t.Fatalf("round %d: reportWorkerExit returned with the listener (%d) or the ring (%v) open", round, w.listenFD, w.ring != nil)
+		}
+	}
+	if socketEarly > 0 {
+		t.Errorf("%d of %d observations (the flag, the notify) found the worker's listener still LISTENing: the worker is marked exited and the pause notified before shutdown(SHUT_RD) and the close", socketEarly, 2*rounds)
+	}
+	if ringEarly > 0 {
+		t.Errorf("%d of %d observations (the flag, the notify) found the worker's ring still open: the worker is marked exited and the pause notified before the ring's close", ringEarly, 2*rounds)
+	}
+}
