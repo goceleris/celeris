@@ -23,7 +23,7 @@
 // ahead of the live ones, however many clients are connected and however many
 // events are published while it catches up (they are read from the store, not
 // queued for it, so the slow-subscriber policy does not apply to the catch-up,
-// except to its last read: a queue that overflows four times in a row there goes
+// except to its last read: a queue that overflows eight times in a row there goes
 // to the policy, which closes the client by default, and the client's reconnect
 // is caught up again).
 // After the client is live, a Broker with a store closes a slow subscriber by
