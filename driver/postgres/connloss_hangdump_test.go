@@ -50,6 +50,11 @@ const (
 	// hangLead is how long before the call's own context ends the watchdog takes
 	// the first snapshot: the hung state, not the state after the cancel exchange.
 	hangLead = 500 * time.Millisecond
+	// hangLateAt is when, counted from the start of the call, the watchdog takes its
+	// second socket-table snapshot (celeris#1673): 5.9 s, inside the cancel exchange
+	// the call makes after its 5 s context ended, 100 ms before the call returns at
+	// 6 s, so that a hang shows whether the operating system ever processed the reset.
+	hangLateAt = 5900 * time.Millisecond
 	// hangLogMax bounds the events of one iteration; more are counted, not kept.
 	hangLogMax = 200
 	// hangStackBytes bounds the goroutine text of one snapshot.
@@ -179,11 +184,20 @@ type hangWatch struct {
 	done   chan struct{} // closed when the timer function ended
 	mid    hangSnap      // written by the timer function before done closes
 
+	// The late snapshot: the sockets of the iteration only, taken from the
+	// watchdog's own second timer (the call is never delayed by it), when the call
+	// was still running hangLateAt after it began.
+	timer2 *time.Timer
+	done2  chan struct{} // closed when the second timer function ended
+	late   hangSnap      // written by the second timer function before done2 closes
+	fired2 bool          // the second timer was still waiting for the call when it returned
+
 	rst         bool                   // the cell closes with a reset: the only cells the repair covers
 	fired       bool                   // the watchdog was still waiting for the call when it returned
 	readSockets func() (string, error) // the socket table; the operating system's unless a test sets it
 	shadow      *arShadowResult        // the plain client's result, when the cell has one
 	shadowLog   *hangLog               // the fake server's events of the plain client
+	replays     []*arReplay            // the replay clients of the iteration (connloss_replay_test.go), when it had any
 	repairedAs  string                 // the counted line, when the iteration passed by the repair
 	why         string                 // why the repair was not applied, when it was asked
 }
@@ -209,6 +223,11 @@ func (w *hangWatch) arm(timeout time.Duration, listen string, pool func() string
 		defer close(w.done)
 		w.mid = w.take()
 	})
+	w.done2 = make(chan struct{})
+	w.timer2 = time.AfterFunc(hangLateAt, func() {
+		defer close(w.done2)
+		w.late = w.takeSockets()
+	})
 }
 
 // returned is called the moment the call returned err: it stops the watchdog,
@@ -219,12 +238,14 @@ func (w *hangWatch) returned(err error) {
 	w.end = time.Now()
 	w.log.add(0, "call returned", 0, 0, err, "")
 	w.fired = !w.timer.Stop()
+	w.fired2 = !w.timer2.Stop()
 }
 
 // hangOutcome is what settle found.
 type hangOutcome struct {
 	fired    bool
 	ret      hangSnap // the snapshot at the return, taken only for a hang or a failure
+	late     hangSnap // the sockets at hangLateAt, when the call was still running then
 	repaired bool     // the repair applies: see hangDecide
 }
 
@@ -240,6 +261,13 @@ func (w *hangWatch) settle(err error, failed bool) hangOutcome {
 	}
 	if w.fired {
 		<-w.done
+	}
+	if w.fired2 {
+		// The second timer function writes w.late before it closes done2: the copy
+		// is read after the wait (a copy before it raced with the netstat the
+		// function was still running when the call returned, and was empty).
+		<-w.done2
+		o.late = w.late
 	}
 	if w.rst && w.fired && errors.Is(err, context.DeadlineExceeded) {
 		o.repaired, w.why = hangDecide(w.mid, w.listen)
@@ -259,6 +287,15 @@ func (w *hangWatch) shadowVerdict() string {
 		return "shadow plain client for the same iteration: none"
 	}
 	return "shadow plain client for the same iteration: " + w.shadow.String()
+}
+
+// replayVerdict is one line per replay client of the iteration.
+func (w *hangWatch) replayVerdict() string {
+	var b strings.Builder
+	for _, rp := range w.replays {
+		fmt.Fprintf(&b, "\n  replay client (%s) for the same iteration: %s", rp.mode, rp.res.String())
+	}
+	return b.String()
 }
 
 // hangAnnotation is the GitHub warning annotation of a repaired hang: one line,
@@ -307,9 +344,9 @@ func (w *hangWatch) finish(t *testing.T, err error, failed bool) bool {
 		line = w.repairLine()
 		w.repairedAs = line
 	}
-	block := w.render(err, o.fired, o.ret)
+	block := w.render(err, o.fired, o.ret, o.late)
 	if o.repaired {
-		t.Logf("%s\n  %s", line, w.shadowVerdict())
+		t.Logf("%s\n  %s%s", line, w.shadowVerdict(), w.replayVerdict())
 		if os.Getenv("GITHUB_ACTIONS") == "true" {
 			_, _ = fmt.Fprintf(os.Stdout, "\n%s\n", hangAnnotation(line))
 		}
@@ -342,7 +379,26 @@ func (w *hangWatch) take() hangSnap {
 	return s
 }
 
-func (w *hangWatch) render(err error, fired bool, ret hangSnap) string {
+// takeSockets is the part of take that reads the sockets: the server's events
+// first, then the table, and the derived state of the driver's local port. It is
+// the late snapshot; it takes no stacks and does not call the pool.
+func (w *hangWatch) takeSockets() hangSnap {
+	s := hangSnap{at: time.Now()}
+	s.facts = w.log.facts()
+	raw, err := w.readSockets()
+	ports := w.log.ports(w.listen)
+	if err != nil {
+		s.sockErr = err
+		s.sockets = fmt.Sprintf("      (the socket table could not be read: %v)\n", err)
+	} else {
+		s.sockets = hangFilterSockets(raw, ports)
+		s.rows = hangParseSockets(raw)
+	}
+	s.derive(w.listen)
+	return s
+}
+
+func (w *hangWatch) render(err error, fired bool, ret, late hangSnap) string {
 	var b bytes.Buffer
 	rel := func(t time.Time) string {
 		return fmt.Sprintf("+%8.3fms", float64(t.Sub(w.log.start))/float64(time.Millisecond))
@@ -385,6 +441,22 @@ func (w *hangWatch) render(err error, fired bool, ret hangSnap) string {
 			}
 		}
 	}
+	for _, rp := range w.replays {
+		fmt.Fprintf(&b, "  replay client, %s (the driver's exact request bytes, own listener of the same fake server code): %s\n", rp.mode, rp.res.String())
+		if rp.log != nil {
+			rev, _ := rp.log.snapshot()
+			for _, e := range rev {
+				fmt.Fprintf(&b, "    replay server %s %s", hangConnName(e.conn), e.what)
+				if e.m != 0 || e.n != 0 {
+					fmt.Fprintf(&b, " %d/%d", e.n, e.m)
+				}
+				if e.err != nil {
+					fmt.Fprintf(&b, " err=%v", e.err)
+				}
+				b.WriteByte('\n')
+			}
+		}
+	}
 	if w.repairedAs != "" {
 		fmt.Fprintf(&b, "  repair applied, the iteration passes: %s\n", w.repairedAs)
 	}
@@ -393,6 +465,9 @@ func (w *hangWatch) render(err error, fired bool, ret hangSnap) string {
 	}
 	if fired {
 		w.renderSnap(&b, "the call was still running "+hangLead.String()+" before its context ended", w.mid, rel)
+	}
+	if late.at != (time.Time{}) {
+		w.renderSockets(&b, "the call was still running at "+hangLateAt.String()+" after it began, just before it returned: the late socket-table snapshot (only the sockets are taken)", late, rel)
 	}
 	if ret.at != (time.Time{}) {
 		w.renderSnap(&b, "the call returned", ret, rel)
@@ -405,10 +480,20 @@ func (w *hangWatch) renderSnap(b *bytes.Buffer, title string, s hangSnap, rel fu
 	if s.pool != "" {
 		fmt.Fprintf(b, "    pool: %s\n", s.pool)
 	}
+	w.renderSocketRows(b, s)
+	fmt.Fprintf(b, "    goroutines: %d in the process, %d blocks, %d shown (the driver's and the tests'; parked parallel tests left out; the cells that run beside this one are in it):\n%s", s.goroutines, s.total, s.shown, s.stacks)
+}
+
+// renderSockets prints a snapshot that holds only the socket table.
+func (w *hangWatch) renderSockets(b *bytes.Buffer, title string, s hangSnap, rel func(time.Time) string) {
+	fmt.Fprintf(b, "  snapshot at %s: %s\n", rel(s.at), title)
+	w.renderSocketRows(b, s)
+}
+
+func (w *hangWatch) renderSocketRows(b *bytes.Buffer, s hangSnap) {
 	fmt.Fprintf(b, "    driver socket: local port %s (the one row connected to the fake server; %d such rows), state %s, the fake server's side %s; the fake server accepted s1 from port %s; same connection: %s\n",
 		hangOr(s.driverPort, "unknown"), s.driverRows, hangOr(s.driverSt, "none"), hangOr(s.serverSt, "no row"), hangOr(s.facts.s1Port, "none"), s.sameConn)
 	fmt.Fprintf(b, "    sockets of the iteration's ports (state of the driver's local port: ESTABLISHED = no reset or close reached it; no row = closed):\n%s", s.sockets)
-	fmt.Fprintf(b, "    goroutines: %d in the process, %d blocks, %d shown (the driver's and the tests'; parked parallel tests left out; the cells that run beside this one are in it):\n%s", s.goroutines, s.total, s.shown, s.stacks)
 }
 
 // hangGoroutineID is the number of the calling goroutine, from its own stack
@@ -699,7 +784,8 @@ func TestHangDumpRender(t *testing.T) {
 	if w.mid.goroutines == 0 || w.mid.pool != "pool-counters" || w.mid.stacks == "" {
 		t.Fatalf("the watchdog took no snapshot: %+v", w.mid)
 	}
-	out := w.render(context.DeadlineExceeded, true, w.take())
+	w.timer2.Stop()
+	out := w.render(context.DeadlineExceeded, true, w.take(), hangSnap{})
 	for _, want := range []string{"HANGDUMP unit iter 0", "s1 accept", "Write reply 10/20", "pool-counters", "the goroutine of the call", "was still running", "the call returned"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q missing from the block:\n%s", want, out)

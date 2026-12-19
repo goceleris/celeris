@@ -952,10 +952,24 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 // method through Server.EngineInfo while the slice is still being
 // written; the race detector reported exactly that pair in 7 of 16
 // io_uring cells of probatorium's first -race matrix run (celeris#578).
+//
+// Workers is the number of workers constructed at start-up. It reads N
+// from the moment the first worker can answer a request: until Listen
+// publishes e.workers (every worker ready) the count comes from starting,
+// which Listen stores before any worker runs. Once Listen has constructed
+// its workers the count stays N, even if the start then fails or is
+// abandoned (starting is never cleared), as epoll keeps its loops; a start
+// that fails before that point reads 0. Only the count is early: e.workers,
+// NumWorkers and WorkerLoop still mean the ready workers.
 func (e *Engine) Metrics() engine.EngineMetrics {
 	e.mu.Lock()
 	workers := len(e.workers)
 	e.mu.Unlock()
+	if workers == 0 {
+		if s := e.starting.Load(); s != nil {
+			workers = len(*s)
+		}
+	}
 	m := engine.EngineMetrics{
 		RequestCount:       e.metrics.reqCount.Load(),
 		ActiveConnections:  e.metrics.activeConns.Load(),

@@ -15,10 +15,26 @@
 // [Config.OnSlowClient] (drop/close policy), and per-broker-subscriber via
 // [BrokerConfig.SubscriberBuffer].
 //
-// Reconnection replay is available via [Config.ReplayStore]: supply
-// [NewRingBuffer] for in-process replay or [NewKVReplayStore] for
-// distributed replay backed by a KV store. The middleware calls
-// [Client.LastEventID] and replays missed events automatically.
+// Reconnection replay is configured on the Broker: set
+// [BrokerConfig.ReplayStore] to [NewRingBuffer] (in process) or
+// [NewKVReplayStore] (backed by a KV store). [Broker.Publish] then records each
+// event under an id of the store's, and [Broker.Subscribe] sends a client that
+// reconnects with a Last-Event-ID the events it missed, once and in order,
+// ahead of the live ones, however many clients are connected and however many
+// events are published while it catches up (they are read from the store, not
+// queued for it, so the slow-subscriber policy does not apply to the catch-up).
+// After the client is live, a Broker with a store closes a slow subscriber by
+// default ([BrokerPolicyClose]): the client reconnects and is caught up, and
+// loses nothing within the store's retention once it has received an event. A
+// callback that returns [BrokerPolicyDrop] keeps Drop, which stays lossy. The
+// catch-up reads the store in pieces, so a reconnect wave holds a piece per
+// client, not what the store retains; a store that fails during it ends the
+// stream, and the client's reconnect is caught up. A stream resumes from at most
+// one Broker with a store, subscribed once per connection. A per-client
+// [Client.Send] is never recorded, and a client is never sent another client's
+// events on a replay. The middleware itself does not replay: a route without a
+// Broker store reads [Client.LastEventID] and sends the missed events from its
+// own source. Resume for a private per-client stream is planned for v1.6.1.
 //
 // Heartbeat comments are sent every [DefaultHeartbeatInterval] (15 s) by
 // default; configure with [Config.HeartbeatInterval]. The middleware works
@@ -61,8 +77,9 @@
 //     for a stream that sends a few events a minute that can take hours.
 //     Setting [celeris.Config.SocketSendBuf] fixes the size of the buffer and
 //     so shortens it; or end streams yourself: return from the handler after a
-//     maximum age (the browser's EventSource reconnects, and with a
-//     [Config.ReplayStore] it resumes from its Last-Event-ID), or have the
+//     maximum age (the browser's EventSource reconnects, and a handler that
+//     subscribes to a [Broker] with a [BrokerConfig.ReplayStore] resumes from its
+//     Last-Event-ID), or have the
 //     page send a request now and then and close the stream of a client that
 //     has not. A client that keeps reading, however slowly (there is no
 //     minimum rate), is not disconnected, and neither is one with nothing
@@ -180,10 +197,13 @@
 //     event, and when more than 4 MiB of the response are unsent it waits
 //     until the client has read that down to 1 MiB. The subscriber's queue
 //     then fills and the [BrokerConfig.OnSlowSubscriber] policy runs
-//     ([BrokerPolicyDrop], which is also the default when no callback is set,
-//     [BrokerPolicyRemove], [BrokerPolicyClose]), so the engine holds a few
-//     MiB for a slow client and not the 64 MiB at which it cuts a stream. With
-//     no callback the default Drop discards the events of such a client, and
+//     ([BrokerPolicyDrop], [BrokerPolicyRemove], [BrokerPolicyClose]), so the
+//     engine holds a few MiB for a slow client and not the 64 MiB at which it
+//     cuts a stream. With no callback a Broker with a [BrokerConfig.ReplayStore]
+//     closes such a client, which reconnects and is caught up from the store
+//     (a client cut before its first event has no Last-Event-ID, see
+//     celeris#1733), and [Broker.ClosedSubscribers] counts it. Without a store
+//     the default is Drop, which discards the events of such a client, and
 //     [Broker.DroppedEvents] counts them. The wait is in the drain: a [Broker]
 //     has no block policy, and [Broker.Publish] does not wait for a drain or a
 //     client, except that off an event loop thread it waits for the
