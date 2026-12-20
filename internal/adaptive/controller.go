@@ -39,6 +39,21 @@ import (
 //
 // The oscillation lock (3 switches in 5 min → 5 min lock) and the post-switch
 // cooldown bound any residual thrash and hold io_uring after the fast snap.
+//
+// The unit of every threshold below is connections per loop THE ACTIVE
+// SUB-ENGINE STARTED (EngineMetrics.Workers, telemetry.go), not per requested
+// worker and not per GOMAXPROCS (celeris#886 item 30 (2)). On a host of alike
+// CPUs the started count is the requested one. On a big.LITTLE host the engines
+// start one loop per non-little CPU (celeris#1036, #1049): 8 of 12 on msr1. The
+// same load then reads 1.5 times higher, and the switch points are 2/3 of the
+// connection counts of a 12-loop host: up (24 per loop, two ticks) at 192
+// connections on 8 loops, 288 on 12, 384 on 16 (msa2); the fast path (48) at
+// 384, 576 and 768. The constants come from one sweep on one host of 16 loops
+// (io_uring ahead from about 384 connections, "~24 per worker", commit 72d947c4),
+// which cannot tell a per-loop crossover from a total-connections one. Per loop
+// is the reading kept, and TestControllerSwitchPointFollowsTheStartedLoops886
+// pins the switch points. The load-driven down-revert (12) is off in production
+// (loadDownRevert), so only the two up thresholds matter there.
 
 type controllerState struct {
 	activeIsPrimary bool
