@@ -65,10 +65,10 @@ func TestConnSwitchDisabledGate(t *testing.T) {
 }
 
 // TestUpSwitchRequiresSustain verifies the normal epoll→io_uring switch needs
-// sustainTicks (2) consecutive ticks at or above the up threshold (24).
+// sustainTicks (2) consecutive ticks at or above the up threshold (14).
 func TestUpSwitchRequiresSustain(t *testing.T) {
 	c, sampler := newCtrlEpollActive()
-	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 24})
+	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 14})
 
 	now := time.Now()
 	if c.evaluate(now, false) {
@@ -93,7 +93,7 @@ func TestUpSwitchSustainResetsOnDip(t *testing.T) {
 		t.Fatal("first tick must not switch")
 	}
 	// Dip into the hysteresis band — resets upTicks.
-	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 15})
+	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 13})
 	if c.evaluate(now.Add(time.Second), false) {
 		t.Fatal("dip must not switch")
 	}
@@ -121,9 +121,9 @@ func TestFastPathSnapsImmediately(t *testing.T) {
 	}
 }
 
-// TestHysteresisBandNoFlap verifies the 12–24 band switches neither way.
+// TestHysteresisBandNoFlap verifies the 12–14 band switches neither way.
 func TestHysteresisBandNoFlap(t *testing.T) {
-	for _, cpw := range []float64{12, 14, 16, 18, 19.9} {
+	for _, cpw := range []float64{12, 12.5, 13, 13.5, 13.9} {
 		c, sampler := newCtrlEpollActive()
 		sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: cpw})
 		now := time.Now()
@@ -273,8 +273,11 @@ func TestRecordSwitchResetsTicks(t *testing.T) {
 // guards against a config drift in the documented thresholds.
 func TestDefaultThresholds(t *testing.T) {
 	c, _ := newCtrlEpollActive()
-	if c.upThreshold != 24 || c.downThreshold != 12 || c.highWatermark != 48 {
+	if c.upThreshold != 14 || c.downThreshold != 12 || c.highWatermark != 48 {
 		t.Fatalf("threshold drift: up=%.0f down=%.0f hwm=%.0f", c.upThreshold, c.downThreshold, c.highWatermark)
+	}
+	if !(c.downThreshold < c.upThreshold && c.upThreshold < c.highWatermark) {
+		t.Fatalf("thresholds out of order: down=%.0f up=%.0f hwm=%.0f (down < up < hwm is the hysteresis)", c.downThreshold, c.upThreshold, c.highWatermark)
 	}
 	if c.largePayloadBytes != 8192 || c.errorRevertRate != 0.05 || c.sustainTicks != 2 {
 		t.Fatalf("policy drift: largePayload=%.0f errRevert=%.3f sustain=%d",

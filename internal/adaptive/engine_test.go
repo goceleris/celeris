@@ -163,15 +163,15 @@ func TestSwitchFastPath(t *testing.T) {
 }
 
 // TestNoSwitchInHysteresisBand: conns/worker between the down and up
-// thresholds (12–20) must not switch in either direction.
+// thresholds (12–14) must not switch in either direction.
 func TestNoSwitchInHysteresisBand(t *testing.T) {
 	e, sampler := newAdaptiveStartingOnEpoll(t)
-	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 16})
+	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 13})
 
 	now := time.Now()
 	for i := range 5 {
 		if e.ctrl.evaluate(now.Add(time.Duration(i)*time.Second), false) {
-			t.Fatal("must not switch up inside the 12–20 hysteresis band")
+			t.Fatal("must not switch up inside the 12–14 hysteresis band")
 		}
 	}
 }

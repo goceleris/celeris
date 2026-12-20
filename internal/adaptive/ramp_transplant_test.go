@@ -318,7 +318,7 @@ func rampMax(n int) int {
 // tests were written for a 16-worker box, where the comment's arithmetic
 // holds: 2048 conns = 128 cpw (promote), 128 conns = 8 cpw, under the 12 cpw
 // revert edge. On a 4-worker container the SAME 128 conns are 32 cpw — above
-// the 24 cpw PROMOTE threshold — so the controller is right to stay on
+// the 24 cpw (14 from celeris#886) PROMOTE threshold — so the controller is right to stay on
 // io_uring and the low phases fail:
 //
 //	phase 1 (low load): conns not on epoll: epoll=0 io_uring=128 (want epoll ~128)
@@ -337,8 +337,8 @@ const (
 	// is far above the promote band anyway.
 	rampPeakConns = 2048
 	// rampUpMargin/rampDownMargin place a phase clear of the edge it must be
-	// on the far side of: the high phase at >= 1.25x upThreshold (30 cpw at
-	// the shipped 24), the low phase at <= 0.5x downThreshold (6 cpw at the
+	// on the far side of: the high phase at >= 1.25x upThreshold (17.5 cpw at
+	// the shipped 14; 30 at the 24 it replaced), the low phase at <= 0.5x downThreshold (6 cpw at the
 	// shipped 12, which is what the original 128-on-16-workers gave).
 	rampUpMargin   = 1.25
 	rampDownMargin = 0.5

@@ -101,9 +101,10 @@ type controller struct {
 	// connSwitchEnabled gates the conns-per-worker UP switch (epoll→io_uring).
 	// Production sets it true ONLY on the epoll-start path with io_uring viable
 	// and a non-h2c protocol: there, a sustained high-concurrency ramp should
-	// promote NEW connections to io_uring (it wins ≥~24 conns/worker for h1
-	// small payloads). It is false when io_uring is the start engine (nothing
-	// better to switch up to), when io_uring is unviable, or for h2c. The
+	// promote NEW connections to io_uring (it wins from about 16 conns/worker
+	// on msr1 for h1 small payloads; the up point is 14, celeris#886). It is
+	// false when io_uring is the start engine (nothing better to switch up
+	// to), when io_uring is unviable, or for h2c. The
 	// always-on error-revert below is independent of this flag. The engine sets
 	// it directly from the profile in New().
 	connSwitchEnabled bool
@@ -127,10 +128,13 @@ func newController(primary, secondary engine.Engine, sampler TelemetrySampler, l
 		evalInterval: 1 * time.Second,
 		cooldown:     30 * time.Second,
 		// Thresholds from the epoll-vs-io_uring sweep: io_uring overtakes epoll
-		// at ~24 conns/worker for h1 small payloads (was 20); the heavy-load
+		// at about 14 to 24 conns/worker for h1 small payloads (20, then 24 from
+		// one 16-loop sweep on amd64; 14 since celeris#886: on the 8-loop arm64
+		// host io_uring was 5.8 % ahead of epoll at 16 conns/worker, measured by
+		// lane L886S1); the heavy-load
 		// fast-path snaps only well past the crossover (48); large payloads are
 		// link-bound (engines tie) above 8 KB so suppress the switch there.
-		upThreshold:       24.0,
+		upThreshold:       14.0,
 		downThreshold:     12.0,
 		highWatermark:     48.0,
 		largePayloadBytes: 8192.0,
