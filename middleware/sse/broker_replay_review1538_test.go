@@ -145,13 +145,57 @@ func TestReview1538DefaultConfigReplayThenLiveHasNoGap(t *testing.T) {
 	close(stop)
 	wg.Wait()
 	total := int(b.recorded.Load())
-	for range 3000 {
-		if g := rvIDs(j.wire()); len(g) > 0 && g[len(g)-1] == total {
+	c := <-j.client
+	// Wait until the wire carries the last recorded id, or until the broker has
+	// removed the subscriber: a catch-up that cannot go live (a slow runner, a slow
+	// store read) is closed by the slow-subscriber policy and its wire ends short
+	// of total. The wire is read by its tail, and parsed in full only when the
+	// tail says it is complete; the wait is bounded by a deadline.
+	removed := false
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		b.mu.RLock()
+		removed = b.subscribers[c] == nil
+		b.mu.RUnlock()
+		if removed {
 			break
+		}
+		if w := j.wire(); lastWireID(w) == total {
+			if g := rvIDs(w); len(g) > 0 && g[len(g)-1] == total {
+				break
+			}
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if removed {
+		// The policy removes the subscriber first, then counts it and cancels the
+		// client's context: wait for both (up to 1 s), and read them before
+		// finish(), whose teardown cancels the context too.
+		for wait := time.Now().Add(time.Second); (b.ClosedSubscribers() != 1 || c.Context().Err() == nil) && time.Now().Before(wait); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	closedSubscribers := b.ClosedSubscribers()
+	clientDone := c.Context().Err() != nil
 	got := rvIDs(j.finish())
+	if len(got) == 0 || got[len(got)-1] != total {
+		// The wire ends short of the last recorded id: that is only right if the
+		// slow-subscriber policy closed this subscriber (#1749: a catch-up that
+		// cannot go live goes to the policy, Close by default with a store). A
+		// subscriber that is still registered is a stall, not a policy close.
+		if !removed {
+			t.Fatalf("the wire ends at id %d of %d and the subscriber is still registered after 10 s: a stall, not a policy close", lastIDOf(got), total)
+		}
+		if closedSubscribers != 1 || !clientDone {
+			t.Fatalf("the wire ends at id %d of %d: ClosedSubscribers %d (want 1), client context done %v (want true)", lastIDOf(got), total, closedSubscribers, clientDone)
+		}
+		if len(got) == 0 {
+			t.Fatalf("the subscriber was closed by the policy before it received any event (the replay from id 1 starts at id 2)")
+		}
+		// What arrived before the close is the replay from id 1 without a hole or
+		// a duplicate: it starts at id 2 and counts up to the last id it reached.
+		checkConsecutiveInts(t, got, 2, got[len(got)-1])
+		return
+	}
 	checkConsecutiveInts(t, got, 2, total)
 }
 
