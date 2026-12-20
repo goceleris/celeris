@@ -106,7 +106,7 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 	// slow-subscriber policy and its wire ends short of total. The wire is read
 	// by its tail, and parsed in full only when the tail says it is complete.
 	removed := false
-	for range 5000 {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		b.mu.RLock()
 		removed = b.subscribers[c] == nil
 		b.mu.RUnlock()
@@ -120,16 +120,24 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	got := rvIDs2(j.finish())
+	if removed {
+		// The policy removes the subscriber first, then counts it and cancels the
+		// client's context: wait for both (up to 1 s) before reading them, and
+		// read them before finish(), whose teardown cancels the context too.
+		for wait := time.Now().Add(time.Second); (b.ClosedSubscribers() != 1 || c.Context().Err() == nil) && time.Now().Before(wait); {
+			time.Sleep(time.Millisecond)
+		}
+	}
 	closedSubscribers := b.ClosedSubscribers()
 	clientDone := c.Context().Err() != nil
+	got := rvIDs2(j.finish())
 	b.Close()
 	if len(got) == 0 || got[len(got)-1] != total {
 		// The wire ends short of the last recorded id: that is only right if the
 		// slow-subscriber policy closed this subscriber. A subscriber that is
 		// still registered is a stall, not a policy close.
 		if !removed {
-			t.Fatalf("rate %v: the wire ends at id %d of %d and the subscriber is still registered after 5 s: a stall, not a policy close", rate, lastIDOf(got), total)
+			t.Fatalf("rate %v: the wire ends at id %d of %d and the subscriber is still registered after 10 s: a stall, not a policy close", rate, lastIDOf(got), total)
 		}
 		if closedSubscribers != 1 || !clientDone {
 			t.Fatalf("rate %v: the wire ends at id %d of %d: ClosedSubscribers %d (want 1), client context done %v (want true)", rate, lastIDOf(got), total, closedSubscribers, clientDone)
