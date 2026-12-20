@@ -188,11 +188,12 @@ func TestReview1538DefaultConfigReplayThenLiveHasNoGap(t *testing.T) {
 		if closedSubscribers != 1 || !clientDone {
 			t.Fatalf("the wire ends at id %d of %d: ClosedSubscribers %d (want 1), client context done %v (want true)", lastIDOf(got), total, closedSubscribers, clientDone)
 		}
-		for i := 1; i < len(got); i++ {
-			if got[i] != got[i-1]+1 {
-				t.Fatalf("hole or duplicate at %d -> %d before the policy close", got[i-1], got[i])
-			}
+		if len(got) == 0 {
+			t.Fatalf("the subscriber was closed by the policy before it received any event (the replay from id 1 starts at id 2)")
 		}
+		// What arrived before the close is the replay from id 1 without a hole or
+		// a duplicate: it starts at id 2 and counts up to the last id it reached.
+		checkConsecutiveInts(t, got, 2, got[len(got)-1])
 		return
 	}
 	checkConsecutiveInts(t, got, 2, total)
