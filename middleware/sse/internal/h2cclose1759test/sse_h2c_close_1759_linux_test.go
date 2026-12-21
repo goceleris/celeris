@@ -1,6 +1,6 @@
 //go:build linux
 
-package sse_test
+package h2cclose1759test
 
 import (
 	"bytes"
@@ -69,8 +69,8 @@ import (
 //     stall bound; detects the missing intent at the start) and for one that reads
 //     (everything, then END_STREAM);
 //   - TestH2CCloseInOnConnectWithARetryLine1759: Client.Close called in OnConnect
-//     (the lock is free), or the hold limit closing the starting Client,
-//     RetryInterval set, so that the start's closed-before-start
+//     (the lock is free) (the hold limit closing the starting Client is in
+//     middleware/sse, TestH2CHoldLimitCloseWithARetryLine1759), RetryInterval set, so that the start's closed-before-start
 //     response writes the retry line, which waits for the client's window: for a
 //     client that grants nothing the stream ends within the stall bound (detects
 //     the missing intent on the uncontended path), for one that reads the headers,
@@ -1759,22 +1759,16 @@ func TestH2CCloseInOnConnectWithARetryLine1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, wt := range []time.Duration{30 * time.Second, -1} {
 			for _, mode := range []string{"stalled", "reading"} {
-				for _, how := range []string{"close", "hold-limit"} {
-					// Per engine: stalled/close at -1 and 30 s (the judge does not end
-					// it either way), stalled/hold-limit at -1, reading/close at -1: each
-					// path once (the reading variant of hold-limit is the same response).
-					if (wt != -1 && !(mode == "stalled" && how == "close")) || (mode == "reading" && how == "hold-limit") {
+				for _, how := range []string{"close"} {
+					// The hold-limit variants of this test are in middleware/sse
+					// (TestH2CHoldLimitCloseWithARetryLine1759: they need its in-package
+					// SetHoldLimit). Per engine here: stalled/close at -1 and 30 s (the
+					// judge does not end it either way) and reading/close at -1.
+					if wt != -1 && mode != "stalled" {
 						continue
 					}
 					t.Run(cell.name+"/"+mode+"/"+how+"/"+wtName1759(wt), func(t *testing.T) {
 						useBound1759(t, shortBound1759)
-						if how == "hold-limit" {
-							// The Client holds what OnConnect writes until the stream has
-							// started; past the hold limit it is closed (reserve) without a
-							// call of Close. SetHoldLimit lowers the limit (64 MiB) for this
-							// test, so that 200 bytes reach it.
-							sse.SetHoldLimit(t, 100)
-						}
 						r := newRec1759()
 						h := sse.New(sse.Config{
 							HeartbeatInterval: -1,
@@ -1782,10 +1776,6 @@ func TestH2CCloseInOnConnectWithARetryLine1759(t *testing.T) {
 							OnDisconnect:      r.onDisconnect,
 							OnConnect: func(_ *celeris.Context, client *sse.Client) error {
 								r.markClose()
-								if how == "hold-limit" {
-									_ = client.SendComment(strings.Repeat("x", 200)) // refused: past the limit
-									return nil
-								}
 								return client.Close()
 							},
 							Handler: func(*sse.Client) {},

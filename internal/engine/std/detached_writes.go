@@ -107,8 +107,13 @@ var abortStallNs atomic.Int64
 func init() { abortStallNs.Store(int64(2 * time.Second)) }
 
 // SetAbortStallBoundForTest sets, until the returned function is called, the bound
-// of an aborted stream's writes (2 s in production), so that a test of the rule
-// does not spend 2 s on every cell. For tests only.
+// of an aborted stream's writes, so that a test of the rule does not spend 2 s on
+// every cell. The production value is 2 s, and it is what ships: nothing but a
+// test calls this setter (the end-to-end tests of celeris#1759,
+// middleware/sse/internal/h2cclose1759test). The bound is read ONLY when an abort
+// replaces the machinery (handOver, which gives the new machinery its write bound,
+// and through it armAbort's delay in abortWrite): never by begin, done or Write,
+// nor on a write that does not wait.
 func SetAbortStallBoundForTest(d time.Duration) (restore func()) {
 	old := abortStallNs.Swap(int64(d))
 	return func() { abortStallNs.Store(old) }
