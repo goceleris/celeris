@@ -83,7 +83,11 @@ func eventData1759(n int) string {
 }
 
 // parseEvents1759 splits what the client received into the data of its whole
-// events ("data: ...\n\n") and what is left over (an event cut short).
+// events and what is left over (an event cut short). An event is the lines up to
+// a blank line; its data is its "data: " lines, and any other field is skipped: a
+// Broker with a ReplayStore gives each event an "id: N" line ahead of its data
+// (broker.go assigns the id), so "id: 1\ndata: n001-..." is the event whose data
+// is "n001-...".
 func parseEvents1759(b []byte) (events []string, rest string) {
 	s := string(b)
 	for {
@@ -91,7 +95,13 @@ func parseEvents1759(b []byte) (events []string, rest string) {
 		if i < 0 {
 			return events, s
 		}
-		events = append(events, strings.TrimPrefix(s[:i], "data: "))
+		var data []string
+		for _, line := range strings.Split(s[:i], "\n") {
+			if d, ok := strings.CutPrefix(line, "data: "); ok {
+				data = append(data, d)
+			}
+		}
+		events = append(events, strings.Join(data, "\n"))
 		s = s[i+2:]
 	}
 }
@@ -1270,7 +1280,7 @@ func TestH2CReadingClientGetsEverythingAfterClose1759(t *testing.T) {
 					if sh.name != "external-close" {
 						for i, e := range events {
 							if want := eventData1759(i + 1); e != want {
-								t.Errorf("event %d is %.12q, want %.12q: events must arrive whole and in order", i+1, e, want)
+								t.Errorf("event %d is %.24q, want %.24q: events must arrive whole and in order", i+1, e, want)
 								break
 							}
 						}
