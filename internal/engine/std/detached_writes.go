@@ -80,6 +80,74 @@ type detachedWrites struct {
 	mu    sync.Mutex
 	ended bool
 	timer *time.Timer
+
+	// What an abort of the stream's owner adds (celeris#1759), all under mu and
+	// none of it read by begin or done: succ is the machinery that took this one's
+	// place (handOver), aborted is true for that successor, abortTimer is the 2 s
+	// look at the write that was in flight at the abort (armAbort).
+	succ       *detachedWrites
+	aborted    bool
+	abortTimer *time.Timer
+}
+
+// abortStallBound is how long the write in flight when the stream's owner ended
+// it (a Close answer, celeris#1759) may stay in flight, and the watchdog bound of
+// every write that begins after: the std engine's counterpart of the native
+// engines' wait for a grant (stream.abortStallBound). A write that completes ends
+// its own bound by completing.
+const abortStallBound = 2 * time.Second
+
+// handOver ends this machinery's watchdog and returns the machinery that takes
+// its place for an aborted stream: the same response and poke registration, a
+// write bound of min(WriteTimeout, abortStallBound) (WriteTimeout off counts as
+// abortStallBound), so that the existing watchdog bounds every write that begins
+// after the abort. It returns nil when there is nothing to do: the stream's
+// writes are already cut or over, or it has been handed over. begin and done are
+// unchanged: they read the writer's pointer to the machinery, which the caller
+// replaces, and a write already in flight finishes against this one (done is
+// given what begin used).
+func (d *detachedWrites) handOver() *detachedWrites {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ended || d.aborted || d.succ != nil || d.closing.Load() || d.hijacked.Load() {
+		return nil
+	}
+	wt := d.wt
+	if wt <= 0 || wt > abortStallBound {
+		wt = abortStallBound
+	}
+	nd := &detachedWrites{rc: d.rc, wt: wt, stopPoke: d.stopPoke, aborted: true}
+	d.succ = nd
+	d.ended = true // its watchdog stands down; poke is forwarded (see poke)
+	d.watching.Store(false)
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+	return nd
+}
+
+// armAbort starts the look at the write that was in flight at the abort: after
+// abortStallBound, if no write has begun since (any write that begins is bound by
+// this machinery's own watchdog, and the in-flight one has then completed, as
+// calls are serialized) and a call still holds the writer, that call is the one
+// the abort found, and it is cut. A write that completed ends the bound by
+// completing: the TryLock finds the writer free, or a write began.
+func (d *detachedWrites) armAbort(w *detachedWriter) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ended {
+		return
+	}
+	d.abortTimer = time.AfterFunc(abortStallBound, func() {
+		if d.start.Load() != 0 {
+			return
+		}
+		if w.wmu.TryLock() {
+			w.wmu.Unlock()
+			return
+		}
+		w.cutWrite()
+	})
 }
 
 // begin records that a write is starting, and wakes the watchdog if it stood
@@ -162,6 +230,11 @@ func (d *detachedWrites) cutLocked() {
 // handler's write failed, and the response's last write fails with it.
 func (d *detachedWrites) poke() {
 	d.mu.Lock()
+	if s := d.succ; s != nil {
+		d.mu.Unlock() // handed over: the registration on the base context is ours still
+		s.poke()
+		return
+	}
 	defer d.mu.Unlock()
 	if d.ended {
 		return
@@ -175,6 +248,9 @@ func (d *detachedWrites) stop() {
 	d.ended = true
 	if d.timer != nil {
 		d.timer.Stop()
+	}
+	if d.abortTimer != nil {
+		d.abortTimer.Stop()
 	}
 	d.mu.Unlock()
 	if d.stopPoke != nil {
@@ -293,6 +369,32 @@ func (w *detachedWriter) cutWrite() {
 		return
 	}
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(pastDeadline)
+}
+
+// abortWrite is the std engine's end of a Close answer (celeris#1759): not a cut
+// at once, which would drop what a client that reads is still taking. The write
+// in flight gets abortStallBound from now (armAbort) and the writes that begin
+// after get the watchdog at that bound (handOver), so a client that has stopped
+// is cut within abortStallBound of its last progress, at every WriteTimeout,
+// the negative one included, and one that reads is not. It does nothing for a
+// stream that never detached (no machinery of ours, so nothing that could end a
+// write of it without touching a finished request) or a hijacked one. Nothing is
+// added to Write, begin or done: the machinery is replaced behind the pointer
+// they already load.
+func (w *detachedWriter) abortWrite() {
+	if w.hijacked.Load() {
+		return
+	}
+	old := w.d.Load()
+	if old == nil {
+		return
+	}
+	nd := old.handOver()
+	if nd == nil {
+		return
+	}
+	w.d.Store(nd)
+	nd.armAbort(w)
 }
 
 func (w *detachedWriter) Write(p []byte) (int, error) {

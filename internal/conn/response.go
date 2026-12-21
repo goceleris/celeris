@@ -1212,17 +1212,28 @@ func (a *h2ResponseAdapter) resetStreamUse(s *stream.Stream, gen uint64, code ht
 }
 
 // AbortWrite implements stream.WriteAborter: the stream's owner has decided it
-// is over (a Close answer of the SSE package, celeris#1759), and a Write of it
-// may be parked for the peer's window, which at WriteTimeout -1 nothing else
-// ends. It is a reset with CANCEL, the code of a stream nobody wants any more
-// (the stall judge's is INTERNAL_ERROR, see WriteUse): resetStreamUse cancels
-// the stream's use context first, which wakes the parked wait (it returns the
-// context's error, and WriteUse hands it back without a reset of its own), and
-// only the call that cancelled it sends the RST_STREAM, so a stall verdict, the
-// peer's reset and this call together send one. It takes no lock the wait
-// holds. A stream whose use is over (gen) is left alone.
+// is over (a Close answer of the SSE package, celeris#1759). It sends nothing
+// itself: it sets the stream's abort intent and wakes the Write parked for the
+// peer's window (Stream.AbortIntentUse). That Write then waits only while the
+// peer keeps granting window, so what is queued is flushed to a client that
+// reads, as on HTTP/1.1; when the peer grants none for 2 s the wait returns
+// stream.ErrAbortStall and WriteUse resets the stream with CANCEL (abortStalled),
+// which is what ends a stream whose client has stopped, at WriteTimeout -1 too.
+// A stream whose use is over (gen) is left alone.
 func (a *h2ResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	s.AbortIntentUse(gen)
+}
+
+// abortStalled is WriteUse's end for a wait that returned stream.ErrAbortStall:
+// the stream's owner closed it and the peer then granted no window for the
+// bound. The reset is CANCEL (the stall judge's is INTERNAL_ERROR), guarded as
+// every reset of a use (resetStreamUse: only the call that cancels the stream
+// first sends it, so a stall verdict or the peer's own reset sends no second).
+// The write returns the cancellation, as one woken by a reset does. It is not
+// logged as a judged reset. Cold: reached only after a wait.
+func (a *h2ResponseAdapter) abortStalled(s *stream.Stream, gen uint64) error {
 	a.resetStreamUse(s, gen, http2.ErrCodeCancel)
+	return context.Canceled
 }
 
 // SendGoAway writes a GOAWAY frame via the shared writer.
@@ -2086,6 +2097,9 @@ func (a *h2ResponseAdapter) WriteUse(s *stream.Stream, gen uint64, data []byte) 
 	for len(data) > 0 {
 		if err := s.AwaitSendWindowRateUse(gen, &w, len(data)); err != nil {
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				if err == stream.ErrAbortStall {
+					return a.abortStalled(s, gen) // closed by its owner, and the peer stopped granting
+				}
 				return err // reset by the peer, the connection closed, or the stream's use is over
 			}
 			a.resetStreamUse(s, gen, http2.ErrCodeInternal)

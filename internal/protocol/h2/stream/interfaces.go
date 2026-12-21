@@ -262,24 +262,26 @@ type UseStreamer interface {
 	CloseUse(stream *Stream, gen uint64) error
 }
 
-// WriteAborter is a Streamer that can end a write that another goroutine is
-// parked in, from outside it, when the stream's owner has decided the stream is
-// over (a Close answer of the SSE package, celeris#1759). On HTTP/2 the write
-// waits for the peer's flow-control window, and only the stream's context wakes
-// it: AbortWrite resets the stream with CANCEL (RFC 9113 §7), which cancels that
-// context, so the parked write returns and no later write sends anything. On
-// the std engine it fails the write the response is parked in. gen is the use
-// token of a UseStreamer (HTTP/2), 0 elsewhere; a call whose use is over does
-// nothing. It is safe from any goroutine and takes none of the locks a write
-// holds. For a stream whose handler runs on the worker pool (the only one the
-// SSE package reaches: it refuses a stream the event loop would run) a second
-// call, a stall verdict or a peer's reset together send one RST_STREAM (the
-// reset is guarded by the stream's CancelFirst). An inline (event loop) h2
-// stream with DATA buffered for the window is NOT covered: the judge reads the
-// stream's cancelled flag before taking its lock, so a reset and an abort can
-// both send (inference from the code, not exercised: nothing reaches it).
-// A writer without it (HTTP/1 on the native engines, whose Write does not wait)
-// has nothing to abort: the call is a no-op.
+// WriteAborter is a Streamer whose owner can tell it that the stream is over,
+// from outside a write another goroutine is parked in (a Close answer of the SSE
+// package, celeris#1759). AbortWrite does not end the write at once: the write
+// goes on while the peer keeps taking data, so a client that reads gets what was
+// queued and the end of the response, as on HTTP/1.1, and ends it when the peer
+// takes nothing for 2 s. On HTTP/2 it sets the stream's abort intent and wakes
+// the write parked for the peer's window (Stream.AbortIntentUse), which then
+// waits abortStallBound for each grant and, when none comes, resets the stream
+// with CANCEL (RFC 9113 §7). On the std engine the write the response is parked
+// in is cut when it has been in flight for 2 s, or sooner at a shorter
+// WriteTimeout. gen is the use token of a UseStreamer (HTTP/2), 0 elsewhere; a
+// call whose use is over does nothing. It is safe from any goroutine and takes
+// none of the locks a write holds. For a stream whose handler runs on the worker
+// pool (the only one the SSE package reaches: it refuses a stream the event loop
+// would run) the reset is guarded by the stream's CancelFirst, so a repeat call,
+// a stall verdict or the peer's reset together send one RST_STREAM. An inline
+// (event loop) h2 stream with DATA buffered for the window is NOT covered: it
+// does not wait, so nothing ends it (inference from the code, not exercised:
+// nothing reaches it). A writer without it (HTTP/1 on the native engines, whose
+// Write does not wait) has nothing to abort: the call is a no-op.
 type WriteAborter interface {
 	Streamer
 	AbortWrite(stream *Stream, gen uint64)

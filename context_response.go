@@ -2556,12 +2556,14 @@ func (sw *StreamWriter) Unsent() int {
 	return 0
 }
 
-// abortWrite ends a write that another goroutine is parked in, from outside
-// it (middleware/sse, a Close answer, celeris#1759; ctxkit.AbortStreamWrite).
-// It is not public API and it is not on the write path: nothing a Write or a
-// Flush runs changes. The engine's writer does the work if it can
-// (stream.WriteAborter: an HTTP/2 reset with CANCEL, the std engine's cut of
-// the response's write); a writer without it has nothing to abort. A writer
+// abortWrite tells the engine that the stream is over, for a write that
+// another goroutine is parked in, from outside it (middleware/sse, a Close
+// answer, celeris#1759; ctxkit.AbortStreamWrite). It is not public API and it
+// is not on the write path: nothing a Write or a Flush runs changes. The
+// engine's writer does the work if it can (stream.WriteAborter: the parked
+// write ends 2 s after the client's last progress, by an HTTP/2 reset with
+// CANCEL or, on std, a cut of the write); a writer without it has nothing to
+// abort. A writer
 // whose request has ended is refused first, so a Close that arrives late
 // never reaches the stream's next use. The type assertion is made at the call,
 // as Unsent's is: the struct, at 80 bytes, gains nothing.

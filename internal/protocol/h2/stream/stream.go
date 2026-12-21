@@ -68,6 +68,12 @@ const (
 	// response; FailResponse): the response is truncated whatever it declared,
 	// and the processor resets it instead of ending it.
 	flagRespFailed uint32 = 1 << 8
+	// flagAbortIntent marks a use whose owner has decided it is over (a Close
+	// answer of the SSE package, Stream.AbortIntentUse, celeris#1759): a Write
+	// parked for the peer's window then waits only while the peer keeps granting
+	// it (awaitSendWindowRate, abortStallBound). Sticky until the stream's flags
+	// are cleared with the stream. Set and read only by that cold wait.
+	flagAbortIntent uint32 = 1 << 9
 )
 
 // Stream represents an HTTP/2 stream with its associated state and data.
@@ -464,6 +470,27 @@ func (s *Stream) CancelFirst() bool {
 		c.cancel()
 	}
 	return true
+}
+
+// AbortIntentUse records that the owner of this use of s has decided the
+// stream is over, and wakes the Write parked for its window, if there is one
+// (celeris#1759). It sends nothing and does not cancel the stream: the parked
+// Write keeps waiting only while the peer keeps granting window, and when it
+// goes abortStallBound without a grant it ends with ErrAbortStall, which its
+// caller turns into the reset. A call whose use is over does nothing. It takes
+// the use's read lock only, which the parked wait does not hold.
+func (s *Stream) AbortIntentUse(gen uint64) {
+	if s.UseLock(gen) != nil {
+		return
+	}
+	m, id := s.manager, s.ID
+	s.flags.Or(flagAbortIntent)
+	s.UseUnlock()
+	if m != nil {
+		// After the flag: a wait that registered before this wakes and reads it, and
+		// one that registers after reads it itself (it checks after it registers).
+		m.notifyStreamWindow(id)
+	}
 }
 
 // endCtx ends this use's context: it is cancelled, if it is not yet, and

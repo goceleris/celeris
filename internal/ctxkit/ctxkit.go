@@ -102,10 +102,12 @@ var RefuseLoopStream func(c any, what string) error
 
 // AbortStreamWrite is registered by the celeris package at init time: it is
 // StreamWriter.abortWrite for middleware/sse. sw is the *celeris.StreamWriter.
-// It ends a write that another goroutine is parked in, because the stream's
-// owner has decided the stream is over (a Close answer, celeris#1759): on
-// HTTP/2 on the native engines it resets the stream with CANCEL, on the std
-// engine it cuts the write the response is parked in. It does nothing for a
+// It tells the engine that the stream's owner has decided the stream is over (a
+// Close answer, celeris#1759), for a write another goroutine is parked in: the
+// write goes on while the client keeps taking data (what is queued is flushed,
+// as on HTTP/1.1) and ends 2 s after the last progress, on HTTP/2 on the native
+// engines by a reset with CANCEL, on the std engine by a cut of the write. It
+// does nothing for a
 // writer whose request has ended, for HTTP/1 on the native engines (a write
 // there does not wait), and on a second call. It touches no lock a write holds
 // and costs a write that is not parked nothing: it is only called by a Close.

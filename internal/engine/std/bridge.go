@@ -285,19 +285,19 @@ func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
 	return nil
 }
 
-// AbortWrite implements stream.WriteAborter: the write that a goroutine of a
-// detached stream is parked in is cut (detachedWriter.cutWrite), at every
-// WriteTimeout, the negative one included: the watchdog that cuts a write at
-// WriteTimeout does not run there, and a Close answer of the SSE package would
-// otherwise leave the stream and its goroutine until the client leaves
-// (celeris#1759). The HTTP/2 server of x/net resets the stream when it sees the
-// write deadline in the past (INTERNAL_ERROR). A stream that never detached has
-// no deadline machinery of ours and is left alone, so is a hijacked one.
+// AbortWrite implements stream.WriteAborter: the stream's owner ended it (a
+// Close answer, celeris#1759). The write that a goroutine of a detached stream
+// is parked in is not cut at once: it gets 2 s, and so does each write after it
+// (detachedWriter.abortWrite), at every WriteTimeout, the negative one included
+// (the watchdog that cuts at WriteTimeout does not run there). When a bound runs
+// out the write is cut (detachedWriter.cutWrite) and the HTTP/2 server of x/net
+// resets the stream (INTERNAL_ERROR). A stream that never detached has no
+// deadline machinery of ours and is left alone, so is a hijacked one.
 // rw.w is not written after the handler has taken its StreamWriter and
 // detached, which comes before anything that calls this.
 func (rw *stdResponseWriter) AbortWrite(_ *stream.Stream, _ uint64) {
-	if dw, ok := rw.w.(*detachedWriter); ok && dw.d.Load() != nil {
-		dw.cutWrite()
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.abortWrite()
 	}
 }
 
