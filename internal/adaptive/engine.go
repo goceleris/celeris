@@ -157,10 +157,15 @@ type Engine struct {
 	// where two goroutines observe counters==0 and simultaneously transition
 	// frozen in opposite directions.
 	freezeState     sync.Mutex
-	userFreezes     atomic.Int32  // calls to FreezeSwitching not yet matched by UnfreezeSwitching
-	driverFDs       atomic.Int32  // driver FDs currently registered via the provider
-	cooldownFreezes atomic.Int32  // post-switch cooldown timers currently holding the freeze
-	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
+	userFreezes     atomic.Int32 // calls to FreezeSwitching not yet matched by UnfreezeSwitching
+	driverFDs       atomic.Int32 // driver FDs currently registered via the provider
+	cooldownFreezes atomic.Int32 // post-switch cooldown timers currently holding the freeze
+	// resumeAborts counts the switches aborted because the incoming engine could
+	// not prepare its listeners (abortResume), every one; resumeLogAt is when the
+	// next of them is logged, one line per backoff period (under mu).
+	resumeAborts   atomic.Uint64
+	resumeLogAt    time.Time
+	switchRejected atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
 
 	// listenWait counts what performSwitch's wait for the incoming engine's
 	// listener did (celeris#683, listenwait.go).
@@ -991,6 +996,33 @@ func (e *Engine) abortStandbyBuild(standby engine.EngineType, err error) {
 		"consecutive_failures", failures, "retry_in", retryIn.String())
 }
 
+// abortResume records a switch abandoned because the incoming engine could not
+// prepare its listeners, before anything was resumed or committed: the old
+// engine stays active and accepting. Every abort is counted (ResumeAborts); the
+// controller holds off for resumeBackoff (recordResumeFailure), and the line is
+// logged at most once per backoff period, so a ForceSwitch loop cannot flood the
+// log. Not counted in the error-rate revert's input (revertErrors). Caller holds
+// mu.
+func (e *Engine) abortResume(incoming engine.Engine, err error) {
+	e.resumeAborts.Add(1)
+	now := time.Now()
+	e.switchMu.Lock()
+	retryIn := e.ctrl.recordResumeFailure(now)
+	failures := e.ctrl.state.resumeFailures
+	e.switchMu.Unlock()
+	if now.Before(e.resumeLogAt) {
+		return
+	}
+	e.resumeLogAt = now.Add(retryIn)
+	e.logger.Error("aborting switch: the incoming engine could not prepare its listeners; staying on the current active, which keeps accepting",
+		"incoming", incoming.Type().String(), "error", err,
+		"consecutive_failures", failures, "retry_in", retryIn.String())
+}
+
+// ResumeAborts is the number of switches aborted because the incoming engine
+// could not prepare its listeners.
+func (e *Engine) ResumeAborts() uint64 { return e.resumeAborts.Load() }
+
 func (e *Engine) performSwitch() {
 	e.performSwitchFor(false)
 }
@@ -1193,6 +1225,21 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// for. The outgoing engine is paused below as usual.
 	var watch *listenWatch
 	if !e.userPaused {
+		// Before anything is resumed or committed: bind the sockets of the
+		// incoming engine's next listeners (it may need them: it was paused). A
+		// failure here leaves the outgoing engine active and accepting, and
+		// nothing to undo: no engine was resumed. A standby built a moment ago
+		// has its listeners and needs none.
+		if rp, ok := newActive.(engine.ResumePreparer); ok && !freshlyBuilt {
+			if err := rp.PrepareResume(); err != nil {
+				e.freezeState.Unlock()
+				e.abortResume(newActive, err)
+				return
+			}
+			e.switchMu.Lock()
+			e.ctrl.recordResumeOK()
+			e.switchMu.Unlock()
+		}
 		watch = e.watchIncomingListener(newActive, newStandby, freshlyBuilt)
 		if ac, ok := newActive.(engine.AcceptController); ok {
 			_ = ac.ResumeAccept()

@@ -86,7 +86,23 @@ type controllerState struct {
 	// io_uring error-rate safety revert, which evaluate decides above them.
 	buildFailures int
 	buildRetryAt  time.Time
+
+	// resumeFailures counts consecutive switches aborted because the incoming
+	// engine could not prepare its listeners (Engine.abortResume), and
+	// resumeRetryAt is when evaluate may recommend a switch again after the last
+	// of them: a fixed resumeBackoff, which holds off the io_uring error-rate
+	// revert too, since the revert is the switch that resumes epoll and the
+	// condition that made it fail has not changed. Like the build backoff it
+	// touches neither lastSwitch nor switchTimes.
+	resumeFailures int
+	resumeRetryAt  time.Time
 }
+
+// resumeBackoff is how long evaluate recommends no switch after one was aborted
+// because the incoming engine could not prepare its listeners. Fixed, not
+// growing: an engine that is erroring is retried every resumeBackoff at the
+// latest (never every tick, never stopped for good).
+const resumeBackoff = 30 * time.Second
 
 // A failed lazy standby build backs off for standbyBuildBackoffBase, doubling
 // with each consecutive failure up to standbyBuildBackoffMax (celeris#656).
@@ -204,6 +220,11 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		// keeps failing therefore keeps retrying — the failed build is bounded
 		// work that leaves nothing behind, and there is no other way back.
 		if snap.ErrorRate > c.errorRevertRate {
+			if now.Before(c.state.resumeRetryAt) {
+				// The last switch was aborted: the incoming engine could not
+				// listen. Held for resumeBackoff, then tried again.
+				return false
+			}
 			c.state.downTicks = 0
 			c.state.upTicks = 0
 			c.state.faultSwitch = true
@@ -216,7 +237,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	// build backs off. The load that asked for the build has not changed, so
 	// without this the controller recommends the same failing build on the very
 	// next tick.
-	if now.Before(c.state.buildRetryAt) {
+	if now.Before(c.state.buildRetryAt) || now.Before(c.state.resumeRetryAt) {
 		return false
 	}
 
@@ -369,6 +390,25 @@ func (c *controller) recordStandbyBuildFailure(now time.Time) time.Duration {
 	c.state.upTicks = 0
 	c.state.downTicks = 0
 	return backoff
+}
+
+// recordResumeFailure updates controller state after a switch was aborted
+// because the incoming engine could not prepare its listeners, and returns how
+// long evaluate recommends no switch. Nothing switched, so activeIsPrimary, the
+// cooldown and the oscillation lock do not move. The sustain count restarts, so
+// a sustained ramp must be seen again after the backoff.
+func (c *controller) recordResumeFailure(now time.Time) time.Duration {
+	c.state.resumeFailures++
+	c.state.resumeRetryAt = now.Add(resumeBackoff)
+	c.state.upTicks = 0
+	c.state.downTicks = 0
+	return resumeBackoff
+}
+
+// recordResumeOK clears the count of aborted switches once an incoming engine
+// has prepared its listeners.
+func (c *controller) recordResumeOK() {
+	c.state.resumeFailures = 0
 }
 
 // recordStandbyBuilt clears the build backoff once a lazy standby has started.
