@@ -285,6 +285,22 @@ func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
 	return nil
 }
 
+// AbortWrite implements stream.WriteAborter: the write that a goroutine of a
+// detached stream is parked in is cut (detachedWriter.cutWrite), at every
+// WriteTimeout, the negative one included: the watchdog that cuts a write at
+// WriteTimeout does not run there, and a Close answer of the SSE package would
+// otherwise leave the stream and its goroutine until the client leaves
+// (celeris#1759). The HTTP/2 server of x/net resets the stream when it sees the
+// write deadline in the past (INTERNAL_ERROR). A stream that never detached has
+// no deadline machinery of ours and is left alone, so is a hijacked one.
+// rw.w is not written after the handler has taken its StreamWriter and
+// detached, which comes before anything that calls this.
+func (rw *stdResponseWriter) AbortWrite(_ *stream.Stream, _ uint64) {
+	if dw, ok := rw.w.(*detachedWriter); ok && dw.d.Load() != nil {
+		dw.cutWrite()
+	}
+}
+
 func (rw *stdResponseWriter) Close(_ *stream.Stream) error {
 	if dw, ok := rw.w.(*detachedWriter); ok {
 		return dw.closed()
@@ -436,6 +452,7 @@ var _ stream.Hijacker = (*stdResponseWriter)(nil)
 var _ stream.Streamer = (*stdResponseWriter)(nil)
 var _ stream.DetachNotifier = (*stdResponseWriter)(nil)
 var _ stream.TakeNotifier = (*stdResponseWriter)(nil)
+var _ stream.WriteAborter = (*stdResponseWriter)(nil)
 
 // AppendRequestHeaders appends the fields of h to hdrs as the stream's request
 // headers: names lowercased, and several Cookie lines joined into one field

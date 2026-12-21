@@ -844,6 +844,11 @@ func (a *h2InlineResponseAdapter) WaitDrainUse(ctx context.Context, s *stream.St
 	return a.queue.WaitDrainUse(ctx, s, gen, maxUnsent)
 }
 
+// AbortWrite implements stream.WriteAborter: the queue adapter's reset.
+func (a *h2InlineResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	a.queue.AbortWrite(s, gen)
+}
+
 // ResetStream queues the RST_STREAM behind the stream's own frames, which an
 // inline handler's streamed response sends through the queue (stream.Resetter).
 func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCode) {
@@ -852,6 +857,8 @@ func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCo
 
 var _ stream.Streamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2InlineResponseAdapter)(nil)
+var _ stream.WriteAborter = (*h2InlineResponseAdapter)(nil)
+var _ stream.WriteAborter = (*h2ResponseAdapter)(nil)
 var _ stream.Resetter = (*h2InlineResponseAdapter)(nil)
 var _ stream.Resetter = (*h2ResponseAdapter)(nil)
 
@@ -1202,6 +1209,20 @@ func (a *h2ResponseAdapter) resetStreamUse(s *stream.Stream, gen uint64, code ht
 	}
 	defer s.UseUnlock()
 	a.resetStreamOnce(s, code)
+}
+
+// AbortWrite implements stream.WriteAborter: the stream's owner has decided it
+// is over (a Close answer of the SSE package, celeris#1759), and a Write of it
+// may be parked for the peer's window, which at WriteTimeout -1 nothing else
+// ends. It is a reset with CANCEL, the code of a stream nobody wants any more
+// (the stall judge's is INTERNAL_ERROR, see WriteUse): resetStreamUse cancels
+// the stream's use context first, which wakes the parked wait (it returns the
+// context's error, and WriteUse hands it back without a reset of its own), and
+// only the call that cancelled it sends the RST_STREAM, so a stall verdict, the
+// peer's reset and this call together send one. It takes no lock the wait
+// holds. A stream whose use is over (gen) is left alone.
+func (a *h2ResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	a.resetStreamUse(s, gen, http2.ErrCodeCancel)
 }
 
 // SendGoAway writes a GOAWAY frame via the shared writer.

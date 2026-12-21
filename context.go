@@ -33,6 +33,9 @@ func init() {
 	ctxkit.JoinedHeader = func(c any, key string) string {
 		return c.(*Context).joinedHeader(key)
 	}
+	ctxkit.AbortStreamWrite = func(sw any) {
+		sw.(*StreamWriter).abortWrite()
+	}
 }
 
 // The functions below give the module's test infrastructure (celeristest,

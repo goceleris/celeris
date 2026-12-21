@@ -100,6 +100,17 @@ var FileFromDir func(c any, baseDir, userPath, contentType string,
 // warning for the route (not one per request).
 var RefuseLoopStream func(c any, what string) error
 
+// AbortStreamWrite is registered by the celeris package at init time: it is
+// StreamWriter.abortWrite for middleware/sse. sw is the *celeris.StreamWriter.
+// It ends a write that another goroutine is parked in, because the stream's
+// owner has decided the stream is over (a Close answer, celeris#1759): on
+// HTTP/2 on the native engines it resets the stream with CANCEL, on the std
+// engine it cuts the write the response is parked in. It does nothing for a
+// writer whose request has ended, for HTTP/1 on the native engines (a write
+// there does not wait), and on a second call. It touches no lock a write holds
+// and costs a write that is not parked nothing: it is only called by a Close.
+var AbortStreamWrite func(sw any)
+
 // workerIDKey is the private context key carrying the event-loop worker ID
 // that accepted / is servicing the current connection. Engines set it at
 // accept time via WithWorkerID; handlers read it via

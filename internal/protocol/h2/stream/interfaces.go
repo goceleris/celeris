@@ -262,6 +262,23 @@ type UseStreamer interface {
 	CloseUse(stream *Stream, gen uint64) error
 }
 
+// WriteAborter is a Streamer that can end a write that another goroutine is
+// parked in, from outside it, when the stream's owner has decided the stream is
+// over (a Close answer of the SSE package, celeris#1759). On HTTP/2 the write
+// waits for the peer's flow-control window, and only the stream's context wakes
+// it: AbortWrite resets the stream with CANCEL (RFC 9113 §7), which cancels that
+// context, so the parked write returns and no later write sends anything. On
+// the std engine it fails the write the response is parked in. gen is the use
+// token of a UseStreamer (HTTP/2), 0 elsewhere; a call whose use is over does
+// nothing. It is safe from any goroutine, takes none of the locks a write
+// holds, and a second call has no effect (one RST_STREAM for a stream). A
+// writer without it (HTTP/1 on the native engines, whose Write does not wait)
+// has nothing to abort: the call is a no-op.
+type WriteAborter interface {
+	Streamer
+	AbortWrite(stream *Stream, gen uint64)
+}
+
 // DrainStreamer is a Streamer that can say how much of the response it holds
 // unsent and wait for it to go out (StreamWriter.Unsent, StreamWriter.WaitDrain).
 // A writer without it holds nothing the writer must wait for: the std engine's
