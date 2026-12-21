@@ -158,6 +158,11 @@ type group struct {
 	// refused is the kernel's answer to an attach that failed: from then on
 	// nothing is attached to this group, the even spread stays.
 	refused error
+	// giveUps counts the attaches that reached no member the kernel counts in
+	// the group (attachLive): each left the group with the program it had.
+	// giveUpLogged keeps the Warn to one line per group.
+	giveUps      int
+	giveUpLogged bool
 	// prog is what the model believes the kernel's group holds of ours, last
 	// is the program it attached last (for the tests). An empty group is freed
 	// with its program, so both are cleared when the model empties.
@@ -179,6 +184,9 @@ var state struct {
 	// attaches and detaches count the programs the package put on a group and
 	// took off one, for Totals (the tests' leak check).
 	attaches, detaches uint64
+	// giveUps counts the attaches that found no member the kernel counts (liveMember,
+	// attachLive), for Totals.
+	giveUps uint64
 }
 
 // unlock releases state.mu, then writes the lines attach decided on while it
@@ -461,7 +469,9 @@ func setPaused(fd int, paused bool) {
 // (closeAcceptsInCQ). Between that shutdown and the Leave the model holds a
 // member that has left, with the same skew. All of these happen only while an
 // engine is shutting down or abandoning, so the weights skew then and not
-// otherwise.
+// otherwise. Such a member is kept in the model, but no attach goes through
+// it: attachLive takes a member the kernel still counts (SO_ACCEPTCONN), and
+// tests it again after the attach.
 //
 // The order can still differ from the kernel's in two
 // ways, both of which skew weights only: the close lands inside another
@@ -526,13 +536,13 @@ func (g *group) remove(i int) {
 }
 
 // attach builds the program from the members and attaches it on target, or,
-// with target -1, on the first member whose descriptor still holds its
-// socket. A set that cannot be weighted (a member whose thread is not pinned to
-// one CPU, or whose CPU has no capacity; more than MaxMembers) gets the
-// program that sends everything to the hash, so that no program of an earlier
-// set stays. A pause-only group gets a program only while it has a paused
-// member and a member that is not, and none (releaseProgram) otherwise. Under
-// state.mu.
+// with target -1, through a member the kernel still counts in the group (see
+// attachLive). A set that cannot be weighted (a member whose thread is not
+// pinned to one CPU, or whose CPU has no capacity; more than MaxMembers) gets
+// the program that sends everything to the hash, so that no program of an
+// earlier set stays. A pause-only group gets a program only while it has a
+// paused member and a member that is not, and none (releaseProgram)
+// otherwise. Under state.mu.
 func (g *group) attach(target int) {
 	if len(g.members) == 0 {
 		// An empty group is freed with its program by the kernel.
@@ -548,19 +558,10 @@ func (g *group) attach(target int) {
 			g.releaseProgram()
 			return
 		}
-		if target < 0 {
-			target = g.liveMember()
-			if target < 0 {
-				return
-			}
-		}
 		prog := weightedProgram(w)
-		if err := attachProgram(target, prog); err != nil {
-			g.refuse(target, err)
-			return
+		if g.put(target, prog) {
+			g.prog, g.last = ProgramWeighted, prog
 		}
-		g.prog, g.last = ProgramWeighted, prog
-		state.attaches++
 		return
 	}
 	weights, why := g.weightsOf()
@@ -572,24 +573,10 @@ func (g *group) attach(target int) {
 		prog = hashProgram()
 		kind = ProgramHash
 	}
-	if target < 0 {
-		target = g.liveMember()
-		if target < 0 {
-			return
-		}
-	}
-	if err := attachProgram(target, prog); err != nil {
-		g.refuse(target, err)
-		if log, addr := g.logger, g.addr; log != nil && g.reported {
-			g.logs = append(g.logs, func() {
-				log.Warn("new connections keep the kernel's even spread from now on (no capacity weighting)",
-					"addr", addr, "why", "the kernel refused the program", "err", err)
-			})
-		}
+	if !g.put(target, prog) {
 		return
 	}
 	g.prog, g.last = kind, prog
-	state.attaches++
 	if why != "" {
 		if log, addr := g.logger, g.addr; !g.evenLogged && g.reported && log != nil {
 			g.logs = append(g.logs, func() {
@@ -606,6 +593,83 @@ func (g *group) attach(target int) {
 	g.order = g.order[:0]
 	for _, m := range g.members {
 		g.order = append(g.order, m.cpu)
+	}
+}
+
+// put attaches prog on target (a descriptor that has just listened: the join's),
+// or, with target -1, through a member the kernel still counts in the group
+// (attachLive), and reports whether the program landed. A kernel's refusal is
+// recorded as refuse does, with a Warn line when the group has a logger and its
+// start-up line was written. Nothing landing without a refusal (no member the
+// kernel counts, or a give-up, which attachLive records) leaves the group as it
+// was. Under state.mu.
+func (g *group) put(target int, prog []unix.SockFilter) bool {
+	var err error
+	if target < 0 {
+		target, err = g.attachLive(prog)
+		if err == nil && target < 0 {
+			return false
+		}
+	} else {
+		err = attachProgram(target, prog)
+	}
+	if err == nil {
+		state.attaches++
+		return true
+	}
+	g.refuse(target, err)
+	if log, addr := g.logger, g.addr; log != nil && g.reported {
+		g.logs = append(g.logs, func() {
+			log.Warn("new connections keep the kernel's even spread from now on (no capacity weighting)",
+				"addr", addr, "why", "the kernel refused the program", "err", err)
+		})
+	}
+	return false
+}
+
+// attachLive attaches prog through the first member the kernel still counts in
+// the group (liveMember), and tests that member again after the setsockopt: the
+// test and the setsockopt are not atomic, and a member shut down from outside
+// in between (Abandon, the io_uring worker's closeAcceptsInCQ) takes the
+// attach into a private group of one, where it succeeds and changes nothing of
+// the real group's program (net/core/sock_reuseport.c reuseport_attach_prog on
+// an unhashed socket). A member found not counted afterwards is passed over and
+// the next one that passes is tried, each member at most once. When none
+// takes the program the attach is given up and recorded (giveUp); the group
+// keeps its earlier program until the next change. It returns the descriptor
+// the program landed on with a nil error, the descriptor and the kernel's
+// answer when the kernel refused the attach, or -1 and nil when nothing was
+// attached (no member passes the test, or a give-up). Under state.mu.
+func (g *group) attachLive(prog []unix.SockFilter) (int, error) {
+	missed := false
+	for i := g.liveFrom(0); i >= 0; i = g.liveFrom(i + 1) {
+		fd := g.members[i].fd
+		if err := attachProgram(fd, prog); err != nil {
+			return fd, err
+		}
+		if listening(fd) {
+			return fd, nil
+		}
+		missed = true
+	}
+	if missed {
+		g.giveUp()
+	}
+	return -1, nil
+}
+
+// giveUp records an attach that no member the kernel counts took: the counter
+// of the group and of Totals, and one Warn line per group when it has a logger
+// and its start-up line was written (as a refusal does). Under state.mu.
+func (g *group) giveUp() {
+	g.giveUps++
+	state.giveUps++
+	if log, addr := g.logger, g.addr; log != nil && g.reported && !g.giveUpLogged {
+		g.giveUpLogged = true
+		g.logs = append(g.logs, func() {
+			log.Warn("capacity weighting: a program could not be attached through any listener the kernel counts in the group; the group keeps its earlier program until the next change",
+				"addr", addr)
+		})
 	}
 }
 
@@ -650,15 +714,7 @@ func (g *group) bridge(ino uint64) {
 	if !slices.ContainsFunc(w, func(x float64) bool { return x > 0 }) {
 		return
 	}
-	target := g.liveMember()
-	if target < 0 {
-		return
-	}
-	if err := attachProgram(target, weightedProgram(w)); err != nil {
-		g.refuse(target, err)
-		return
-	}
-	state.attaches++
+	g.put(-1, weightedProgram(w))
 }
 
 // refuse is an attach the kernel refused: from then on nothing is attached to
@@ -688,9 +744,11 @@ var errNoLiveMember = errors.New("capweight: no member holds its socket")
 // detachAny takes the group's program off through the first live member the
 // kernel still counts in the group. A member that stopped listening (shut down
 // by Abandon, #1573, or by the accept CQ's close) still holds its descriptor
-// and inode, so liveMember accepts it, but the kernel answers its detach with
-// ENOENT because it left the group: the program of the others stays. So an
-// ENOENT is not the answer of the group until every live member has given it.
+// and inode, but it left the group: it is skipped without a call and counts as
+// an ENOENT answer (the kernel answers its detach with ENOENT, or, if an attach
+// went through it into a private group of one, with that group's program: not
+// the group's). So an ENOENT is not the answer of the group until every live
+// member has given it.
 // It returns the member that answered other than ENOENT (nil: detached) with
 // that answer, ENOENT when every live member said so (nothing attached), or
 // errNoLiveMember. Under state.mu.
@@ -698,6 +756,15 @@ func (g *group) detachAny() (int, error) {
 	last := -1
 	for _, m := range g.members {
 		if ino, ok := inodeOf(m.fd); !ok || ino != m.ino {
+			continue
+		}
+		if !listening(m.fd) {
+			// The kernel dropped it from the group: a detach through it answers
+			// ENOENT, or, when an attach that went through it just after the
+			// shutdown gave it a private group of one, takes that group's
+			// program off and leaves the real group's in place. It counts as
+			// the ENOENT answer, without asking.
+			last = m.fd
 			continue
 		}
 		err := detachProgram(m.fd)
@@ -713,14 +780,37 @@ func (g *group) detachAny() (int, error) {
 }
 
 // liveMember is the descriptor of the first member that still holds its
-// socket, or -1.
+// socket and that the kernel still counts in the group, or -1 (attach nothing).
 func (g *group) liveMember() int {
-	for _, m := range g.members {
-		if ino, ok := inodeOf(m.fd); ok && ino == m.ino {
-			return m.fd
+	if i := g.liveFrom(0); i >= 0 {
+		return g.members[i].fd
+	}
+	return -1
+}
+
+// liveFrom is the index of the first member from index start that still holds
+// its socket (its inode is the recorded one) and that the kernel still counts
+// in the group (SO_ACCEPTCONN reads 1: sk_state is TCP_LISTEN), or -1. A
+// member shut down from outside but not closed (Abandon, #1573, or the accept
+// CQ's close) passes the first test and fails the second: the kernel unhashed
+// it, so an attach through it does not reach the group. Members are not
+// dropped on this test: the model's remove order keeps mirroring the kernel's.
+func (g *group) liveFrom(start int) int {
+	for i := max(start, 0); i < len(g.members); i++ {
+		m := g.members[i]
+		if ino, ok := inodeOf(m.fd); ok && ino == m.ino && listening(m.fd) {
+			return i
 		}
 	}
 	return -1
+}
+
+// listening reports whether the kernel still holds fd as a listener
+// (getsockopt SO_ACCEPTCONN: sk_state == TCP_LISTEN, which a shutdown(SHUT_RD)
+// of a listener ends).
+func listening(fd int) bool {
+	v, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+	return err == nil && v == 1
 }
 
 // releaseProgram takes the program of a pause-only group off, so that the
@@ -1042,6 +1132,10 @@ type GroupInfo struct {
 	Program         Program           // what the model believes the kernel's group holds of ours
 	Last            []unix.SockFilter // the program attached last, nil with none
 	PauseOnly       bool
+	// GiveUps counts the attaches that no member the kernel counts in the
+	// group took (a member shut down from outside between the test and the
+	// attach): the group kept its earlier program.
+	GiveUps int
 }
 
 // Info returns the state of addr's model.
@@ -1052,7 +1146,7 @@ func Info(addr string) (GroupInfo, bool) {
 	if g == nil {
 		return GroupInfo{}, false
 	}
-	gi := GroupInfo{Members: len(g.members), Program: g.prog, Last: slices.Clone(g.last), PauseOnly: g.pauseOnly}
+	gi := GroupInfo{Members: len(g.members), Program: g.prog, Last: slices.Clone(g.last), PauseOnly: g.pauseOnly, GiveUps: g.giveUps}
 	for _, m := range g.members {
 		if m.paused {
 			gi.Paused++
@@ -1069,13 +1163,14 @@ type Counts struct {
 	Programs int    // groups the models believe hold a program of ours
 	Attaches uint64 // programs put on a group, since the process started
 	Detaches uint64 // programs taken off a group
+	GiveUps  uint64 // attaches that no member the kernel counts in the group took
 }
 
 // Totals returns the Counts.
 func Totals() Counts {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	c := Counts{Groups: len(state.groups), Attaches: state.attaches, Detaches: state.detaches}
+	c := Counts{Groups: len(state.groups), Attaches: state.attaches, Detaches: state.detaches, GiveUps: state.giveUps}
 	for _, g := range state.groups {
 		c.Members += len(g.members)
 		if g.prog != ProgramNone {

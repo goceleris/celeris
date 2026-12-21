@@ -48,12 +48,17 @@ import (
 // nothing about the rate unless CELERIS_LEAVESTREAM_ASSERT=1, when any
 // set-up-then-reset dial fails it. TestLeaveStreamW2Probe puts the window between
 // the shutdown of a leaving member and the attach after it under a stream of dials
-// without any timing luck (the attach seam runs the dials in that window), and
-// TestLeaveStreamW6AttachThroughAShutDownMember asks whether an attach made through
-// a member that is shut down but not closed reaches the real group.
+// without any timing luck (the attach seam runs the dials in that window): its cases
+// 2+2, 3+3 and 16+16 are ASSERTED (no dial to a paused member inside the shown window);
+// 3+1 and 1+1 are report-only (the residual of a group with one incoming member, and no
+// window by construction). TestLeaveStreamW6AttachThroughAShutDownMember asks whether
+// an attach made through a member that is shut down but not closed reaches the real
+// group, and is ASSERTED: it fails on forms A and B. Two unit tests of the fix, in
+// leave_fix_linux_test.go (a file that only the fix compiles), cover liveMember and the
+// give-up of an attach (a member shut down between the test and the setsockopt).
 //
 // CELERIS_LEAVESTREAM_FORM names the build under test in the printed lines
-// (default "unset"); CELERIS_LEAVESTREAM_CYCLES sets the cycles per size and
+// (default "unset"; A, B or C, see lsFormChecked); CELERIS_LEAVESTREAM_CYCLES sets the cycles per size and
 // schedule (default 200 at 16 members, 150 at 3, 20 under -short);
 // CELERIS_LEAVESTREAM_DIALPAUSE_US the pause of a dialer between dials (default 5000);
 // CELERIS_LEAVESTREAM_DIALERS the number of dialers (default 4, the validation lane's).
@@ -63,7 +68,6 @@ const (
 	lsEnvForm      = "CELERIS_LEAVESTREAM_FORM"
 	lsEnvCycles    = "CELERIS_LEAVESTREAM_CYCLES"
 	lsEnvDialPause = "CELERIS_LEAVESTREAM_DIALPAUSE_US"
-	lsEnvW6Report  = "CELERIS_LEAVESTREAM_W6_REPORT_ONLY"
 	lsEnvDialers   = "CELERIS_LEAVESTREAM_DIALERS"
 
 	lsDialers   = 4                     // D of the validation lane
@@ -88,15 +92,26 @@ func lsEnvInt(name string, def int) int {
 	return def
 }
 
-// lsDetected is the form of the code under test, found by what it does: one Leave
-// of a paused member of a small pause-only group (2 outgoing, 2 incoming) makes
-// one attach of the final program in form A (9cf7a2e2) and two in form B (the
-// bridge program before the shutdown). The attach seam counts them. It is the same
-// on every run of the file, so it is measured once.
+// lsDetected is the form of the code under test, found by what it does, with two
+// observations of a small pause-only group, both made once per run of the file:
+//
+//   - one Leave of a paused member of a 2+2 group makes one attach of the final
+//     program in form A (9cf7a2e2) and two in forms B and C (the bridge program before
+//     the shutdown, then the final one); the attach seam counts them;
+//   - the W6 scenario in miniature (lsSteers): after Pause(a), a shutdown of a from
+//     outside and Pause(d), does the real group steer as the model says? Forms A and B
+//     attach through the member that is shut down (a private group of one: no); form C,
+//     the fix (liveMember asks the kernel, attachLive), attaches through a member it
+//     counts (yes).
+//
+// So 1 attach and no steering is A, 2 attaches and no steering is B (the bridge, not
+// the liveMember test) and 2 attaches and steering is C. Any other pair is "?" and
+// fails every test of the file.
 var (
-	lsDetectedOnce sync.Once
-	lsDetectedForm string
-	lsDetectedN    int
+	lsDetectedOnce    sync.Once
+	lsDetectedForm    string
+	lsDetectedN       int
+	lsDetectedSteered bool
 )
 
 func lsDetect(t *testing.T) {
@@ -133,22 +148,69 @@ func lsDetect(t *testing.T) {
 		Leave(fds[0])
 		restore()
 		lsDetectedN = attaches
-		switch attaches {
-		case 1:
+		lsDetectedSteered = lsSteers(t)
+		switch {
+		case attaches == 1 && !lsDetectedSteered:
 			lsDetectedForm = "A"
-		case 2:
+		case attaches == 2 && !lsDetectedSteered:
 			lsDetectedForm = "B"
+		case attaches == 2 && lsDetectedSteered:
+			lsDetectedForm = "C"
 		default:
 			lsDetectedForm = "?"
 		}
 	})
 }
 
-// lsFormChecked is the form named by CELERIS_LEAVESTREAM_FORM (its first letter: A
-// or B, with any suffix after it) checked against the form the code under test shows
-// by its attach count: a name that does not match fails the test at its start, so a
-// dispatch can never be read under the wrong form. With the variable unset the
-// printed form is "unset-detected-A" or "unset-detected-B".
+// lsSteers is the W6 scenario in miniature, on its own group: four members a, b, c, d;
+// Pause(a); a is shut down from outside, as Abandon and closeAcceptsInCQ do (the
+// kernel's layout becomes [d, b, c]); Pause(d). The model's weights are 0 1 1 0, which
+// in the kernel's layout send everything to b and c. When the attach after Pause(d)
+// goes through a (unhashed: a private group of one) the real group keeps the program
+// of Pause(a), weights 0 1 1 1, whose index 3 is past the group's three sockets and
+// falls to the kernel's hash over d, b and c: d gets 1 of 9 dials. So d getting nothing
+// in 150 dials (the chance of that without steering is (8/9)^150, about 2e-8) is
+// "steers as the model says".
+func lsSteers(t *testing.T) bool {
+	t.Helper()
+	fd0, port := listener(t, 0)
+	key := "127.0.0.1:" + strconv.Itoa(port)
+	reg := Register(key, platform.CPUPlan{CPUs: make([]int, 4)}, true, nil, "leavestream-form")
+	if reg == nil {
+		_ = unix.Close(fd0)
+		t.Fatalf("form detection: Register returned nil")
+	}
+	fds := []int{fd0}
+	for len(fds) < 4 {
+		fd, _ := listener(t, port)
+		fds = append(fds, fd)
+	}
+	defer func() {
+		for _, fd := range fds {
+			Leave(fd)
+			_ = unix.Close(fd)
+		}
+		reg.End()
+	}()
+	for _, fd := range fds {
+		if err := Listen(fd, lsBacklog, key); err != nil {
+			t.Fatalf("form detection: Listen: %v", err)
+		}
+	}
+	Pause(fds[0])
+	if err := unix.Shutdown(fds[0], unix.SHUT_RD); err != nil {
+		t.Fatalf("form detection: shutdown: %v", err)
+	}
+	Pause(fds[3])
+	counts := count(t, []int{-1, fds[1], fds[2], fds[3]}, port, 150)
+	return counts[3] == 0
+}
+
+// lsFormChecked is the form named by CELERIS_LEAVESTREAM_FORM (its first letter: A, B
+// or C, with any suffix after it; C is the fix) checked against the form the code under
+// test shows by lsDetect: a name that does not match fails the test at its start, so a
+// dispatch can never be read under the wrong form. With the variable unset the printed
+// form is "unset-detected-A", "-B" or "-C".
 func lsFormChecked(t *testing.T) string {
 	t.Helper()
 	lsDetect(t)
@@ -157,7 +219,7 @@ func lsFormChecked(t *testing.T) string {
 		return "unset-detected-" + lsDetectedForm
 	}
 	if lsDetectedForm == "?" || !strings.HasPrefix(v, lsDetectedForm) {
-		t.Fatalf("CELERIS_LEAVESTREAM_FORM=%q but the code under test makes %d attach(es) in one Leave of a paused member of a 2+2 group (1 = form A, 2 = form B): wrong ref or wrong name", v, lsDetectedN)
+		t.Fatalf("CELERIS_LEAVESTREAM_FORM=%q but the code under test makes %d attach(es) in one Leave of a paused member of a 2+2 group and steers=%t in the W6 miniature (1 attach, no steering = form A; 2, no steering = form B; 2, steering = form C, the fix; tcp_migrate_req may change the miniature): wrong ref or wrong name", v, lsDetectedN, lsDetectedSteered)
 	}
 	return v
 }
@@ -742,9 +804,15 @@ func lsListening(fd int) bool {
 // with a program right for both layouts no connection goes to a paused member.
 // Cases: the first outgoing member (the last member, an incoming one, takes its
 // index), the last outgoing member, and the last member of the group (no swap).
-// It prints; with CELERIS_LEAVESTREAM_ASSERT=1 any connection to a paused member in
-// the window fails. The check after the Leave (no connection to a paused member) is
-// always asserted.
+// It prints. The cases 2+2, 3+3 and 16+16 are ASSERTED by default: the window must be
+// shown (SO_ACCEPTCONN 0 at both ends of the batch), at most 1 percent of the dials may
+// be unattributed and at least 14/15 of them attributed (1400 of 1500), and no dial in
+// the window may go to a paused member. The cases 3+1 and 1+1 are report-only (with
+// CELERIS_LEAVESTREAM_ASSERT=1 any connection to a paused member in the window fails
+// them too): 3+1 first_out is the residual of a group with exactly one incoming member
+// (the bridge attaches nothing there: not worse than main), 3+1 last_member and 1+1
+// first_out have no window by construction. The check after the Leave (no connection
+// to a paused member) is always asserted.
 func TestLeaveStreamW2Probe(t *testing.T) {
 	form := lsFormChecked(t)
 	n := 1500
@@ -753,25 +821,34 @@ func TestLeaveStreamW2Probe(t *testing.T) {
 	}
 	for _, m := range []int{16, 3} {
 		for _, which := range []string{"first_out", "last_out", "last_member"} {
-			lsW2Case(t, form, m, m, which, n)
+			lsW2Case(t, form, m, m, which, n, lsW2Asserted)
 		}
 	}
 	// 3 outgoing and ONE incoming member: the incoming member is the last slot and
 	// the only member that is not paused, so a bridge with the leaving slot and the
-	// last slot at 0 has nothing left to draw (form B attaches nothing then). A
-	// separate case: its result is read on its own (a known limit of form B).
-	lsW2Case(t, form, 3, 1, "first_out", n)
-	lsW2Case(t, form, 3, 1, "last_member", n)
+	// last slot at 0 has nothing left to draw (the bridge attaches nothing then). The
+	// stated residual, not worse than main; report-only.
+	lsW2Case(t, form, 3, 1, "first_out", n, lsW2Residual)
+	lsW2Case(t, form, 3, 1, "last_member", n, lsW2NoWindow)
 	// 1 outgoing and 1 incoming member: what a one-CPU container gives. The leaving
 	// member is the only paused one and the last slot is the only member that is not
-	// paused. Read on its own.
-	lsW2Case(t, form, 1, 1, "first_out", n)
+	// paused: no window by construction. Report-only.
+	lsW2Case(t, form, 1, 1, "first_out", n, lsW2NoWindow)
 	// 2 outgoing and 2 incoming members: the group of a one-CPU container (the
 	// default worker count is clamped up to 2, internal/resource/resource.go:143).
 	for _, which := range []string{"first_out", "last_out", "last_member"} {
-		lsW2Case(t, form, 2, 2, which, n)
+		lsW2Case(t, form, 2, 2, which, n, lsW2Asserted)
 	}
 }
+
+// The reading of a W2 case: asserted (no dial to a paused member in the shown window),
+// the residual of a group with one incoming member, or no window by construction. Only
+// the first is asserted without CELERIS_LEAVESTREAM_ASSERT=1.
+const (
+	lsW2Asserted = "asserted"
+	lsW2Residual = "residual_one_incoming_member"
+	lsW2NoWindow = "no_window_by_construction"
+)
 
 // lsAttribute dials n connections to port and says on which of the listeners fds
 // (-1 entries are skipped) each one was queued, without accepting any: a listener's
@@ -839,7 +916,10 @@ func lsAttribute(t *testing.T, fds []int, port, n int, hold bool) (counts []int,
 // held clients that read an RST are counted ("reset_if_closed_undrained": the upper
 // bound, since the production close drains the queue first: a dial queued before the
 // drain is accepted, not reset; the ones that count are those that arrive after it).
-func lsW2Case(t *testing.T, form string, mOut, mIn int, which string, n int) {
+// reading is lsW2Asserted (the case fails unless the window is shown, at most 1 percent
+// of the dials are unattributed, at least 14/15 are attributed, and none went to a paused
+// member), lsW2Residual or lsW2NoWindow (printed, not asserted unless asked).
+func lsW2Case(t *testing.T, form string, mOut, mIn int, which string, n int, reading string) {
 	t.Helper()
 	total := mOut + mIn
 	fd0, port := listener(t, 0)
@@ -928,10 +1008,10 @@ func lsW2Case(t *testing.T, form string, mOut, mIn int, which string, n int) {
 		// after the shutdown): a premise of this probe that no run has confirmed yet. A
 		// kernel that answers otherwise is a fact to read, not a failure, unless asked.
 		msg := fmt.Sprintf("mout=%d min=%d case=%s: no attach followed the shutdown of the leaving member (the probe's window was not found)", mOut, mIn, which)
-		if lsAssert() {
+		if lsAssert() || reading == lsW2Asserted {
 			t.Error(msg)
 		} else {
-			t.Logf("leavestream w2 form=%s %s window_shown=false dials_in_window=0", form, msg)
+			t.Logf("leavestream w2 form=%s reading=%s %s window_shown=false dials_in_window=0", form, reading, msg)
 		}
 		return
 	}
@@ -988,13 +1068,29 @@ func lsW2Case(t *testing.T, form string, mOut, mIn int, which string, n int) {
 	if mOut == mIn {
 		exp = fmt.Sprintf("%.3f", lsW2Expect(mOut, which))
 	}
-	t.Logf("leavestream w2 form=%s mout=%d min=%d case=%s n=%d window_shown=%t dials_in_window=%d unattributed=%d batch_ms=%.0f in_window_to_paused=%d in_window_to_incoming=%d reached_paused=%d reset_if_closed_undrained=%d eof_if_closed_undrained=%d (expected share to paused without a bridge about %s) after_leave_to_paused=%d post_unattributed=%d",
-		form, mOut, mIn, which, n, shown, inWindow, unattr, float64(batchElapsed.Microseconds())/1000, toPaused, toIncoming, reached, resetIfClosed, eofIfClosed, exp, postPaused, postUnattr)
+	t.Logf("leavestream w2 form=%s reading=%s mout=%d min=%d case=%s n=%d window_shown=%t dials_in_window=%d unattributed=%d batch_ms=%.0f in_window_to_paused=%d in_window_to_incoming=%d reached_paused=%d reset_if_closed_undrained=%d eof_if_closed_undrained=%d (expected share to paused without a bridge about %s) after_leave_to_paused=%d post_unattributed=%d",
+		form, reading, mOut, mIn, which, n, shown, inWindow, unattr, float64(batchElapsed.Microseconds())/1000, toPaused, toIncoming, reached, resetIfClosed, eofIfClosed, exp, postPaused, postUnattr)
 	if postPaused != 0 {
 		t.Errorf("mout=%d min=%d case=%s: %d of 300 connections after the Leave went to a paused member (the final program must weigh them 0)", mOut, mIn, which, postPaused)
 	}
-	if lsAssert() && toPaused > 0 {
-		t.Errorf("mout=%d min=%d case=%s: %d of %d connections in the window between the shutdown and the attach went to a paused member (CELERIS_LEAVESTREAM_ASSERT=1)", mOut, mIn, which, toPaused, n)
+	if reading == lsW2Asserted {
+		// The reading rule: a window shown, at most 1 percent unattributed, at least
+		// 14/15 of the dials attributed (1400 of 1500), and then no dial to a paused
+		// member. A pass without a shown window or without the dials would be vacuous.
+		if !shown {
+			t.Errorf("mout=%d min=%d case=%s: the window was not shown (the leaving socket still listened at an end of the batch): the case reads nothing", mOut, mIn, which)
+		}
+		if unattr*100 > n {
+			t.Errorf("mout=%d min=%d case=%s: %d of %d dials unattributed, more than 1 percent: the case reads nothing", mOut, mIn, which, unattr, n)
+		}
+		if need := n * 14 / 15; n-unattr < need {
+			t.Errorf("mout=%d min=%d case=%s: %d dials attributed, fewer than %d: the case reads nothing", mOut, mIn, which, n-unattr, need)
+		}
+		if toPaused > 0 {
+			t.Errorf("mout=%d min=%d case=%s: %d of %d connections in the window between the shutdown and the attach went to a paused member", mOut, mIn, which, toPaused, n)
+		}
+	} else if lsAssert() && toPaused > 0 {
+		t.Errorf("mout=%d min=%d case=%s (%s): %d of %d connections in the window between the shutdown and the attach went to a paused member (CELERIS_LEAVESTREAM_ASSERT=1)", mOut, mIn, which, reading, toPaused, n)
 	}
 }
 
@@ -1033,9 +1129,11 @@ func lsW2Expect(m int, which string) float64 {
 // attach went to a private group the group keeps the program of the first Pause
 // (weights 0,1,1,1,1: B, C, D and E, whose index 4 is out of range, get a share). It
 // FAILS when B or E gets a connection (the program does not steer as the model
-// says), but only with CELERIS_LEAVESTREAM_ASSERT=1 (otherwise it prints the counts and
-// does not fail, as the other tests of this file); CELERIS_LEAVESTREAM_W6_REPORT_ONLY=1 prints and
-// does not fail even then.
+// says): ASSERTED by default, with no escape. It fails on form A (9cf7a2e2) and on form
+// B (the bridge): both attach through the first member whose inode matches, which is A,
+// shut down, so the attach after Pause(b) and after Pause(e) lands in a private group.
+// It passes on the fix (form C): the attach goes through B, the first member the kernel
+// counts (SO_ACCEPTCONN 1), into the real group.
 func TestLeaveStreamW6AttachThroughAShutDownMember(t *testing.T) {
 	form := lsFormChecked(t)
 	key, port := pauseOnlyGroup(t, platform.CPUPlan{CPUs: []int{0, 1}})
@@ -1074,9 +1172,9 @@ func TestLeaveStreamW6AttachThroughAShutDownMember(t *testing.T) {
 		Members, Paused int
 		Program         Program
 	}{gi.Members, gi.Paused, gi.Program})
-	if !steered && lsAssert() && os.Getenv(lsEnvW6Report) != "1" {
+	if !steered {
 		t.Errorf("an attach through a member that is shut down but not closed did not steer as the model says: counts for A,B,C,D,E %v, want 0 for B and E (the program attached through A reached a private group, or none)", counts)
-	} else if steered {
-		spread(t, "W6 steered", counts, []float64{0, 0, .5, .5, 0})
+		return
 	}
+	spread(t, "W6 steered", counts, []float64{0, 0, .5, .5, 0})
 }
