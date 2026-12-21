@@ -370,6 +370,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// that serves takes them below.
 	loops := e.loops
 	defer func() { _ = takePinFailures(loops) }()
+	// Every loop has ended when Listen returns: a socket PrepareResume left for
+	// one that never took it is closed here (and by Abandon, which does not
+	// wait for a loop).
+	defer e.closeAllPrebound()
 
 	for _, l := range e.loops {
 		if initErr := <-l.ready; initErr != nil {
@@ -504,6 +508,7 @@ func (e *Engine) Abandon() {
 	// the Store and so before the set read below, which then finds it.
 	e.abandoned.Store(true)
 	e.abandonPortHold()
+	e.closeAllPrebound()
 	// The published address, or, while Listen is between its loops' ready and
 	// that publication, the port of a listener a loop has published: an Abandon
 	// in that gap reaches the loops that already listen. Nothing listening yet

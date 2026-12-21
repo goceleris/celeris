@@ -663,6 +663,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// A start that fails drops the failures its workers recorded; the engine
 	// that serves takes them below.
 	defer func() { _ = takePinFailures(workers) }()
+	// Every worker has ended when Listen returns: a socket PrepareResume left
+	// for one that never took it is closed here (and by Abandon, which does not
+	// wait for a worker).
+	defer closeAllPrebound(workers)
 
 	// Wait for all workers to finish ring initialization (done inside run()
 	// after LockOSThread, required by SINGLE_ISSUER).
@@ -876,6 +880,9 @@ func (e *Engine) Abandon() {
 	if s := e.starting.Load(); s != nil {
 		workers = *s // every worker Listen created, a superset of e.workers
 	}
+	// A socket PrepareResume left is nobody's listener and no Abandon step below
+	// reaches it; it would hold the port's bind.
+	closeAllPrebound(workers)
 	// First: a worker that reaches its shutdown drain from here on ends at
 	// once and serves nothing more (Worker.abandoned, celeris#1573).
 	for _, w := range workers {

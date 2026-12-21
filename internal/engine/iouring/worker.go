@@ -1065,6 +1065,20 @@ type Worker struct {
 	// Declared last, cold; it fits in the padding after connsClosing, so the
 	// struct keeps its size.
 	abandoned atomic.Bool
+
+	// prebound is a socket Engine.PrepareResume bound for this worker's next
+	// listener, as fd+1 (0: none): the worker takes it with Swap at its
+	// re-create (createResumeListener), and whoever finds it first closes it
+	// otherwise (closePrebound: the worker's exit, AbortResume, Listen's end,
+	// Abandon). Declared last, cold, so that no other field moves.
+	prebound atomic.Int32
+	// listenFails counts the re-creates of the listener that failed in a row,
+	// and listenRetryAt is when the next may run (worker thread only). A worker
+	// whose re-create failed keeps serving the connections it holds with no
+	// listener and tries again later (listenFailed), where it used to shut down
+	// and close them. A resume (a prepared socket in prebound) retries at once.
+	listenFails   int32
+	listenRetryAt time.Time
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1869,22 +1883,28 @@ func (w *Worker) runLoop(ctx context.Context) {
 
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
-		if w.listenFD < 0 && !paused && ctx.Err() == nil {
-			fd, err := createListenSocket(w.cfg.Addr, !w.cfg.DisableDeferAccept)
+		if w.listenFD < 0 && !paused && ctx.Err() == nil && w.listenRetryDue() {
+			fd, err := w.createResumeListener()
 			w.deferCapable = !w.cfg.DisableDeferAccept
 			if err != nil {
-				// This worker is about to stop accepting for good, so
-				// the bump is not a rate: it is the one record that
-				// the engine lost a listener (celeris#645).
-				w.errs.ListenerRecreate.Add(1)
-				w.logger.Error("re-create listen socket", "worker", w.id, "err", err)
-				w.shutdown()
-				return
-			}
-			w.listenFD = fd
-			w.prepareAccept()
-			if _, err := w.ring.Submit(); err != nil {
-				w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
+				if errors.Is(err, errAbandonedStart) {
+					// The engine is given up: nothing will listen again.
+					w.errs.ListenerRecreate.Add(1)
+					w.logger.Error("re-create listen socket", "worker", w.id, "err", err)
+					w.shutdown()
+					return
+				}
+				// The worker keeps the connections it holds and serves them
+				// with no listener, and tries again later (listenFailed).
+				w.listenFailed("re-create listen socket", err)
+			} else {
+				w.listenFD = fd
+				w.listenFails = 0
+				w.listenRetryAt = time.Time{}
+				w.prepareAccept()
+				if _, err := w.ring.Submit(); err != nil {
+					w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
+				}
 			}
 		}
 
@@ -9420,6 +9440,25 @@ var listenedHook atomic.Pointer[func()]
 // (stepAcceptPause), so the option costs a pause time, not connections
 // (celeris#662).
 func createListenSocket(addr string, deferAccept bool) (int, error) {
+	fd, err := bindListenSocket(addr, deferAccept)
+	if err != nil {
+		return -1, err
+	}
+	if err := startListening(fd, addr); err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// bindListenSocket is the first half of createListenSocket: the socket, its
+// options and the bind, and no listen(2). A bound socket that does not listen
+// is in the port's bind table only, not in the SO_REUSEPORT group: it takes no
+// connection and queues nothing, so closing it costs no client a reset. It is
+// what Engine.PrepareResume makes on the switching goroutine, before an
+// adaptive switch commits: every failure that is likely (no descriptor left, a
+// bind refused) is then known before the incoming engine is resumed. The
+// caller owns fd.
+func bindListenSocket(addr string, deferAccept bool) (int, error) {
 	sa, err := parseAddr(addr)
 	if err != nil {
 		return -1, err
@@ -9459,13 +9498,23 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		closeFD(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	// listen(2) through the model of the address's group, when the address is
-	// weighted by CPU capacity (internal/capweight): the join is recorded and
-	// the program attached again.
+	return fd, nil
+}
+
+// startListening is the second half of createListenSocket: listen(2) on the
+// bound fd, through the model of the address's group when the address is
+// weighted by CPU capacity (internal/capweight): the join is recorded and the
+// program attached again. It must run on the worker's own pinned thread: the
+// model records the calling thread's CPU (capweight.join) and noteListenSocket
+// finds the worker by the calling thread. On an error it closes fd.
+func startListening(fd int, addr string) error {
 	if err := capweight.Listen(fd, 4096, addr); err != nil {
-		diag := bindiag.Format(fd, sa)
+		diag := ""
+		if sa, perr := parseAddr(addr); perr == nil {
+			diag = bindiag.Format(fd, sa)
+		}
 		closeFD(fd)
-		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
+		return fmt.Errorf("listen: %w [%s]", err, diag)
 	}
 	if h := listenedHook.Load(); h != nil {
 		(*h)()
@@ -9478,9 +9527,9 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 	// runLoop, whose code the abandon leaves as it was.
 	if noteListenSocket(fd) {
 		closeFD(fd)
-		return -1, errAbandonedStart
+		return errAbandonedStart
 	}
-	return fd, nil
+	return nil
 }
 
 // listenAddrOf is boundAddr behind a var so a test can make every worker

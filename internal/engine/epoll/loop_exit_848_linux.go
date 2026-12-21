@@ -55,6 +55,7 @@ func (e *Engine) runWatched(ctx context.Context, l *Loop) {
 		// PauseAccept that checked in between.
 		l.exited.Store(true)
 		l.pause.Notify()
+		l.closePrebound() // after exited, the pair of PrepareResume's check
 	}()
 	l.run(ctx)
 	returned = true

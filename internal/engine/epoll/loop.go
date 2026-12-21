@@ -425,6 +425,20 @@ type Loop struct {
 	// and the inode, published once at the loop's start (publishListenRef,
 	// abandon_1573_linux.go). Declared last, cold, so that no other field moves.
 	listenRef atomic.Pointer[listenRef]
+
+	// prebound is a socket Engine.PrepareResume bound for this loop's next
+	// listener, as fd+1 (0: none): the loop takes it with Swap at its re-create
+	// (createResumeListener), and whoever finds it first closes it otherwise
+	// (closePrebound: the loop's exit, AbortResume, Listen's end, Abandon).
+	// Declared last, cold, so that no other field moves.
+	prebound atomic.Int32
+	// listenFails counts the re-creates of the listener that failed in a row,
+	// and listenRetryAt is when the next may run (loop thread only). A loop
+	// whose re-create failed keeps serving the connections it holds with no
+	// listener and tries again later (listenFailed), where it used to shut down
+	// and close them. A resume (a prepared socket in prebound) retries at once.
+	listenFails   int32
+	listenRetryAt time.Time
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -724,31 +738,38 @@ func (l *Loop) runLoop(ctx context.Context) {
 
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
-		if l.listenFD < 0 && !paused && ctx.Err() == nil {
+		if l.listenFD < 0 && !paused && ctx.Err() == nil && l.listenRetryDue() {
 			// recreateListenSocket is createListenSocket for this loop, and refuses
 			// once an Abandon has run (celeris#1573).
 			fd, err := l.recreateListenSocket()
 			l.deferCapable = !l.cfg.DisableDeferAccept
+			what := "re-create listen socket"
+			if err == nil {
+				if err = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
+					Events: unix.EPOLLIN | unix.EPOLLET,
+					Fd:     int32(fd),
+				}); err != nil {
+					what = "epoll_ctl re-add listen"
+					capweight.Leave(fd) // it listened: the group's model records the leave
+					_ = unix.Close(fd)
+				}
+			}
 			if err != nil {
-				// This loop is about to stop accepting for good, so
-				// the bump is not a rate: it is the one record that
-				// the engine lost a listener (celeris#645).
-				l.errs.ListenerRecreate.Add(1)
-				l.logger.Error("re-create listen socket", "loop", l.id, "err", err)
-				l.shutdown()
-				return
+				if errors.Is(err, errAbandonedStart1573) {
+					// The engine is given up: nothing will listen again.
+					l.errs.ListenerRecreate.Add(1)
+					l.logger.Error(what, "loop", l.id, "err", err)
+					l.shutdown()
+					return
+				}
+				// The loop keeps the connections it holds and serves them
+				// with no listener, and tries again later (listenFailed).
+				l.listenFailed(what, err)
+			} else {
+				l.listenFD = fd
+				l.listenFails = 0
+				l.listenRetryAt = time.Time{}
 			}
-			if err := unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
-				Events: unix.EPOLLIN | unix.EPOLLET,
-				Fd:     int32(fd),
-			}); err != nil {
-				l.errs.ListenerRecreate.Add(1)
-				l.logger.Error("epoll_ctl re-add listen", "loop", l.id, "err", err)
-				_ = unix.Close(fd)
-				l.shutdown()
-				return
-			}
-			l.listenFD = fd
 		}
 
 		timeoutMs := l.adaptiveTimeoutMs(activeTimeoutMs)
@@ -6494,6 +6515,25 @@ var listenedHook atomic.Pointer[func()]
 // (stepAcceptPause), so the option costs a pause time, not connections
 // (celeris#662).
 func createListenSocket(addr string, deferAccept bool) (int, error) {
+	fd, err := bindListenSocket(addr, deferAccept)
+	if err != nil {
+		return -1, err
+	}
+	if err := startListening(fd, addr); err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// bindListenSocket is the first half of createListenSocket: the socket, its
+// options and the bind, and no listen(2). A bound socket that does not listen
+// is in the port's bind table only, not in the SO_REUSEPORT group: it takes no
+// connection and queues nothing, so closing it costs no client a reset. It is
+// what Engine.PrepareResume makes on the switching goroutine, before an
+// adaptive switch commits: every failure that is likely (no
+// descriptor left, a bind refused) is then known before the incoming engine is
+// resumed. The caller owns fd.
+func bindListenSocket(addr string, deferAccept bool) (int, error) {
 	sa, err := parseAddr(addr)
 	if err != nil {
 		return -1, err
@@ -6537,18 +6577,28 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	// listen(2) through the model of the address's group, when the address is
-	// weighted by CPU capacity (internal/capweight): the join is recorded and
-	// the program attached again.
+	return fd, nil
+}
+
+// startListening is the second half of createListenSocket: listen(2) on the
+// bound fd, through the model of the address's group when the address is
+// weighted by CPU capacity (internal/capweight): the join is recorded and the
+// program attached again. It must run on the loop's own pinned thread, because
+// the model records the calling thread's CPU (capweight.join). On an error it
+// closes fd.
+func startListening(fd int, addr string) error {
 	if err := capweight.Listen(fd, 4096, addr); err != nil {
-		diag := bindiag.Format(fd, sa)
+		diag := ""
+		if sa, perr := parseAddr(addr); perr == nil {
+			diag = bindiag.Format(fd, sa)
+		}
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
+		return fmt.Errorf("listen: %w [%s]", err, diag)
 	}
 	if h := listenedHook.Load(); h != nil {
 		(*h)()
 	}
-	return fd, nil
+	return nil
 }
 
 // listenAddrOf is boundAddr behind a var so a test can make every loop fail
