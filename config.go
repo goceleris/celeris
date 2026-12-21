@@ -416,7 +416,14 @@ type Config struct {
 	// is sampled every quarter of WriteTimeout; on io_uring a send completion
 	// that took bytes restarts the clock at once), plus the engine's sweep interval (25 ms on
 	// epoll, up to 2 s on io_uring; a WriteTimeout shorter than that can
-	// double). An h2c stream is not covered yet (celeris#884).
+	// double). An h2c stream is not detached, and this does not apply to it. When
+	// its client stops reading, what cuts it depends on what runs out first. If
+	// the stream's flow-control window does, the HTTP/2 minimum rate below
+	// resets the stream. If the TCP buffers fill first, the rules below for a
+	// response that is not detached apply: the minimum rate on epoll (and
+	// adaptive while it runs on epoll), and the send clock on io_uring, where
+	// the stream ends when the clock runs out and the connection is closed about
+	// max(5s, WriteTimeout) later.
 	// On the std engine net/http arms WriteTimeout as one deadline for the
 	// whole response and Detach clears it for that request (ReadTimeout never
 	// cuts a stream there: net/http has stopped it by the time the handler
