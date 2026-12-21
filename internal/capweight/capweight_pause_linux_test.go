@@ -1003,3 +1003,51 @@ func TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener(
 	}
 	t.Logf("%d handshakes, each SYN sent again twice, the data (the late ACK) a second after, the program swapped in between: all on the listener of the first SYN", k)
 }
+
+// TestCapWeightDetachSkipsAMemberThatLeftTheGroup: the member the detach would
+// have picked first (the first live one by inode) was shut down by Abandon
+// (#1573) and so left the kernel's group, where it answers a detach with
+// ENOENT while the program of the others stays. The package must not take that
+// answer for the group's: it tries the next live member and records "no
+// program" only when the kernel has none.
+func TestCapWeightDetachSkipsAMemberThatLeftTheGroup(t *testing.T) {
+	key, port := pauseOnlyGroup(t, platform.CPUPlan{CPUs: []int{0, 1}})
+	var fds []int
+	for range 4 {
+		fd, _ := listener(t, port)
+		if err := Listen(fd, 4096, key); err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		fds = append(fds, fd)
+	}
+	defer func() {
+		for _, fd := range fds {
+			Leave(fd)
+			_ = unix.Close(fd)
+		}
+	}()
+	Pause(fds[2])
+	if gi, ok := Info(key); !ok || gi.Program != ProgramWeighted {
+		t.Fatalf("one member paused: group %+v, want a weighted program", gi)
+	}
+	// Behaviour, not a detach (a detach would take the program off): the
+	// paused member gets nothing while the program is on.
+	if counts := count(t, fds, port, 300); counts[2] != 0 {
+		t.Fatalf("one member paused: the paused member got %d of 300 (%v), the kernel holds no weight-0 program", counts[2], counts)
+	}
+	// Member 0, the one a detach tries first, stops listening as Abandon
+	// leaves it: the descriptor and the inode stay, the group no longer has it.
+	if err := unix.Shutdown(fds[0], unix.SHUT_RD); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if err := unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_DETACH_REUSEPORT_BPF, 0); !errors.Is(err, unix.ENOENT) {
+		t.Skipf("a detach through a member that left the group answered %v on this kernel, not ENOENT: the case does not arise here", err)
+	}
+	Resume(fds[2]) // the last pause ends: the program must come off
+	if gi, ok := Info(key); !ok || gi.Program != ProgramNone {
+		t.Errorf("the last pause ended: group %+v, want no program", gi)
+	}
+	if kernelHasProgram(t, fds[1]) {
+		t.Errorf("the last pause ended with member 0 gone from the group: the kernel still holds the weight-0 program")
+	}
+}

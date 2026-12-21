@@ -617,12 +617,42 @@ func (g *group) refuse(target int, err error) {
 		state.attaches++
 		return
 	}
-	if derr := detachProgram(target); derr == nil || errors.Is(derr, unix.ENOENT) {
+	if _, derr := g.detachAny(); derr == nil || errors.Is(derr, unix.ENOENT) || errors.Is(derr, errNoLiveMember) {
 		g.prog, g.last = ProgramNone, nil
 		if derr == nil {
 			state.detaches++
 		}
 	}
+}
+
+// errNoLiveMember is detachAny's answer when no member holds its socket.
+var errNoLiveMember = errors.New("capweight: no member holds its socket")
+
+// detachAny takes the group's program off through the first live member the
+// kernel still counts in the group. A member that stopped listening (shut down
+// by Abandon, #1573, or by the accept CQ's close) still holds its descriptor
+// and inode, so liveMember accepts it, but the kernel answers its detach with
+// ENOENT because it left the group: the program of the others stays. So an
+// ENOENT is not the answer of the group until every live member has given it.
+// It returns the member that answered other than ENOENT (nil: detached) with
+// that answer, ENOENT when every live member said so (nothing attached), or
+// errNoLiveMember. Under state.mu.
+func (g *group) detachAny() (int, error) {
+	last := -1
+	for _, m := range g.members {
+		if ino, ok := inodeOf(m.fd); !ok || ino != m.ino {
+			continue
+		}
+		err := detachProgram(m.fd)
+		if err == nil || !errors.Is(err, unix.ENOENT) {
+			return m.fd, err
+		}
+		last = m.fd
+	}
+	if last < 0 {
+		return -1, errNoLiveMember
+	}
+	return last, fmt.Errorf("every live member answered: %w", unix.ENOENT)
 }
 
 // liveMember is the descriptor of the first member that still holds its
@@ -647,12 +677,10 @@ func (g *group) releaseProgram() {
 	if g.prog == ProgramNone {
 		return
 	}
-	target := g.liveMember()
-	if target < 0 {
-		return
-	}
-	err := detachProgram(target)
+	target, err := g.detachAny()
 	switch {
+	case errors.Is(err, errNoLiveMember):
+		return
 	case err == nil:
 		state.detaches++
 		g.prog, g.last = ProgramNone, nil
