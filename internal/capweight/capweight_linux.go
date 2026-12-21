@@ -379,7 +379,11 @@ func Leave(fd int) {
 			if g.members[i].ino != ino || g.members[i].fd != fd {
 				continue
 			}
-			// The kernel unhashes it now: the last member takes index i.
+			// The kernel unhashes it in a moment: the last member takes index i.
+			// The program of the group is built for the layout before, and
+			// until the attach below the kernel's group has N-1 sockets: a
+			// bridge program, right for both layouts, goes on first.
+			g.bridge(ino)
 			_ = unix.Shutdown(fd, unix.SHUT_RD)
 			g.sweep()
 			if i = g.index(ino); i >= 0 {
@@ -603,6 +607,58 @@ func (g *group) attach(target int) {
 	for _, m := range g.members {
 		g.order = append(g.order, m.cpu)
 	}
+}
+
+// bridge is the step before the shutdown of the member with inode ino: it
+// attaches a program that is right for the kernel's group both before the
+// shutdown (N sockets, the leaving member at index i) and after it (N-1
+// sockets, the last member at index i). It is the weights of the program that
+// is attached with 0 for index i and for the last index, so the program
+// returns neither the socket that leaves nor the one that moves, and never an
+// index past the group's size (which the kernel answers with the hash over the
+// members that are left, a paused one among them). The attach that follows
+// the shutdown puts the program of the members that stay.
+//
+// Nothing is attached when the group holds no weighted program of ours, when
+// the kernel refused an attach before, when the program never returns either
+// index (both weigh 0 already, and no closed member was swept here), or when
+// no other index weighs above 0 (a program with nothing left to draw would
+// draw everyone). It sweeps first, so that the layout it is built for is the
+// kernel's. The model's program (prog, last) is not changed: the attach after
+// the shutdown replaces what this one put. Under state.mu.
+func (g *group) bridge(ino uint64) {
+	if g.refused != nil || g.prog != ProgramWeighted {
+		return
+	}
+	swept := g.sweep()
+	i := g.index(ino)
+	if i < 0 {
+		return
+	}
+	var w []float64
+	if g.pauseOnly {
+		w = g.pauseWeights()
+	} else if weights, why := g.weightsOf(); why == "" {
+		w = weights
+	}
+	last := len(g.members) - 1
+	if w == nil || (!swept && !(w[i] > 0 || w[last] > 0)) {
+		return
+	}
+	w = slices.Clone(w)
+	w[i], w[last] = 0, 0
+	if !slices.ContainsFunc(w, func(x float64) bool { return x > 0 }) {
+		return
+	}
+	target := g.liveMember()
+	if target < 0 {
+		return
+	}
+	if err := attachProgram(target, weightedProgram(w)); err != nil {
+		g.refuse(target, err)
+		return
+	}
+	state.attaches++
 }
 
 // refuse is an attach the kernel refused: from then on nothing is attached to
