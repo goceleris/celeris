@@ -758,11 +758,17 @@ func TestDetachedAbortCutsAParkedWriteAfterTwoSeconds1759(t *testing.T) {
 			rw.AbortWrite(nil, 0)
 		}()
 		parked, err := parkedWrite855(rw, w)
-		if err == nil || errors.Is(err, errParkedUncut855) {
-			t.Fatalf("the parked write returned %v: the abort did not cut it", err)
+		if errors.Is(err, errParkedUncut855) {
+			t.Fatalf("the write was still parked after %v (the fake gives up at parkLimit855 = %v from the write's start): the abort's 2 s look came late or never", parked, parkLimit855)
 		}
-		if lo, hi := 100*time.Millisecond+abortStallBound-200*time.Millisecond, 100*time.Millisecond+abortStallBound+1500*time.Millisecond; parked < lo || parked > hi {
-			t.Fatalf("the write was cut after %v, want about %v after the abort (at about 100 ms)", parked, abortStallBound)
+		if err == nil {
+			t.Fatal("the parked write returned nil: the abort did not cut it")
+		}
+		// The fake gives up parkLimit855 after the write began, so the latest cut it
+		// can show is just under that: the abort came at about 100 ms and the look at
+		// 2 s after it.
+		if lo, hi := 100*time.Millisecond+abortStallBound-200*time.Millisecond, parkLimit855-50*time.Millisecond; parked < lo || parked > hi {
+			t.Fatalf("the write was cut after %v, want between %v and %v (the abort at about 100 ms, the look 2 s after it)", parked, lo, hi)
 		}
 		if err := rw.Write(nil, []byte("x")); err == nil {
 			t.Fatal("a write after the cut succeeded")
@@ -819,19 +825,145 @@ func TestDetachedAbortAfterTheRequestEndedLeavesNoTimer1759(t *testing.T) {
 		}
 	})
 	t.Run("end-after-armed", func(t *testing.T) {
-		rw, dw, _, cancel := detachedWriter1759(t, 30*time.Second)
+		rw, dw, w, cancel := detachedWriter1759(t, 30*time.Second)
 		defer cancel()
-		rw.AbortWrite(nil, 0)
+		w.park.Store(true)
+		writeDone := make(chan error, 1)
+		go func() { writeDone <- rw.Write(nil, []byte("x")) }()
+		waitWriteStarted1759(t, w)
+		rw.AbortWrite(nil, 0) // a write is in flight: the look is armed
 		nd := dw.d.Load()
 		nd.mu.Lock()
 		timer := nd.abortTimer
 		nd.mu.Unlock()
 		if timer == nil {
-			t.Fatal("the abort armed no timer")
+			t.Fatal("the abort armed no timer with a write in flight")
 		}
+		w.park.Store(false)
+		<-writeDone
 		rw.streamEnded()
 		if timer.Stop() {
 			t.Fatal("the abort timer was still live after the request ended")
+		}
+	})
+}
+
+// waitWriteStarted1759 waits until the fake writer has seen the write begin.
+func waitWriteStarted1759(t *testing.T, w *dlWriter855) {
+	t.Helper()
+	for dl := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		w.mu.Lock()
+		n := len(w.events)
+		w.mu.Unlock()
+		if n > 0 {
+			return
+		}
+		if time.Now().After(dl) {
+			t.Fatal("the write did not start")
+		}
+	}
+}
+
+// The look at the write in flight is armed only when one is in flight at the
+// abort (the writer is held): with none, the new machinery's own bound covers the
+// writes to come and a call that holds the writer later (the stream's end, the
+// headers) is never taken for a stalled write.
+func TestDetachedAbortArmsTheLookOnlyWithAWriteInFlight1759(t *testing.T) {
+	timerOf := func(dw *detachedWriter) *time.Timer {
+		nd := dw.d.Load()
+		nd.mu.Lock()
+		defer nd.mu.Unlock()
+		return nd.abortTimer
+	}
+	t.Run("idle", func(t *testing.T) {
+		rw, dw, _, cancel := detachedWriter1759(t, -1)
+		defer cancel()
+		defer rw.streamEnded()
+		rw.AbortWrite(nil, 0)
+		if !dw.d.Load().aborted {
+			t.Fatal("the abort did not replace the machinery")
+		}
+		if timerOf(dw) != nil {
+			t.Fatal("an abort with no write in flight armed a timer")
+		}
+	})
+	t.Run("write-in-flight", func(t *testing.T) {
+		rw, dw, w, cancel := detachedWriter1759(t, -1)
+		defer cancel()
+		defer rw.streamEnded()
+		w.park.Store(true)
+		done := make(chan struct{})
+		go func() { _ = rw.Write(nil, []byte("x")); close(done) }()
+		waitWriteStarted1759(t, w)
+		rw.AbortWrite(nil, 0)
+		if timerOf(dw) == nil {
+			t.Fatal("an abort with a write in flight armed no timer")
+		}
+		w.park.Store(false)
+		<-done
+	})
+}
+
+// A call that holds the writer without being a write at the look (the stream's
+// own Close, here) is not cut: the look watches the hold and lets a short one go.
+func TestDetachedAbortLookIgnoresAShortHold1759(t *testing.T) {
+	rw, dw, w, cancel := detachedWriter1759(t, -1)
+	defer cancel()
+	defer rw.streamEnded()
+	w.park.Store(true)
+	done := make(chan struct{})
+	go func() { _ = rw.Write(nil, []byte("x")); close(done) }()
+	waitWriteStarted1759(t, w)
+	rw.AbortWrite(nil, 0)
+	w.park.Store(false) // the write completes
+	<-done
+	// A call holds the writer (as closed() does) across the look at 2 s, for 30 ms.
+	go func() {
+		time.Sleep(abortStallBound - 10*time.Millisecond)
+		dw.wmu.Lock()
+		time.Sleep(30 * time.Millisecond)
+		dw.wmu.Unlock()
+	}()
+	time.Sleep(abortStallBound + 600*time.Millisecond)
+	for _, ev := range w.take() {
+		if ev == "w:past" {
+			t.Fatal("a call that held the writer for a moment at the look was cut as a stalled write")
+		}
+	}
+	if err := rw.Write(nil, []byte("y")); err != nil {
+		t.Fatalf("a write after the look failed: %v", err)
+	}
+}
+
+// end() arms the write deadline for the last write of the response, as before
+// (celeris#855), but not for the machinery an abort made: its bound ends with the
+// request, and the deadline would come to the serve goroutine after the stream
+// has closed (HTTP/2) and send a second reset.
+func TestDetachedEndArmsNoDeadlineAfterAnAbort1759(t *testing.T) {
+	deadlineEvents := func(w *dlWriter855) (n int) {
+		for _, ev := range w.take() {
+			if strings.HasPrefix(ev, "w:") {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("no-abort", func(t *testing.T) {
+		rw, _, w, cancel := detachedWriter1759(t, 30*time.Second)
+		defer cancel()
+		rw.streamEnded()
+		if n := deadlineEvents(w); n != 1 {
+			t.Fatalf("%d write deadlines set at the end, want 1 (the bound of the last write)", n)
+		}
+	})
+	t.Run("after-abort", func(t *testing.T) {
+		rw, _, w, cancel := detachedWriter1759(t, 30*time.Second)
+		defer cancel()
+		rw.AbortWrite(nil, 0)
+		w.take()
+		rw.streamEnded()
+		if n := deadlineEvents(w); n != 0 {
+			t.Fatalf("%d write deadlines set at the end of an aborted stream, want none", n)
 		}
 	})
 }

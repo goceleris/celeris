@@ -807,6 +807,10 @@ func TestIdleAllowanceStartsAgainWithEachRun1170(t *testing.T) {
 
 // celeris#1759: the abort intent of a stream whose owner has closed it.
 
+// abortSlack1759 is how much earlier than abortStallBound a test lets a cut come
+// before it calls it a cut at once (the timer and the scheduler).
+const abortSlack1759 = 300 * time.Millisecond
+
 // AbortIntentUse sets the bit under the use lock, a call whose use is over (a
 // stale gen, or the use ended) is refused and sets nothing, and the bit is
 // cleared with the stream's flags when the object is reset for its next use
@@ -924,8 +928,49 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 		t0 := time.Now()
 		err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
 		w.End(s, s.Gen())
-		if !errors.Is(err, ErrAbortStall) || time.Since(t0) > abortStallBound+1500*time.Millisecond {
-			t.Fatalf("err %v after %v, want ErrAbortStall after about %v", err, time.Since(t0), abortStallBound)
+		took := time.Since(t0)
+		if !errors.Is(err, ErrAbortStall) {
+			t.Fatalf("err %v after %v, want ErrAbortStall", err, took)
+		}
+		if took < abortStallBound-abortSlack1759 || took > abortStallBound+1500*time.Millisecond {
+			t.Fatalf("the wait ended after %v, want about %v (not before %v: a cut at once, or a bound that was not armed)", took, abortStallBound, abortStallBound-abortSlack1759)
+		}
+	})
+	// A wake that does not open the windows is not progress: the bound is not
+	// restarted. The connection window is shut, a grant raises the stream's only
+	// (the windows are not open: both must be), and no more grants come: the cut
+	// is abortStallBound after the first sighting of the intent, not after the
+	// grant.
+	t.Run("a-grant-that-does-not-open-the-windows-does-not-restart-the-bound", func(t *testing.T) {
+		m, s := waitRig1170(t, 0, 0)
+		atomic.StoreInt32(&m.connectionWindow, 0)
+		var w SendWait
+		type res struct {
+			at  time.Time
+			err error
+		}
+		done := make(chan res, 1)
+		go func() {
+			err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
+			done <- res{time.Now(), err}
+		}()
+		time.Sleep(50 * time.Millisecond) // parked
+		t0 := time.Now()
+		s.AbortIntentUse(s.Gen())
+		time.Sleep(time.Second)
+		s.SetWindowSize(100000) // the stream's window opens, the connection's does not
+		m.notifyStreamWindow(s.ID)
+		select {
+		case r := <-done:
+			w.End(s, s.Gen())
+			if !errors.Is(r.err, ErrAbortStall) {
+				t.Fatalf("err %v, want ErrAbortStall: a grant that did not open the windows ended the wait differently", r.err)
+			}
+			if took := r.at.Sub(t0); took < abortStallBound-abortSlack1759 || took > abortStallBound+500*time.Millisecond {
+				t.Fatalf("cut %v after the intent, want about %v: a grant that does not open the windows must not restart the bound (that would be about %v)", took, abortStallBound, abortStallBound+time.Second)
+			}
+		case <-time.After(abortStallBound + 4*time.Second):
+			t.Fatal("the wait did not end")
 		}
 	})
 }

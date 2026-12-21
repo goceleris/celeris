@@ -291,10 +291,13 @@ func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
 // (detachedWriter.abortWrite), at every WriteTimeout, the negative one included
 // (the watchdog that cuts at WriteTimeout does not run there). When a bound runs
 // out the write is cut (detachedWriter.cutWrite) and the HTTP/2 server of x/net
-// resets the stream (INTERNAL_ERROR). A stream that never detached has no
-// deadline machinery of ours and is left alone, so is a hijacked one.
-// rw.w is not written after the handler has taken its StreamWriter and
-// detached, which comes before anything that calls this.
+// resets the stream (INTERNAL_ERROR). A hijacked stream is left alone. An abort
+// that comes before the stream has detached (a Close answer given in OnConnect)
+// is remembered by the detachedWriter and StreamDetached applies it; for a stream
+// that never detaches it is never applied (no deadline machinery of ours).
+// rw.w is not written after the handler has taken its StreamWriter (StreamTaken
+// installs the detachedWriter; StreamDetached only fills it in), which comes
+// before anything that calls this.
 func (rw *stdResponseWriter) AbortWrite(_ *stream.Stream, _ uint64) {
 	if dw, ok := rw.w.(*detachedWriter); ok {
 		dw.abortWrite()

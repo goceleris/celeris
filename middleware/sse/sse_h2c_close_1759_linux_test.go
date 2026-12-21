@@ -62,6 +62,12 @@ import (
 //     (the Client is starting), for a client that grants nothing (cut within the
 //     stall bound; detects the missing intent at the start) and for one that reads
 //     (everything, then END_STREAM);
+//   - TestH2CCloseInOnConnectWithARetryLine1759: Client.Close called in OnConnect
+//     (the lock is free), RetryInterval set, so that the start's closed-before-start
+//     response writes the retry line, which waits for the client's window: for a
+//     client that grants nothing the stream ends within the stall bound (detects
+//     the missing intent on the uncontended path), for one that reads the headers,
+//     the retry line and END_STREAM arrive;
 //   - TestH2CTeardownKeepsAHeartbeatsEnd1759 PASSES ON MAIN too (it guards the
 //     handler's teardown of round 2: it fails only on a version that aborts in the
 //     teardown), and so do TestH2CCloseRacesTheJudgeAndThePeer1759 and the controls.
@@ -1453,6 +1459,76 @@ func TestH2CCloseAnswerWhileStarting1759(t *testing.T) {
 						events, rest := parseEvents1759(c.received())
 						if ev.kind != "end_stream" || rest != "" || len(events) != 1 || events[0] != eventData1759(1) {
 							t.Errorf("ended %s with %d events %.24q and %q left over, want the one queued event whole, then END_STREAM", ev, len(events), events, rest)
+						}
+						if rsts, _, _ := c.counts(); rsts != 0 {
+							t.Errorf("%d RST_STREAM frames, want none", rsts)
+						}
+						select {
+						case <-r.disconnected:
+						case <-time.After(5 * time.Second):
+							t.Error("OnDisconnect did not run")
+						}
+					}
+					c.close()
+					noGoroutineLeft1759(t, before)
+				})
+			}
+		}
+	}
+}
+
+// TestH2CCloseInOnConnectWithARetryLine1759: Client.Close called from OnConnect
+// takes a free lock, so no write is found in progress; the stream's start then
+// writes the headers, the retry line and the end of the response (the
+// closed-before-start response), and the retry line waits for the client's window
+// when the client grants none (INITIAL_WINDOW_SIZE 0). The same holds for the
+// Broker's failed replay read, which calls Close the same way (broker.go).
+//
+//   - stalled: the stream ends within the stall bound of the Close (RST_STREAM
+//     CANCEL native, a stream end on std), at WriteTimeout 30 s and -1. It FAILS
+//     without the intent that Client.close sets when it is starting (reasoned from
+//     the code, not run): with the lock free the contended branch, which set the
+//     intent before, is not taken, so nothing marks the stream; the retry line
+//     parks in the wait with no abort bound; at -1 nothing ends it (no judge),
+//     at 30 s the judge does, 30 s later, past the bound; on std the Close came
+//     before the Detach and nothing was remembered for it. The stream and the
+//     goroutine that runs it are held until the client leaves;
+//   - reading: the client grants readStep1759 every readEvery1759 from the start
+//     of the response: HEADERS, the retry line (and nothing else), END_STREAM, no
+//     RST_STREAM, OnDisconnect. It passes with or without the fix.
+func TestH2CCloseInOnConnectWithARetryLine1759(t *testing.T) {
+	const retryLine = "retry: 3000\n\n"
+	for _, cell := range cells1759(t) {
+		for _, wt := range []time.Duration{30 * time.Second, -1} {
+			for _, mode := range []string{"stalled", "reading"} {
+				t.Run(cell.name+"/"+mode+"/"+wtName1759(wt), func(t *testing.T) {
+					r := newRec1759()
+					h := sse.New(sse.Config{
+						HeartbeatInterval: -1,
+						RetryInterval:     3000,
+						OnDisconnect:      r.onDisconnect,
+						OnConnect: func(_ *celeris.Context, client *sse.Client) error {
+							r.markClose()
+							return client.Close()
+						},
+						Handler: func(*sse.Client) {},
+					})
+					addr, shutdown := serve1759(t, cell, wt, h)
+					t.Cleanup(shutdown)
+					before := runtime.NumGoroutine()
+					c := dialH2c1759(t, addr, 0)
+					if mode == "stalled" {
+						wantClosed1759(t, cell, wt, c, r)
+					} else {
+						stop := make(chan struct{})
+						c.readerSteps(readStep1759, readEvery1759, 0, stop)
+						defer close(stop)
+						ev, ok := c.await(readBound1759)
+						if !ok {
+							t.Fatalf("the stream did not end within %v", readBound1759)
+						}
+						if got := string(c.received()); ev.kind != "end_stream" || got != retryLine {
+							t.Errorf("ended %s with %q, want END_STREAM after %q", ev, got, retryLine)
 						}
 						if rsts, _, _ := c.counts(); rsts != 0 {
 							t.Errorf("%d RST_STREAM frames, want none", rsts)

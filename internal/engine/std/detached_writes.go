@@ -126,12 +126,20 @@ func (d *detachedWrites) handOver() *detachedWrites {
 	return nd
 }
 
-// armAbort starts the look at the write that was in flight at the abort: after
-// abortStallBound, if no write has begun since (any write that begins is bound by
-// this machinery's own watchdog, and the in-flight one has then completed, as
-// calls are serialized) and a call still holds the writer, that call is the one
-// the abort found, and it is cut. A write that completed ends the bound by
-// completing: the TryLock finds the writer free, or a write began.
+// armAbort starts the look at the write that was in flight at the abort (the
+// caller arms it only when the writer was held then: see detachedWriter.abortWrite):
+// after abortStallBound, if no write has begun since (any write that begins is
+// bound by this machinery's own watchdog, and the in-flight one has then
+// completed, as calls are serialized) and a call still holds the writer, that call
+// is taken for the one the abort found, and it is cut. A write that completed ends
+// the bound by completing: the writer is free, or a write began.
+//
+// A call that is not a write holds the writer too, for a moment (closed(), the
+// headers, Header, markOver) and does not begin a write: one of those at the
+// instant of the look must not be taken for a stalled write. So a held writer is
+// looked at again every abortLookEvery for abortLookFor, and only a hold that
+// lasts the whole of it is cut; a stalled write holds it for as long as the client
+// stalls.
 func (d *detachedWrites) armAbort(w *detachedWriter) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -139,16 +147,29 @@ func (d *detachedWrites) armAbort(w *detachedWriter) {
 		return
 	}
 	d.abortTimer = time.AfterFunc(abortStallBound, func() {
-		if d.start.Load() != 0 {
-			return
+		for i := 0; i < int(abortLookFor/abortLookEvery); i++ {
+			if d.start.Load() != 0 {
+				return
+			}
+			if w.wmu.TryLock() {
+				w.wmu.Unlock()
+				return
+			}
+			time.Sleep(abortLookEvery)
 		}
-		if w.wmu.TryLock() {
-			w.wmu.Unlock()
+		if d.start.Load() != 0 {
 			return
 		}
 		w.cutWrite()
 	})
 }
+
+// abortLookFor and abortLookEvery are how long a held writer is watched at the
+// look of armAbort before the hold is taken for a stalled write, and how often.
+const (
+	abortLookFor   = 100 * time.Millisecond
+	abortLookEvery = 10 * time.Millisecond
+)
 
 // begin records that a write is starting, and wakes the watchdog if it stood
 // down. Two atomic stores, one add and one clock read: nothing that waits.
@@ -278,7 +299,12 @@ func (d *detachedWrites) stop() {
 // (a duplicate RST_STREAM, which the client ignores).
 func (d *detachedWrites) end() {
 	d.stop()
-	if d.wt > 0 && !d.closing.Load() && !d.hijacked.Load() {
+	// Not for the machinery an abort made (celeris#1759): its bound is for the
+	// writes of a stream whose client may have stopped, and its job ends at the
+	// request's end. The deadline armed here would, on HTTP/2, come to the serve
+	// goroutine after the stream has closed and send a second reset, 2 s after a
+	// graceful end.
+	if d.wt > 0 && !d.aborted && !d.closing.Load() && !d.hijacked.Load() {
 		_ = d.rc.SetWriteDeadline(time.Now().Add(d.wt))
 	}
 }
@@ -387,11 +413,14 @@ func (w *detachedWriter) cutWrite() {
 // in flight gets abortStallBound from now (armAbort) and the writes that begin
 // after get the watchdog at that bound (handOver), so a client that has stopped
 // is cut within abortStallBound of its last progress, at every WriteTimeout,
-// the negative one included, and one that reads is not. It does nothing for a
-// stream that never detached (no machinery of ours, so nothing that could end a
-// write of it without touching a finished request) or a hijacked one. Nothing is
-// added to Write, begin or done: the machinery is replaced behind the pointer
-// they already load.
+// the negative one included, and one that reads is not. A hijacked stream is left
+// alone. A stream that has not detached yet has no machinery to replace: the abort
+// is remembered (abortPending) and StreamDetached applies it. The look at the
+// write in flight is armed only if the writer is held right after the swap (a
+// call is in flight; a write that begins after the swap is the new machinery's);
+// a writer that is free has no write to bound, and the new machinery's own bound
+// covers the writes that come. Nothing is added to Write, begin or done: the
+// machinery is replaced behind the pointer they already load.
 func (w *detachedWriter) abortWrite() {
 	if w.hijacked.Load() {
 		return
@@ -413,6 +442,10 @@ func (w *detachedWriter) abortWrite() {
 		return
 	}
 	w.d.Store(nd)
+	if w.wmu.TryLock() {
+		w.wmu.Unlock()
+		return // nothing in flight: the new machinery's bound covers the writes to come
+	}
 	nd.armAbort(w)
 }
 

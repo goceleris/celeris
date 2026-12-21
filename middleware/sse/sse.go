@@ -485,7 +485,16 @@ func (c *Client) close(abort bool) error {
 	if starting {
 		// The stream has not written its headers. The StreamWriter is left to
 		// the stream's own goroutine, which writes them and ends the response
-		// (see the start in New); what the Client held is dropped.
+		// (see the start in New); what the Client held is dropped. That response
+		// can wait for the client's window (the retry line): a Close answer made
+		// while the Client starts sets the intent too, even with the lock free
+		// (Close in OnConnect, the Broker's failed replay read), so a client that
+		// grants nothing is cut 2 s after that write instead of holding the stream
+		// for ever at WriteTimeout -1 (celeris#1759). A client that reads gets the
+		// headers, the retry line and the end. The teardown (abort false) never.
+		if abort && !aborted {
+			c.abortWrite()
+		}
 		return nil
 	}
 	err := c.sw.Close()
@@ -501,13 +510,15 @@ func (c *Client) close(abort bool) error {
 // (celeris#1759), so that the write another goroutine is parked in ends when
 // the client takes no data for 2 s (it does not end it at once), and reports
 // whether it did. It does nothing on HTTP/1 (abort is nil). It also runs while
-// the Client is starting (a policy answer given in OnConnect): the intent only
-// affects a write that waits for the client's window, so a Close before the start
-// is still the graceful headers-and-end response for a client that reads, and a
-// client that grants nothing is cut 2 s after the first write that waits for it
-// (the retry line, what the start held, the first queued event: without the
-// intent the drain parked there would wait for ever at WriteTimeout -1, and the
-// handler's teardown with it). It takes no lock and is safe to repeat (the intent
+// the Client is starting: a policy answer given in OnConnect, and Client.Close
+// called there or by the Broker's failed replay read (close sets it on the
+// uncontended path too, when the Client is starting). The intent only affects a
+// write that waits for the client's window, so a Close before the start is still
+// the graceful headers-and-end response for a client that reads, and a client
+// that grants nothing is cut 2 s after the first write that waits for it, for
+// every Close answer made while starting (the retry line, what the start held, the
+// first queued event: without the intent the write parked there would wait for
+// ever at WriteTimeout -1, and the stream and its goroutine with it). It takes no lock and is safe to repeat (the intent
 // is sticky; the engine resets once).
 // The handler's teardown does not reach it: it closes through close(false), so
 // that a slow client that is reading gets what is queued and the end of the
