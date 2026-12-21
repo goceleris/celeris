@@ -39,6 +39,13 @@ var (
 	listenRetryMax  = 30 * time.Second
 )
 
+// retryEpoch and retryNow give listenRetryAt its clock: nanoseconds of monotonic
+// time since the package started, kept as an int64 so that the field costs 8
+// bytes in the struct (a time.Time costs 24).
+var retryEpoch = time.Now()
+
+func retryNow() int64 { return int64(time.Since(retryEpoch)) + 1 }
+
 // closePrebound closes the socket PrepareResume left for this worker, if any.
 // Any goroutine; the Swap makes exactly one caller the owner.
 func (w *Worker) closePrebound() {
@@ -80,10 +87,10 @@ func (w *Worker) createResumeListener() (int, error) {
 // now: no failure is waiting out its delay, or a resume has left a prepared
 // socket. Worker thread; only evaluated while the worker has no listener.
 func (w *Worker) listenRetryDue() bool {
-	if w.listenRetryAt.IsZero() || w.prebound.Load() != 0 {
+	if w.listenRetryAt == 0 || w.prebound.Load() != 0 {
 		return true
 	}
-	return !time.Now().Before(w.listenRetryAt)
+	return retryNow() >= w.listenRetryAt
 }
 
 // listenFailed records a failed re-create: counted every time, logged once per
@@ -96,7 +103,7 @@ func (w *Worker) listenFailed(what string, err error) {
 	if delay <= 0 || delay > listenRetryMax {
 		delay = listenRetryMax
 	}
-	w.listenRetryAt = time.Now().Add(delay)
+	w.listenRetryAt = retryNow() + int64(delay)
 	w.logger.Error(what+" failed: the worker keeps its connections, serves them with no listener and retries",
 		"worker", w.id, "err", err, "attempt", w.listenFails, "retry_in", delay.String())
 }

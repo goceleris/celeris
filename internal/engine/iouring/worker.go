@@ -1078,7 +1078,7 @@ type Worker struct {
 	// listener and tries again later (listenFailed), where it used to shut down
 	// and close them. A resume (a prepared socket in prebound) retries at once.
 	listenFails   int32
-	listenRetryAt time.Time
+	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1900,7 +1900,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 			} else {
 				w.listenFD = fd
 				w.listenFails = 0
-				w.listenRetryAt = time.Time{}
+				w.listenRetryAt = 0
 				w.prepareAccept()
 				if _, err := w.ring.Submit(); err != nil {
 					w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)

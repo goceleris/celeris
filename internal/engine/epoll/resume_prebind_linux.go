@@ -40,6 +40,13 @@ var (
 	listenRetryMax  = 30 * time.Second
 )
 
+// retryEpoch and retryNow give listenRetryAt its clock: nanoseconds of monotonic
+// time since the package started, kept as an int64 so that the field costs 8
+// bytes in the struct (a time.Time costs 24).
+var retryEpoch = time.Now()
+
+func retryNow() int64 { return int64(time.Since(retryEpoch)) + 1 }
+
 // closePrebound closes the socket PrepareResume left for this loop, if any.
 // Any goroutine; the Swap makes exactly one caller the owner.
 func (l *Loop) closePrebound() {
@@ -77,10 +84,10 @@ func (l *Loop) createResumeListener() (int, error) {
 // now: no failure is waiting out its delay, or a resume has left a prepared
 // socket. Loop thread; only evaluated while the loop has no listener.
 func (l *Loop) listenRetryDue() bool {
-	if l.listenRetryAt.IsZero() || l.prebound.Load() != 0 {
+	if l.listenRetryAt == 0 || l.prebound.Load() != 0 {
 		return true
 	}
-	return !time.Now().Before(l.listenRetryAt)
+	return retryNow() >= l.listenRetryAt
 }
 
 // listenFailed records a failed re-create: counted every time, logged once per
@@ -93,7 +100,7 @@ func (l *Loop) listenFailed(what string, err error) {
 	if delay <= 0 || delay > listenRetryMax {
 		delay = listenRetryMax
 	}
-	l.listenRetryAt = time.Now().Add(delay)
+	l.listenRetryAt = retryNow() + int64(delay)
 	l.logger.Error(what+" failed: the loop keeps its connections, serves them with no listener and retries",
 		"loop", l.id, "err", err, "attempt", l.listenFails, "retry_in", delay.String())
 }

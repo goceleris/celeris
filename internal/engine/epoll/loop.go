@@ -438,7 +438,7 @@ type Loop struct {
 	// listener and tries again later (listenFailed), where it used to shut down
 	// and close them. A resume (a prepared socket in prebound) retries at once.
 	listenFails   int32
-	listenRetryAt time.Time
+	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -768,7 +768,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 			} else {
 				l.listenFD = fd
 				l.listenFails = 0
-				l.listenRetryAt = time.Time{}
+				l.listenRetryAt = 0
 			}
 		}
 
