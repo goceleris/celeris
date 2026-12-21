@@ -54,7 +54,7 @@ import (
 // window by construction). TestLeaveStreamW6AttachThroughAShutDownMember asks whether
 // an attach made through a member that is shut down but not closed reaches the real
 // group, and is ASSERTED: it fails on forms A and B. Two unit tests of the fix, in
-// leave_fix_linux_test.go (a file that only the fix compiles), cover liveMember and the
+// leave_fix_linux_test.go (a file that only the fix compiles), cover liveFrom and the
 // give-up of an attach (a member shut down between the test and the setsockopt).
 //
 // CELERIS_LEAVESTREAM_FORM names the build under test in the printed lines
@@ -101,11 +101,11 @@ func lsEnvInt(name string, def int) int {
 //   - the W6 scenario in miniature (lsSteers): after Pause(a), a shutdown of a from
 //     outside and Pause(d), does the real group steer as the model says? Forms A and B
 //     attach through the member that is shut down (a private group of one: no); form C,
-//     the fix (liveMember asks the kernel, attachLive), attaches through a member it
+//     the fix (liveFrom asks the kernel, attachLive), attaches through a member it
 //     counts (yes).
 //
 // So 1 attach and no steering is A, 2 attaches and no steering is B (the bridge, not
-// the liveMember test) and 2 attaches and steering is C. Any other pair is "?" and
+// the liveFrom test) and 2 attaches and steering is C. Any other pair is "?" and
 // fails every test of the file.
 var (
 	lsDetectedOnce    sync.Once
@@ -1114,7 +1114,7 @@ func lsW2Expect(m int, which string) float64 {
 // TestLeaveStreamW6AttachThroughAShutDownMember: a member shut down from outside
 // (the abandon's shutdown of the listeners, and the io_uring worker's shutdown
 // before it closes the accept CQ's completions, which the Sweep comment names)
-// keeps its descriptor, so the model keeps it and liveMember takes it as the
+// keeps its descriptor, so the model keeps it and the old liveMember took it as the
 // member to attach through. The kernel unhashed it (it is out of the group: its
 // reuseport pointer is gone) so an attach through it (setsockopt
 // SO_ATTACH_REUSEPORT_CBPF on an unhashed reuseport socket) may build a private

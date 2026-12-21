@@ -49,7 +49,7 @@ func lsGroupOf(t *testing.T, n int) (string, []int) {
 	return key, fds
 }
 
-// TestLeaveStreamLiveMemberSkipsAShutDownMember: liveMember is the first member that holds
+// TestLeaveStreamLiveMemberSkipsAShutDownMember: liveFrom(0) is the first member that holds
 // its socket AND that the kernel still counts (SO_ACCEPTCONN 1). A member shut down but not
 // closed keeps its descriptor and inode but is skipped, the next one that passes is
 // returned, and with none left it is -1: attach nothing, and no give-up (nothing was
@@ -61,11 +61,15 @@ func TestLeaveStreamLiveMemberSkipsAShutDownMember(t *testing.T) {
 	live := func() int {
 		state.mu.Lock()
 		defer state.mu.Unlock()
-		return state.groups[key].liveMember()
+		g := state.groups[key]
+		if i := g.liveFrom(0); i >= 0 {
+			return g.members[i].fd
+		}
+		return -1
 	}
 	for k, want := range []int{fds[0], fds[1], fds[2], -1} {
 		if got := live(); got != want {
-			t.Fatalf("after %d members shut down liveMember = %d, want %d (fds %v)", k, got, want, fds)
+			t.Fatalf("after %d members shut down liveFrom(0) = %d, want %d (fds %v)", k, got, want, fds)
 		}
 		if k < len(fds) {
 			lsShutDown(t, fds[k])

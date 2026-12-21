@@ -184,7 +184,7 @@ var state struct {
 	// attaches and detaches count the programs the package put on a group and
 	// took off one, for Totals (the tests' leak check).
 	attaches, detaches uint64
-	// giveUps counts the attaches that found no member the kernel counts (liveMember,
+	// giveUps counts the attaches that found no member the kernel counts (liveFrom,
 	// attachLive), for Totals.
 	giveUps uint64
 }
@@ -628,7 +628,7 @@ func (g *group) put(target int, prog []unix.SockFilter) bool {
 }
 
 // attachLive attaches prog through the first member the kernel still counts in
-// the group (liveMember), and tests that member again after the setsockopt: the
+// the group (liveFrom), and tests that member again after the setsockopt: the
 // test and the setsockopt are not atomic, and a member shut down from outside
 // in between (Abandon, the io_uring worker's closeAcceptsInCQ) takes the
 // attach into a private group of one, where it succeeds and changes nothing of
@@ -779,18 +779,10 @@ func (g *group) detachAny() (int, error) {
 	return last, fmt.Errorf("every live member answered: %w", unix.ENOENT)
 }
 
-// liveMember is the descriptor of the first member that still holds its
-// socket and that the kernel still counts in the group, or -1 (attach nothing).
-func (g *group) liveMember() int {
-	if i := g.liveFrom(0); i >= 0 {
-		return g.members[i].fd
-	}
-	return -1
-}
-
 // liveFrom is the index of the first member from index start that still holds
 // its socket (its inode is the recorded one) and that the kernel still counts
-// in the group (SO_ACCEPTCONN reads 1: sk_state is TCP_LISTEN), or -1. A
+// in the group (SO_ACCEPTCONN reads 1: sk_state is TCP_LISTEN), or -1 (attach
+// nothing). liveFrom(0) is the first member an attach goes through. A
 // member shut down from outside but not closed (Abandon, #1573, or the accept
 // CQ's close) passes the first test and fails the second: the kernel unhashed
 // it, so an attach through it does not reach the group. Members are not
