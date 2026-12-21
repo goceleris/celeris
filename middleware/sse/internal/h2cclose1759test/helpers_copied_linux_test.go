@@ -72,7 +72,7 @@ func startSSEServerCfg(tb testing.TB, cfg celeris.Config, routeAsync bool, h cel
 	}
 }
 
-// Copied from middleware/sse/sse_disconnect_linux_test.go: trySSEServer (the original stays; change both).
+// Copied from middleware/sse/sse_disconnect_linux_test.go: trySSEServer (the original stays; change both). DIFFERENCE: this copy skips the 300 ms rebind wait for std (std does not rebind), to keep this package short; the original keeps it for every engine, as on main.
 // trySSEServer is one attempt at startSSEServer: a new server and a new
 // listener, so a retry never reuses a listener that a failed Start closed.
 // It returns the error instead of failing the test, so the caller can

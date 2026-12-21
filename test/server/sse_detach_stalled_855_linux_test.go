@@ -179,7 +179,7 @@ func stallBegin855(t *testing.T, eng celeris.EngineType, wt, shutdown time.Durat
 
 // stalledCells855 are the cells of both tests: every engine over HTTP/1.1,
 // and std over h2c too. The native engines stream h2c too (an async route, see
-// middleware/sse/sse_h2c_close_1759_linux_test.go for the Close answers over
+// middleware/sse/internal/h2cclose1759test/sse_h2c_close_1759_linux_test.go for the Close answers over
 // it, celeris#1759); these cells keep their original shape.
 func stalledCells855(shapes ...stalledShape855) []struct {
 	name  string

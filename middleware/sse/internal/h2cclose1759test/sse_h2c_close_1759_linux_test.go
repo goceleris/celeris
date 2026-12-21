@@ -159,13 +159,62 @@ func parseEvents1759(b []byte) (events []string, rest string) {
 
 var payload1759 = strings.Repeat("x", 100)
 
-// closeAfterPark1759 is how long after the handler's blocking Send began (it
-// parks at once: the client's window is 0) the external Close is made. Short,
-// so that the intent is set early in the wait (well before the stall judge's
-// verdict at the small WriteTimeout of TestH2CCloseReturnValueByCause1759, 0.8 s)
-// even on a loaded -race runner; it is still long enough for the Send to be
-// parked (a few ms).
+// closeAfterPark1759 is the allowance that the waits for the end of a cell add for
+// the external Close, which is made as soon as the handler's blocking Send is
+// PARKED (waitParked1759: no fixed sleep decides it).
 const closeAfterPark1759 = 150 * time.Millisecond
+
+// parkedStacks1759 counts the goroutines parked in a write that waits for the
+// client's window: on the native engines in the h2 send-window wait
+// (AwaitSendWindowRate), on std in x/net's flow-controlled write
+// (writeDataFromHandler). A goroutine that is there holds the Client's lock when it
+// is a Send, a drain or a heartbeat of this package's cells (nothing else of the
+// cells waits for a window). It needs no production seam: the test reads its own
+// process's stacks.
+func parkedStacks1759() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	n := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "AwaitSendWindowRate") || strings.Contains(g, "writeDataFromHandler") {
+			n++
+		}
+	}
+	return n
+}
+
+// parkBase1759 is parkedStacks1759 when the current test's server was started (a
+// goroutine of an earlier test that is still parked is not this test's).
+var parkBase1759 atomic.Int64
+
+// waitParked1759 waits until a write of this test's stream is parked for the
+// client's window (more such goroutines than when the server started), polling
+// every 2 ms for up to 3 s, and returns whether it saw it. The external Close of a
+// cell is made after it: the Send holds the Client's lock by then, so Close finds it
+// taken, sets the intent and waits, which is the case the cells are about. A
+// fixed sleep (150 ms before) left the whole sleep as the window in which a loaded
+// -race runner might not have got the Send as far as its lock. What can still be
+// racy: a runner that never shows the stack (the poll gives up after 3 s and
+// logs it, and the cell then fails with its own message, not silently), and, on
+// std, a stack frame of another name than writeDataFromHandler (same outcome).
+// Nothing else: the signal is the parked write itself.
+func waitParked1759(tb testing.TB) bool {
+	tb.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if int64(parkedStacks1759()) > parkBase1759.Load() {
+			return true
+		}
+	}
+	tb.Logf("waitParked1759: no write parked for the window after 3 s: the external Close is made anyway")
+	return false
+}
 
 // h2c1759 is a raw h2c client of one stream (id 1) that records what the server
 // does with it.
@@ -486,6 +535,7 @@ func serve1759(tb testing.TB, cell cell1759, wt time.Duration, h celeris.Handler
 	// against them. The tests of this file do not run in parallel.
 	n, _ := sseGoroutines1759()
 	sseBase1759.Store(int64(n))
+	parkBase1759.Store(int64(parkedStacks1759()))
 	return startSSEServerCfg(tb, celeris.Config{
 		Engine:          cell.engine,
 		AsyncHandlers:   true,
@@ -678,7 +728,7 @@ func closeShapes1759(extSize int) []close1759 {
 						}
 					}()
 					go func() {
-						time.Sleep(closeAfterPark1759) // the Send below is parked by now
+						waitParked1759(t) // the Send below is parked: it holds the lock
 						r.markClose()
 						r.closeRet <- client.Close()
 					}()
@@ -1170,14 +1220,14 @@ func TestH2CControls1759(t *testing.T) {
 // windows as a "tail" (write_deadline.go holdsLocked: what is held is under one
 // floor, and writeIdleWindows is 3), so it comes at the fourth window end, about
 // 4 x WriteTimeout after the wait began: 0.8 s at 200 ms, against the abort's bound
-// at about 2.15 s (150 ms to the Close, 2 s after it). At 1 s it is about 4 s, later
+// at about 2 s after the Close, which is made as soon as the Send is parked. At 1 s it is about 4 s, later
 // than the abort's bound (docker-run-2/section-MAIN.txt: the 1 s cells ended at
 // 4.63 s on main).
 const judgeWT1759 = 200 * time.Millisecond
 
 // TestH2CCloseReturnValueByCause1759: what Client.Close returns when its parked
 // write ends, by the cause that cancelled the stream. A blocking Send parks for a
-// client that grants nothing (window 0) and an external Close, 150 ms later, sets
+// client that grants nothing (window 0) and an external Close, made as soon as the Send is parked (waitParked1759), sets
 // the abort intent and waits for the lock.
 //
 // The handler waits for that Close to return before it returns itself. Without
@@ -1195,7 +1245,7 @@ const judgeWT1759 = 200 * time.Millisecond
 //     context.Canceled, on main too), so Close returns context.Canceled (native);
 //   - judge: WriteTimeout judgeWT1759 (200 ms): the judge's verdict (INTERNAL_ERROR,
 //     about 0.8 s after the write began to wait) comes before the abort's bound
-//     (about 2.15 s): Close returns context.Canceled (native), and the cell
+//     (about 2 s after the Close): Close returns context.Canceled (native), and the cell
 //     asserts the code, so that it fails loudly if the bounds ever raced.
 //
 // On std the abort is a cut of the write and Close ends with no error whichever
@@ -1205,7 +1255,7 @@ func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 		for _, cause := range []string{"own-abort", "peer-reset", "judge"} {
 			t.Run(cell.name+"/"+cause, func(t *testing.T) {
 				// The judge cell keeps the production bound: its verdict (0.8 s) must come
-				// before the abort's bound (150 ms to the Close + the bound), which a
+				// before the abort's bound (the bound after the Close, made at the park), which a
 				// shortened 400 ms bound (0.55 s) would not leave room for.
 				if cause == "judge" {
 					useBound1759(t, prodBound1759)
@@ -1220,7 +1270,7 @@ func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 						closeDone := make(chan struct{})
 						go func() {
 							defer close(closeDone)
-							time.Sleep(closeAfterPark1759)
+							waitParked1759(t) // the Send below is parked: it holds the lock
 							r.markClose()
 							r.closeRet <- client.Close()
 						}()
@@ -1326,7 +1376,11 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 					OnDisconnect:      r.onDisconnect,
 					Handler: func(client *sse.Client) {
 						go func() {
-							time.Sleep(closeAfter)
+							if arm == "judge" {
+								time.Sleep(closeAfter) // the Close is meant to land when the verdict falls
+							} else {
+								waitParked1759(t) // the Send below is parked: it holds the lock
+							}
 							r.markClose()
 							r.closeRet <- client.Close()
 						}()
