@@ -24,9 +24,10 @@ import (
 )
 
 // newRampAdaptive builds an adaptive engine wired for a CONTROLLER-DRIVEN ramp:
-// loadDownRevert ON (so io_uring→epoll revert fires on load-down, the path the
-// reverse transplant exists for), a short eval interval + no cooldown so the
-// controller reacts within the test, and no oscillation lock interference.
+// the production load-down revert (on in New(), so io_uring→epoll fires on
+// load-down, the path the reverse transplant exists for), a short eval interval
+// + no cooldown so the controller reacts within the test, and no oscillation
+// lock interference.
 func newRampAdaptive(t *testing.T, h stream.Handler, cfg resource.Config) (*Engine, string, func()) {
 	t.Helper()
 	if !probe.Probe().IOUringTier.Available() {
@@ -37,13 +38,14 @@ func newRampAdaptive(t *testing.T, h stream.Handler, cfg resource.Config) (*Engi
 	if err != nil {
 		skipOrFailUpswitch662(t, "adaptive.New unsupported here: %v", err)
 	}
-	// Make the controller react fast + drive BOTH directions. loadDownRevert is
-	// forced ON (production=false) so the reverse path fires; connSwitchEnabled is
-	// LEFT AT ITS PRODUCTION VALUE so h2c (which sets it false) genuinely never
-	// switches — exactly what we want to verify for the h2c protocol.
+	// Make the controller react fast + drive BOTH directions. loadDownRevert and
+	// connSwitchEnabled are LEFT AT THEIR PRODUCTION VALUES (loadDownRevert is
+	// on, so the reverse path fires; connSwitchEnabled is false for h2c, which
+	// genuinely never switches, exactly what we want to verify for the h2c
+	// protocol). A test that sets either one is not running the production
+	// policy.
 	e.ctrl.evalInterval = 40 * time.Millisecond
 	e.ctrl.cooldown = 0
-	e.ctrl.loadDownRevert = true
 	if afterNew886 != nil {
 		afterNew886(e)
 	}

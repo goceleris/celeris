@@ -44,9 +44,12 @@ var (
 // (tests) populates BOTH slots eagerly, exercising the standby-already-exists
 // switch path.
 //
-// Lifecycle: the engine starts on epoll under the default policy and promotes
-// NEW connections to io_uring once a sustained high-concurrency ramp develops
-// (established connections are pinned and never migrate). Live switching is the
+// Lifecycle: the engine starts on epoll under the default policy, promotes
+// NEW connections to io_uring once a sustained high-concurrency ramp develops,
+// and sends new connections back to epoll when the load falls under the down
+// threshold (a switch moves where new connections land: HTTP/1 keep-alives at
+// a clean request boundary follow it, and the connections that do not stay on
+// the engine that holds them and keep being served). Live switching is the
 // most complex path in this package and has historically been the source of
 // rare, hard-to-reproduce issues; the SwitchRejectedCount /
 // EngineMetrics.AdaptiveSwitches counters exist so a throughput anomaly can be
@@ -208,6 +211,10 @@ type Engine struct {
 	// was written for the episode in progress (one line per episode, not one per
 	// recommendation). Cleared once a switch finds headroom.
 	limitDeferLogged atomic.Bool
+
+	// cancelBlockLogged: the Warn of a switch back refused for want of an
+	// async-cancel answer has been written (once).
+	cancelBlockLogged atomic.Bool
 
 	// refused is New's address check's refusal (celeris#1589), returned by
 	// Listen before the start engine binds anything; nil otherwise.
@@ -610,25 +617,28 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// records which slot the start engine occupies (primary==epoll).
 	e.ctrl = newController(e.primary, e.secondary, sampler, logger)
 	e.ctrl.state.activeIsPrimary = e.startType == engine.Epoll
-	// Re-enable the conns-per-worker UP switch ONLY on the epoll-start path with
+	// Enable the conns-per-worker switches ONLY on the epoll-start path with
 	// io_uring viable and a non-h2c protocol. Rationale from the sweep:
 	//   - When we START on epoll (the new default), a sustained high-concurrency
 	//     ramp should promote NEW connections to io_uring (it wins ≥~24 conns/
-	//     worker for h1 small payloads). The switch routes new SYNs only —
-	//     pinned conns stay on epoll — so it helps ramps/churn, and is inert for
-	//     a pure keep-alive burst (which is fine; that case wants WorkloadHint).
+	//     worker for h1 small payloads). The switch routes new SYNs, and drains
+	//     idle HTTP/1 keep-alives at a clean request boundary onto io_uring; the
+	//     other conns stay on epoll and are served there.
 	//   - When we START on io_uring there is nothing better to switch UP to, and
-	//     a load-driven DOWN-revert would only strand pinned io_uring conns — so
+	//     the owner's scope for the switch back is the epoll-start path, so
 	//     leave switching OFF there (the always-on error-revert still applies).
 	//   - h2c never benefits from io_uring, so never switch up for it.
-	// The controller's load-driven DOWN-revert is disabled regardless (pinning);
-	// only the always-on io_uring error-revert can move us back to epoll.
+	// The same flag scopes the switch back (loadDownRevert, below).
 	e.ctrl.connSwitchEnabled = e.startType == engine.Epoll &&
 		ioUringViable(profile, cfg) &&
 		cfg.Protocol != engine.H2C
-	// Load-driven down-revert is always off in production (pinning makes it
-	// harmful); only the always-on io_uring error-revert can return us to epoll.
-	e.ctrl.loadDownRevert = false
+	// The load-driven switch back to epoll is on, within connSwitchEnabled's
+	// scope: new connections return to epoll when the load of the active
+	// io_uring engine falls under the down threshold (12 per loop, sustained,
+	// after the cooldown), while the always-on io_uring error-revert also
+	// returns us to epoll. Connections held by the engine that is paused stay
+	// on it and keep being served.
+	e.ctrl.loadDownRevert = true
 
 	e.active.Store(&startEngine)
 	e.portHold.Store(hold)
@@ -1047,6 +1057,22 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// cancelled and would sit in a slot until the late shutdown found it.
 	if e.listenCtx != nil && e.listenCtx.Err() != nil {
 		return
+	}
+
+	// The switch back from an io_uring engine that got no async-cancel answer
+	// is held (evaluate does not recommend it, this is the backstop for a
+	// recommendation that raced the answer and for ForceSwitch). A fault-driven
+	// switch is never held, as at the limiter below: a server must not stay on
+	// an engine that is erroring. The check is on the engine being left, not on
+	// a slot, and it comes before any standby build so nothing needs undoing.
+	if !fault {
+		if out := *e.active.Load(); switchBackBlockedByNoCancel(out) {
+			e.switchRejected.Add(1)
+			if e.cancelBlockLogged.CompareAndSwap(false, true) {
+				e.logger.Warn("refusing switch back to epoll: the io_uring engine has no async-cancel answer, so it cannot hand its connections back")
+			}
+			return
+		}
 	}
 
 	// A driver FD is pinned to the sub-engine worker it was registered on, and

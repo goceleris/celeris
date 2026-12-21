@@ -30,8 +30,9 @@ func newCtrlIOUringActive() (*controller, *syntheticSampler) {
 func testLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // TestConnSwitchDisabledGate verifies the kernel-aware gate: with conns-per-worker
-// switching OFF (the production default — the feature-gated start engine is
-// authoritative on io_uring-best/epoll-best kernels), neither the epoll up-switch
+// switching OFF (production on the io_uring-start path, on an unviable io_uring
+// and for h2c; the feature-gated start engine is authoritative on
+// io_uring-best/epoll-best kernels), neither the epoll up-switch
 // nor the io_uring down-revert fires regardless of load, but the io_uring
 // error-rate safety revert STILL fires. Guards the warmup-dip revert bug where an
 // idle/ramp dip on a 7.0 box reverted io_uring→epoll and stranded the load.

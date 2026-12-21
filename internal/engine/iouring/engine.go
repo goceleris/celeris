@@ -1063,6 +1063,17 @@ func (e *Engine) Type() engine.EngineType {
 	return engine.IOUring
 }
 
+// AsyncCancelFlags reports whether the async-cancel probe found the kernel
+// accepting the IORING_ASYNC_CANCEL flags when this engine was built. The
+// answer is read once, in New, and never changes, so this is safe from any
+// goroutine. A kernel that rejects the flags never gets an io_uring engine
+// (New refuses it), so false here means the probe got no answer, or one it
+// does not recognise, on a kernel from 5.19: the hand-off's reap is off for
+// this engine and a connection it holds cannot be handed back to epoll
+// (celeris#657, #681). The adaptive engine reads this to hold the switch back
+// to epoll (item 98).
+func (e *Engine) AsyncCancelFlags() bool { return e.asyncCancelFlags }
+
 // BeginPauseAccept starts pausing accept and returns without waiting
 // (celeris#662). Each worker then, on its own thread, clears
 // TCP_DEFER_ACCEPT on its listener, keeps its accept armed and keeps
