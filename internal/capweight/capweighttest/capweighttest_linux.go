@@ -564,7 +564,7 @@ func (s *StandIn) Close() {
 // whichever listener the group picks).
 func Dials(t *testing.T, dial string, n int) (closeAll func()) {
 	t.Helper()
-	var conns []net.Conn
+	conns := make([]net.Conn, 0, n)
 	for range n {
 		c, err := net.DialTimeout("tcp", dial, 3*time.Second)
 		if err != nil {

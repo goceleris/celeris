@@ -112,14 +112,14 @@ func wantModelProgram(t *testing.T, key string, caps map[int]int, paused map[int
 	onCPU := map[int]int{}
 	for _, x := range m {
 		ino, _ := inodeOf(x.FD)
-		if !(zero && paused[x.FD]) {
+		if !zero || !paused[x.FD] {
 			onCPU[listenedOn[ino]]++
 		}
 	}
 	w := make([]float64, len(m))
 	for i, x := range m {
 		ino, _ := inodeOf(x.FD)
-		if !(zero && paused[x.FD]) {
+		if !zero || !paused[x.FD] {
 			c := listenedOn[ino]
 			w[i] = float64(caps[c]) / float64(onCPU[c])
 		}

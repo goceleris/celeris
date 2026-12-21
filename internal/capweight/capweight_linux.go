@@ -120,6 +120,7 @@ type member struct {
 // Program is what the model believes is attached to a group.
 type Program int
 
+// The programs a group can hold.
 const (
 	ProgramNone     Program = iota // nothing of ours
 	ProgramWeighted                // a weighted program
@@ -753,7 +754,7 @@ func (g *group) weightsOf() ([]float64, string) {
 		if _, ok := g.caps[m.cpu]; !ok {
 			return nil, "CPU " + strconv.Itoa(m.cpu) + " has no capacity in the plan"
 		}
-		if !(zero && m.paused) {
+		if !zero || !m.paused {
 			onCPU[m.cpu]++
 		}
 	}
@@ -832,14 +833,14 @@ func weightedProgram(weights []float64) []unix.SockFilter {
 // taken as 0, or all ones when none is positive.
 func usable(weights []float64) []float64 {
 	out := make([]float64, len(weights))
-	any := false
+	found := false
 	for i, w := range weights {
 		if w > 0 && !math.IsInf(w, 0) {
 			out[i] = w
-			any = true
+			found = true
 		}
 	}
-	if !any {
+	if !found {
 		for i := range out {
 			out[i] = 1
 		}
