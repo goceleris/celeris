@@ -1630,11 +1630,16 @@ func (l *Loop) acceptQueuedOnPause(ctx context.Context) {
 //   - LINGERING, before the deadline: nothing.
 //   - LINGERING → CLOSED at the deadline: the drain-and-close.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
-//     the same descriptor, which is never closed.
+//     the same descriptor, which is never closed, and the member weighs again
+//     in the group's model (capweight.Resume; capweight.Pause marked it at the
+//     LINGERING step).
 func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 	switch {
 	case !paused:
 		deferlinger.Leave(l.listenFD, l.deferCapable, l.pause, l.logger, "loop", l.id)
+		// The pause is withdrawn before its deadline: the member weighs again in
+		// the group's model, the same step as the option goes back.
+		capweight.Resume(l.listenFD)
 		l.lingerUntil = 0
 	case l.lingerUntil == 0:
 		if !l.pause.Observed() {
@@ -1642,6 +1647,10 @@ func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 		}
 		if l.lingerUntil = deferlinger.Enter(l.listenFD, l.deferCapable, l.pause, l.logger, "loop", l.id); l.lingerUntil == 0 {
 			l.closeListenerAfterDrain(ctx)
+		} else {
+			// The listener lingers: new connections go to the members that stay
+			// (internal/capweight), until it closes or a resume ends the pause.
+			capweight.Pause(l.listenFD)
 		}
 	case l.lingerUntil.Passed():
 		l.closeListenerAfterDrain(ctx)

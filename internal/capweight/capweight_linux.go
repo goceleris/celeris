@@ -47,6 +47,27 @@
 // one CPU split its weight, and an adaptive switch, which has both engines'
 // loops in the group for its overlap, shares each CPU among them.
 //
+// A listener that has begun a pause (Pause: its loop took TCP_DEFER_ACCEPT off
+// and keeps accepting for the linger, then closes) weighs 0 in the program for
+// as long as it is paused, while at least one member of the group is not: new
+// connections go to the members that stay, and what the paused listener has
+// accepted or queued is served as before. With every member paused (a pause of
+// the whole server, or the incoming engine of an adaptive switch not yet
+// listening) the weights are the normal ones. A CPU's capacity is shared among
+// its members that are not paused. Resume ends a pause withdrawn before its
+// deadline; a pause that ends in the listener's close takes the member out of
+// the model, and its mark with it.
+//
+// On a host whose CPUs do not differ in capacity (Register with no
+// CapacityDiffer) nothing is weighted by capacity: the group is modelled from
+// its first listen with equal weights, no program is attached while no member
+// is paused, the program of a pause is 1 for each member that is not paused and
+// 0 for each that is, and after the last pause ends the group goes back to the
+// state it was in with no program: the program is detached
+// (SO_DETACH_REUSEPORT_BPF, which like the attach acts on the whole group),
+// or, on a kernel that does not know the option, replaced by the hash program,
+// which picks the same socket as the kernel does with none.
+//
 // Nothing here runs on the request path: Listen at an engine's start and at a
 // listener's re-create (a resume), Leave at a listener's close (a pause, a
 // loop's exit, the shutdown), Register and Report in the engines' Listen. With
@@ -65,6 +86,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -90,16 +112,41 @@ type member struct {
 	ino uint64 // its inode: who the descriptor is, checked before each use
 	tid int    // the thread that called listen(2), the loop's
 	cpu int    // that thread's CPU (-1: not pinned to exactly one)
+	// paused is set by Pause, from the loop's thread, once its listener has
+	// begun a pause linger, and cleared by Resume; it dies with the member.
+	paused bool
+}
+
+// Program is what the model believes is attached to a group.
+type Program int
+
+const (
+	ProgramNone     Program = iota // nothing of ours
+	ProgramWeighted                // a weighted program
+	ProgramHash                    // the hash program (everything to the kernel's hash)
+)
+
+func (p Program) String() string {
+	switch p {
+	case ProgramWeighted:
+		return "weighted"
+	case ProgramHash:
+		return "hash"
+	}
+	return "none"
 }
 
 // group is the model of one registered address's SO_REUSEPORT group.
 type group struct {
-	addr    string
-	regs    int         // engines registered on addr (Register, End)
-	caps    map[int]int // capacity per CPU, from the registrations' plans
-	members []member
-	gen     uint64 // goes up at every change of members
-	logger  *slog.Logger
+	addr string
+	// pauseOnly is the regime of a host with no capacity difference: no
+	// weights by CPU, no program unless a member is paused (weightsOf).
+	pauseOnly bool
+	regs      int         // engines registered on addr (Register, End)
+	caps      map[int]int // capacity per CPU, from the registrations' plans
+	members   []member
+	gen       uint64 // goes up at every change of members
+	logger    *slog.Logger
 	// even is why the last program sent every connection to the hash ("" for
 	// a weighted program); evenLogged keeps the Warn to one line per group.
 	even       string
@@ -110,6 +157,11 @@ type group struct {
 	// refused is the kernel's answer to an attach that failed: from then on
 	// nothing is attached to this group, the even spread stays.
 	refused error
+	// prog is what the model believes the kernel's group holds of ours, last
+	// is the program it attached last (for the tests). An empty group is freed
+	// with its program, so both are cleared when the model empties.
+	prog Program
+	last []unix.SockFilter
 	// weights and order are those of the last weighted program (for Report).
 	weights []float64
 	order   []int
@@ -123,6 +175,9 @@ var state struct {
 	live   atomic.Int32 // groups registered: Listen and Leave look no further while 0
 	mu     sync.Mutex   // every listen(2) and leave of a registered address, and every group
 	groups map[string]*group
+	// attaches and detaches count the programs the package put on a group and
+	// took off one, for Totals (the tests' leak check).
+	attaches, detaches uint64
 }
 
 // unlock releases state.mu, then writes the lines attach decided on while it
@@ -148,32 +203,38 @@ type Registration struct {
 }
 
 // Register is called by an engine's Listen before any loop listens. It
-// decides from the plan whether new connections on addr are weighted, logs
-// one line when they are not for a reason the operator can act on, and
-// returns nil then. Hosts whose CPUs are alike, and engines asked not to
-// (enabled false: resource.Config.CapacityWeighted, which the caller's
-// ReusePort turns off), are silent. A
-// host that exports no capacity at all (most x86 hosts) logs at Debug.
+// decides from the plan whether new connections on addr are weighted by
+// capacity, logs one line when they are not for a reason the operator can act
+// on, and returns nil when the address is not modelled at all: engines asked
+// not to (enabled false: resource.Config.CapacityWeighted, which the caller's
+// ReusePort turns off, and DisableCapacityWeighting turns off for everyone), a
+// plan of fewer than 2 loops or more than MaxMembers. Hosts whose CPUs are
+// alike, or that export no capacity (most x86 hosts), are silent but for a
+// Debug line (absent) or an Info line (partial), as before; they are modelled
+// without weights by capacity (the pause-only regime of the package comment:
+// no program is attached unless a member is paused).
 func Register(addr string, plan platform.CPUPlan, enabled bool, logger *slog.Logger, engine string) *Registration {
-	if !enabled || plan.Capacity == platform.CapacityNotAsked || plan.Capacity == platform.CapacityAlike {
+	if !enabled {
 		return nil
 	}
 	const evenMsg = ": new connections keep the kernel's even spread (no capacity weighting)"
+	pauseOnly := plan.Capacity != platform.CapacityDiffer
 	switch {
+	case plan.Capacity == platform.CapacityNotAsked || plan.Capacity == platform.CapacityAlike:
 	case plan.Capacity == platform.CapacityAbsent:
 		if logger != nil {
 			logger.Debug(engine+evenMsg, "why", plan.Capacity.String())
 		}
-		return nil
-	case plan.Capacity != platform.CapacityDiffer:
+	case pauseOnly:
 		if logger != nil {
 			logger.Info(engine+evenMsg, "why", plan.Capacity.String())
 		}
-		return nil
+	}
+	switch {
 	case len(plan.CPUs) < 2:
 		return nil
 	case len(plan.CPUs) > MaxMembers:
-		if logger != nil {
+		if !pauseOnly && logger != nil {
 			logger.Warn(engine+evenMsg, "why",
 				fmt.Sprintf("%d loops, more than the %d a classic BPF program can index", len(plan.CPUs), MaxMembers))
 		}
@@ -186,9 +247,18 @@ func Register(addr string, plan platform.CPUPlan, enabled bool, logger *slog.Log
 	}
 	g := state.groups[addr]
 	if g == nil {
-		g = &group{addr: addr, caps: make(map[int]int), logger: logger}
+		g = &group{addr: addr, caps: make(map[int]int), pauseOnly: pauseOnly}
+		if !pauseOnly {
+			g.logger = logger // the pause-only regime writes no line of its own
+		}
 		state.groups[addr] = g
 		state.live.Add(1)
+	}
+	if !pauseOnly {
+		g.pauseOnly = false
+		if g.logger == nil {
+			g.logger = logger
+		}
 	}
 	g.regs++
 	for c, v := range plan.Capacities {
@@ -226,6 +296,10 @@ func (r *Registration) Report() {
 	}
 	state.mu.Lock()
 	g := r.g
+	if g.pauseOnly {
+		state.mu.Unlock()
+		return // modelled for its pauses only: no start-up line
+	}
 	refused, even := g.refused, g.even
 	g.reported = true
 	if even != "" {
@@ -310,6 +384,49 @@ func Leave(fd int) {
 			if i = g.index(ino); i >= 0 {
 				g.remove(i)
 			}
+			g.gen++
+			g.attach(-1)
+			return
+		}
+	}
+}
+
+// Pause records that the loop owning listen socket fd has begun a pause
+// linger (its deferlinger.Enter returned a deadline): from now, while another
+// member of the group is not paused, no new connection goes to it (weight 0),
+// and the CPU's capacity is shared among the members that are not paused. The
+// socket stays in the group and keeps accepting; the linger's close takes it
+// out (Leave). Under the mutex, from any thread; a socket that is not a member
+// is left alone. It attaches the program again, which is one setsockopt: a
+// pause is cold.
+func Pause(fd int) { setPaused(fd, true) }
+
+// Resume undoes Pause for a pause withdrawn before its deadline (the same
+// socket serves again): its weight is back, at once, in the model and in the
+// program.
+func Resume(fd int) { setPaused(fd, false) }
+
+func setPaused(fd int, paused bool) {
+	if fd < 0 || state.live.Load() == 0 {
+		return
+	}
+	ino, ok := inodeOf(fd)
+	if !ok {
+		return
+	}
+	state.mu.Lock()
+	defer unlock()
+	for _, g := range state.groups {
+		for i := range g.members {
+			m := &g.members[i]
+			if m.ino != ino || m.fd != fd {
+				continue
+			}
+			if m.paused == paused {
+				return
+			}
+			m.paused = paused
+			g.sweep()
 			g.gen++
 			g.attach(-1)
 			return
@@ -405,38 +522,59 @@ func (g *group) remove(i int) {
 
 // attach builds the program from the members and attaches it on target, or,
 // with target -1, on the first member whose descriptor still holds its
-// socket. A set that cannot be weighted (a member whose thread is not pinned
-// to one CPU, or whose CPU has no capacity; more than MaxMembers) gets the
+// socket. A set that cannot be weighted (a member whose thread is not pinned to
+// one CPU, or whose CPU has no capacity; more than MaxMembers) gets the
 // program that sends everything to the hash, so that no program of an earlier
-// set stays. Under state.mu.
+// set stays. A pause-only group gets a program only while it has a paused
+// member and a member that is not, and none (releaseProgram) otherwise. Under
+// state.mu.
 func (g *group) attach(target int) {
-	if len(g.members) == 0 || g.refused != nil {
+	if len(g.members) == 0 {
 		// An empty group is freed with its program by the kernel.
+		g.prog, g.last = ProgramNone, nil
+		return
+	}
+	if g.refused != nil {
+		return
+	}
+	if g.pauseOnly {
+		w := g.pauseWeights()
+		if w == nil {
+			g.releaseProgram()
+			return
+		}
+		if target < 0 {
+			target = g.liveMember()
+			if target < 0 {
+				return
+			}
+		}
+		prog := weightedProgram(w)
+		if err := attachProgram(target, prog); err != nil {
+			g.refuse(target, err)
+			return
+		}
+		g.prog, g.last = ProgramWeighted, prog
+		state.attaches++
 		return
 	}
 	weights, why := g.weightsOf()
 	var prog []unix.SockFilter
+	kind := ProgramWeighted
 	if why == "" {
 		prog = weightedProgram(weights)
 	} else {
 		prog = hashProgram()
+		kind = ProgramHash
 	}
 	if target < 0 {
-		for _, m := range g.members {
-			if ino, ok := inodeOf(m.fd); ok && ino == m.ino {
-				target = m.fd
-				break
-			}
-		}
+		target = g.liveMember()
 		if target < 0 {
 			return
 		}
 	}
 	if err := attachProgram(target, prog); err != nil {
-		g.refused = err
-		// A program of an earlier, larger set may still be attached: replace
-		// it by the hash program if the kernel takes that one.
-		_ = attachProgram(target, hashProgram())
+		g.refuse(target, err)
 		if log, addr := g.logger, g.addr; log != nil && g.reported {
 			g.logs = append(g.logs, func() {
 				log.Warn("new connections keep the kernel's even spread from now on (no capacity weighting)",
@@ -445,6 +583,8 @@ func (g *group) attach(target int) {
 		}
 		return
 	}
+	g.prog, g.last = kind, prog
+	state.attaches++
 	if why != "" {
 		if log, addr := g.logger, g.addr; !g.evenLogged && g.reported && log != nil {
 			g.logs = append(g.logs, func() {
@@ -464,12 +604,119 @@ func (g *group) attach(target int) {
 	}
 }
 
+// refuse is an attach the kernel refused: from then on nothing is attached to
+// the group, the even spread stays. A program of an earlier, larger set may
+// still be attached (the kernel keeps the old program when a replacement
+// fails): replace it by the hash program if the kernel takes that one, else
+// take it off, so that a weight 0 never outlives the model that set it. Under
+// state.mu.
+func (g *group) refuse(target int, err error) {
+	g.refused = err
+	if herr := attachProgram(target, hashProgram()); herr == nil {
+		g.prog, g.last = ProgramHash, hashProgram()
+		state.attaches++
+		return
+	}
+	if derr := detachProgram(target); derr == nil || errors.Is(derr, unix.ENOENT) {
+		g.prog, g.last = ProgramNone, nil
+		if derr == nil {
+			state.detaches++
+		}
+	}
+}
+
+// liveMember is the descriptor of the first member that still holds its
+// socket, or -1.
+func (g *group) liveMember() int {
+	for _, m := range g.members {
+		if ino, ok := inodeOf(m.fd); ok && ino == m.ino {
+			return m.fd
+		}
+	}
+	return -1
+}
+
+// releaseProgram takes the program of a pause-only group off, so that the
+// group is as it was before any pause: the kernel's own hash picks again. The
+// detach acts on the whole group, so any live member will do; ENOENT (nothing
+// attached) is the same answer as success. A kernel that does not know the
+// option (it came after the attach's 4.6; ENOPROTOOPT or EINVAL) gets the hash
+// program instead, which sends every connection to the kernel's hash. Under
+// state.mu.
+func (g *group) releaseProgram() {
+	if g.prog == ProgramNone {
+		return
+	}
+	target := g.liveMember()
+	if target < 0 {
+		return
+	}
+	err := detachProgram(target)
+	switch {
+	case err == nil:
+		state.detaches++
+		g.prog, g.last = ProgramNone, nil
+	case errors.Is(err, unix.ENOENT):
+		g.prog, g.last = ProgramNone, nil
+	case g.prog == ProgramHash:
+		// Already the hash program: nothing left to try.
+	default:
+		if herr := attachProgram(target, hashProgram()); herr != nil {
+			g.refused = herr
+			return
+		}
+		g.prog, g.last = ProgramHash, hashProgram()
+		state.attaches++
+	}
+}
+
+// pauseWeights is the program of a pause-only group: 1 for each member that
+// is not paused, 0 for each that is, or nil when no program is wanted (no
+// member paused, or every member paused). It needs no CPU and no pin.
+func (g *group) pauseWeights() []float64 {
+	paused := 0
+	for _, m := range g.members {
+		if m.paused {
+			paused++
+		}
+	}
+	if paused == 0 || paused == len(g.members) {
+		return nil
+	}
+	w := make([]float64, len(g.members))
+	for i, m := range g.members {
+		if !m.paused {
+			w[i] = 1
+		}
+	}
+	return w
+}
+
 // weightsOf returns each member's weight, its CPU's capacity divided by the
-// members on that CPU, or why the set cannot be weighted.
+// members on that CPU that are not paused, or why the set cannot be weighted.
+// A paused member weighs 0 while some member is not paused; with every member
+// paused the weights are the normal ones, and a CPU's capacity is shared among
+// all its members. The zero is computed here, from the members' marks, at every
+// call, so that a member that joins or leaves turns it on or off. A
+// pause-only group has no weights by capacity: it returns the weights of its
+// pause, or nil.
 func (g *group) weightsOf() ([]float64, string) {
 	if len(g.members) > MaxMembers {
 		return nil, fmt.Sprintf("%d listeners, more than the %d a classic BPF program can index", len(g.members), MaxMembers)
 	}
+	if g.pauseOnly {
+		if w := g.pauseWeights(); w != nil {
+			return w, ""
+		}
+		return nil, "no member is paused"
+	}
+	paused := 0
+	for _, m := range g.members {
+		if m.paused {
+			paused++
+		}
+	}
+	zero := paused > 0 && paused < len(g.members)
 	onCPU := make(map[int]int, len(g.members))
 	for _, m := range g.members {
 		if m.cpu < 0 {
@@ -478,10 +725,15 @@ func (g *group) weightsOf() ([]float64, string) {
 		if _, ok := g.caps[m.cpu]; !ok {
 			return nil, "CPU " + strconv.Itoa(m.cpu) + " has no capacity in the plan"
 		}
-		onCPU[m.cpu]++
+		if !(zero && m.paused) {
+			onCPU[m.cpu]++
+		}
 	}
 	w := make([]float64, len(g.members))
 	for i, m := range g.members {
+		if zero && m.paused {
+			continue
+		}
 		w[i] = float64(g.caps[m.cpu]) / float64(onCPU[m.cpu])
 	}
 	return w, ""
@@ -522,11 +774,17 @@ func inodeOf(fd int) (uint64, bool) {
 //	...
 //	jge #T(N-2), jt 1, jf 0
 //	ret #N-2
-//	ret #N-1
+//	ret #L
 //
 // with T(k) = floor(2^32 * (w0+...+wk) / sum(w)), so index i is drawn for A in
-// [T(i-1), T(i)). 2N instructions for N weights.
+// [T(i-1), T(i)), and L the last index whose weight is above 0 (N-1 when every
+// weight is): a member of weight 0 is never returned, not even for the one
+// value of A that the clamped last threshold lets fall through. 2N
+// instructions for N weights. Weights that are all 0 (or not numbers) are
+// taken as equal: a program that has no one to draw is a program that draws
+// everyone, never one with NaN thresholds.
 func weightedProgram(weights []float64) []unix.SockFilter {
+	weights = usable(weights)
 	n := len(weights)
 	prog := make([]unix.SockFilter, 0, 2*n)
 	prog = append(prog, unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: randomK})
@@ -535,11 +793,35 @@ func weightedProgram(weights []float64) []unix.SockFilter {
 			unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, Jt: 1, Jf: 0, K: t},
 			unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: uint32(i)})
 	}
-	return append(prog, unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: uint32(n - 1)})
+	last := n - 1
+	for last > 0 && !(weights[last] > 0) {
+		last--
+	}
+	return append(prog, unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: uint32(last)})
+}
+
+// usable returns weights with every entry that is not a positive finite number
+// taken as 0, or all ones when none is positive.
+func usable(weights []float64) []float64 {
+	out := make([]float64, len(weights))
+	any := false
+	for i, w := range weights {
+		if w > 0 && !math.IsInf(w, 0) {
+			out[i] = w
+			any = true
+		}
+	}
+	if !any {
+		for i := range out {
+			out[i] = 1
+		}
+	}
+	return out
 }
 
 // thresholds returns T(0)..T(N-2) of weightedProgram.
 func thresholds(weights []float64) []uint32 {
+	weights = usable(weights)
 	var sum float64
 	for _, w := range weights {
 		sum += w
@@ -569,6 +851,56 @@ func IndexProgram(k uint32) []unix.SockFilter {
 // that refuses the option.
 var setsockoptFprog = unix.SetsockoptSockFprog
 
+// setsockoptDetach is the detach's setsockopt(2) (SO_DETACH_REUSEPORT_BPF,
+// which takes the program off the whole group the socket is in); a test stands
+// in a kernel that refuses it or counts it.
+var setsockoptDetach = func(fd int) error {
+	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DETACH_REUSEPORT_BPF, 0)
+}
+
+// detachProgram takes the program off fd's group: ENOENT when none is
+// attached.
+func detachProgram(fd int) error {
+	if err := setsockoptDetach(fd); err != nil {
+		return fmt.Errorf("setsockopt SO_DETACH_REUSEPORT_BPF: %w", err)
+	}
+	return nil
+}
+
+// SetKernelSeam stands in for the kernel's answer to the package's own attaches
+// and detaches, for the engines' tests: attach is called with the descriptor
+// and the program before every attach, detach with the descriptor before every
+// detach, and an error they return is the kernel's answer (nothing reaches the
+// kernel); nil lets the call through, so they can also record. Either may be
+// nil. The returned function puts the real ones back. Probes
+// (AttachProbe) go through attach too.
+func SetKernelSeam(attach func(fd int, prog []unix.SockFilter) error, detach func(fd int) error) (restore func()) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	oldA, oldD := setsockoptFprog, setsockoptDetach
+	if attach != nil {
+		setsockoptFprog = func(fd, level, opt int, fp *unix.SockFprog) error {
+			if err := attach(fd, slices.Clone(unsafe.Slice(fp.Filter, fp.Len))); err != nil {
+				return err
+			}
+			return oldA(fd, level, opt, fp)
+		}
+	}
+	if detach != nil {
+		setsockoptDetach = func(fd int) error {
+			if err := detach(fd); err != nil {
+				return err
+			}
+			return oldD(fd)
+		}
+	}
+	return func() {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		setsockoptFprog, setsockoptDetach = oldA, oldD
+	}
+}
+
 func attachProgram(fd int, prog []unix.SockFilter) error {
 	fp := unix.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
 	err := setsockoptFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_REUSEPORT_CBPF, &fp)
@@ -582,11 +914,15 @@ func attachProgram(fd int, prog []unix.SockFilter) error {
 // Member is one socket of a registered address's model, for the tests.
 type Member struct {
 	FD, TID, CPU int
-	Weight       float64 // 0 when the set is not weighted
+	Weight       float64 // 0 when the set is not weighted, and for a member Zeroed
+	// Paused is the mark Pause set. Zeroed is whether it weighs 0 for it: a
+	// paused member does only while another member is not paused.
+	Paused, Zeroed bool
 }
 
 // Snapshot returns the model of addr in the kernel's order and its
-// generation, which goes up at every change. For the tests.
+// generation, which goes up at every change (a join, a leave, a pause, a
+// resume). For the tests.
 func Snapshot(addr string) (members []Member, gen uint64, ok bool) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -595,14 +931,73 @@ func Snapshot(addr string) (members []Member, gen uint64, ok bool) {
 		return nil, 0, false
 	}
 	w, _ := g.weightsOf()
+	zero := false
+	if w != nil {
+		paused := 0
+		for _, m := range g.members {
+			if m.paused {
+				paused++
+			}
+		}
+		zero = paused > 0 && paused < len(g.members)
+	}
 	for i, m := range g.members {
-		mm := Member{FD: m.fd, TID: m.tid, CPU: m.cpu}
+		mm := Member{FD: m.fd, TID: m.tid, CPU: m.cpu, Paused: m.paused, Zeroed: zero && m.paused}
 		if w != nil {
 			mm.Weight = w[i]
 		}
 		members = append(members, mm)
 	}
 	return members, g.gen, true
+}
+
+// GroupInfo is what the model of one address holds, for the tests.
+type GroupInfo struct {
+	Members, Paused int
+	Program         Program           // what the model believes the kernel's group holds of ours
+	Last            []unix.SockFilter // the program attached last, nil with none
+	PauseOnly       bool
+}
+
+// Info returns the state of addr's model.
+func Info(addr string) (GroupInfo, bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	g := state.groups[addr]
+	if g == nil {
+		return GroupInfo{}, false
+	}
+	gi := GroupInfo{Members: len(g.members), Program: g.prog, Last: slices.Clone(g.last), PauseOnly: g.pauseOnly}
+	for _, m := range g.members {
+		if m.paused {
+			gi.Paused++
+		}
+	}
+	return gi, true
+}
+
+// Counts is the package's totals over all groups, for the tests that run many
+// cycles and check that nothing grows (members, programs).
+type Counts struct {
+	Groups   int    // addresses registered
+	Members  int    // sockets in the models
+	Programs int    // groups the models believe hold a program of ours
+	Attaches uint64 // programs put on a group, since the process started
+	Detaches uint64 // programs taken off a group
+}
+
+// Totals returns the Counts.
+func Totals() Counts {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	c := Counts{Groups: len(state.groups), Attaches: state.attaches, Detaches: state.detaches}
+	for _, g := range state.groups {
+		c.Members += len(g.members)
+		if g.prog != ProgramNone {
+			c.Programs++
+		}
+	}
+	return c
 }
 
 // ErrChanged is AttachProbe's answer when the model changed since the
@@ -622,7 +1017,13 @@ func AttachProbe(addr string, gen uint64, prog []unix.SockFilter) error {
 	}
 	for _, m := range g.members {
 		if ino, ok := inodeOf(m.fd); ok && ino == m.ino {
-			return attachProgram(m.fd, prog)
+			if err := attachProgram(m.fd, prog); err != nil {
+				return err
+			}
+			// A program of ours is on the group now; the next change or
+			// Restore takes it off again in a pause-only group.
+			g.prog, g.last = ProgramWeighted, prog
+			return nil
 		}
 	}
 	return ErrChanged

@@ -341,7 +341,10 @@ func CheckMappingHandedOver(t *testing.T, what, key, dial string, handedOver map
 // capacity divided by the loops on it), not from the model, whose weights
 // must equal them. Big 1024 and Mid 520 put a Mid loop's share 5 or more
 // deviations away from the even spread at n = 1200 and up to 8 loops, so the
-// check cannot pass without the program. Run it before any probe of the same state:
+// check cannot pass without the program. A member that is paused and weighs 0
+// (Member.Zeroed) is expected to serve nothing at all (its share is exactly 0,
+// the program never returns a member of weight 0), and the CPU it sits on is
+// shared among the members that are not paused. Run it before any probe of the same state:
 // CheckMapping attaches probes and then the model's program itself.
 func CheckShares(t *testing.T, what, key, dial string, n int) {
 	t.Helper()
@@ -362,7 +365,11 @@ func CheckShares(t *testing.T, what, key, dial string, n int) {
 			t.Errorf("%s: the model puts loop thread %d on CPU %d, the thread is pinned to CPU %d", what, x.TID, x.CPU, c)
 		}
 		pin[i] = c
-		onCPU[c]++
+		// A paused member that weighs 0 (Zeroed) leaves its CPU's count: the
+		// capacity is shared among the members that are not paused.
+		if !x.Zeroed {
+			onCPU[c]++
+		}
 	}
 	var sum float64
 	want := map[int]float64{}
@@ -371,10 +378,13 @@ func CheckShares(t *testing.T, what, key, dial string, n int) {
 		if hostCaps[c] == 0 {
 			t.Fatalf("%s: loop thread %d is pinned to CPU %d, which the fixture %v does not list", what, x.TID, c, hostCaps)
 		}
-		w := float64(hostCaps[c]) / float64(onCPU[c])
+		var w float64
+		if !x.Zeroed {
+			w = float64(hostCaps[c]) / float64(onCPU[c])
+		}
 		if x.Weight != w {
-			t.Errorf("%s: the model weighs the loop on CPU %d %v, want %v (capacity %d over %d loop(s))",
-				what, c, x.Weight, w, hostCaps[c], onCPU[c])
+			t.Errorf("%s: the model weighs the loop on CPU %d %v, want %v (capacity %d over %d loop(s), paused %v)",
+				what, c, x.Weight, w, hostCaps[c], onCPU[c], x.Paused)
 		}
 		sum += w
 		want[x.TID] += w
@@ -434,4 +444,140 @@ func Check(t *testing.T, what, key, dial string, n int) {
 	t.Helper()
 	CheckShares(t, what, key, dial, n)
 	CheckMapping(t, what, key, dial)
+}
+
+// WaitPaused waits until exactly paused members of key's model carry the pause
+// mark and have not changed for 100 ms, and returns the model. A member that
+// weighs 0 for its mark is Zeroed; zeroed says how many are expected (-1: do not
+// check).
+func WaitPaused(t *testing.T, key string, paused, zeroed int) []capweight.Member {
+	t.Helper()
+	var (
+		last  uint64
+		since time.Time
+		got   []capweight.Member
+	)
+	for dl := time.Now().Add(10 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		m, gen, _ := capweight.Snapshot(key)
+		got = m
+		p, z := 0, 0
+		for _, x := range m {
+			if x.Paused {
+				p++
+			}
+			if x.Zeroed {
+				z++
+			}
+		}
+		if p != paused || (zeroed >= 0 && z != zeroed) {
+			since = time.Time{}
+			continue
+		}
+		if since.IsZero() || gen != last {
+			since, last = time.Now(), gen
+			continue
+		}
+		if time.Since(since) >= 100*time.Millisecond {
+			return m
+		}
+	}
+	t.Fatalf("the model of %s is %+v, want %d paused and %d zeroed", key, got, paused, zeroed)
+	return nil
+}
+
+// StandIn is a listener of the engine's SO_REUSEPORT group that is not an
+// engine's: it stands for the incoming engine of an adaptive switch, a member
+// that is not paused. It joins through capweight.Listen on a thread pinned to
+// cpu, like a loop, and Accepted counts (and closes) what its queue holds.
+type StandIn struct {
+	t        *testing.T
+	fd       int
+	accepted int
+}
+
+// NewStandIn binds a listener to dial's port and joins key's group.
+func NewStandIn(t *testing.T, key, dial string, cpu int) *StandIn {
+	t.Helper()
+	_, ps, err := net.SplitHostPort(dial)
+	if err != nil {
+		t.Fatalf("dial %q: %v", dial, err)
+	}
+	port, _ := strconv.Atoi(ps)
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		t.Fatalf("SO_REUSEPORT: %v", err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	done := make(chan error)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread ends with the goroutine
+		var set unix.CPUSet
+		set.Set(cpu)
+		if err := unix.SchedSetaffinity(0, &set); err != nil {
+			done <- err
+			return
+		}
+		done <- capweight.Listen(fd, 4096, key)
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("stand-in listen on CPU %d: %v", cpu, err)
+	}
+	s := &StandIn{t: t, fd: fd}
+	t.Cleanup(s.Close)
+	return s
+}
+
+// FD is the stand-in's descriptor, which is its Member.FD in the model.
+func (s *StandIn) FD() int { return s.fd }
+
+// Accepted accepts and closes every connection the stand-in's queue holds and
+// returns how many it has accepted in all.
+func (s *StandIn) Accepted() int {
+	for s.fd >= 0 {
+		nfd, _, err := unix.Accept4(s.fd, unix.SOCK_CLOEXEC)
+		if err != nil {
+			break
+		}
+		_ = unix.Close(nfd)
+		s.accepted++
+	}
+	return s.accepted
+}
+
+// Close leaves the group and closes the listener. Idempotent.
+func (s *StandIn) Close() {
+	if s.fd < 0 {
+		return
+	}
+	capweight.Leave(s.fd)
+	_ = unix.Close(s.fd)
+	s.fd = -1
+}
+
+// Dials opens n connections to dial at once and keeps them open until the
+// returned function closes them (the kernel completes their handshakes on
+// whichever listener the group picks).
+func Dials(t *testing.T, dial string, n int) (closeAll func()) {
+	t.Helper()
+	var conns []net.Conn
+	for range n {
+		c, err := net.DialTimeout("tcp", dial, 3*time.Second)
+		if err != nil {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			t.Fatalf("dial: %v", err)
+		}
+		conns = append(conns, c)
+	}
+	return func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
 }

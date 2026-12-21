@@ -3063,7 +3063,8 @@ func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixed
 //   - LINGERING → CLOSED at the deadline: closeListenerAfterDrain.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
 //     the same descriptor, which is never closed and whose accept was never
-//     cancelled.
+//     cancelled, and the member weighs again in the group's model
+//     (capweight.Resume; capweight.Pause marked it at the LINGERING step).
 //
 // The worker sees the pause at its next ring wakeup, which on a plain
 // HTTP/1 worker with nothing in flight can be its adaptive timeout (up to
@@ -3073,6 +3074,9 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 	switch {
 	case !paused:
 		deferlinger.Leave(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id)
+		// The pause is withdrawn before its deadline: the member weighs again in
+		// the group's model, the same step as the option goes back.
+		capweight.Resume(w.listenFD)
 		w.lingerUntil = 0
 	case w.lingerUntil == 0:
 		if !w.pause.Observed() {
@@ -3080,6 +3084,10 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 		}
 		if w.lingerUntil = deferlinger.Enter(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id); w.lingerUntil == 0 {
 			w.closeListenerAfterDrain(ctx)
+		} else {
+			// The listener lingers: new connections go to the members that stay
+			// (internal/capweight), until it closes or a resume ends the pause.
+			capweight.Pause(w.listenFD)
 		}
 	case w.lingerUntil.Passed():
 		w.closeListenerAfterDrain(ctx)
