@@ -894,10 +894,10 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 			if !errors.Is(r.err, ErrAbortStall) {
 				t.Fatalf("err %v, want ErrAbortStall", r.err)
 			}
-			if since := time.Since(t0); since < abortStallBound-200*time.Millisecond || since > abortStallBound+1500*time.Millisecond {
-				t.Fatalf("the wait ended %v after the intent, want about %v", since, abortStallBound)
+			if since := time.Since(t0); since < abortStallBound()-200*time.Millisecond || since > abortStallBound()+1500*time.Millisecond {
+				t.Fatalf("the wait ended %v after the intent, want about %v", since, abortStallBound())
 			}
-		case <-time.After(abortStallBound + 5*time.Second):
+		case <-time.After(abortStallBound() + 5*time.Second):
 			t.Fatal("the wait did not end")
 		}
 	})
@@ -917,7 +917,7 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 			if err != nil {
 				t.Fatalf("err %v, want nil: a grant that opens the windows is progress", err)
 			}
-		case <-time.After(abortStallBound):
+		case <-time.After(abortStallBound()):
 			t.Fatal("the wait did not return on the grant")
 		}
 	})
@@ -932,8 +932,8 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 		if !errors.Is(err, ErrAbortStall) {
 			t.Fatalf("err %v after %v, want ErrAbortStall", err, took)
 		}
-		if took < abortStallBound-abortSlack1759 || took > abortStallBound+1500*time.Millisecond {
-			t.Fatalf("the wait ended after %v, want about %v (not before %v: a cut at once, or a bound that was not armed)", took, abortStallBound, abortStallBound-abortSlack1759)
+		if took < abortStallBound()-abortSlack1759 || took > abortStallBound()+1500*time.Millisecond {
+			t.Fatalf("the wait ended after %v, want about %v (not before %v: a cut at once, or a bound that was not armed)", took, abortStallBound(), abortStallBound()-abortSlack1759)
 		}
 	})
 	// A wake that does not open the windows is not progress: the bound is not
@@ -970,10 +970,10 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 			// about 3.5 s. The upper bound is 3.0 s (abortStallBound + 1 s): 0.5 s
 			// from a restart, and 1.0 s over the bound itself (the other bounds of
 			// this file allow 1.5 s, which would reach the restart).
-			if took := r.at.Sub(t0); took < abortStallBound-abortSlack1759 || took > abortStallBound+time.Second {
-				t.Fatalf("cut %v after the intent, want about %v: a grant that does not open the windows must not restart the bound (that would be about %v)", took, abortStallBound, 1500*time.Millisecond+abortStallBound)
+			if took := r.at.Sub(t0); took < abortStallBound()-abortSlack1759 || took > abortStallBound()+time.Second {
+				t.Fatalf("cut %v after the intent, want about %v: a grant that does not open the windows must not restart the bound (that would be about %v)", took, abortStallBound(), 1500*time.Millisecond+abortStallBound())
 			}
-		case <-time.After(abortStallBound + 4*time.Second):
+		case <-time.After(abortStallBound() + 4*time.Second):
 			t.Fatal("the wait did not end")
 		}
 	})

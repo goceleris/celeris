@@ -182,7 +182,10 @@ func trySSEServer(tb testing.TB, cfg celeris.Config, routeAsync bool, h celeris.
 	}
 	// Let the SO_REUSEPORT close-and-rebind settle before driving real
 	// clients (a probe connection can be accepted and RST during the flip).
-	time.Sleep(300 * time.Millisecond)
+	// (std does not rebind: nothing flips, so nothing to wait for.)
+	if cfg.Engine != celeris.Std {
+		time.Sleep(300 * time.Millisecond)
+	}
 	return addr, func() {
 		serverCancel()
 		select {

@@ -94,8 +94,25 @@ type detachedWrites struct {
 // it (a Close answer, celeris#1759) may stay in flight, and the watchdog bound of
 // every write that begins after: the std engine's counterpart of the native
 // engines' wait for a grant (stream.abortStallBound). A write that completes ends
-// its own bound by completing.
-const abortStallBound = 2 * time.Second
+// its own bound by completing. 2 s in production; a test can shorten it
+// (SetAbortStallBoundForTest). It is read only when an abort replaces the
+// machinery (handOver) and arms the look (abortWrite), never by begin, done or
+// Write.
+func abortStallBound() time.Duration { return time.Duration(abortStallNs.Load()) }
+
+// abortStallNs is abortStallBound in nanoseconds, atomic so that a test's change
+// of it is ordered against the aborts that read it.
+var abortStallNs atomic.Int64
+
+func init() { abortStallNs.Store(int64(2 * time.Second)) }
+
+// SetAbortStallBoundForTest sets, until the returned function is called, the bound
+// of an aborted stream's writes (2 s in production), so that a test of the rule
+// does not spend 2 s on every cell. For tests only.
+func SetAbortStallBoundForTest(d time.Duration) (restore func()) {
+	old := abortStallNs.Swap(int64(d))
+	return func() { abortStallNs.Store(old) }
+}
 
 // handOver ends this machinery's watchdog and returns the machinery that takes
 // its place for an aborted stream: the same response and poke registration, a
@@ -113,8 +130,8 @@ func (d *detachedWrites) handOver() *detachedWrites {
 		return nil
 	}
 	wt := d.wt
-	if wt <= 0 || wt > abortStallBound {
-		wt = abortStallBound
+	if b := abortStallBound(); wt <= 0 || wt > b {
+		wt = b
 	}
 	nd := &detachedWrites{rc: d.rc, wt: wt, stopPoke: d.stopPoke, aborted: true}
 	d.succ = nd

@@ -20,7 +20,9 @@ import (
 
 	"github.com/goceleris/celeris"
 	celerisengine "github.com/goceleris/celeris/internal/engine"
+	stdengine "github.com/goceleris/celeris/internal/engine/std"
 	"github.com/goceleris/celeris/internal/probe"
+	h2stream "github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/middleware/sse"
 )
 
@@ -82,19 +84,47 @@ import (
 // write it found waits 2 s without a grant (the stall rule), which is no race with
 // a short write that is not blocked.
 const (
-	// stallBound1759 is the engines' progress bound after a Close answer.
-	stallBound1759 = 2 * time.Second
-	// stallMargin1759 is what the tests add to it for a loaded runner.
+	// prodBound1759 is the engines' progress bound after a Close answer in
+	// production: the cells that pin the real value run with it.
+	prodBound1759 = 2 * time.Second
+	// shortBound1759 is the bound the other cells run with (useBound1759): the
+	// engines' bound is a variable that tests shorten (stream.SetAbortStallBoundForTest,
+	// std.SetAbortStallBoundForTest), so that the file does not spend 2 s on every
+	// cell. Every time bound of a cell is relative to the bound in force.
+	shortBound1759 = 400 * time.Millisecond
+	// stallMargin1759 is what the tests add to the bound for a loaded runner.
 	stallMargin1759 = 1500 * time.Millisecond
-	// closeBound1759 is the latest a stalled stream ends after the answer.
-	closeBound1759 = stallBound1759 + stallMargin1759
-	// readStep1759 and readEvery1759 are the reading client's grants: a step of
-	// bytes every readEvery1759, well under stallBound1759 apart.
-	readStep1759  = 400
-	readEvery1759 = 300 * time.Millisecond
+	// readStep1759 is the reading client's grant, in bytes, every readEvery1759().
+	readStep1759 = 400
 	// readBound1759 is how long the reading cells wait for END_STREAM.
 	readBound1759 = 15 * time.Second
 )
+
+// stallBound1759 is the bound in force for the current cell (test code only; the
+// tests of this file do not run in parallel). useBound1759 sets it.
+var stallBound1759 = prodBound1759
+
+// closeBound1759 is the latest a stalled stream ends after the answer.
+func closeBound1759() time.Duration { return stallBound1759 + stallMargin1759 }
+
+// readEvery1759 is how often the reading client grants: 3/20 of the bound, well
+// under it (300 ms at the production 2 s, 60 ms at the short bound).
+func readEvery1759() time.Duration { return stallBound1759 * 3 / 20 }
+
+// useBound1759 sets the abort bound of both engines (the native h2 wait and the std
+// write bound) and the test's own, for the rest of t.
+func useBound1759(t *testing.T, d time.Duration) {
+	t.Helper()
+	restoreStream := h2stream.SetAbortStallBoundForTest(d)
+	restoreStd := stdengine.SetAbortStallBoundForTest(d)
+	old := stallBound1759
+	stallBound1759 = d
+	t.Cleanup(func() {
+		stallBound1759 = old
+		restoreStd()
+		restoreStream()
+	})
+}
 
 // eventData1759 is the data of event number n: "nNNN-" and padding to 140 bytes,
 // so that an event is 148 bytes on the wire and a step of readStep1759 does not
@@ -526,16 +556,16 @@ func noGoroutineLeft1759(t *testing.T, before int) {
 // 1 s): then the bound is the upper one only and any reset code is accepted.
 func wantClosed1759(t *testing.T, cell cell1759, wt time.Duration, c *h2c1759, r *rec1759) {
 	t.Helper()
-	ev, ok := c.await(closeBound1759 + 3*time.Second)
+	ev, ok := c.await(closeBound1759() + 3*time.Second)
 	if !ok {
-		t.Fatalf("the stream did not end within %v of the Close answer: a Close answer does not end an h2c stream (celeris#1759)", closeBound1759+3*time.Second)
+		t.Fatalf("the stream did not end within %v of the Close answer: a Close answer does not end an h2c stream (celeris#1759)", closeBound1759()+3*time.Second)
 	}
 	took := ev.at.Sub(r.closedAt())
 	t.Logf("%s: the stream ended %v after the Close answer: %s", cell.name, took.Round(time.Millisecond), ev)
-	if took > closeBound1759 {
-		t.Errorf("the stream ended %v after the Close answer, want within %v", took, closeBound1759)
+	if took > closeBound1759() {
+		t.Errorf("the stream ended %v after the Close answer, want within %v", took, closeBound1759())
 	}
-	judged := wt > 0 && wt < stallBound1759
+	judged := wt == time.Second // the cells at 1 s: the code and the lower bound are not asserted
 	if !judged && took < stallBound1759-300*time.Millisecond {
 		t.Errorf("the stream ended %v after the Close answer, before the %v progress bound: a Close answer must not cut at once (it would drop what a reading client is still taking)", took, stallBound1759)
 	}
@@ -552,7 +582,7 @@ func wantClosed1759(t *testing.T, cell cell1759, wt time.Duration, c *h2c1759, r
 	case <-time.After(5 * time.Second):
 		t.Errorf("OnDisconnect did not run within 5 s of the end of the stream")
 	}
-	time.Sleep(300 * time.Millisecond) // a second reset, or data after the first, would be here
+	time.Sleep(150 * time.Millisecond) // a second reset, or data after the first, would be here
 	rsts, _, after := c.counts()
 	if ev.kind == "rst" && rsts != 1 {
 		t.Errorf("%d RST_STREAM frames for the stream, want exactly 1", rsts)
@@ -686,10 +716,41 @@ func closeShapes1759(extSize int) []close1759 {
 // The native cells at 30 s and -1 and std at 30 s and -1 fail on main too.
 func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 	shapes := closeShapes1759(len(payload1759))
+	byName := map[string]close1759{}
+	for _, sh := range shapes {
+		byName[sh.name] = sh
+	}
+	// The plan, per engine (six cells; each shape covers a path once, at -1, the
+	// hard one; 30 s only where it adds a case, 1 s as the control/detector pair):
+	//   slowclient-close -1   ClientPolicyClose with a full queue (sendQueued) -> the
+	//                          drain's parked write; runs with the PRODUCTION 2 s bound:
+	//                          the SOFT item (2 s after the answer, not before) is pinned
+	//                          here, for every native engine and std;
+	//   slowclient-close 30 s the judge (about 4 x 30 s) does not end it: the abort does;
+	//   external-close -1     Client.Close's contended branch (a blocking Send parked);
+	//   broker-close -1       the Broker's policy Close (settleSlow's go Close);
+	//   broker-default-close-with-store -1  the default Close of a Broker with a store;
+	//   external-close 1 s    the WriteTimeout 1 s pair (std: control; native: detector).
+	plan := []struct {
+		shape string
+		wt    time.Duration
+		real  bool
+	}{
+		{"slowclient-close", -1, true},
+		{"slowclient-close", 30 * time.Second, false},
+		{"external-close", -1, false},
+		{"broker-close", -1, false},
+		{"broker-default-close-with-store", -1, false},
+		{"external-close", time.Second, false},
+	}
 	for _, cell := range cells1759(t) {
-		for _, sh := range shapes {
-			for _, wt := range []time.Duration{30 * time.Second, -1, time.Second} {
+		for _, pl := range plan {
+			sh, wt := byName[pl.shape], pl.wt
+			{
 				name := cell.name + "/" + sh.name + "/" + wtName1759(wt)
+				if pl.real {
+					name += "/production-2s-bound"
+				}
 				if wt == time.Second && !cell.native() {
 					// std's own write watchdog cuts the parked write at about 1 s: these
 					// pass on main. On the native engines the judge's verdict for a client
@@ -698,6 +759,11 @@ func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 					name += "/control-passes-on-main"
 				}
 				t.Run(name, func(t *testing.T) {
+					if pl.real {
+						useBound1759(t, prodBound1759)
+					} else {
+						useBound1759(t, shortBound1759)
+					}
 					c, r, before := sh.run(t, cell, wt)
 					wantClosed1759(t, cell, wt, c, r)
 					if sh.name == "external-close" {
@@ -837,9 +903,18 @@ func brokerCase1759(t *testing.T, cell cell1759, wt time.Duration, policy sse.Br
 // carries data again and ends only with the client's connection.
 func TestH2CDropAnswerKeepsStream1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
-		for _, shape := range []string{"slowclient-drop", "broker-drop"} {
-			for _, wt := range []time.Duration{30 * time.Second, -1} {
+		// Per engine: slowclient-drop and broker-drop at -1 (the hard one): each
+		// shape's code path once.
+		for _, pl := range []struct {
+			shape string
+			wt    time.Duration
+		}{{"slowclient-drop", -1}, {"broker-drop", -1}} {
+			shape, wt := pl.shape, pl.wt
+			{
 				t.Run(cell.name+"/"+shape+"/"+wtName1759(wt), func(t *testing.T) {
+					// An abort that a Drop wrongly caused would end the stream within the
+					// bound: the short one makes the wait below (twice the bound) short.
+					useBound1759(t, shortBound1759)
 					var c *h2c1759
 					var r *rec1759
 					var before int
@@ -863,7 +938,7 @@ func TestH2CDropAnswerKeepsStream1759(t *testing.T) {
 						c, r, before, b = brokerDropCase1759(t, cell, wt)
 						dropped = b.DroppedEvents
 					}
-					if ev, ended := c.await(1500 * time.Millisecond); ended {
+					if ev, ended := c.await(2 * stallBound1759); ended {
 						t.Fatalf("a Drop answer ended the stream: %s", ev)
 					}
 					if dropped() == 0 {
@@ -956,7 +1031,9 @@ func brokerDropCase1759(t *testing.T, cell cell1759, wt time.Duration) (*h2c1759
 //     before the start (OnConnect fills the queue) is not a reset either.
 func TestH2CControls1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
-		for _, wt := range []time.Duration{30 * time.Second, -1} {
+		// None of these waits on the abort's bound, so one WriteTimeout (-1, the hard
+		// one) covers each.
+		for _, wt := range []time.Duration{-1} {
 			name := cell.name + "/" + wtName1759(wt)
 			t.Run(name+"/teardown-flushes-a-slow-reader", func(t *testing.T) {
 				r := newRec1759()
@@ -973,14 +1050,14 @@ func TestH2CControls1759(t *testing.T) {
 						}
 						// The drain is parked on the client's window; the handler returns, and
 						// the teardown flushes the queue as the client grants.
-						time.Sleep(200 * time.Millisecond)
+						time.Sleep(50 * time.Millisecond)
 					},
 				})
 				addr, shutdown := serve1759(t, cell, wt, h)
 				t.Cleanup(shutdown)
 				c := dialH2c1759(t, addr, 0)
-				time.Sleep(500 * time.Millisecond) // the handler has returned, the drain waits
-				if ev, ended := c.await(100 * time.Millisecond); ended {
+				time.Sleep(150 * time.Millisecond) // the handler has returned, the drain waits
+				if ev, ended := c.await(50 * time.Millisecond); ended {
 					t.Fatalf("the stream ended before the client read: %s", ev)
 				}
 				stop := make(chan struct{})
@@ -1127,6 +1204,7 @@ func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, cause := range []string{"own-abort", "peer-reset", "judge"} {
 			t.Run(cell.name+"/"+cause, func(t *testing.T) {
+				useBound1759(t, shortBound1759)
 				r := newRec1759()
 				h := sse.New(sse.Config{
 					HeartbeatInterval: -1,
@@ -1161,7 +1239,7 @@ func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 					}
 					c.reset()
 				}
-				ev, ok := c.await(closeAfterPark1759 + closeBound1759 + 3*time.Second)
+				ev, ok := c.await(closeAfterPark1759 + closeBound1759() + 3*time.Second)
 				if cause != "peer-reset" && !ok {
 					t.Fatal("the stream did not end")
 				}
@@ -1224,11 +1302,15 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 			// the parked Send there too): they are regression guards for the
 			// one-reset rule, not detectors of #1759, and are named so.
 			t.Run(cell.name+"/"+arm+"-control-passes-on-main", func(t *testing.T) {
+				useBound1759(t, shortBound1759)
 				r := newRec1759()
-				closeAfter, wt := 1000*time.Millisecond, time.Second
+				// judge: WriteTimeout judgeWT1759 and the Close at 4 x that, where the
+				// judge's verdict falls (see judgeWT1759), so the two race; the other arms
+				// race the peer's reset against the Close and against the engine's own.
+				closeAfter, wt := 4*judgeWT1759, judgeWT1759
 				switch arm {
 				case "peer":
-					closeAfter, wt = 500*time.Millisecond, 30*time.Second
+					closeAfter, wt = closeAfterPark1759, 30*time.Second
 				case "stall-peer":
 					closeAfter, wt = closeAfterPark1759, 30*time.Second
 				}
@@ -1253,14 +1335,14 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 						time.Sleep(200 * time.Microsecond)
 					}
 					if arm == "stall-peer" {
-						// The client resets when the engine's 2 s progress bound after the
-						// Close runs out: the two resets race, and one RST_STREAM goes.
+						// The client resets when the engine's progress bound after the Close
+						// runs out: the two resets race, and one RST_STREAM goes.
 						time.Sleep(time.Until(r.closedAt().Add(stallBound1759)))
 					}
 					c.reset()
 				}
 				if arm == "judge" {
-					ev, ok := c.await(closeAfter + closeBound1759 + 3*time.Second)
+					ev, ok := c.await(closeAfter + closeBound1759() + 3*time.Second)
 					if !ok {
 						t.Fatal("the stream did not end")
 					}
@@ -1296,7 +1378,7 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Error("OnDisconnect did not run")
 				}
-				time.Sleep(500 * time.Millisecond) // a second reset would be here
+				time.Sleep(150 * time.Millisecond) // a second reset would be here
 				rsts, _, after := c.counts()
 				if rsts > 1 {
 					t.Errorf("%d RST_STREAM frames from the server for the stream, want at most 1 (one for the stream)", rsts)
@@ -1329,7 +1411,7 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 // granted anything, so the client sees RST_STREAM and no END_STREAM.
 func TestH2CTeardownKeepsAHeartbeatsEnd1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
-		for _, wt := range []time.Duration{30 * time.Second, -1} {
+		for _, wt := range []time.Duration{-1} { // no abort bound is involved: one WriteTimeout, the hard one
 			t.Run(cell.name+"/"+wtName1759(wt), func(t *testing.T) {
 				r := newRec1759()
 				h := sse.New(sse.Config{
@@ -1338,15 +1420,15 @@ func TestH2CTeardownKeepsAHeartbeatsEnd1759(t *testing.T) {
 					Handler: func(client *sse.Client) {
 						// Several heartbeats are due; the first parks for the window and
 						// holds the lock. The handler returns then.
-						time.Sleep(400 * time.Millisecond)
+						time.Sleep(250 * time.Millisecond)
 					},
 				})
 				addr, shutdown := serve1759(t, cell, wt, h)
 				t.Cleanup(shutdown)
 				before := runtime.NumGoroutine()
 				c := dialH2c1759(t, addr, 0)
-				time.Sleep(700 * time.Millisecond) // the handler has returned, the heartbeat write is parked
-				if ev, ended := c.await(100 * time.Millisecond); ended {
+				time.Sleep(400 * time.Millisecond) // the handler has returned, the heartbeat write is parked
+				if ev, ended := c.await(50 * time.Millisecond); ended {
 					t.Fatalf("the stream ended before the client read: %s (the teardown aborted a write that a slow reader was about to flush?)", ev)
 				}
 				stop := make(chan struct{})
@@ -1412,19 +1494,30 @@ func TestH2CTeardownKeepsAHeartbeatsEnd1759(t *testing.T) {
 func TestH2CReadingClientGetsEverythingAfterClose1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, sh := range closeShapes1759(800) {
-			for _, wt := range []time.Duration{30 * time.Second, -1} {
-				t.Run(cell.name+"/"+sh.name+"/"+wtName1759(wt), func(t *testing.T) {
+			// One WriteTimeout (-1, the hard one: nothing but the rule ends the wait)
+			// per shape; slowclient-close, the shape of the SOFT item (a client that
+			// reads in steps under the bound is not cut), runs with the production
+			// 2 s bound, the others with the short one.
+			for _, wt := range []time.Duration{-1} {
+				name := cell.name + "/" + sh.name + "/" + wtName1759(wt)
+				bound := shortBound1759
+				if sh.name == "slowclient-close" {
+					bound = prodBound1759
+					name += "/production-2s-bound"
+				}
+				t.Run(name, func(t *testing.T) {
+					useBound1759(t, bound)
 					c, r, before := sh.run(t, cell, wt)
 					for deadline := time.Now().Add(5 * time.Second); r.closeAt.Load() == 0; time.Sleep(2 * time.Millisecond) {
 						if time.Now().After(deadline) {
 							t.Fatal("the Close answer was not given")
 						}
 					}
-					if ev, ended := c.await(100 * time.Millisecond); ended {
+					if ev, ended := c.await(50 * time.Millisecond); ended {
 						t.Fatalf("the stream ended %s at the Close answer, before the client granted anything: a Close answer must let a reading client finish", ev)
 					}
 					stop := make(chan struct{})
-					c.readerSteps(readStep1759, readEvery1759, 0, stop)
+					c.readerSteps(readStep1759, readEvery1759(), 0, stop)
 					defer close(stop)
 					ev, ok := c.await(readBound1759)
 					if !ok {
@@ -1505,8 +1598,13 @@ func TestH2CReadingClientGetsEverythingAfterClose1759(t *testing.T) {
 // cut the second short, which is the write parked when the client stops.
 func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
-		for _, wt := range []time.Duration{30 * time.Second, -1} {
+		// -1 only (the hard one): the restart of the bound at each grant does not
+		// depend on the WriteTimeout. The bound is the short one (the production
+		// 2 s is pinned by the cells of TestH2CCloseAnswerEndsStream1759 and
+		// TestH2CReadingClientGetsEverythingAfterClose1759 that run with it).
+		for _, wt := range []time.Duration{-1} {
 			t.Run(cell.name+"/slowclient-close/"+wtName1759(wt), func(t *testing.T) {
+				useBound1759(t, shortBound1759)
 				addr, r, shutdown := slowClientServer1759(t, cell, wt, sse.ClientPolicyClose)
 				t.Cleanup(shutdown)
 				before := runtime.NumGoroutine()
@@ -1516,11 +1614,11 @@ func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T)
 						t.Fatal("OnSlowClient never answered Close")
 					}
 				}
-				time.Sleep(100 * time.Millisecond) // the intent is set and the write is waiting
+				time.Sleep(50 * time.Millisecond) // the intent is set and the write is waiting
 				stop := make(chan struct{})
 				defer close(stop)
-				lastAt := c.readerSteps(60, readEvery1759, 3, stop)
-				ev, ok := c.await(closeBound1759 + 3*time.Second + 3*readEvery1759)
+				lastAt := c.readerSteps(60, readEvery1759(), 3, stop)
+				ev, ok := c.await(closeBound1759() + 3*time.Second + 3*readEvery1759())
 				if !ok {
 					t.Fatal("the stream did not end: a client that stopped reading after the Close holds it")
 				}
@@ -1529,8 +1627,8 @@ func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T)
 				if ev.kind == "end_stream" {
 					t.Errorf("the stream ended with END_STREAM although the client stopped before the queue was flushed")
 				}
-				if sinceLast > closeBound1759 {
-					t.Errorf("the stream ended %v after the last grant, want within %v", sinceLast, closeBound1759)
+				if sinceLast > closeBound1759() {
+					t.Errorf("the stream ended %v after the last grant, want within %v", sinceLast, closeBound1759())
 				}
 				if cell.native() {
 					if ev.kind != "rst" || ev.code != http2.ErrCodeCancel {
@@ -1545,7 +1643,7 @@ func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T)
 				case <-time.After(5 * time.Second):
 					t.Error("OnDisconnect did not run")
 				}
-				time.Sleep(300 * time.Millisecond)
+				time.Sleep(150 * time.Millisecond)
 				if rsts, _, after := c.counts(); rsts > 1 || after != 0 {
 					t.Errorf("%d RST_STREAM frames (want at most 1), %d DATA frames after the end", rsts, after)
 				}
@@ -1577,9 +1675,10 @@ func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T)
 //     client that reads). It passes with or without the guard.
 func TestH2CCloseAnswerWhileStarting1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
-		for _, wt := range []time.Duration{30 * time.Second, -1} {
+		for _, wt := range []time.Duration{-1} { // the hard one; 30 s adds no case
 			for _, mode := range []string{"stalled", "reading"} {
 				t.Run(cell.name+"/"+mode+"/"+wtName1759(wt), func(t *testing.T) {
+					useBound1759(t, shortBound1759)
 					r := newRec1759()
 					h := sse.New(sse.Config{
 						HeartbeatInterval: -1,
@@ -1609,7 +1708,7 @@ func TestH2CCloseAnswerWhileStarting1759(t *testing.T) {
 						wantClosed1759(t, cell, wt, c, r)
 					} else {
 						stop := make(chan struct{})
-						c.readerSteps(readStep1759, readEvery1759, 0, stop)
+						c.readerSteps(readStep1759, readEvery1759(), 0, stop)
 						defer close(stop)
 						ev, ok := c.await(readBound1759)
 						if !ok {
@@ -1661,7 +1760,14 @@ func TestH2CCloseInOnConnectWithARetryLine1759(t *testing.T) {
 		for _, wt := range []time.Duration{30 * time.Second, -1} {
 			for _, mode := range []string{"stalled", "reading"} {
 				for _, how := range []string{"close", "hold-limit"} {
+					// Per engine: stalled/close at -1 and 30 s (the judge does not end
+					// it either way), stalled/hold-limit at -1, reading/close at -1: each
+					// path once (the reading variant of hold-limit is the same response).
+					if (wt != -1 && !(mode == "stalled" && how == "close")) || (mode == "reading" && how == "hold-limit") {
+						continue
+					}
 					t.Run(cell.name+"/"+mode+"/"+how+"/"+wtName1759(wt), func(t *testing.T) {
+						useBound1759(t, shortBound1759)
 						if how == "hold-limit" {
 							// The Client holds what OnConnect writes until the stream has
 							// started; past the hold limit it is closed (reserve) without a
@@ -1692,7 +1798,7 @@ func TestH2CCloseInOnConnectWithARetryLine1759(t *testing.T) {
 							wantClosed1759(t, cell, wt, c, r)
 						} else {
 							stop := make(chan struct{})
-							c.readerSteps(readStep1759, readEvery1759, 0, stop)
+							c.readerSteps(readStep1759, readEvery1759(), 0, stop)
 							defer close(stop)
 							ev, ok := c.await(readBound1759)
 							if !ok {

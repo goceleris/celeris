@@ -713,10 +713,10 @@ func TestDetachedAbortBoundIsTheSmallerOfWriteTimeoutAndTwoSeconds1759(t *testin
 		wt   time.Duration
 		want time.Duration
 	}{
-		{"off", -1, abortStallBound},
-		{"30s", 30 * time.Second, abortStallBound},
+		{"off", -1, abortStallBound()},
+		{"30s", 30 * time.Second, abortStallBound()},
 		{"1s", time.Second, time.Second},
-		{"exactly-2s", abortStallBound, abortStallBound},
+		{"exactly-2s", abortStallBound(), abortStallBound()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rw, dw, _, cancel := detachedWriter1759(t, tc.wt)
@@ -770,7 +770,7 @@ func TestDetachedAbortCutsAParkedWriteAfterTwoSeconds1759(t *testing.T) {
 		if err == nil {
 			t.Fatal("the parked write returned nil: the abort did not cut it")
 		}
-		if lo, hi := 100*time.Millisecond+abortStallBound-200*time.Millisecond, 100*time.Millisecond+abortStallBound+abortLookFor+1500*time.Millisecond; parked < lo || parked > hi {
+		if lo, hi := 100*time.Millisecond+abortStallBound()-200*time.Millisecond, 100*time.Millisecond+abortStallBound()+abortLookFor+1500*time.Millisecond; parked < lo || parked > hi {
 			t.Fatalf("the write was cut after %v, want between %v and %v (the abort at about 100 ms, the look 2 s after it)", parked, lo, hi)
 		}
 		if err := rw.Write(nil, []byte("x")); err == nil {
@@ -791,7 +791,7 @@ func TestDetachedAbortCutsAParkedWriteAfterTwoSeconds1759(t *testing.T) {
 		if err := rw.Write(nil, []byte("x")); err != nil {
 			t.Fatalf("a write that completed within the bound failed: %v", err)
 		}
-		time.Sleep(abortStallBound + 500*time.Millisecond) // past the abort timer
+		time.Sleep(abortStallBound() + 500*time.Millisecond) // past the abort timer
 		if err := rw.Write(nil, []byte("y")); err != nil {
 			t.Fatalf("a later write failed: %v (the in-flight write's bound outlived the write)", err)
 		}
@@ -819,7 +819,7 @@ func TestDetachedAbortAfterTheRequestEndedLeavesNoTimer1759(t *testing.T) {
 		}
 		rw.streamEnded() // the request ends: the end reads the OLD machinery (not stored yet)
 		dw.d.Store(nd)
-		nd.armAbort(dw, abortStallBound) // abortWrite's last step
+		nd.armAbort(dw, abortStallBound()) // abortWrite's last step
 		nd.mu.Lock()
 		timer, ended := nd.abortTimer, nd.ended
 		nd.mu.Unlock()
@@ -1034,8 +1034,8 @@ func TestDetachedAbortBeforeDetachIsApplied1759(t *testing.T) {
 	rw.StreamDetached()
 	defer rw.streamEnded()
 	d := dw.d.Load()
-	if d == nil || !d.aborted || d.wt != abortStallBound {
-		t.Fatalf("after the detach the machinery is %+v, want the aborted one with a bound of %v", d, abortStallBound)
+	if d == nil || !d.aborted || d.wt != abortStallBound() {
+		t.Fatalf("after the detach the machinery is %+v, want the aborted one with a bound of %v", d, abortStallBound())
 	}
 }
 
