@@ -30,7 +30,9 @@ type warnLines98 struct{ n atomic.Int64 }
 
 func (h *warnLines98) Enabled(context.Context, slog.Level) bool { return true }
 func (h *warnLines98) Handle(_ context.Context, r slog.Record) error {
-	if r.Level == slog.LevelWarn {
+	// Only the held-listener line: the engine's own start-up Warns (a worker
+	// count capped by RLIMIT_MEMLOCK, a pin outcome) are not what is counted.
+	if r.Level == slog.LevelWarn && strings.Contains(r.Message, "keeps its listeners open") {
 		h.n.Add(1)
 	}
 	return nil

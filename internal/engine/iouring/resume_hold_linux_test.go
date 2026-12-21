@@ -30,7 +30,9 @@ type warnLines98 struct{ n atomic.Int64 }
 
 func (h *warnLines98) Enabled(context.Context, slog.Level) bool { return true }
 func (h *warnLines98) Handle(_ context.Context, r slog.Record) error {
-	if r.Level == slog.LevelWarn {
+	// Only the held-listener line: the engine's own start-up Warns (a worker
+	// count capped by RLIMIT_MEMLOCK, a pin outcome) are not what is counted.
+	if r.Level == slog.LevelWarn && strings.Contains(r.Message, "keeps its listeners open") {
 		h.n.Add(1)
 	}
 	return nil
@@ -147,7 +149,8 @@ func TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens(t *testing.T) 
 			addr := pickAddr98(t)
 			x := startOn98(t, addr, c.disableDefer)
 			y := startOn98(t, addr, c.disableDefer)
-			nw := len(workers662(x.e))
+			nx, ny := len(workers662(x.e)), len(workers662(y.e)) // each engine may be capped differently by RLIMIT_MEMLOCK
+			t.Logf("workers: outgoing %d, incoming %d", nx, ny)
 			if !getOK98(addr) {
 				t.Fatal("premise: the port does not answer")
 			}
@@ -167,8 +170,8 @@ func TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens(t *testing.T) 
 			if served != probes {
 				t.Errorf("the port answered %d of %d probes while the incoming engine had no listener", served, probes)
 			}
-			if got := x.e.ListenerCount(); got != nw {
-				t.Errorf("outgoing ListenerCount = %d, want %d: it must keep its listeners open", got, nw)
+			if got := x.e.ListenerCount(); got != nx {
+				t.Errorf("outgoing ListenerCount = %d, want %d: it must keep its listeners open", got, nx)
 			}
 			if got := x.e.CloseGateExtensions(); got == 0 {
 				t.Error("no extension was counted")
@@ -190,19 +193,19 @@ func TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens(t *testing.T) 
 				if !getOK98(addr) {
 					t.Fatal("a connection was not served while the listeners changed hands")
 				}
-				if y.e.ListenerCount() == nw && x.e.ListenerCount() == 0 {
+				if y.e.ListenerCount() == ny && x.e.ListenerCount() == 0 {
 					closed = true
 					break
 				}
 			}
 			if !closed {
-				t.Fatalf("after the fault was lifted: incoming %d listeners, outgoing %d (want %d and 0)", y.e.ListenerCount(), x.e.ListenerCount(), nw)
+				t.Fatalf("after the fault was lifted: incoming %d listeners, outgoing %d (want %d and 0)", y.e.ListenerCount(), x.e.ListenerCount(), ny)
 			}
 			if !getOK98(addr) {
 				t.Error("the port does not answer once the incoming engine listens alone")
 			}
-			if n := listenersOn98(t, addr); n != nw {
-				t.Errorf("LISTEN sockets on the port = %d, want %d (the incoming engine's)", n, nw)
+			if n := listenersOn98(t, addr); n != ny {
+				t.Errorf("LISTEN sockets on the port = %d, want %d (the incoming engine's)", n, ny)
 			}
 			x.stop(t)
 			y.stop(t)

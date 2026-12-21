@@ -197,10 +197,15 @@ func TestPrepareResumePrebindFaultLeavesNothing(t *testing.T) {
 		t.Fatalf("PauseAccept: %v", err)
 	}
 	n0 := openFDs98(t)
+	// The fault is on the last worker: with two, the first has bound its socket
+	// when the second fails (the rollback case); under a low RLIMIT_MEMLOCK the
+	// engine runs one, and the fault is on it.
+	last := len(workers662(r.e)) - 1
+	t.Logf("workers: %d, fault on worker %d", last+1, last)
 	var calls atomic.Int32
 	f := func(id int) error {
 		calls.Add(1)
-		if id == 1 {
+		if id == last {
 			return errors.New("injected: no descriptor left")
 		}
 		return nil
@@ -293,7 +298,7 @@ func TestResumeListenFailureKeepsTheConnections(t *testing.T) {
 	if err := r.e.ResumeAccept(); err != nil {
 		t.Fatalf("ResumeAccept: %v", err)
 	}
-	if !eventually98(5*time.Second, func() bool { return r.e.Metrics().ErrorListenerRecreate >= 2 }) {
+	if !eventually98(5*time.Second, func() bool { return r.e.Metrics().ErrorListenerRecreate >= uint64(len(workers662(r.e))) }) {
 		t.Fatalf("ErrorListenerRecreate = %d: the failed re-creates were not counted", r.e.Metrics().ErrorListenerRecreate)
 	}
 	for i := range conns {
@@ -320,8 +325,8 @@ func TestResumeListenFailureKeepsTheConnections(t *testing.T) {
 		}
 	}
 	n := r.e.Metrics().ErrorListenerRecreate
-	if lines := r.errs.n.Load() - before; lines > int64(n) || lines < 2 {
-		t.Errorf("Error lines = %d for %d counted failures: want one line per failed attempt (at least 2, never more than the count)", lines, n)
+	if lines := r.errs.n.Load() - before; lines > int64(n) || lines < 1 {
+		t.Errorf("Error lines = %d for %d counted failures: want one line per failed attempt (at least 1, never more than the count)", lines, n)
 	}
 }
 
