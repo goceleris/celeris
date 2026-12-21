@@ -3,12 +3,16 @@
 package epoll
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/goceleris/celeris/internal/deferlinger"
+	"github.com/goceleris/celeris/internal/engine"
 )
 
 // A resume of the incoming engine of an adaptive switch re-creates each loop's
@@ -167,3 +171,57 @@ func (e *Engine) closeAllPrebound() {
 		}
 	}
 }
+
+// holdRecheck is how long a loop that kept its listener open at the end of its
+// linger waits before it asks the gate again. A variable so a test can shorten
+// it.
+var holdRecheck = 250 * time.Millisecond
+
+// holdListenerOpen is the end of a pause's linger on a loop of the engine an
+// adaptive switch left: when the gate says the incoming engine is meant to
+// accept and has no listener, the loop keeps its own open (it goes on accepting
+// and serving, as a lingering loop does), counts the extension, logs it once per
+// period, and asks again after holdRecheck. Never once the loop's context is
+// cancelled (a shutdown closes listeners without asking). Loop thread.
+func (l *Loop) holdListenerOpen(ctx context.Context) bool {
+	if l.gate == nil || ctx.Err() != nil || l.listenFD < 0 || !l.gate.Hold() {
+		return false
+	}
+	l.lingerUntil = deferlinger.After(holdRecheck)
+	if l.gate.Extended() {
+		l.logger.Warn("a paused engine keeps its listeners open: the engine a switch made active has no listener (its loops could not re-create theirs); they close when it has one",
+			"loop", l.id, "recheck", holdRecheck.String())
+	}
+	return true
+}
+
+// SetCloseGate installs the function the loops ask at the end of a pause's
+// linger (engine.CloseGateSetter); nil removes it.
+func (e *Engine) SetCloseGate(fn func() bool) { e.closeGate.Set(fn) }
+
+// CloseGateExtensions is the number of times a loop kept its listener open at
+// the end of a linger because the gate said so.
+func (e *Engine) CloseGateExtensions() uint64 { return e.closeGate.Extensions() }
+
+// ListenerCount is the number of loops that hold an open listener, from the
+// loops' own flags (engine.ListenerWatcher).
+func (e *Engine) ListenerCount() int {
+	n := 0
+	for _, l := range e.loopSnapshot() {
+		if l != nil && l.hasListener.Load() {
+			n++
+		}
+	}
+	return n
+}
+
+// LacksListener is true when the engine is not paused, has loops and none of
+// them holds a listener (engine.ListenerWatcher).
+func (e *Engine) LacksListener() bool {
+	return !e.acceptPaused.Load() && len(e.loopSnapshot()) > 0 && e.ListenerCount() == 0
+}
+
+var (
+	_ engine.CloseGateSetter = (*Engine)(nil)
+	_ engine.ListenerWatcher = (*Engine)(nil)
+)

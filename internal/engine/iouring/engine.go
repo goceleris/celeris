@@ -168,7 +168,13 @@ type Engine struct {
 	// read on the start and shutdown paths only. Declared last, cold, so that no
 	// other field moves.
 	abandonCalled atomic.Bool
-	starting      atomic.Pointer[[]*Worker]
+
+	// closeGate holds the listeners of a paused engine open at the end of the
+	// linger while the engine a switch made active has none (the adaptive
+	// engine sets it at the switch's pause; engine.CloseGate). The workers
+	// reach it through Worker.gate.
+	closeGate engine.CloseGate
+	starting  atomic.Pointer[[]*Worker]
 }
 
 // abandonedHold is the mark Abandon leaves in portHold. It is never a socket
@@ -796,6 +802,7 @@ func (e *Engine) createWorkers(tier TierStrategy, cpus []int,
 		w.asyncCancelFlags = e.asyncCancelFlags
 		w.multishotRecv = e.multishotRecv
 		w.pause = &e.pause // celeris#662 pause linger
+		w.gate = &e.closeGate
 		w.drainBudget = &e.drainBudget
 		w.shutdownBegun = &e.shutdownBegun
 		w.loopSlot = e.loopWatch.Slot()

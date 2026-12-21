@@ -439,6 +439,13 @@ type Loop struct {
 	// and close them. A resume (a prepared socket in prebound) retries at once.
 	listenFails   int32
 	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
+	// hasListener is true while the loop holds an open listener (set when it
+	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
+	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
+	// linger (holdListenerOpen). Both declared last, cold, so that no other field
+	// moves.
+	hasListener atomic.Bool
+	gate        *engine.CloseGate
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -570,6 +577,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 	if !l.wakeFD.Set(efd) && efd >= 0 {
 		_ = unix.Close(efd)
 	}
+	l.hasListener.Store(true)
 	return true
 }
 
@@ -767,6 +775,7 @@ func (l *Loop) runLoop(ctx context.Context) {
 				l.listenFailed(what, err)
 			} else {
 				l.listenFD = fd
+				l.hasListener.Store(true)
 				l.listenFails = 0
 				l.listenRetryAt = 0
 			}
@@ -1685,6 +1694,11 @@ func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 // the value the iteration's own store sets right after -- before it wakes a
 // PauseAccept waiting for it.
 func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
+	// An adaptive switch's outgoing engine keeps its listener open while the
+	// incoming engine has none (CloseGate): the port stays served.
+	if l.holdListenerOpen(ctx) {
+		return
+	}
 	// Connections still in the kernel accept queue completed their
 	// handshake before the close and may already have sent a request.
 	// Accept them through the normal path and serve them before the listen
@@ -1733,6 +1747,7 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
+	l.hasListener.Store(false)
 	// No listen fd to drain — clear the re-arm flag so it doesn't pin
 	// epoll_wait at 0ms (busy-spin) while paused/suspended.
 	l.listenHot = false
@@ -6255,6 +6270,7 @@ func (l *Loop) shutdown() {
 		capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Close(l.listenFD)
 		l.listenFD = -1 // a Goexit in a later step must not close the number twice (reportLoopExit)
+		l.hasListener.Store(false)
 	}
 	// The loop has left the SO_REUSEPORT group for good. PauseAccept waits
 	// for this flag, and a loop that exits in the middle of a pause linger
@@ -6410,6 +6426,7 @@ func (l *Loop) closeListenerNow() {
 	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
+	l.hasListener.Store(false)
 	l.listenHot = false
 	l.lingerUntil = 0
 }

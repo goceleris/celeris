@@ -3,10 +3,14 @@
 package iouring
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/goceleris/celeris/internal/deferlinger"
+	"github.com/goceleris/celeris/internal/engine"
 )
 
 // A resume of the incoming engine of an adaptive switch re-creates each
@@ -177,3 +181,65 @@ func closeAllPrebound(workers []*Worker) {
 		}
 	}
 }
+
+// holdRecheck is how long a worker that kept its listener open at the end of
+// its linger waits before it asks the gate again. A variable so a test can
+// shorten it.
+var holdRecheck = 250 * time.Millisecond
+
+// holdListenerOpen is the end of a pause's linger on a worker of the engine an
+// adaptive switch left: when the gate says the incoming engine is meant to
+// accept and has no listener, the worker keeps its own open (its accept stays
+// armed, so it goes on accepting and serving, as a lingering worker does),
+// counts the extension, logs it once per period, and asks again after
+// holdRecheck (the ring wait is capped at the linger's deadline). Never once
+// the worker's context is cancelled (a shutdown closes listeners without
+// asking). Worker thread.
+func (w *Worker) holdListenerOpen(ctx context.Context) bool {
+	if w.gate == nil || ctx.Err() != nil || w.listenFD < 0 || !w.gate.Hold() {
+		return false
+	}
+	w.lingerUntil = deferlinger.After(holdRecheck)
+	if w.gate.Extended() {
+		w.logger.Warn("a paused engine keeps its listeners open: the engine a switch made active has no listener (its workers could not re-create theirs); they close when it has one",
+			"worker", w.id, "recheck", holdRecheck.String())
+	}
+	return true
+}
+
+// SetCloseGate installs the function the workers ask at the end of a pause's
+// linger (engine.CloseGateSetter); nil removes it.
+func (e *Engine) SetCloseGate(fn func() bool) { e.closeGate.Set(fn) }
+
+// CloseGateExtensions is the number of times a worker kept its listener open at
+// the end of a linger because the gate said so.
+func (e *Engine) CloseGateExtensions() uint64 { return e.closeGate.Extensions() }
+
+// ListenerCount is the number of workers that hold an open listener, from the
+// workers' own flags (engine.ListenerWatcher).
+func (e *Engine) ListenerCount() int {
+	e.mu.Lock()
+	workers := e.workers
+	e.mu.Unlock()
+	n := 0
+	for _, w := range workers {
+		if w != nil && w.hasListener.Load() {
+			n++
+		}
+	}
+	return n
+}
+
+// LacksListener is true when the engine is not paused, has workers and none of
+// them holds a listener (engine.ListenerWatcher).
+func (e *Engine) LacksListener() bool {
+	e.mu.Lock()
+	n := len(e.workers)
+	e.mu.Unlock()
+	return !e.acceptPaused.Load() && n > 0 && e.ListenerCount() == 0
+}
+
+var (
+	_ engine.CloseGateSetter = (*Engine)(nil)
+	_ engine.ListenerWatcher = (*Engine)(nil)
+)

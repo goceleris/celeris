@@ -1079,6 +1079,13 @@ type Worker struct {
 	// and close them. A resume (a prepared socket in prebound) retries at once.
 	listenFails   int32
 	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
+	// hasListener is true while the worker holds an open listener (set when it
+	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
+	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
+	// linger (holdListenerOpen). Both declared last, cold, so that no other field
+	// moves.
+	hasListener atomic.Bool
+	gate        *engine.CloseGate
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1538,6 +1545,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 		return
 	}
 	w.listenFD = listenFD
+	w.hasListener.Store(true)
 	w.deferCapable = !w.cfg.DisableDeferAccept
 
 	// celeris#656: from here until ready, a failure must close what this
@@ -1899,6 +1907,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 				w.listenFailed("re-create listen socket", err)
 			} else {
 				w.listenFD = fd
+				w.hasListener.Store(true)
 				w.listenFails = 0
 				w.listenRetryAt = 0
 				w.prepareAccept()
@@ -3125,6 +3134,11 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 // the iteration's own store sets right after -- before it wakes a
 // PauseAccept waiting for it.
 func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
+	// An adaptive switch's outgoing engine keeps its listener open while the
+	// incoming engine has none (CloseGate): the port stays served.
+	if w.holdListenerOpen(ctx) {
+		return
+	}
 	// Clear w.listenFD BEFORE handling the cancel's completions.
 	// handleAccept re-arms accept whenever listenFD >= 0 and a completion
 	// arrives without F_MORE, which is exactly what the cancelled accept
@@ -3136,6 +3150,7 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	// worker does not own.
 	lfd := w.listenFD
 	w.listenFD = -1
+	w.hasListener.Store(false)
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
 	// The completions above only cover handshakes an accept had already
@@ -3298,6 +3313,7 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	}
 	lfd := w.listenFD
 	w.listenFD = -1 // before the cancel's completions: handleAccept re-arms on a listenFD >= 0
+	w.hasListener.Store(false)
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
 	graceful := w.gracefulShutdown()
@@ -3365,6 +3381,7 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 	if w.listenFD >= 0 {
 		closeFD(w.listenFD)
 		w.listenFD = -1
+		w.hasListener.Store(false)
 	}
 	if w.closingFD > 0 {
 		// The Goexit came from a handler the pause's close or stopAccepting
@@ -9301,6 +9318,7 @@ func (w *Worker) shutdown() {
 		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1 // a Goexit in a later step must not close the number twice (leaveGroupAfterExit)
+		w.hasListener.Store(false)
 	}
 	// The worker has left the SO_REUSEPORT group for good. PauseAccept waits
 	// for this flag, and a worker that exits in the middle of a pause linger
@@ -9418,6 +9436,7 @@ func (w *Worker) releaseFailedInit() {
 		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1
+		w.hasListener.Store(false)
 		// Keep the invariant the running loop maintains (celeris#656): the
 		// socket is out of the SO_REUSEPORT group, so the flag PauseAccept
 		// polls must say so. Nothing reads it for a worker that failed init —

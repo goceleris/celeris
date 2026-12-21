@@ -131,6 +131,12 @@ type Engine struct {
 	// answering it. Read nowhere else, never on the serving path. Declared
 	// last, cold, so that no other field moves.
 	abandoned atomic.Bool
+
+	// closeGate holds the listeners of a paused engine open at the end of the
+	// linger while the engine a switch made active has none (the adaptive
+	// engine sets it at the switch's pause; engine.CloseGate). The loops reach
+	// it through Loop.gate.
+	closeGate engine.CloseGate
 }
 
 // abandonedHold is the mark Abandon leaves in portHold. It is never a socket
@@ -352,6 +358,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 		l.drainBudget = &e.drainBudget
 		l.shutdownBegun = &e.shutdownBegun
 		l.abandoned = &e.abandoned
+		l.gate = &e.closeGate
 		e.loops[i] = l
 	}
 	e.mu.Unlock()
