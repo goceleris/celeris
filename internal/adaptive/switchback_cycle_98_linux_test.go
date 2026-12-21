@@ -692,7 +692,14 @@ func runClass98(t *testing.T, mk func() class98) {
 	// Longer than the linger, and more than one idle cycle of the paused worker.
 	time.Sleep(hold98)
 	served98(t, ps, "paused io_uring, after the linger")
-	if c.counted() {
+	if _, isH1 := c.(*h1Class98); isH1 {
+		// An idle HTTP/1 keep-alive is not a long-lived class: the reverse
+		// transplant moves it to the engine the switch back made active, where
+		// it is served (served98 above) and counted.
+		if n := r.ae.ActiveEngine().Metrics().ActiveConnections; n < 1 {
+			t.Errorf("the h1 keep-alive should have moved to the active epoll (it counts %d connections)", n)
+		}
+	} else if c.counted() {
 		if n := r.ae.Metrics().StandbyActiveConnections; n < 1 {
 			t.Errorf("the %s connection should still be on the paused io_uring (standby counts %d connections)", c.name(), n)
 		}
