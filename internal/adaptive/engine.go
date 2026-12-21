@@ -1193,7 +1193,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 		)
 		e.freezeState.Unlock()
 		if freshlyBuilt {
-			beginPause(newActive)
+			beginSwitchPause(newActive, newStandby)
 			e.applyTransplant(newStandby, newActive)
 		}
 		return
@@ -1274,7 +1274,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// the option on the same listeners. Inline (not in a goroutine) so unit
 	// tests observing pauseCalls right after performSwitch returns see the
 	// effect.
-	beginPause(newStandby)
+	beginSwitchPause(newStandby, newActive)
 
 	e.logger.Info("engine switch completed",
 		"now_active", newActive.Type().String(),
@@ -1332,6 +1332,26 @@ func beginPause(eng engine.Engine) {
 	if ac, ok := eng.(engine.AcceptController); ok {
 		_ = ac.PauseAccept()
 	}
+}
+
+// beginSwitchPause is beginPause for the engine a switch leaves, with the
+// switch's close gate: at the end of its linger the outgoing engine keeps its
+// listeners open while the incoming engine is meant to accept and has none (its
+// loops could not re-create theirs), so that the port stays served. The gate
+// asks the incoming engine whether it is not paused and has no listener, so a
+// user's PauseAccept, which pauses both sub-engines, never holds a listener
+// open. Nothing is reverted: the incoming engine stays the active one, and the
+// outgoing engine's listeners close at the next check after it has one. The
+// caller holds e.mu.
+func beginSwitchPause(outgoing, incoming engine.Engine) {
+	if gs, ok := outgoing.(engine.CloseGateSetter); ok {
+		var fn func() bool
+		if lw, ok := incoming.(engine.ListenerWatcher); ok {
+			fn = lw.LacksListener
+		}
+		gs.SetCloseGate(fn)
+	}
+	beginPause(outgoing)
 }
 
 // maybeThawLocked clears the frozen gate only when no freeze reason remains —
