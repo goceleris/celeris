@@ -11,6 +11,41 @@ import (
 // call cancelled the stream. A stream the peer reset between the verdict and the
 // enqueue (its RST_STREAM was processed in between) gets no second RST_STREAM
 // (RFC 9113 §5.1), which #906's expiry sent.
+// celeris#1759: sendRest (a response a pool handler sends itself) shares the wait
+// with a StreamWriter's Write, so it also sees the abort intent of a stream whose
+// owner closed it. With the intent set and the peer granting no window, the wait
+// ends with stream.ErrAbortStall after the 2 s bound, and sendRest must reset the
+// stream (CANCEL, once): it used to return nil there and leave the stream
+// half-open, with no record for the stall judge to end it. It fails if sendRest
+// maps the error to nil (no RST_STREAM reaches the wire). Real time: the bound is
+// 2 s.
+func TestSendRestResetsAStreamWhoseOwnerClosedItAndWhosePeerGrantsNothing1759(t *testing.T) {
+	w := newWaitBound893(t, "async", time.Hour) // the judge's window is an hour: only the intent can end the wait
+	time.Sleep(150 * time.Millisecond)          // the handler is blocked in sendRest
+	s, ok := w.st.processor.GetManager().GetStream(1)
+	if !ok {
+		t.Fatal("no stream 1")
+	}
+	t0 := time.Now()
+	s.AbortIntentUse(s.Gen())
+	select {
+	case <-w.done:
+	case <-time.After(6 * time.Second):
+		t.Fatal("sendRest did not return: the abort intent did not end its wait")
+	}
+	if took := time.Since(t0); took < 1700*time.Millisecond || took > 3500*time.Millisecond {
+		t.Fatalf("the wait ended after %v, want about 2 s (the abort bound)", took)
+	}
+	w.st.DrainWriteQueue(w.write)
+	frames, _, ended, rst := w.wire1()
+	if len(rst) != 1 || rst[0] != http2.ErrCodeCancel || len(frames) == 0 || frames[len(frames)-1] != "RST_STREAM" {
+		t.Fatalf("stream 1 on the wire: %v, RST_STREAM codes %v; want one RST_STREAM(CANCEL), last", frames, rst)
+	}
+	if ended {
+		t.Error("the response ended (END_STREAM) though its body was not sent")
+	}
+}
+
 func TestWaitExpiryAfterThePeersResetSendsNoSecondRST1170(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

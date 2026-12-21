@@ -1117,6 +1117,15 @@ func (a *h2ResponseAdapter) sendRest(s *stream.Stream, rest []byte, maxFrame uin
 	for {
 		if err := s.AwaitSendWindowRate(&w, len(rest)); err != nil {
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				if err == stream.ErrAbortStall {
+					// The stream's owner closed it (stream.AbortIntentUse, celeris#1759)
+					// and the peer granted no window for the bound: reset it with CANCEL,
+					// through the same one-reset path as a judged wait (nothing else will
+					// end this response: it has no judge record to), and return as a
+					// reset stream does. Cold: after a wait that returned an error.
+					a.resetStreamOnce(s, http2.ErrCodeCancel)
+					return nil
+				}
 				return nil // reset by the peer, or the connection closed
 			}
 			a.resetStreamOnce(s, http2.ErrCodeInternal)
