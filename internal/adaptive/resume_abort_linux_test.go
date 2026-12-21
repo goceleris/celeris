@@ -250,7 +250,7 @@ func openFDs98(t *testing.T) int {
 	t.Helper()
 	ents, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
-		t.Skipf("no /proc/self/fd: %v", err)
+		t.Fatalf("no /proc/self/fd: %v", err)
 	}
 	return len(ents)
 }
