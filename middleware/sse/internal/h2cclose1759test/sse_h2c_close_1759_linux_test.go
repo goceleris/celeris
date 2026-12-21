@@ -1204,7 +1204,14 @@ func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, cause := range []string{"own-abort", "peer-reset", "judge"} {
 			t.Run(cell.name+"/"+cause, func(t *testing.T) {
-				useBound1759(t, shortBound1759)
+				// The judge cell keeps the production bound: its verdict (0.8 s) must come
+				// before the abort's bound (150 ms to the Close + the bound), which a
+				// shortened 400 ms bound (0.55 s) would not leave room for.
+				if cause == "judge" {
+					useBound1759(t, prodBound1759)
+				} else {
+					useBound1759(t, shortBound1759)
+				}
 				r := newRec1759()
 				h := sse.New(sse.Config{
 					HeartbeatInterval: -1,
