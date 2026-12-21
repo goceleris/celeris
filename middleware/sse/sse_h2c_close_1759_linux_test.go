@@ -50,8 +50,10 @@ import (
 //   - TestH2CCloseAnswerEndsStream1759: the client grants nothing, ever (a stalled
 //     client): the stream ends 2 s (stallBound1759) after the Close answer, plus a
 //     margin, by RST_STREAM(CANCEL) on the native engines, an end on std; at
-//     WriteTimeout 1 s the stall judge (about 1 s) ends it first, so those cells
-//     are controls that pass on main;
+//     WriteTimeout 1 s the code is not asserted (the abort's bound or the judge's
+//     verdict ends it, whichever comes first); the std cells at 1 s end at about
+//     1 s by the watchdog and pass on main, the native ones do not (the judge's
+//     verdict is at about 4 s);
 //   - TestH2CReadingClientGetsEverythingAfterClose1759 (HARD 7): the client grants
 //     in small steps under 2 s apart after the answer: every queued event, in
 //     order, then END_STREAM, never RST_STREAM. It PASSES ON MAIN (and on the
@@ -129,9 +131,10 @@ var payload1759 = strings.Repeat("x", 100)
 
 // closeAfterPark1759 is how long after the handler's blocking Send began (it
 // parks at once: the client's window is 0) the external Close is made. Short,
-// so that at WriteTimeout 1 s the Close is far ahead of the stall judge's
-// verdict (about 1 s after the wait began, 850 ms later) even on a loaded -race
-// runner; it is still long enough for the Send to be parked (a few ms).
+// so that the intent is set early in the wait (well before the stall judge's
+// verdict at the small WriteTimeout of TestH2CCloseReturnValueByCause1759, 0.8 s)
+// even on a loaded -race runner; it is still long enough for the Send to be
+// parked (a few ms).
 const closeAfterPark1759 = 150 * time.Millisecond
 
 // h2c1759 is a raw h2c client of one stream (id 1) that records what the server
@@ -517,9 +520,10 @@ func noGoroutineLeft1759(t *testing.T, before int) {
 // stallBound1759 after the answer (not before, not later than closeBound1759), by
 // RST_STREAM(CANCEL) on the native engines (an end of any kind on std, whose
 // server resets with INTERNAL_ERROR); no END_STREAM, one RST_STREAM for the
-// stream, and nothing after it. At WriteTimeout 1 s the stall judge ends it
-// first (about 1 s, INTERNAL_ERROR on the native engines, std's watchdog on
-// std): then the bound is the upper one only and any reset code is accepted.
+// stream, and nothing after it. At WriteTimeout 1 s the abort's bound or the
+// stall judge's verdict ends it, whichever comes first (the verdict for a client
+// that grants nothing is at about four windows, 4 s; std's watchdog cuts at about
+// 1 s): then the bound is the upper one only and any reset code is accepted.
 func wantClosed1759(t *testing.T, cell cell1759, wt time.Duration, c *h2c1759, r *rec1759) {
 	t.Helper()
 	ev, ok := c.await(closeBound1759 + 3*time.Second)
@@ -674,17 +678,23 @@ func closeShapes1759(extSize int) []close1759 {
 // answer, within closeBound1759, on every engine and at every WriteTimeout, -1
 // included. Not before: that is TestH2CReadingClientGetsEverythingAfterClose1759.
 //
-// The cells at WriteTimeout 1 s (named ".../control-passes-on-main") are controls,
-// not detectors: the stall judge (native) or the write watchdog (std) ends the
-// stalled stream at about 1 s, inside the bound, with or without the fix. The
-// native cells at 30 s and -1 and std at 30 s and -1 fail on main.
+// The std cells at WriteTimeout 1 s (named ".../control-passes-on-main") are
+// controls, not detectors: std's write watchdog ends the stalled stream at about
+// 1 s, inside the bound, with or without the fix. The native cells at 1 s are not:
+// the judge's verdict for a client that grants nothing comes at about four windows
+// (4.6 s on main in docker-run-2), past the bound, and the abort ends them at 2 s.
+// The native cells at 30 s and -1 and std at 30 s and -1 fail on main too.
 func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 	shapes := closeShapes1759(len(payload1759))
 	for _, cell := range cells1759(t) {
 		for _, sh := range shapes {
 			for _, wt := range []time.Duration{30 * time.Second, -1, time.Second} {
 				name := cell.name + "/" + sh.name + "/" + wtName1759(wt)
-				if wt == time.Second {
+				if wt == time.Second && !cell.native() {
+					// std's own write watchdog cuts the parked write at about 1 s: these
+					// pass on main. On the native engines the judge's verdict for a client
+					// that grants nothing comes at about 4 windows (4 s at 1 s), past the
+					// bound, so those cells fail on main and are not controls.
 					name += "/control-passes-on-main"
 				}
 				t.Run(name, func(t *testing.T) {
@@ -693,14 +703,18 @@ func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 					if sh.name == "external-close" {
 						select {
 						case err := <-r.closeRet:
-							// nil after our own abort. At WriteTimeout 1 s on the native
-							// engines the stall judge's verdict (about 1 s) comes before the
-							// abort's bound (150 ms + 2 s) and is what cancels the stream: Close
-							// then returns the cancellation, as on main. On std Close ends with
-							// no error (closed() returns nil) whichever cut ended the write.
-							if judged := wt == time.Second && cell.native(); judged {
-								if !errors.Is(err, context.Canceled) {
-									t.Errorf("Client.Close returned %v after the judge's reset, want context.Canceled", err)
+							// nil: the handler's teardown (the Send returns when the stream
+							// ends) closes the Client before the Close that waited for the
+							// lock gets it, and a Close that finds the Client closed returns
+							// nil; if the Close wins, our own abort's mark gives nil too. At
+							// WriteTimeout 1 s the native engines' stream is ended by the
+							// abort's bound (about 2 s) or the judge's verdict (about 4 s),
+							// and a Close that wins after the judge's reset returns the
+							// cancellation, as on main: either is accepted there. The
+							// mapping itself is TestH2CCloseReturnValueByCause1759.
+							if wt == time.Second && cell.native() {
+								if err != nil && !errors.Is(err, context.Canceled) {
+									t.Errorf("Client.Close returned %v, want nil or context.Canceled", err)
 								}
 							} else if err != nil {
 								t.Errorf("Client.Close returned %v after our own abort, want nil", err)
@@ -1073,29 +1087,42 @@ func TestH2CControls1759(t *testing.T) {
 	}
 }
 
-// judgeWT1759 is the WriteTimeout at which the stall judge's verdict (about this
-// long after the write began to wait) comes well before the abort's 2 s bound.
-const judgeWT1759 = time.Second
+// judgeWT1759 is the WriteTimeout at which the stall judge's verdict comes well
+// before the abort's 2 s bound. The verdict for a client that grants nothing is
+// not at WriteTimeout: the record of a pool handler's wait is held for three more
+// windows as a "tail" (write_deadline.go holdsLocked: what is held is under one
+// floor, and writeIdleWindows is 3), so it comes at the fourth window end, about
+// 4 x WriteTimeout after the wait began: 0.8 s at 200 ms, against the abort's bound
+// at about 2.15 s (150 ms to the Close, 2 s after it). At 1 s it is about 4 s, later
+// than the abort's bound (docker-run-2/section-MAIN.txt: the 1 s cells ended at
+// 4.63 s on main).
+const judgeWT1759 = 200 * time.Millisecond
 
 // TestH2CCloseReturnValueByCause1759: what Client.Close returns when its parked
 // write ends, by the cause that cancelled the stream. A blocking Send parks for a
 // client that grants nothing (window 0) and an external Close, 150 ms later, sets
 // the abort intent and waits for the lock.
 //
+// The handler waits for that Close to return before it returns itself. Without
+// that, the handler's teardown (Client.close(false), run when the Send returns)
+// takes the lock first, sets the Client closed, and the external Close then finds
+// it closed and returns nil whatever the cause: that is also what main's Close
+// does in that order, and it hides the mapping this test is for.
+//
 //   - own-abort: nothing else happens: the engine's abort resets the stream 2 s
 //     after the intent (the waiter's reset, marked as the abort's own): Close
 //     returns nil;
 //   - peer-reset: the client sends RST_STREAM(CANCEL) as soon as it sees the Close
-//     start, long before the abort's bound: the peer's reset cancelled the stream,
-//     so Close returns context.Canceled, as on main (native engines);
-//   - judge: WriteTimeout 1 s (judgeWT1759): the judge's verdict (INTERNAL_ERROR,
-//     about 1 s after the write began to wait) comes before the abort's bound (about
-//     2.15 s after the start), 1.15 s apart: Close returns context.Canceled, as on
-//     main (native engines).
+//     start, long before the abort's bound: the peer's reset cancelled the stream
+//     and sw.Close reports it (EndOutbound refuses a cancelled stream with
+//     context.Canceled, on main too), so Close returns context.Canceled (native);
+//   - judge: WriteTimeout judgeWT1759 (200 ms): the judge's verdict (INTERNAL_ERROR,
+//     about 0.8 s after the write began to wait) comes before the abort's bound
+//     (about 2.15 s): Close returns context.Canceled (native), and the cell
+//     asserts the code, so that it fails loudly if the bounds ever raced.
 //
 // On std the abort is a cut of the write and Close ends with no error whichever
 // cause ended the write (closed() returns nil, as it did on main): nil in all three.
-// The own-abort cell also keeps the assertions of TestH2CCloseAnswerEndsStream1759.
 func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, cause := range []string{"own-abort", "peer-reset", "judge"} {
@@ -1105,12 +1132,19 @@ func TestH2CCloseReturnValueByCause1759(t *testing.T) {
 					HeartbeatInterval: -1,
 					OnDisconnect:      r.onDisconnect,
 					Handler: func(client *sse.Client) {
+						closeDone := make(chan struct{})
 						go func() {
+							defer close(closeDone)
 							time.Sleep(closeAfterPark1759)
 							r.markClose()
 							r.closeRet <- client.Close()
 						}()
 						r.sendRet <- client.Send(sse.Event{Data: payload1759})
+						// Not before the external Close has returned: see the test's doc.
+						select {
+						case <-closeDone:
+						case <-time.After(10 * time.Second):
+						}
 					},
 				})
 				wt := 30 * time.Second

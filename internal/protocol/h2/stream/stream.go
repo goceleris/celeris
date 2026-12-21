@@ -523,12 +523,14 @@ func (s *Stream) CancelFirstAbort() bool {
 // (CancelFirstAbort), and not by the peer or the stall judge. False once gen is no
 // longer the stream's use. Cold: only Client.Close asks, after a write that
 // returned a cancellation.
+//
+// It does not use UseLock: that refuses a stream that is cancelled (useErr returns
+// the context's error), and the stream this asks about is cancelled, by the abort.
+// The use is checked against gen under the read lock the release takes to write.
 func (s *Stream) AbortReset(gen uint64) bool {
-	if s.UseLock(gen) != nil {
-		return false
-	}
-	defer s.UseUnlock()
-	return s.flags.Load()&flagAbortReset != 0
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen.Load() == gen && s.flags.Load()&flagAbortReset != 0
 }
 
 // endCtx ends this use's context: it is cancelled, if it is not yet, and
