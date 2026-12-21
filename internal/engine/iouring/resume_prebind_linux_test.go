@@ -42,7 +42,7 @@ type prebindRig98 struct {
 	e      *Engine
 	addr   string
 	cancel context.CancelFunc
-	done   chan error
+	done   chan struct{} // closed when Listen has returned, so stop and the cleanup can both wait on it
 	errs   *errLines98
 }
 
@@ -59,7 +59,7 @@ func startPrebindRig98(t *testing.T) *prebindRig98 {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	errs := &errLines98{}
-	e, cancel, done := startRingRetried662(t, func() (*Engine, error) {
+	e, cancel, listenDone := startRingRetried662(t, func() (*Engine, error) {
 		return New(resource.Config{
 			Addr:               addr,
 			Protocol:           engine.HTTP1,
@@ -68,6 +68,14 @@ func startPrebindRig98(t *testing.T) *prebindRig98 {
 			DisableDeferAccept: true,
 		}, idleRespHandler662{})
 	})
+	// startRingRetried662's channel is buffered and receives Listen's result
+	// once: a test that waits for it in stop() would leave the cleanup waiting
+	// for a second value that never comes. A closed channel serves both.
+	done := make(chan struct{})
+	go func() {
+		<-listenDone
+		close(done)
+	}()
 	r := &prebindRig98{e: e, addr: addr, cancel: cancel, done: done, errs: errs}
 	t.Cleanup(func() {
 		cancel()
