@@ -1049,9 +1049,17 @@ func (e *Engine) performSwitchFor(fault bool) {
 		return
 	}
 
-	// Driver FDs are pinned to whichever sub-engine's worker they were
-	// registered on — they cannot migrate across epoll ↔ io_uring. If any
-	// driver has live FDs we refuse the switch rather than orphan them.
+	// A driver FD is pinned to the sub-engine worker it was registered on, and
+	// stays there: it cannot migrate across epoll and io_uring. It is not
+	// orphaned by a switch, because the pause is accept-only and a worker or
+	// loop that holds a driver FD does not park, so the FD is still served on
+	// the paused engine. The refusal is the freeze that protects what the
+	// driver provider assumes while it holds FDs: the engine behind CPUID()
+	// and NumWorkers() is the active one, so after a switch a pool's FDs would
+	// sit on both engines and the CPU hint of worker n could name the other
+	// engine's worker, and the CPU of a pinned FD is documented as stable for
+	// its lifetime (provider.go). If any driver has live FDs we refuse the
+	// switch, in either direction.
 	// Hold freezeState while we (a) check the driver-FD count and
 	// (b) commit the active.Store swap, so a concurrent acquireDriverFD
 	// either observes the old active and registers on it before the

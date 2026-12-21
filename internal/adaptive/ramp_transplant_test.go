@@ -637,14 +637,17 @@ func rampScenario(t *testing.T, h stream.Handler, cfg resource.Config, client fu
 	errs, oks := p.errc.Load(), p.ok.Load()
 	rate := float64(errs) / float64(max(oks, 1))
 	t.Logf("[async=%v] ramp complete: ok=%d err=%d (%.4f%%)", async, oks, errs, rate*100)
-	// BOTH sync and async carry a tiny inherent loss at scale during the io_uring
-	// multishot recv-cancel window (a pre-consumed request can be stranded when the
-	// recv is cancelled mid-transplant). Observed: sync ~0.0002%, async ~0.0007%,
-	// concentrated at the first large promote. Hold it to a tight budget so gross
-	// failure (a real regression) still fails the test, but the known residual does
-	// not. Eliminating it entirely needs the lossless two-phase + epoll async
-	// re-injection that regressed (see git history); not worth it for a gated path.
-	budget := 0.0005 // 0.05% ceiling, ~70× the observed residual
+	// The budget is ZERO: errs counts every client error of the whole ramp (a
+	// failed dial, a failed write, a failed or timed-out read of a response), on
+	// every connection and in both directions, so one error fails the test. The
+	// transplant used to be allowed a tiny loss (0.0002% sync, 0.0007% async, at
+	// the first large promote, from the multishot recv-cancel window); RUN2 of
+	// item 98 measured 0 of 128,000 requests per host at keep-alive, and the
+	// merge condition is that no request on an accepted connection is failed by
+	// a switch in either direction. Note that a dial that a hand-over resets
+	// (the SOFT class of the same item) also counts here, because the pool
+	// ramps in steps of 256 dials while the controller switches.
+	const budget = 0.0
 	if rate > budget {
 		t.Errorf("[async=%v] ramp error rate %.4f%% exceeds %.2f%% budget (%d/%d)", async, rate*100, budget*100, errs, oks)
 	}
