@@ -467,11 +467,20 @@ func setPaused(fd int, paused bool) {
 // Abandon, through abandon.Shutdown) and the io_uring worker's shutdown of its
 // listen socket before it closes the accept completions left in the CQ ring
 // (closeAcceptsInCQ). Between that shutdown and the Leave the model holds a
-// member that has left, with the same skew. All of these happen only while an
-// engine is shutting down or abandoning, so the weights skew then and not
-// otherwise. Such a member is kept in the model, but no attach goes through
-// it: attachLive takes a member the kernel still counts (SO_ACCEPTCONN), and
-// tests it again after the attach.
+// member that has left. That is not the same skew as a close's: the kernel has
+// already moved its last member into the hole, so the model's slot i is a
+// different socket from the kernel's (it can be a paused member, which the
+// program then picks), and an index the program returns that is past the
+// kernel's smaller group is answered by the kernel's hash over the members that
+// are left, a paused one among them. The gap lasts from the outside shutdown
+// (closeAcceptsInCQ, Abandon) to that member's own Leave, milliseconds
+// (INFERENCE, not measured), and it is left as it is on purpose: the model's
+// membership is not changed on the listening test, because the kernel's removal
+// order is the order of the outside shutdowns, which the model cannot discover.
+// All of these happen only while an engine is shutting down or abandoning, so
+// the weights skew then and not otherwise. Such a member is kept in the model,
+// but no attach goes through it: attachLive takes a member the kernel still
+// counts (SO_ACCEPTCONN), and tests it again after the attach.
 //
 // The order can still differ from the kernel's in two
 // ways, both of which skew weights only: the close lands inside another
@@ -687,9 +696,15 @@ func (g *group) giveUp() {
 // the kernel refused an attach before, when the program never returns either
 // index (both weigh 0 already, and no closed member was swept here), or when
 // no other index weighs above 0 (a program with nothing left to draw would
-// draw everyone). It sweeps first, so that the layout it is built for is the
-// kernel's. The model's program (prog, last) is not changed: the attach after
-// the shutdown replaces what this one put. Under state.mu.
+// draw everyone). It sweeps first, so that the members that were closed without
+// a Leave are out of the layout it is built for. That makes the layout the
+// kernel's only if the model holds no member that was shut down from outside and
+// is not closed yet (closeAcceptsInCQ, Abandon; see Sweep): until that member's
+// own Leave the model's slots differ from the kernel's, the bridge is built for
+// the model's, and the gap is left as it is. The model's program (prog, last)
+// is not changed, and neither is g.last: the bridge's program is not recorded
+// (the next attach that lands rebuilds from the members and replaces it). Under
+// state.mu.
 func (g *group) bridge(ino uint64) {
 	if g.refused != nil || g.prog != ProgramWeighted {
 		return

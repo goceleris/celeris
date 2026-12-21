@@ -105,8 +105,12 @@ func lsEnvInt(name string, def int) int {
 //     counts (yes).
 //
 // So 1 attach and no steering is A, 2 attaches and no steering is B (the bridge, not
-// the liveFrom test) and 2 attaches and steering is C. Any other pair is "?" and
-// fails every test of the file.
+// the liveFrom test) and 2 attaches and steering is C. Any other pair is "?" and fails
+// every test of the file that checks the form, with or without CELERIS_LEAVESTREAM_FORM.
+// A detection that did not finish (a setup step called t.Fatalf, which ends the goroutine
+// of the first test that ran the Once, and sync.Once still counts it as done) is "!": the
+// form is set to "!" before the first step, so every later test fails with that reason
+// instead of finding an empty form, which every name would match as a prefix.
 var (
 	lsDetectedOnce    sync.Once
 	lsDetectedForm    string
@@ -117,6 +121,7 @@ var (
 func lsDetect(t *testing.T) {
 	t.Helper()
 	lsDetectedOnce.Do(func() {
+		lsDetectedForm = "!" // stays so if a step below ends this goroutine
 		fd0, port := listener(t, 0)
 		key := "127.0.0.1:" + strconv.Itoa(port)
 		reg := Register(key, platform.CPUPlan{CPUs: make([]int, 4)}, true, nil, "leavestream-form")
@@ -210,16 +215,46 @@ func lsSteers(t *testing.T) bool {
 // or C, with any suffix after it; C is the fix) checked against the form the code under
 // test shows by lsDetect: a name that does not match fails the test at its start, so a
 // dispatch can never be read under the wrong form. With the variable unset the printed
-// form is "unset-detected-A", "-B" or "-C".
+// form is "unset-detected-A", "-B" or "-C". A detection that did not finish ("!") and
+// one that no form explains ("?") fail the test whether or not the variable is set: an
+// environment this file did not model is a loud failure, never a silent pass.
 func lsFormChecked(t *testing.T) string {
+	t.Helper()
+	return lsFormCheck(t, true)
+}
+
+// lsFormCheckedLoose is lsFormChecked for the tests that do not depend on the form's
+// observation of the kernel (the unit tests of leave_fix_linux_test.go): a failed
+// detection ("!") still fails them, a "?" is only logged, and a name that does not match
+// a form that was detected still fails.
+func lsFormCheckedLoose(t *testing.T) string {
+	t.Helper()
+	return lsFormCheck(t, false)
+}
+
+func lsFormCheck(t *testing.T, strict bool) string {
 	t.Helper()
 	lsDetect(t)
 	v := os.Getenv(lsEnvForm)
+	switch lsDetectedForm {
+	case "!":
+		t.Fatalf("the form detection did not finish (a setup step of it failed in the first test that ran it: read that test's message): no test of this file can be read under a form")
+	case "?":
+		msg := fmt.Sprintf("no form explains what the code under test does here: %d attach(es) in one Leave of a paused member of a 2+2 group and steers=%t in the W6 miniature (1 attach and no steering = form A; 2 and no steering = form B; 2 and steering = form C, the fix; the other pairs are not modelled). The environment is not one this file models", lsDetectedN, lsDetectedSteered)
+		if strict {
+			t.Fatalf("%s (CELERIS_LEAVESTREAM_FORM=%q)", msg, v)
+		}
+		t.Logf("leavestream form note: %s; this test does not depend on it", msg)
+		if v == "" {
+			return "unset-detected-?"
+		}
+		return v
+	}
 	if v == "" {
 		return "unset-detected-" + lsDetectedForm
 	}
-	if lsDetectedForm == "?" || !strings.HasPrefix(v, lsDetectedForm) {
-		t.Fatalf("CELERIS_LEAVESTREAM_FORM=%q but the code under test makes %d attach(es) in one Leave of a paused member of a 2+2 group and steers=%t in the W6 miniature (1 attach, no steering = form A; 2, no steering = form B; 2, steering = form C, the fix; tcp_migrate_req may change the miniature): wrong ref or wrong name", v, lsDetectedN, lsDetectedSteered)
+	if !strings.HasPrefix(v, lsDetectedForm) {
+		t.Fatalf("CELERIS_LEAVESTREAM_FORM=%q but the code under test makes %d attach(es) in one Leave of a paused member of a 2+2 group and steers=%t in the W6 miniature (1 attach and no steering = form A; 2 and no steering = form B; 2 and steering = form C, the fix): wrong ref or wrong name", v, lsDetectedN, lsDetectedSteered)
 	}
 	return v
 }
@@ -976,6 +1011,16 @@ func lsW2Case(t *testing.T, form string, mOut, mIn int, which string, n int, rea
 		batchElapsed time.Duration
 	)
 	probed := false
+	// The window checks below (winBefore, winAfter: the leaving socket does not
+	// listen at both ends of the batch) are nearly tautological: the seam is called
+	// from attach, which Leave runs after its shutdown and under state.mu, and it
+	// fires at the first attach whose leaving socket does not listen, so the socket
+	// is already shut down when the batch starts. The window is real anyway, for
+	// that reason and not for the checks: the seam runs before the first setsockopt
+	// after the shutdown, the dials of the batch are made before that setsockopt
+	// (and so before the program of the members that stay is attached), and no
+	// other thread of the package attaches meanwhile (state.mu). The checks catch
+	// only a kernel on which a shutdown does not end the listener.
 	restore := SetKernelSeam(func(fd int, prog []unix.SockFilter) error {
 		if !probed && !lsListening(leaving) {
 			probed = true
