@@ -287,6 +287,17 @@ type WriteAborter interface {
 	AbortWrite(stream *Stream, gen uint64)
 }
 
+// AbortResetReporter is a Streamer that can say whether a stream's cancellation
+// is the abort's own reset (WriteAborter, celeris#1759) and not the peer's
+// RST_STREAM or the stall judge's verdict: Client.Close returns nil after its own
+// abort and the cancellation's error otherwise, as it did before. A writer without
+// it (the std engine, where the abort is a cut of the write and Close ends with
+// no error) reports nothing.
+type AbortResetReporter interface {
+	Streamer
+	AbortReset(stream *Stream, gen uint64) bool
+}
+
 // DrainStreamer is a Streamer that can say how much of the response it holds
 // unsent and wait for it to go out (StreamWriter.Unsent, StreamWriter.WaitDrain).
 // A writer without it holds nothing the writer must wait for: the std engine's

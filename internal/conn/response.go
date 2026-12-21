@@ -849,6 +849,11 @@ func (a *h2InlineResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
 	a.queue.AbortWrite(s, gen)
 }
 
+// AbortReset implements stream.AbortResetReporter, as the queue adapter.
+func (a *h2InlineResponseAdapter) AbortReset(s *stream.Stream, gen uint64) bool {
+	return a.queue.AbortReset(s, gen)
+}
+
 // ResetStream queues the RST_STREAM behind the stream's own frames, which an
 // inline handler's streamed response sends through the queue (stream.Resetter).
 func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCode) {
@@ -859,6 +864,8 @@ var _ stream.Streamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.WriteAborter = (*h2InlineResponseAdapter)(nil)
 var _ stream.WriteAborter = (*h2ResponseAdapter)(nil)
+var _ stream.AbortResetReporter = (*h2InlineResponseAdapter)(nil)
+var _ stream.AbortResetReporter = (*h2ResponseAdapter)(nil)
 var _ stream.Resetter = (*h2InlineResponseAdapter)(nil)
 var _ stream.Resetter = (*h2ResponseAdapter)(nil)
 
@@ -1123,7 +1130,7 @@ func (a *h2ResponseAdapter) sendRest(s *stream.Stream, rest []byte, maxFrame uin
 					// through the same one-reset path as a judged wait (nothing else will
 					// end this response: it has no judge record to), and return as a
 					// reset stream does. Cold: after a wait that returned an error.
-					a.resetStreamOnce(s, http2.ErrCodeCancel)
+					a.resetStreamOnceAbort(s)
 					return nil
 				}
 				return nil // reset by the peer, or the connection closed
@@ -1182,11 +1189,26 @@ func (a *h2ResponseAdapter) resetStreamOnce(s *stream.Stream, code http2.ErrCode
 	if !s.CancelFirst() {
 		return
 	}
+	a.enqueueReset(s.ID, code)
+}
+
+// resetStreamOnceAbort is resetStreamOnce for the abort's own reset (CANCEL): the
+// stream is marked as cancelled by it (Stream.CancelFirstAbort), so that Client.Close
+// can tell it from the peer's reset and the judge's (celeris#1759).
+func (a *h2ResponseAdapter) resetStreamOnceAbort(s *stream.Stream) {
+	if !s.CancelFirstAbort() {
+		return
+	}
+	a.enqueueReset(s.ID, http2.ErrCodeCancel)
+}
+
+// enqueueReset queues a RST_STREAM for stream id behind its frames.
+func (a *h2ResponseAdapter) enqueueReset(id uint32, code http2.ErrCode) {
 	var payload [4]byte
 	binary.BigEndian.PutUint32(payload[:], uint32(code))
 	pooled := getH2FrameBuf()
-	*pooled = appendH2Frame((*pooled)[:0], h2FrameRSTStream, 0, s.ID, payload[:])
-	a.writeQueue.Enqueue(s.ID, pooled)
+	*pooled = appendH2Frame((*pooled)[:0], h2FrameRSTStream, 0, id, payload[:])
+	a.writeQueue.Enqueue(id, pooled)
 }
 
 // resetStream queues a RST_STREAM for s behind the frames s has queued (all of
@@ -1241,8 +1263,18 @@ func (a *h2ResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
 // The write returns the cancellation, as one woken by a reset does. It is not
 // logged as a judged reset. Cold: reached only after a wait.
 func (a *h2ResponseAdapter) abortStalled(s *stream.Stream, gen uint64) error {
-	a.resetStreamUse(s, gen, http2.ErrCodeCancel)
+	if s.UseLock(gen) == nil { // as resetStreamUse: nothing once the use is over
+		a.resetStreamOnceAbort(s)
+		s.UseUnlock()
+	}
 	return context.Canceled
+}
+
+// AbortReset implements stream.AbortResetReporter: whether the stream's
+// cancellation is the abort's own reset (abortStalled, sendRest), not the peer's
+// RST_STREAM or the stall judge's verdict.
+func (a *h2ResponseAdapter) AbortReset(s *stream.Stream, gen uint64) bool {
+	return s.AbortReset(gen)
 }
 
 // SendGoAway writes a GOAWAY frame via the shared writer.

@@ -19,6 +19,8 @@ import (
 	"golang.org/x/net/http2/hpack"
 
 	"github.com/goceleris/celeris"
+	celerisengine "github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/probe"
 	"github.com/goceleris/celeris/middleware/sse"
 )
 
@@ -330,12 +332,12 @@ func (c *h2c1759) received() []byte {
 
 // readerSteps grants step bytes every every until stop is closed, counting the
 // grants; lastAt is the time of the latest one.
-func (c *h2c1759) readerSteps(step uint32, every time.Duration, max int, stop <-chan struct{}) (lastAt *atomic.Int64) {
+func (c *h2c1759) readerSteps(step uint32, every time.Duration, steps int, stop <-chan struct{}) (lastAt *atomic.Int64) {
 	lastAt = new(atomic.Int64)
 	go func() {
 		tk := time.NewTicker(every)
 		defer tk.Stop()
-		for n := 0; max <= 0 || n < max; n++ {
+		for n := 0; steps <= 0 || n < steps; n++ {
 			c.grant(step)
 			lastAt.Store(time.Now().UnixNano())
 			select {
@@ -387,6 +389,16 @@ func cells1759(t *testing.T) []cell1759 {
 			continue
 		}
 		cells = append(cells, cell1759{strings.TrimSuffix(c.name, "/async"), c.engine})
+	}
+	// The io_uring and adaptive cells exist only where the runner has the tier
+	// (nonReadCells888 leaves them out otherwise, with a log line): a cell that
+	// does not run is a skip with its reason, one per test function, never a
+	// silent omission.
+	if p := probe.Probe(); p.IOUringTier < celerisengine.High || !p.ProvidedBuffers {
+		reason := fmt.Sprintf("io_uring tier=%s kernel=%s provided_buffers=%v: no io_uring cell on this runner", p.IOUringTier.String(), p.KernelVersion, p.ProvidedBuffers)
+		for _, name := range []string{"io_uring", "adaptive"} {
+			t.Run(name, func(t *testing.T) { t.Skip(reason) })
+		}
 	}
 	return cells
 }
@@ -681,8 +693,17 @@ func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 					if sh.name == "external-close" {
 						select {
 						case err := <-r.closeRet:
-							if err != nil {
-								t.Errorf("Client.Close returned %v after the reset, want nil", err)
+							// nil after our own abort. At WriteTimeout 1 s on the native
+							// engines the stall judge's verdict (about 1 s) comes before the
+							// abort's bound (150 ms + 2 s) and is what cancels the stream: Close
+							// then returns the cancellation, as on main. On std Close ends with
+							// no error (closed() returns nil) whichever cut ended the write.
+							if judged := wt == time.Second && cell.native(); judged {
+								if !errors.Is(err, context.Canceled) {
+									t.Errorf("Client.Close returned %v after the judge's reset, want context.Canceled", err)
+								}
+							} else if err != nil {
+								t.Errorf("Client.Close returned %v after our own abort, want nil", err)
 							}
 						case <-time.After(2 * time.Second):
 							t.Error("Client.Close did not return")
@@ -1048,6 +1069,99 @@ func TestH2CControls1759(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// judgeWT1759 is the WriteTimeout at which the stall judge's verdict (about this
+// long after the write began to wait) comes well before the abort's 2 s bound.
+const judgeWT1759 = time.Second
+
+// TestH2CCloseReturnValueByCause1759: what Client.Close returns when its parked
+// write ends, by the cause that cancelled the stream. A blocking Send parks for a
+// client that grants nothing (window 0) and an external Close, 150 ms later, sets
+// the abort intent and waits for the lock.
+//
+//   - own-abort: nothing else happens: the engine's abort resets the stream 2 s
+//     after the intent (the waiter's reset, marked as the abort's own): Close
+//     returns nil;
+//   - peer-reset: the client sends RST_STREAM(CANCEL) as soon as it sees the Close
+//     start, long before the abort's bound: the peer's reset cancelled the stream,
+//     so Close returns context.Canceled, as on main (native engines);
+//   - judge: WriteTimeout 1 s (judgeWT1759): the judge's verdict (INTERNAL_ERROR,
+//     about 1 s after the write began to wait) comes before the abort's bound (about
+//     2.15 s after the start), 1.15 s apart: Close returns context.Canceled, as on
+//     main (native engines).
+//
+// On std the abort is a cut of the write and Close ends with no error whichever
+// cause ended the write (closed() returns nil, as it did on main): nil in all three.
+// The own-abort cell also keeps the assertions of TestH2CCloseAnswerEndsStream1759.
+func TestH2CCloseReturnValueByCause1759(t *testing.T) {
+	for _, cell := range cells1759(t) {
+		for _, cause := range []string{"own-abort", "peer-reset", "judge"} {
+			t.Run(cell.name+"/"+cause, func(t *testing.T) {
+				r := newRec1759()
+				h := sse.New(sse.Config{
+					HeartbeatInterval: -1,
+					OnDisconnect:      r.onDisconnect,
+					Handler: func(client *sse.Client) {
+						go func() {
+							time.Sleep(closeAfterPark1759)
+							r.markClose()
+							r.closeRet <- client.Close()
+						}()
+						r.sendRet <- client.Send(sse.Event{Data: payload1759})
+					},
+				})
+				wt := 30 * time.Second
+				if cause == "judge" {
+					wt = judgeWT1759
+				}
+				addr, shutdown := serve1759(t, cell, wt, h)
+				t.Cleanup(shutdown)
+				before := runtime.NumGoroutine()
+				c := dialH2c1759(t, addr, 0)
+				if cause == "peer-reset" {
+					for r.closeAt.Load() == 0 {
+						time.Sleep(200 * time.Microsecond)
+					}
+					c.reset()
+				}
+				ev, ok := c.await(closeAfterPark1759 + closeBound1759 + 3*time.Second)
+				if cause != "peer-reset" && !ok {
+					t.Fatal("the stream did not end")
+				}
+				var err error
+				select {
+				case err = <-r.closeRet:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Client.Close did not return")
+				}
+				t.Logf("%s: the stream ended with %s; Client.Close returned %v", cause, ev, err)
+				switch {
+				case !cell.native(), cause == "own-abort":
+					if err != nil {
+						t.Errorf("Client.Close returned %v, want nil", err)
+					}
+				default: // peer-reset, judge, native engines
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("Client.Close returned %v, want context.Canceled (the %s cancelled the stream, not our abort)", err, cause)
+					}
+				}
+				if cause == "judge" && cell.native() && (ev.kind != "rst" || ev.code != http2.ErrCodeInternal) {
+					t.Errorf("the stream ended with %s, want the judge's RST_STREAM(INTERNAL_ERROR): the abort's bound was reached first", ev)
+				}
+				if cause == "own-abort" && cell.native() && (ev.kind != "rst" || ev.code != http2.ErrCodeCancel) {
+					t.Errorf("the stream ended with %s, want RST_STREAM(CANCEL)", ev)
+				}
+				select {
+				case <-r.disconnected:
+				case <-time.After(5 * time.Second):
+					t.Error("OnDisconnect did not run")
+				}
+				c.close()
+				noGoroutineLeft1759(t, before)
+			})
 		}
 	}
 }

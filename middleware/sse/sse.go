@@ -499,9 +499,11 @@ func (c *Client) close(abort bool) error {
 		return nil
 	}
 	err := c.sw.Close()
-	if aborted && errors.Is(err, context.Canceled) {
-		// The stream was reset because the client stopped taking data after this
-		// Close: its end reports the reset, which Close never did (celeris#1759).
+	if errors.Is(err, context.Canceled) && c.abort != nil && ctxkit.AbortedStreamWrite(c.abort) {
+		// The stream was reset by our own abort, because the client stopped taking
+		// data after a Close answer: its end reports the reset, which Close never
+		// did (celeris#1759). A cancellation by the peer's RST_STREAM or the stall
+		// judge is not that: it is returned, as it was before.
 		return nil
 	}
 	return err

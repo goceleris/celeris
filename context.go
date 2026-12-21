@@ -36,6 +36,9 @@ func init() {
 	ctxkit.AbortStreamWrite = func(sw any) {
 		sw.(*StreamWriter).abortWrite()
 	}
+	ctxkit.AbortedStreamWrite = func(sw any) bool {
+		return sw.(*StreamWriter).abortedByUs()
+	}
 }
 
 // The functions below give the module's test infrastructure (celeristest,

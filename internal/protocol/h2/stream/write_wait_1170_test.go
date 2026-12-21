@@ -978,3 +978,59 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 		}
 	})
 }
+
+// The mark of the abort's own reset (CancelFirstAbort, AbortReset): set when the
+// abort cancels the stream first, not when the peer's reset or the stall judge's
+// verdict did (CancelFirst), and not for a use that is over. Client.Close returns
+// nil only after its own abort (celeris#1759).
+func TestAbortResetMarkIsOursOnly1759(t *testing.T) {
+	m, _ := waitRig1170(t, wait1170, 0)
+	t.Run("our own abort", func(t *testing.T) {
+		s := openStream893(t, m, 3)
+		gen := s.Gen()
+		if s.AbortReset(gen) {
+			t.Fatal("a live stream is marked")
+		}
+		if !s.CancelFirstAbort() {
+			t.Fatal("CancelFirstAbort did not cancel a live stream")
+		}
+		if !s.IsCancelled() || !s.AbortReset(gen) {
+			t.Fatalf("cancelled %v, marked %v, want both", s.IsCancelled(), s.AbortReset(gen))
+		}
+		if s.CancelFirstAbort() || s.CancelFirst() {
+			t.Fatal("a second reset of the stream says it was first")
+		}
+		if s.AbortReset(gen + 1) {
+			t.Fatal("a call for another use reads the mark")
+		}
+	})
+	t.Run("the peer first", func(t *testing.T) {
+		s := openStream893(t, m, 5)
+		s.Cancel() // the peer's RST_STREAM, as the processor applies it
+		if s.CancelFirstAbort() {
+			t.Fatal("the abort says it cancelled a stream the peer had cancelled")
+		}
+		if s.AbortReset(s.Gen()) {
+			t.Fatal("a stream the peer reset is marked as the abort's")
+		}
+	})
+	t.Run("the judge", func(t *testing.T) {
+		s := openStream893(t, m, 7)
+		if !s.CancelFirst() { // the judge's reset: resetStreamOnce
+			t.Fatal("CancelFirst did not cancel")
+		}
+		if s.AbortReset(s.Gen()) {
+			t.Fatal("a stream the judge reset is marked as the abort's")
+		}
+	})
+	t.Run("the mark is cleared with the stream", func(t *testing.T) {
+		s := openStream893(t, m, 9)
+		s.CancelFirstAbort()
+		s.mu.Lock()
+		s.resetLocked()
+		s.mu.Unlock()
+		if s.flags.Load()&flagAbortReset != 0 {
+			t.Fatal("the mark outlived the use")
+		}
+	})
+}

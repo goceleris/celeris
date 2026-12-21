@@ -74,6 +74,12 @@ const (
 	// it (awaitSendWindowRate, abortStallBound). Sticky until the stream's flags
 	// are cleared with the stream. Set and read only by that cold wait.
 	flagAbortIntent uint32 = 1 << 9
+	// flagAbortReset marks a stream whose cancellation is the abort's own: the
+	// reset the engine sent because the owner closed the stream and the peer then
+	// granted no window (CancelFirstAbort). A peer's RST_STREAM and the stall
+	// judge's verdict cancel the stream without it. Close reads it to tell its own
+	// abort from them (Stream.AbortReset, celeris#1759).
+	flagAbortReset uint32 = 1 << 10
 )
 
 // Stream represents an HTTP/2 stream with its associated state and data.
@@ -491,6 +497,38 @@ func (s *Stream) AbortIntentUse(gen uint64) {
 		// one that registers after reads it itself (it checks after it registers).
 		m.notifyStreamWindow(id)
 	}
+}
+
+// CancelFirstAbort is CancelFirst for the abort's own reset (celeris#1759): it
+// cancels the stream and marks the cancellation as the abort's, in one step, and
+// only if the stream was not cancelled already (the peer's RST_STREAM, the stall
+// judge, a closed connection): a stream another cause cancelled first is not
+// marked, whoever sends a frame after. It reports whether this call cancelled it.
+func (s *Stream) CancelFirstAbort() bool {
+	for {
+		old := s.flags.Load()
+		if old&flagCancelled != 0 {
+			return false
+		}
+		if s.flags.CompareAndSwap(old, old|flagCancelled|flagAbortReset) {
+			if c := s.ctx.Load(); c != nil {
+				c.cancel()
+			}
+			return true
+		}
+	}
+}
+
+// AbortReset reports whether this use of s was cancelled by the abort's own reset
+// (CancelFirstAbort), and not by the peer or the stall judge. False once gen is no
+// longer the stream's use. Cold: only Client.Close asks, after a write that
+// returned a cancellation.
+func (s *Stream) AbortReset(gen uint64) bool {
+	if s.UseLock(gen) != nil {
+		return false
+	}
+	defer s.UseUnlock()
+	return s.flags.Load()&flagAbortReset != 0
 }
 
 // endCtx ends this use's context: it is cancelled, if it is not yet, and

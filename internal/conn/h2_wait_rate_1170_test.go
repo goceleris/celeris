@@ -1,10 +1,14 @@
 package conn
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
 // celeris#1170 (review r2 F4): the reset of a wait that was judged goes only if the
@@ -44,6 +48,54 @@ func TestSendRestResetsAStreamWhoseOwnerClosedItAndWhosePeerGrantsNothing1759(t 
 	if ended {
 		t.Error("the response ended (END_STREAM) though its body was not sent")
 	}
+	w.mu.Lock()
+	marked := w.abortMarked
+	w.mu.Unlock()
+	if !marked {
+		t.Error("sendRest's abort reset did not mark the stream as the abort's own (Client.Close would return its cancellation)")
+	}
+}
+
+// The mark of the abort's own reset is set by abortStalled (WriteUse's branch) and
+// not by the stall judge's reset (resetStreamUse with INTERNAL_ERROR) nor by a
+// peer's reset that came first (celeris#1759; sendRest's branch is checked by the
+// test above, in the rig). abortStalled returns the cancellation either way.
+func TestAbortStalledMarksOnlyItsOwnReset1759(t *testing.T) {
+	newRig := func(t *testing.T) (*h2ResponseAdapter, *stream.Stream) {
+		t.Helper()
+		m := stream.NewManager()
+		s := m.CreateStream(1)
+		s.SetState(stream.StateOpen)
+		return &h2ResponseAdapter{writeQueue: &h2ShardedQueue{}}, s
+	}
+	t.Run("abortStalled", func(t *testing.T) {
+		a, s := newRig(t)
+		if err := a.abortStalled(s, s.Gen()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("abortStalled returned %v, want context.Canceled", err)
+		}
+		if !s.IsCancelled() || !s.AbortReset(s.Gen()) || !a.AbortReset(s, s.Gen()) {
+			t.Fatal("the abort's own reset did not cancel and mark the stream")
+		}
+	})
+	t.Run("the judge's reset", func(t *testing.T) {
+		a, s := newRig(t)
+		a.resetStreamUse(s, s.Gen(), http2.ErrCodeInternal)
+		if !s.IsCancelled() || s.AbortReset(s.Gen()) {
+			t.Fatalf("cancelled %v, marked %v: the judge's reset is not the abort's", s.IsCancelled(), s.AbortReset(s.Gen()))
+		}
+		_ = a.abortStalled(s, s.Gen()) // a second reset: nothing changes
+		if s.AbortReset(s.Gen()) {
+			t.Fatal("an abort that came after the judge's reset marked the stream")
+		}
+	})
+	t.Run("the peer's reset", func(t *testing.T) {
+		a, s := newRig(t)
+		s.Cancel() // the peer's RST_STREAM
+		_ = a.abortStalled(s, s.Gen())
+		if s.AbortReset(s.Gen()) {
+			t.Fatal("an abort that came after the peer's reset marked the stream")
+		}
+	})
 }
 
 func TestWaitExpiryAfterThePeersResetSendsNoSecondRST1170(t *testing.T) {

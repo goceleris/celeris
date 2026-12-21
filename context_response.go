@@ -2576,6 +2576,22 @@ func (sw *StreamWriter) abortWrite() {
 	}
 }
 
+// abortedByUs reports whether the stream's cancellation is the engine's own abort
+// reset (see abortWrite), not the peer's RST_STREAM or the stall judge's verdict:
+// for middleware/sse's Client.Close, which returns nil after its own abort and the
+// cancellation's error otherwise (celeris#1759; ctxkit.AbortedStreamWrite). Cold,
+// not public, and not on the write path. A writer whose request has ended, or
+// without the information, reports false.
+func (sw *StreamWriter) abortedByUs() bool {
+	if sw.refused.Load() != nil {
+		return false
+	}
+	if a, ok := sw.streamer.(stream.AbortResetReporter); ok {
+		return a.AbortReset(sw.stream, sw.gen)
+	}
+	return false
+}
+
 // WaitDrain blocks the calling goroutine until [StreamWriter.Unsent] is at
 // most maxUnsent, the connection ends, or ctx is done. It is how a handler
 // that produces a response faster than the client reads it (an export, a
