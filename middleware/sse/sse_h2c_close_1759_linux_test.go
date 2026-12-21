@@ -63,7 +63,8 @@ import (
 //     stall bound; detects the missing intent at the start) and for one that reads
 //     (everything, then END_STREAM);
 //   - TestH2CCloseInOnConnectWithARetryLine1759: Client.Close called in OnConnect
-//     (the lock is free), RetryInterval set, so that the start's closed-before-start
+//     (the lock is free), or the hold limit closing the starting Client,
+//     RetryInterval set, so that the start's closed-before-start
 //     response writes the retry line, which waits for the client's window: for a
 //     client that grants nothing the stream ends within the stall bound (detects
 //     the missing intent on the uncontended path), for one that reads the headers,
@@ -435,6 +436,11 @@ func wtName1759(wt time.Duration) string {
 
 func serve1759(tb testing.TB, cell cell1759, wt time.Duration, h celeris.HandlerFunc) (addr string, shutdown func()) {
 	tb.Helper()
+	// The goroutines of the SSE package that exist before this test's stream (a
+	// leak of an earlier test) are not this test's: noGoroutineLeft1759 compares
+	// against them. The tests of this file do not run in parallel.
+	n, _ := sseGoroutines1759()
+	sseBase1759.Store(int64(n))
 	return startSSEServerCfg(tb, celeris.Config{
 		Engine:          cell.engine,
 		AsyncHandlers:   true,
@@ -442,6 +448,10 @@ func serve1759(tb testing.TB, cell cell1759, wt time.Duration, h celeris.Handler
 		ShutdownTimeout: 2 * time.Second,
 	}, true, h)
 }
+
+// sseBase1759 is how many goroutines of the SSE package or the send-window wait
+// existed when the current test's server was started.
+var sseBase1759 atomic.Int64
 
 // sseGoroutines1759 counts the goroutines that the SSE package or the h2 send
 // window's wait still holds (their stacks name them). The test's own goroutines
@@ -466,9 +476,10 @@ func sseGoroutines1759() (int, string) {
 }
 
 // noGoroutineLeft1759 waits up to 5 s for the goroutines the stream held to be
-// gone: none of the SSE package's and none parked in the send window's wait (the
-// drain, the handler, a Broker's drain, the heartbeat, a Close). That count is
-// the assertion. The process's total (runtime.NumGoroutine) is logged against
+// gone: no more of the SSE package's or parked in the send window's wait (the
+// drain, the handler, a Broker's drain, the heartbeat, a Close) than there were
+// when the test's server started (sseBase1759: a leak of an earlier test does
+// not fail this one). That count is the assertion. The process's total (runtime.NumGoroutine) is logged against
 // what it was before the connection, not asserted: the engines and the h2 worker
 // pool may keep goroutines they started for the first stream, which says nothing
 // about this one.
@@ -478,15 +489,15 @@ func noGoroutineLeft1759(t *testing.T, before int) {
 	var stacks string
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		n, stacks = sseGoroutines1759()
-		if n == 0 {
-			t.Logf("goroutines: %d before the connection, %d now, none of the SSE package or the send-window wait", before, runtime.NumGoroutine())
+		if n <= int(sseBase1759.Load()) {
+			t.Logf("goroutines: %d before the connection, %d now; SSE package or send-window wait: %d (at the start of the test: %d)", before, runtime.NumGoroutine(), n, sseBase1759.Load())
 			return
 		}
 		if time.Now().After(deadline) {
 			break
 		}
 	}
-	t.Errorf("goroutines left after the stream ended: %d of the SSE package or the send-window wait (%d in all, %d before the connection):\n%s", n, runtime.NumGoroutine(), before, stacks)
+	t.Errorf("goroutines left after the stream ended: %d of the SSE package or the send-window wait, %d at the start of the test (%d in all, %d before the connection):\n%s", n, sseBase1759.Load(), runtime.NumGoroutine(), before, stacks)
 }
 
 // wantClosed1759 is the common read of a stream whose Close answer was given
@@ -1501,47 +1512,60 @@ func TestH2CCloseInOnConnectWithARetryLine1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, wt := range []time.Duration{30 * time.Second, -1} {
 			for _, mode := range []string{"stalled", "reading"} {
-				t.Run(cell.name+"/"+mode+"/"+wtName1759(wt), func(t *testing.T) {
-					r := newRec1759()
-					h := sse.New(sse.Config{
-						HeartbeatInterval: -1,
-						RetryInterval:     3000,
-						OnDisconnect:      r.onDisconnect,
-						OnConnect: func(_ *celeris.Context, client *sse.Client) error {
-							r.markClose()
-							return client.Close()
-						},
-						Handler: func(*sse.Client) {},
+				for _, how := range []string{"close", "hold-limit"} {
+					t.Run(cell.name+"/"+mode+"/"+how+"/"+wtName1759(wt), func(t *testing.T) {
+						if how == "hold-limit" {
+							// The Client holds what OnConnect writes until the stream has
+							// started; past the hold limit it is closed (reserve) without a
+							// call of Close. SetHoldLimit lowers the limit (64 MiB) for this
+							// test, so that 200 bytes reach it.
+							sse.SetHoldLimit(t, 100)
+						}
+						r := newRec1759()
+						h := sse.New(sse.Config{
+							HeartbeatInterval: -1,
+							RetryInterval:     3000,
+							OnDisconnect:      r.onDisconnect,
+							OnConnect: func(_ *celeris.Context, client *sse.Client) error {
+								r.markClose()
+								if how == "hold-limit" {
+									_ = client.SendComment(strings.Repeat("x", 200)) // refused: past the limit
+									return nil
+								}
+								return client.Close()
+							},
+							Handler: func(*sse.Client) {},
+						})
+						addr, shutdown := serve1759(t, cell, wt, h)
+						t.Cleanup(shutdown)
+						before := runtime.NumGoroutine()
+						c := dialH2c1759(t, addr, 0)
+						if mode == "stalled" {
+							wantClosed1759(t, cell, wt, c, r)
+						} else {
+							stop := make(chan struct{})
+							c.readerSteps(readStep1759, readEvery1759, 0, stop)
+							defer close(stop)
+							ev, ok := c.await(readBound1759)
+							if !ok {
+								t.Fatalf("the stream did not end within %v", readBound1759)
+							}
+							if got := string(c.received()); ev.kind != "end_stream" || got != retryLine {
+								t.Errorf("ended %s with %q, want END_STREAM after %q", ev, got, retryLine)
+							}
+							if rsts, _, _ := c.counts(); rsts != 0 {
+								t.Errorf("%d RST_STREAM frames, want none", rsts)
+							}
+							select {
+							case <-r.disconnected:
+							case <-time.After(5 * time.Second):
+								t.Error("OnDisconnect did not run")
+							}
+						}
+						c.close()
+						noGoroutineLeft1759(t, before)
 					})
-					addr, shutdown := serve1759(t, cell, wt, h)
-					t.Cleanup(shutdown)
-					before := runtime.NumGoroutine()
-					c := dialH2c1759(t, addr, 0)
-					if mode == "stalled" {
-						wantClosed1759(t, cell, wt, c, r)
-					} else {
-						stop := make(chan struct{})
-						c.readerSteps(readStep1759, readEvery1759, 0, stop)
-						defer close(stop)
-						ev, ok := c.await(readBound1759)
-						if !ok {
-							t.Fatalf("the stream did not end within %v", readBound1759)
-						}
-						if got := string(c.received()); ev.kind != "end_stream" || got != retryLine {
-							t.Errorf("ended %s with %q, want END_STREAM after %q", ev, got, retryLine)
-						}
-						if rsts, _, _ := c.counts(); rsts != 0 {
-							t.Errorf("%d RST_STREAM frames, want none", rsts)
-						}
-						select {
-						case <-r.disconnected:
-						case <-time.After(5 * time.Second):
-							t.Error("OnDisconnect did not run")
-						}
-					}
-					c.close()
-					noGoroutineLeft1759(t, before)
-				})
+				}
 			}
 		}
 	}

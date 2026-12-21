@@ -28,16 +28,16 @@ var (
 	_ [160]byte = [unsafe.Sizeof(zeroClient1759)]byte{}         // main's 152 plus 8: the same size class
 )
 
-// TestClientLayout1759 states the numbers and that StreamWriter, which the
-// write path goes through, has not grown (its comment in context_response.go and
-// before_send_test.go hold it to 80 bytes, one size class for every streamed
-// response).
 var zeroStreamWriter1759 celeris.StreamWriter
 
 // StreamWriter at most 80 bytes, at compile time (a size over 80 makes the
-// array length negative).
+// array length negative): the write path goes through it, and its comment in
+// context_response.go and before_send_test.go hold it to 80 bytes, one size class
+// for every streamed response.
 var _ [80 - unsafe.Sizeof(zeroStreamWriter1759)]byte
 
+// TestClientLayout1759 logs the numbers and checks that StreamWriter has not
+// grown.
 func TestClientLayout1759(t *testing.T) {
 	var sw celeris.StreamWriter
 	if n := unsafe.Sizeof(sw); n > 80 {

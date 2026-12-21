@@ -957,7 +957,7 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 		time.Sleep(50 * time.Millisecond) // parked
 		t0 := time.Now()
 		s.AbortIntentUse(s.Gen())
-		time.Sleep(time.Second)
+		time.Sleep(1500 * time.Millisecond)
 		s.SetWindowSize(100000) // the stream's window opens, the connection's does not
 		m.notifyStreamWindow(s.ID)
 		select {
@@ -966,8 +966,12 @@ func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
 			if !errors.Is(r.err, ErrAbortStall) {
 				t.Fatalf("err %v, want ErrAbortStall: a grant that did not open the windows ended the wait differently", r.err)
 			}
-			if took := r.at.Sub(t0); took < abortStallBound-abortSlack1759 || took > abortStallBound+500*time.Millisecond {
-				t.Fatalf("cut %v after the intent, want about %v: a grant that does not open the windows must not restart the bound (that would be about %v)", took, abortStallBound, abortStallBound+time.Second)
+			// The wake comes at 1.5 s; a restart of the bound would end the wait at
+			// about 3.5 s. The upper bound is 3.0 s (abortStallBound + 1 s): 0.5 s
+			// from a restart, and 1.0 s over the bound itself (the other bounds of
+			// this file allow 1.5 s, which would reach the restart).
+			if took := r.at.Sub(t0); took < abortStallBound-abortSlack1759 || took > abortStallBound+time.Second {
+				t.Fatalf("cut %v after the intent, want about %v: a grant that does not open the windows must not restart the bound (that would be about %v)", took, abortStallBound, 1500*time.Millisecond+abortStallBound)
 			}
 		case <-time.After(abortStallBound + 4*time.Second):
 			t.Fatal("the wait did not end")

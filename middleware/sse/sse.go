@@ -452,23 +452,24 @@ func (c *Client) Close() error {
 	return c.close(true)
 }
 
-// close is Close. abort says whether a Close that finds a write in progress
-// tells the engine the stream is over (celeris#1759), so that the write ends
-// when the client takes no data for 2 s: true for a Close answer (Client.Close, the Broker's policy paths). The handler's teardown
-// passes false: it has cancelled the context so that what is queued, and a
-// heartbeat write in flight or parked for a slow client that is reading, are
-// flushed and the stream ends with END_STREAM, as before #1759.
+// close is Close. abort says whether the Close tells the engine the stream is
+// over (celeris#1759), so that a write parked for the client ends when the client
+// takes no data for 2 s: true for a Close answer (Client.Close, the Broker's
+// policy paths). The handler's teardown passes false: it has cancelled the
+// context so that what is queued, and a heartbeat write in flight or parked for a
+// slow client that is reading, are flushed and the stream ends with END_STREAM,
+// as before #1759.
 func (c *Client) close(abort bool) error {
 	aborted := false
 	if !c.mu.TryLock() {
 		// A Send or the drain holds the lock, maybe waiting for the client to
 		// read (see waitRoom): end that wait before waiting for the lock. On
-		// HTTP/2 the wait is in the engine, which the cancel does not reach:
-		// tell the engine, unconditionally (a test for a registered waiter would
-		// miss one that registers just after it; the engine reads the intent after
-		// it registers its waiter). The write then ends when the client has granted
-		// nothing for 2 s, at every WriteTimeout (celeris#1759); a client that
-		// reads lets it finish, and the lock comes after.
+		// HTTP/2 the wait is in the engine, which the cancel does not reach: tell
+		// the engine, unconditionally (the engine reads the intent after it
+		// registers its waiter, so a waiter that registers just after is not
+		// missed). The write ends when the client has granted nothing for 2 s, at
+		// every WriteTimeout (celeris#1759); a client that reads lets it finish,
+		// and the lock comes after.
 		c.cancel()
 		if abort {
 			aborted = c.abortWrite()
@@ -486,12 +487,12 @@ func (c *Client) close(abort bool) error {
 		// The stream has not written its headers. The StreamWriter is left to
 		// the stream's own goroutine, which writes them and ends the response
 		// (see the start in New); what the Client held is dropped. That response
-		// can wait for the client's window (the retry line): a Close answer made
+		// can wait for the client's window (the retry line), so a Close answer made
 		// while the Client starts sets the intent too, even with the lock free
-		// (Close in OnConnect, the Broker's failed replay read), so a client that
-		// grants nothing is cut 2 s after that write instead of holding the stream
-		// for ever at WriteTimeout -1 (celeris#1759). A client that reads gets the
-		// headers, the retry line and the end. The teardown (abort false) never.
+		// (Close in OnConnect, the Broker's failed replay read): a client that
+		// grants nothing is cut 2 s after that write, not held for ever at
+		// WriteTimeout -1 (celeris#1759); one that reads gets the headers, the
+		// retry line and the end. The teardown (abort false) never.
 		if abort && !aborted {
 			c.abortWrite()
 		}
@@ -507,22 +508,19 @@ func (c *Client) close(abort bool) error {
 }
 
 // abortWrite tells the engine that the stream is over, for a Close answer
-// (celeris#1759), so that the write another goroutine is parked in ends when
-// the client takes no data for 2 s (it does not end it at once), and reports
-// whether it did. It does nothing on HTTP/1 (abort is nil). It also runs while
-// the Client is starting: a policy answer given in OnConnect, and Client.Close
-// called there or by the Broker's failed replay read (close sets it on the
-// uncontended path too, when the Client is starting). The intent only affects a
-// write that waits for the client's window, so a Close before the start is still
-// the graceful headers-and-end response for a client that reads, and a client
-// that grants nothing is cut 2 s after the first write that waits for it, for
-// every Close answer made while starting (the retry line, what the start held, the
-// first queued event: without the intent the write parked there would wait for
-// ever at WriteTimeout -1, and the stream and its goroutine with it). It takes no lock and is safe to repeat (the intent
-// is sticky; the engine resets once).
-// The handler's teardown does not reach it: it closes through close(false), so
-// that a slow client that is reading gets what is queued and the end of the
-// stream (END_STREAM) as before.
+// (celeris#1759), so that a write parked for the client's window ends when the
+// client takes no data for 2 s (not at once), and reports whether it did. It does
+// nothing on HTTP/1 (abort is nil). It also runs while the Client is starting (a
+// policy answer in OnConnect, Client.Close there, the Broker's failed replay read,
+// the hold limit): the intent only affects a write that waits for the client's
+// window, so a Close before the start is still the graceful headers-and-end
+// response for a client that reads, and a client that grants nothing is cut 2 s
+// after the first write that waits for it (the retry line, what the start held,
+// the first queued event); without the intent that write would wait for ever at
+// WriteTimeout -1, and the stream and its goroutine with it. It takes no lock and
+// is safe to repeat (the intent is sticky; the engine resets once). The handler's
+// teardown does not reach it: it closes through close(false), so that a slow
+// client that is reading gets what is queued and END_STREAM as before.
 func (c *Client) abortWrite() bool {
 	if c.abort == nil {
 		return false
@@ -657,6 +655,9 @@ func (c *Client) reserve(n int) error {
 	if int64(c.pre.bytes+n) > holdLimit.Load() {
 		c.leaveStart(clientClosed)
 		c.cancel()
+		// The start answers a closed Client with the headers, the retry line and
+		// the end: bound them as Close does while starting (celeris#1759).
+		c.abortWrite()
 		return celeris.ErrStreamRefused
 	}
 	c.pre.bytes += n

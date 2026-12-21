@@ -127,41 +127,47 @@ func (d *detachedWrites) handOver() *detachedWrites {
 }
 
 // armAbort starts the look at the write that was in flight at the abort (the
-// caller arms it only when the writer was held then: see detachedWriter.abortWrite):
-// after abortStallBound, if no write has begun since (any write that begins is
-// bound by this machinery's own watchdog, and the in-flight one has then
-// completed, as calls are serialized) and a call still holds the writer, that call
-// is taken for the one the abort found, and it is cut. A write that completed ends
-// the bound by completing: the writer is free, or a write began.
-//
-// A call that is not a write holds the writer too, for a moment (closed(), the
-// headers, Header, markOver) and does not begin a write: one of those at the
-// instant of the look must not be taken for a stalled write. So a held writer is
-// looked at again every abortLookEvery for abortLookFor, and only a hold that
-// lasts the whole of it is cut; a stalled write holds it for as long as the client
-// stalls.
-func (d *detachedWrites) armAbort(w *detachedWriter) {
+// caller arms it only when the writer was held then: see detachedWriter.abortWrite),
+// after is how long from now: the bound of the new machinery (min(WriteTimeout,
+// abortStallBound), WriteTimeout off counting as abortStallBound), or less when
+// the old watchdog would have cut the write sooner (see abortWrite), so that an
+// answer never loosens a WriteTimeout below abortStallBound. At the look, if no
+// write has begun since (any write that begins is bound by this machinery's own
+// watchdog, and the in-flight one has then completed, as calls are serialized) and
+// a call still holds the writer, that call is taken for the one the abort found,
+// and it is cut (lookAtHeldWriter). A write that completed ends the bound by
+// completing: the writer is free, or a write began.
+func (d *detachedWrites) armAbort(w *detachedWriter, after time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.ended {
 		return
 	}
-	d.abortTimer = time.AfterFunc(abortStallBound, func() {
-		for i := 0; i < int(abortLookFor/abortLookEvery); i++ {
-			if d.start.Load() != 0 {
-				return
-			}
-			if w.wmu.TryLock() {
-				w.wmu.Unlock()
-				return
-			}
-			time.Sleep(abortLookEvery)
-		}
+	d.abortTimer = time.AfterFunc(after, func() { d.lookAtHeldWriter(w, abortLookEvery, abortLookFor) })
+}
+
+// lookAtHeldWriter is the look of armAbort. A call that is not a write holds the
+// writer too, for a moment (closed(), the headers, Header, markOver) and does not
+// begin a write: one of those at the instant of the look must not be taken for a
+// stalled write. So a held writer is looked at again every `every` for `forD`, and
+// only a hold that lasts the whole of it is cut; a stalled write holds it for as
+// long as the client stalls. It returns whether it cut.
+func (d *detachedWrites) lookAtHeldWriter(w *detachedWriter, every, forD time.Duration) bool {
+	for i := 0; i < int(forD/every); i++ {
 		if d.start.Load() != 0 {
-			return
+			return false
 		}
-		w.cutWrite()
-	})
+		if w.wmu.TryLock() {
+			w.wmu.Unlock()
+			return false
+		}
+		time.Sleep(every)
+	}
+	if d.start.Load() != 0 {
+		return false
+	}
+	w.cutWrite()
+	return true
 }
 
 // abortLookFor and abortLookEvery are how long a held writer is watched at the
@@ -299,12 +305,17 @@ func (d *detachedWrites) stop() {
 // (a duplicate RST_STREAM, which the client ignores).
 func (d *detachedWrites) end() {
 	d.stop()
-	// Not for the machinery an abort made (celeris#1759): its bound is for the
-	// writes of a stream whose client may have stopped, and its job ends at the
-	// request's end. The deadline armed here would, on HTTP/2, come to the serve
-	// goroutine after the stream has closed and send a second reset, 2 s after a
-	// graceful end.
-	if d.wt > 0 && !d.aborted && !d.closing.Load() && !d.hijacked.Load() {
+	// Not for the machinery an abort made, nor for one an abort has replaced
+	// (celeris#1759): the bound of an aborted stream is for the writes of a
+	// client that may have stopped, and its job ends at the request's end. The
+	// deadline armed here would, on HTTP/2, come to the serve goroutine after the
+	// stream has closed and send a second reset, some seconds after a graceful end.
+	// The abort may have replaced this machinery after the end loaded it (stop,
+	// above, makes any later hand-over refuse), so the check is of succ, under mu.
+	d.mu.Lock()
+	handed := d.succ != nil
+	d.mu.Unlock()
+	if d.wt > 0 && !d.aborted && !handed && !d.closing.Load() && !d.hijacked.Load() {
 		_ = d.rc.SetWriteDeadline(time.Now().Add(d.wt))
 	}
 }
@@ -446,7 +457,16 @@ func (w *detachedWriter) abortWrite() {
 		w.wmu.Unlock()
 		return // nothing in flight: the new machinery's bound covers the writes to come
 	}
-	nd.armAbort(w)
+	// The look at the write in flight comes nd.wt from now. Where the old
+	// machinery was watching it (a WriteTimeout) and would cut it sooner, at that
+	// time: an answer does not loosen the bound a stalled write already had.
+	after := nd.wt
+	if old.wt > 0 && old.inflight.Load() > 0 {
+		if rem := old.wt - (time.Since(epoch) - time.Duration(old.start.Load())); rem < after {
+			after = max(rem, 0)
+		}
+	}
+	nd.armAbort(w, after)
 }
 
 func (w *detachedWriter) Write(p []byte) (int, error) {
