@@ -101,8 +101,8 @@
 //     engine's sweep interval (up to about 0.1 s on epoll, up to 2 s on
 //     io_uring; a WriteTimeout shorter than that can double). This is for
 //     HTTP/1.1 streams. An h2c stream is not detached and this bound does not
-//     apply to it; what ends one whose client reads nothing is HTTP/2 flow
-//     control (see HTTP/2 below).
+//     apply to it: what ends one whose client reads nothing is described
+//     below.
 //
 // Over HTTP/2 (h2c) on epoll, io_uring and Adaptive, register the SSE route with
 // [celeris.Route.Async]. HTTP/2 has no hook that hands a stream to a goroutine,
@@ -139,14 +139,16 @@
 // io_uring: the stream ran the whole 8 s probe. Before #1134 the same probe
 // closed it at 2.0 s. std is not affected.
 //
-// A client of an async-route stream that stays connected and reads nothing more
-// than the headers is disconnected as well. With the default flow-control
-// window a write from the worker pool waits for the peer's window for at most
-// WriteTimeout and then resets the stream, which cancels [Client.Context] and
-// runs [Config.OnDisconnect]. Measured on epoll with WriteTimeout 1 s, the
-// disconnect came 1.4 s after connect with the default 64 KiB window, and 1.7 s
-// with a window of 1 GiB, which the stream does not fill: what ends that one is
-// not confirmed. io_uring is not measured.
+// A client of an async-route stream that stays connected and reads nothing
+// more than the headers is disconnected as well, which cancels
+// [Client.Context] and runs [Config.OnDisconnect]. What ends it depends on
+// what runs out first. If the stream's flow-control window does, the HTTP/2
+// minimum rate in [celeris.Config.WriteTimeout] resets the stream. If the TCP
+// buffers fill first, as with a window of 1 GiB, which the stream does not
+// fill, the server's write timeout ends it. Measured that way with
+// WriteTimeout 1 s, the stream ended after about 1.6 s on epoll and
+// Adaptive, and after about 1.1 s on io_uring, where the connection is
+// closed about max(5s, WriteTimeout) after the stream ends.
 //
 // A HEAD request to an SSE route (answered by its GET route) gets the stream's
 // response headers and no body. [Config.OnConnect] runs for it, and a rejection
