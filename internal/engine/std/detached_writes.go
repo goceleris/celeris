@@ -252,9 +252,17 @@ func (d *detachedWrites) stop() {
 	if d.abortTimer != nil {
 		d.abortTimer.Stop()
 	}
+	succ := d.succ
 	d.mu.Unlock()
 	if d.stopPoke != nil {
 		d.stopPoke()
+	}
+	if succ != nil {
+		// Handed over (an abort replaced this machinery): the request's end that
+		// reached this one, because it read the writer's pointer before the abort
+		// stored the successor, ends the successor's timers too. armAbort checks
+		// ended under mu, so a timer it has not yet armed is not armed (celeris#1759).
+		succ.stop()
 	}
 }
 
@@ -319,6 +327,9 @@ type detachedWriter struct {
 	// hijacked is set by Hijack, under wmu, and read without it by cutWrite:
 	// a hijacked connection is never cut.
 	hijacked atomic.Bool
+	// abortPending is set by an abort that came before the stream detached
+	// (abortWrite); StreamDetached applies it. Never read by a write.
+	abortPending atomic.Bool
 }
 
 // begin notes a write for the watchdog of a detached stream and returns what
@@ -387,7 +398,15 @@ func (w *detachedWriter) abortWrite() {
 	}
 	old := w.d.Load()
 	if old == nil {
-		return
+		// Not detached yet (a Close answer given while the Client is starting, in
+		// OnConnect): remember it, and StreamDetached applies it when the machinery
+		// is installed. The store comes before this second load and the install
+		// before StreamDetached's read of the flag, so one of them sees the other;
+		// both may, and the second handOver finds the first done.
+		w.abortPending.Store(true)
+		if old = w.d.Load(); old == nil {
+			return
+		}
 	}
 	nd := old.handOver()
 	if nd == nil {

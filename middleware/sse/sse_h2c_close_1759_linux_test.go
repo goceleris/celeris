@@ -52,14 +52,24 @@ import (
 //     are controls that pass on main;
 //   - TestH2CReadingClientGetsEverythingAfterClose1759 (HARD 7): the client grants
 //     in small steps under 2 s apart after the answer: every queued event, in
-//     order, then END_STREAM, never RST_STREAM;
+//     order, then END_STREAM, never RST_STREAM. It PASSES ON MAIN (and on the
+//     rule): it guards the behaviour main and HTTP/1.1 have for a client that
+//     reads, which the immediate reset of rounds 1 and 2 broke; it is not a
+//     detector of #1759;
 //   - TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759: it grants a
 //     few steps and stops;
-//   - TestH2CCloseRacesTheJudgeAndThePeer1759, the teardown test and the controls.
+//   - TestH2CCloseAnswerWhileStarting1759: a policy Close answered in OnConnect
+//     (the Client is starting), for a client that grants nothing (cut within the
+//     stall bound; detects the missing intent at the start) and for one that reads
+//     (everything, then END_STREAM);
+//   - TestH2CTeardownKeepsAHeartbeatsEnd1759 PASSES ON MAIN too (it guards the
+//     handler's teardown of round 2: it fails only on a version that aborts in the
+//     teardown), and so do TestH2CCloseRacesTheJudgeAndThePeer1759 and the controls.
 //
-// A Close that races a short write that is not parked is the accepted case where a
-// Close can end a stream with RST_STREAM(CANCEL) instead of END_STREAM; no cell
-// here has that race.
+// Under the sticky intent a Close cannot cut a write that is making progress: it
+// can end a stream with RST_STREAM(CANCEL) instead of END_STREAM only when the
+// write it found waits 2 s without a grant (the stall rule), which is no race with
+// a short write that is not blocked.
 const (
 	// stallBound1759 is the engines' progress bound after a Close answer.
 	stallBound1759 = 2 * time.Second
@@ -1326,8 +1336,8 @@ func TestH2CReadingClientGetsEverythingAfterClose1759(t *testing.T) {
 // on std the write in flight is bound from its start (a write's progress inside
 // it is not visible there), so only the upper bound is asserted: no later than
 // 2 s plus the margin after the last grant. Three grants of 60 bytes, 300 ms
-// apart, of a 148-byte event: the first event is cut short of its end by the
-// stop.
+// apart, of a 148-byte event: the 180 bytes granted complete the first event and
+// cut the second short, which is the write parked when the client stops.
 func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, wt := range []time.Duration{30 * time.Second, -1} {
@@ -1377,6 +1387,86 @@ func TestH2CStallAfterCloseIsCutTwoSecondsAfterTheLastProgress1759(t *testing.T)
 				c.close()
 				noGoroutineLeft1759(t, before)
 			})
+		}
+	}
+}
+
+// TestH2CCloseAnswerWhileStarting1759: a ClientPolicyClose answered in OnConnect,
+// while the Client is starting (MaxQueueDepth 1: the first event fills the queue,
+// the second is the slow client, the answer is Close; nothing drains before the
+// start). The intent is set then too, because it only affects a write that waits
+// for the client's window.
+//
+//   - stalled: the client grants nothing. The drain writes the queued event after
+//     the start and parks in the window wait; the intent set while starting makes
+//     that wait end 2 s later (RST_STREAM(CANCEL) native, a stream end on std)
+//     whatever the WriteTimeout, -1 included. It FAILS with the guard that skipped
+//     the intent while starting (reasoned from the code, not run): the bit is then
+//     never set, the drain parks with no bound at -1 (and at 30 s only the stall
+//     judge or std's watchdog, 30 s later, ends it), and the handler's teardown
+//     waits for it (<-drainDone). On std the answer comes before Detach: the
+//     writer remembers it (abortPending) and Detach applies it;
+//   - reading: the client grants readStep1759 every readEvery1759 from the start
+//     of the response: it gets the one event that was queued, whole, then
+//     END_STREAM, never RST_STREAM (a Close before the start stays graceful for a
+//     client that reads). It passes with or without the guard.
+func TestH2CCloseAnswerWhileStarting1759(t *testing.T) {
+	for _, cell := range cells1759(t) {
+		for _, wt := range []time.Duration{30 * time.Second, -1} {
+			for _, mode := range []string{"stalled", "reading"} {
+				t.Run(cell.name+"/"+mode+"/"+wtName1759(wt), func(t *testing.T) {
+					r := newRec1759()
+					h := sse.New(sse.Config{
+						HeartbeatInterval: -1,
+						MaxQueueDepth:     1,
+						OnSlowClient: func(*sse.Client, sse.Event) sse.ClientPolicy {
+							r.slow.Add(1)
+							r.markClose()
+							return sse.ClientPolicyClose
+						},
+						OnDisconnect: r.onDisconnect,
+						OnConnect: func(_ *celeris.Context, client *sse.Client) error {
+							for i := 1; i <= 3; i++ {
+								_ = client.Send(sse.Event{Data: eventData1759(i)})
+							}
+							return nil
+						},
+						Handler: func(client *sse.Client) { <-client.Context().Done() },
+					})
+					addr, shutdown := serve1759(t, cell, wt, h)
+					t.Cleanup(shutdown)
+					before := runtime.NumGoroutine()
+					c := dialH2c1759(t, addr, 0)
+					if r.slow.Load() == 0 {
+						t.Fatal("OnSlowClient did not run in OnConnect")
+					}
+					if mode == "stalled" {
+						wantClosed1759(t, cell, wt, c, r)
+					} else {
+						stop := make(chan struct{})
+						c.readerSteps(readStep1759, readEvery1759, 0, stop)
+						defer close(stop)
+						ev, ok := c.await(readBound1759)
+						if !ok {
+							t.Fatalf("the stream did not end within %v", readBound1759)
+						}
+						events, rest := parseEvents1759(c.received())
+						if ev.kind != "end_stream" || rest != "" || len(events) != 1 || events[0] != eventData1759(1) {
+							t.Errorf("ended %s with %d events %.24q and %q left over, want the one queued event whole, then END_STREAM", ev, len(events), events, rest)
+						}
+						if rsts, _, _ := c.counts(); rsts != 0 {
+							t.Errorf("%d RST_STREAM frames, want none", rsts)
+						}
+						select {
+						case <-r.disconnected:
+						case <-time.After(5 * time.Second):
+							t.Error("OnDisconnect did not run")
+						}
+					}
+					c.close()
+					noGoroutineLeft1759(t, before)
+				})
+			}
 		}
 	}
 }

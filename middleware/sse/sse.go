@@ -500,15 +500,20 @@ func (c *Client) close(abort bool) error {
 // abortWrite tells the engine that the stream is over, for a Close answer
 // (celeris#1759), so that the write another goroutine is parked in ends when
 // the client takes no data for 2 s (it does not end it at once), and reports
-// whether it did. It does nothing on HTTP/1 (abort is nil), and while the Client
-// is starting: the stream has written nothing, and a Close then is the graceful
-// headers-and-end response of the start. It takes no lock and is safe to repeat
-// (the intent is sticky; the engine resets once).
+// whether it did. It does nothing on HTTP/1 (abort is nil). It also runs while
+// the Client is starting (a policy answer given in OnConnect): the intent only
+// affects a write that waits for the client's window, so a Close before the start
+// is still the graceful headers-and-end response for a client that reads, and a
+// client that grants nothing is cut 2 s after the first write that waits for it
+// (the retry line, what the start held, the first queued event: without the
+// intent the drain parked there would wait for ever at WriteTimeout -1, and the
+// handler's teardown with it). It takes no lock and is safe to repeat (the intent
+// is sticky; the engine resets once).
 // The handler's teardown does not reach it: it closes through close(false), so
 // that a slow client that is reading gets what is queued and the end of the
 // stream (END_STREAM) as before.
 func (c *Client) abortWrite() bool {
-	if c.abort == nil || c.starting.Load() {
+	if c.abort == nil {
 		return false
 	}
 	ctxkit.AbortStreamWrite(c.abort)

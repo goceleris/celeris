@@ -370,8 +370,14 @@ func (rw *stdResponseWriter) StreamDetached() {
 		}
 	}
 	if dw != nil {
-		if !dw.d.CompareAndSwap(nil, d) && d.stopPoke != nil {
-			d.stopPoke() // another Detach was first
+		if !dw.d.CompareAndSwap(nil, d) {
+			if d.stopPoke != nil {
+				d.stopPoke() // another Detach was first
+			}
+			return
+		}
+		if dw.abortPending.Load() {
+			dw.abortWrite() // a Close answer came before the detach (celeris#1759)
 		}
 		return
 	}

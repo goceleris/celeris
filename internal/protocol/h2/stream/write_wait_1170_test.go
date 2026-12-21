@@ -804,3 +804,128 @@ func TestIdleAllowanceStartsAgainWithEachRun1170(t *testing.T) {
 		t.Fatalf("reset in window %d, want %d: the second run (window 4 on, nothing in flight) must have the minimum allowance, not the first run's", got, want)
 	}
 }
+
+// celeris#1759: the abort intent of a stream whose owner has closed it.
+
+// AbortIntentUse sets the bit under the use lock, a call whose use is over (a
+// stale gen, or the use ended) is refused and sets nothing, and the bit is
+// cleared with the stream's flags when the object is reset for its next use
+// (resetLocked, which resetAndPool runs, and ResetH2StreamInline).
+func TestAbortIntentUseSetsAClearableBit1759(t *testing.T) {
+	m, s := waitRig1170(t, wait1170, 0)
+	bit := func(s *Stream) bool { return s.flags.Load()&flagAbortIntent != 0 }
+	if bit(s) {
+		t.Fatal("a new stream has the abort intent")
+	}
+	// A gen that is not the use's: refused.
+	s.AbortIntentUse(s.Gen() + 1)
+	if bit(s) {
+		t.Fatal("a call with a stale gen set the intent")
+	}
+	s.AbortIntentUse(s.Gen())
+	if !bit(s) {
+		t.Fatal("AbortIntentUse did not set the intent")
+	}
+	// Sticky, and idempotent.
+	s.AbortIntentUse(s.Gen())
+	if !bit(s) {
+		t.Fatal("a second call cleared the intent")
+	}
+	// The bit shares the word with the flags a reset clears: resetLocked is what
+	// resetAndPool runs under s.mu.
+	s.mu.Lock()
+	s.resetLocked()
+	s.mu.Unlock()
+	if bit(s) || s.flags.Load() != 0 {
+		t.Fatalf("flags %#x after the reset, want 0: the intent would reach the stream's next use", s.flags.Load())
+	}
+	// The use that has ended refuses the call.
+	s2 := openStream893(t, m, 3)
+	gen := s2.Gen()
+	s2.EndUse()
+	s2.AbortIntentUse(gen)
+	if bit(s2) {
+		t.Fatal("a call after the use ended set the intent")
+	}
+	// The inline reset (ResetH2StreamInline) clears it too.
+	s3 := openStream893(t, m, 5)
+	s3.AbortIntentUse(s3.Gen())
+	if !bit(s3) {
+		t.Fatal("AbortIntentUse did not set the intent on an inline stream")
+	}
+	ResetH2StreamInline(s3, 7)
+	if bit(s3) {
+		t.Fatal("ResetH2StreamInline left the abort intent")
+	}
+}
+
+// With the intent set the wait for the window ends with ErrAbortStall after
+// abortStallBound without a grant (and not before), is woken by the call that
+// sets the intent (a wait that began before it), and a grant before the bound is
+// progress: the wait returns nil. The 2 s bound is real time.
+func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
+	t.Run("no-grant", func(t *testing.T) {
+		m, s := waitRig1170(t, 0, 0) // WriteTimeout off: only the abort bound ends the wait
+		_ = m
+		var w SendWait
+		type res struct {
+			took time.Duration
+			err  error
+		}
+		done := make(chan res, 1)
+		go func() {
+			took, err := func() (time.Duration, error) {
+				t0 := time.Now()
+				err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
+				return time.Since(t0), err
+			}()
+			done <- res{took, err}
+		}()
+		time.Sleep(100 * time.Millisecond) // the wait is parked
+		t0 := time.Now()
+		s.AbortIntentUse(s.Gen())
+		select {
+		case r := <-done:
+			w.End(s, s.Gen())
+			if !errors.Is(r.err, ErrAbortStall) {
+				t.Fatalf("err %v, want ErrAbortStall", r.err)
+			}
+			if since := time.Since(t0); since < abortStallBound-200*time.Millisecond || since > abortStallBound+1500*time.Millisecond {
+				t.Fatalf("the wait ended %v after the intent, want about %v", since, abortStallBound)
+			}
+		case <-time.After(abortStallBound + 5*time.Second):
+			t.Fatal("the wait did not end")
+		}
+	})
+	t.Run("grant-is-progress", func(t *testing.T) {
+		m, s := waitRig1170(t, 0, 0)
+		var w SendWait
+		done := make(chan error, 1)
+		go func() { done <- s.AwaitSendWindowRateUse(s.Gen(), &w, 1000) }()
+		time.Sleep(50 * time.Millisecond)
+		s.AbortIntentUse(s.Gen())
+		time.Sleep(300 * time.Millisecond)
+		s.SetWindowSize(100000)
+		m.notifyStreamWindow(s.ID)
+		select {
+		case err := <-done:
+			w.End(s, s.Gen())
+			if err != nil {
+				t.Fatalf("err %v, want nil: a grant that opens the windows is progress", err)
+			}
+		case <-time.After(abortStallBound):
+			t.Fatal("the wait did not return on the grant")
+		}
+	})
+	t.Run("intent-before-the-wait", func(t *testing.T) {
+		_, s := waitRig1170(t, 0, 0)
+		s.AbortIntentUse(s.Gen()) // before the wait registers: the wait reads it after it does
+		var w SendWait
+		t0 := time.Now()
+		err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
+		w.End(s, s.Gen())
+		if !errors.Is(err, ErrAbortStall) || time.Since(t0) > abortStallBound+1500*time.Millisecond {
+			t.Fatalf("err %v after %v, want ErrAbortStall after about %v", err, time.Since(t0), abortStallBound)
+		}
+	})
+}
