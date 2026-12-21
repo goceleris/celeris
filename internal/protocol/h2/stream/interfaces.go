@@ -270,9 +270,15 @@ type UseStreamer interface {
 // context, so the parked write returns and no later write sends anything. On
 // the std engine it fails the write the response is parked in. gen is the use
 // token of a UseStreamer (HTTP/2), 0 elsewhere; a call whose use is over does
-// nothing. It is safe from any goroutine, takes none of the locks a write
-// holds, and a second call has no effect (one RST_STREAM for a stream). A
-// writer without it (HTTP/1 on the native engines, whose Write does not wait)
+// nothing. It is safe from any goroutine and takes none of the locks a write
+// holds. For a stream whose handler runs on the worker pool (the only one the
+// SSE package reaches: it refuses a stream the event loop would run) a second
+// call, a stall verdict or a peer's reset together send one RST_STREAM (the
+// reset is guarded by the stream's CancelFirst). An inline (event loop) h2
+// stream with DATA buffered for the window is NOT covered: the judge reads the
+// stream's cancelled flag before taking its lock, so a reset and an abort can
+// both send (inference from the code, not exercised: nothing reaches it).
+// A writer without it (HTTP/1 on the native engines, whose Write does not wait)
 // has nothing to abort: the call is a no-op.
 type WriteAborter interface {
 	Streamer

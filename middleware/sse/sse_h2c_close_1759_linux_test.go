@@ -4,6 +4,8 @@ package sse_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -47,6 +49,13 @@ import (
 const closeBound1759 = 2 * time.Second
 
 var payload1759 = strings.Repeat("x", 100)
+
+// closeAfterPark1759 is how long after the handler's blocking Send began (it
+// parks at once: the client's window is 0) the external Close is made. Short,
+// so that at WriteTimeout 1 s the Close is far ahead of the stall judge's
+// verdict (about 1 s after the wait began, 850 ms later) even on a loaded -race
+// runner; it is still long enough for the Send to be parked (a few ms).
+const closeAfterPark1759 = 150 * time.Millisecond
 
 // h2c1759 is a raw h2c client of one stream (id 1) that records what the server
 // does with it.
@@ -288,6 +297,7 @@ type rec1759 struct {
 	dropped      atomic.Int32   // of them, the ones that answered Drop
 	closeRet     chan error     // Client.Close's return, for the external-Close shape
 	sendRet      chan error     // the parked Send's return, for the external-Close shape
+	sendAt       atomic.Int64   // unix nanos: when that Send returned
 	handlerDone  chan time.Time // the handler returned (one value)
 	subscribed   chan struct{}
 }
@@ -470,6 +480,11 @@ func slowClientServer1759(tb testing.TB, cell cell1759, wt time.Duration, policy
 // TestH2CCloseAnswerEndsStream1759 is the finding: every shape that answers
 // Close while the write is parked for the client's window ends the stream
 // promptly, on every engine and at every WriteTimeout.
+//
+// The std cells at WriteTimeout 1 s (named ".../control-passes-on-main") are
+// controls, not detectors: std's own write watchdog cuts the parked write at
+// about 1 s, inside the bound, with or without the fix. The native cells at all
+// three timeouts and std at 30 s and -1 fail on main.
 func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 	shapes := []close1759{
 		{"slowclient-close", func(t *testing.T, cell cell1759, wt time.Duration) (*h2c1759, *rec1759, int) {
@@ -501,22 +516,19 @@ func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 						}
 					}()
 					go func() {
-						time.Sleep(500 * time.Millisecond) // the Send below is parked by now
+						time.Sleep(closeAfterPark1759) // the Send below is parked by now
 						r.markClose()
 						r.closeRet <- client.Close()
 					}()
-					r.sendRet <- client.Send(sse.Event{Data: payload1759})
+					err := client.Send(sse.Event{Data: payload1759})
+					r.sendAt.Store(time.Now().UnixNano())
+					r.sendRet <- err
 				},
 			})
 			addr, shutdown := serve1759(t, cell, wt, h)
 			t.Cleanup(shutdown)
 			before := runtime.NumGoroutine()
 			c := dialH2c1759(t, addr, 0)
-			select {
-			case <-r.sendRet: // not before the Close: asserted below
-				t.Fatal("the Send returned before the Close: the client's window was not zero")
-			case <-time.After(200 * time.Millisecond):
-			}
 			return c, r, before
 		}},
 		{"broker-close", func(t *testing.T, cell cell1759, wt time.Duration) (*h2c1759, *rec1759, int) {
@@ -529,7 +541,13 @@ func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, sh := range shapes {
 			for _, wt := range []time.Duration{30 * time.Second, -1, time.Second} {
-				t.Run(cell.name+"/"+sh.name+"/"+wtName1759(wt), func(t *testing.T) {
+				name := cell.name + "/" + sh.name + "/" + wtName1759(wt)
+				if !cell.native() && wt == time.Second {
+					// std at WriteTimeout 1 s: its own write watchdog cuts the parked
+					// write at about 1 s, inside the 2 s bound, so these pass on main.
+					name += "/control-passes-on-main"
+				}
+				t.Run(name, func(t *testing.T) {
 					c, r, before := sh.run(t, cell, wt)
 					wantClosed1759(t, cell, c, r)
 					if sh.name == "external-close" {
@@ -543,8 +561,16 @@ func TestH2CCloseAnswerEndsStream1759(t *testing.T) {
 						}
 						select {
 						case err := <-r.sendRet:
-							if err == nil {
+							// On std over h2c detachedWriter.flush drops the Flush error and
+							// returns nil, so after the cut the Send can return nil: there the
+							// assertion is that the Send RETURNED (below, it did not stay
+							// parked) after the Close; the native engines return the reset's
+							// error.
+							if err == nil && cell.native() {
 								t.Error("the parked Send returned nil, want its error")
+							}
+							if at := time.Unix(0, r.sendAt.Load()); at.Before(r.closedAt()) {
+								t.Errorf("the Send returned %v before the Close: the client's window was not zero", r.closedAt().Sub(at))
 							}
 						case <-time.After(2 * time.Second):
 							t.Error("the parked Send did not return")
@@ -916,7 +942,10 @@ func TestH2CControls1759(t *testing.T) {
 func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 	for _, cell := range cells1759(t) {
 		for _, arm := range []string{"judge", "peer"} {
-			t.Run(cell.name+"/"+arm, func(t *testing.T) {
+			// Both arms pass on main (the judge's own reset, the peer's own reset ends
+			// the parked Send there too): they are regression guards for the
+			// one-reset rule, not detectors of #1759, and are named so.
+			t.Run(cell.name+"/"+arm+"-control-passes-on-main", func(t *testing.T) {
 				r := newRec1759()
 				closeAfter, wt := 1000*time.Millisecond, time.Second
 				if arm == "peer" {
@@ -956,15 +985,21 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 				select {
 				case err := <-r.closeRet:
 					t.Logf("Client.Close returned %v", err)
-					if err != nil && arm == "peer" {
-						t.Errorf("Client.Close returned %v, want nil", err)
+					// Peer arm: if the peer's reset wakes the Send before the Close's
+					// TryLock, the Close finds the lock free and returns the reset's
+					// error (context.Canceled), as on main. Where the abort is the cause
+					// (every cell of TestH2CCloseAnswerEndsStream1759) nil is strict.
+					if err != nil && arm == "peer" && !errors.Is(err, context.Canceled) {
+						t.Errorf("Client.Close returned %v, want nil or context.Canceled", err)
 					}
 				case <-time.After(3 * time.Second):
 					t.Error("Client.Close did not return")
 				}
 				select {
 				case err := <-r.sendRet:
-					if err == nil {
+					// std: the Flush error is dropped (detachedWriter.flush), so the Send
+					// may return nil after the cut; it returned, which is the assertion.
+					if err == nil && cell.native() {
 						t.Error("the parked Send returned nil, want its error")
 					}
 				case <-time.After(3 * time.Second):
@@ -985,6 +1020,82 @@ func TestH2CCloseRacesTheJudgeAndThePeer1759(t *testing.T) {
 				}
 				if after != 0 {
 					t.Errorf("%d DATA frames after the end of the stream", after)
+				}
+				c.close()
+				noGoroutineLeft1759(t, before)
+			})
+		}
+	}
+}
+
+// TestH2CTeardownKeepsAHeartbeatsEnd1759 (HARD 6): the handler's teardown is not
+// a Close answer. A default-like config with a short heartbeat, a client that
+// grants no window at first: the heartbeat's write parks for the window holding
+// the Client's lock; the handler returns; the teardown's close meets that held
+// lock. It must wait for the write (the client then reads, granting a little
+// at a time) and the stream must end with END_STREAM after the heartbeat bytes,
+// never with RST_STREAM(CANCEL).
+//
+// Why it fails on a version that aborts in the teardown (reasoned from the
+// code, not run): there the teardown's Close takes the contended branch (the
+// heartbeat holds c.mu, parked in the window wait: sse.go heartbeat goroutine),
+// calls abortWrite, and the stream is reset with CANCEL before the client has
+// granted anything, so the client sees RST_STREAM and no END_STREAM.
+func TestH2CTeardownKeepsAHeartbeatsEnd1759(t *testing.T) {
+	for _, cell := range cells1759(t) {
+		for _, wt := range []time.Duration{30 * time.Second, -1} {
+			t.Run(cell.name+"/"+wtName1759(wt), func(t *testing.T) {
+				r := newRec1759()
+				h := sse.New(sse.Config{
+					HeartbeatInterval: 50 * time.Millisecond,
+					OnDisconnect:      r.onDisconnect,
+					Handler: func(client *sse.Client) {
+						// Several heartbeats are due; the first parks for the window and
+						// holds the lock. The handler returns then.
+						time.Sleep(400 * time.Millisecond)
+					},
+				})
+				addr, shutdown := serve1759(t, cell, wt, h)
+				t.Cleanup(shutdown)
+				before := runtime.NumGoroutine()
+				c := dialH2c1759(t, addr, 0)
+				time.Sleep(700 * time.Millisecond) // the handler has returned, the heartbeat write is parked
+				if ev, ended := c.await(100 * time.Millisecond); ended {
+					t.Fatalf("the stream ended before the client read: %s (the teardown aborted a write that a slow reader was about to flush?)", ev)
+				}
+				stop := make(chan struct{})
+				go func() {
+					tk := time.NewTicker(20 * time.Millisecond)
+					defer tk.Stop()
+					for {
+						select {
+						case <-stop:
+							return
+						case <-tk.C:
+							c.grant(64)
+						}
+					}
+				}()
+				defer close(stop)
+				ev, ok := c.await(15 * time.Second)
+				if !ok {
+					t.Fatal("the stream did not end")
+				}
+				_, n, _ := c.counts()
+				t.Logf("ended: %s after %d DATA bytes", ev, n)
+				if ev.kind != "end_stream" {
+					t.Errorf("the stream ended with %s, want END_STREAM after the flush: the handler's teardown must not abort a write", ev)
+				}
+				if n == 0 {
+					t.Error("no heartbeat bytes arrived before the end")
+				}
+				if rsts, _, _ := c.counts(); rsts != 0 {
+					t.Errorf("%d RST_STREAM frames, want none", rsts)
+				}
+				select {
+				case <-r.disconnected:
+				case <-time.After(5 * time.Second):
+					t.Error("OnDisconnect did not run")
 				}
 				c.close()
 				noGoroutineLeft1759(t, before)

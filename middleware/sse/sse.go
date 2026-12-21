@@ -89,11 +89,13 @@ type Client struct {
 
 	// abort is a copy of sw taken before the Client is handed out, never
 	// written after and never read by a write: a Close that finds a write
-	// holding mu (parked for an HTTP/2 client's window, or in the std engine's
-	// socket write) ends that write through it (abortWrite, celeris#1759). sw
-	// itself cannot serve: releaseClient writes it nil under mu, which that
-	// Close does not hold. Set only for an HTTP/2 stream; nil on HTTP/1, where
-	// nothing changes. Last in the struct, so no field a write reads moves.
+	// holding mu (parked for an HTTP/2 client's window, on the native engines
+	// and on std over h2c) ends that write through it (abortWrite,
+	// celeris#1759). sw itself cannot serve: releaseClient writes it nil under
+	// mu, which that Close does not hold. Set only for an HTTP/2 stream; nil on
+	// HTTP/1, where nothing changes: std over HTTP/1 is NOT covered (a Close
+	// there still waits for a write parked in the socket). Last in the struct,
+	// so no field a write reads moves.
 	abort *celeris.StreamWriter
 }
 
@@ -444,6 +446,16 @@ func (c *Client) SendComment(text string) error {
 
 // Close closes the SSE stream. Safe to call multiple times.
 func (c *Client) Close() error {
+	return c.close(true)
+}
+
+// close is Close. abort says whether a Close that finds a write in progress
+// ends that write by resetting the stream (celeris#1759): true for a Close
+// answer (Client.Close, the Broker's policy paths). The handler's teardown
+// passes false: it has cancelled the context so that what is queued, and a
+// heartbeat write in flight or parked for a slow client that is reading, are
+// flushed and the stream ends with END_STREAM, as before #1759.
+func (c *Client) close(abort bool) error {
 	aborted := false
 	if !c.mu.TryLock() {
 		// A Send or the drain holds the lock, maybe waiting for the client to
@@ -453,7 +465,9 @@ func (c *Client) Close() error {
 		// would miss one that registers just after it, and at WriteTimeout -1
 		// nothing else wakes it, celeris#1759).
 		c.cancel()
-		aborted = c.abortWrite()
+		if abort {
+			aborted = c.abortWrite()
+		}
 		c.mu.Lock()
 	}
 	defer c.mu.Unlock()
@@ -483,8 +497,9 @@ func (c *Client) Close() error {
 // on HTTP/1 (abort is nil), and while the Client is starting: the stream has
 // written nothing, and a Close then is the graceful headers-and-end response of
 // the start. It takes no lock and is safe to repeat (the engine resets once).
-// It is never called by the handler's teardown, which cancels the context so
-// that the drain can flush a slow client that is reading.
+// The handler's teardown does not reach it: it closes through close(false), so
+// that a slow client that is reading gets what is queued and the end of the
+// stream (END_STREAM) as before.
 func (c *Client) abortWrite() bool {
 	if c.abort == nil || c.starting.Load() {
 		return false
@@ -952,7 +967,9 @@ func New(config ...Config) celeris.HandlerFunc {
 				//   3. close(c.queue) — drain goroutine ranges to
 				//      completion, flushing in-queue events.
 				//   4. <-c.drainDone — join the drain.
-				//   5. client.Close() — idempotent; cancel already fired,
+				//   5. client.close(false) — Close that never aborts a write in
+				//      progress (a heartbeat write that is flushing to a slow
+				//      client that reads); idempotent; cancel already fired,
 				//      so this is just the sw.Close + closed=true bookkeeping.
 				if client.queue != nil {
 					client.queueClosed.Store(true)
@@ -962,7 +979,7 @@ func New(config ...Config) celeris.HandlerFunc {
 				if client.drainDone != nil {
 					<-client.drainDone
 				}
-				_ = client.Close()
+				_ = client.close(false) // no abort: see Client.close
 				if heartbeatDone != nil {
 					<-heartbeatDone
 				}
