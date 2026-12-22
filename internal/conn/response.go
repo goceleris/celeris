@@ -2031,6 +2031,14 @@ func (a *h1ResponseAdapter) countedClose() error {
 	return a.askWriteErr(0)
 }
 
+// ResponseTaken implements stream.EmptyAnswerCloser: the first StreamWriter of a
+// request was taken, so the body count of the connection's earlier response (a
+// begun one, or a bare chunk that was never closed) is not this request's: the
+// count is what AnswerPending reads as "a byte was staged" (celeris#1766). One
+// plain store, once per streamed request, off the Write path and off every
+// request that takes no writer.
+func (a *h1ResponseAdapter) ResponseTaken() { a.streamWritten = 0 }
+
 // AnswerPending implements stream.EmptyAnswerCloser: whether the response has not
 // begun (no WriteHeader and no answer), and whether the writer is on the
 // detached side of its connection (the stream gate has swapped: a detached

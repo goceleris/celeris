@@ -333,5 +333,11 @@ type DrainStreamer interface {
 type EmptyAnswerCloser interface {
 	Streamer
 	AnswerPending() (pending, detached bool)
+	// ResponseTaken is called once per request, when its first StreamWriter is
+	// taken (on the handler's goroutine, or the detached goroutine's first take),
+	// before the writer exists: the writer forgets the count of body bytes of the
+	// response it served before on this connection, which AnswerPending reads as
+	// "a byte of the response was staged". Cold: once per streamed request.
+	ResponseTaken()
 	AnswerEmptyOnClose(stream *Stream, status int, headers [][2]string, closeConn bool) (answered bool, err error)
 }

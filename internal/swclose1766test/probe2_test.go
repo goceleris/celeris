@@ -865,6 +865,45 @@ func TestStreamWriterBareChunk1766(t *testing.T) {
 	}
 }
 
+// TestStreamWriterBareChunkThenAnotherRequest1766 (native HTTP/1): request 1 is a
+// misuse (a Write with no WriteHeader, no Close, then the handler returns): its
+// wire is main's, the bare chunk alone. Request 2 on the SAME keep-alive
+// connection takes a writer, sends nothing and returns: it is answered with the
+// empty 200, as a correct request must be (the count the first request left is
+// not the second's), and the connection serves a third.
+func TestStreamWriterBareChunkThenAnotherRequest1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			t.Run("h1", func(t *testing.T) {
+				if !srv.native() {
+					t.Logf("std: net/http answers for the handler; not compared")
+					return
+				}
+				srv.rec.drain()
+				c := dialH1(t, srv.addr)
+				c.send("/bare/return")
+				raw, _, _, _, rerr := readBounded1766(c, 500*time.Millisecond)
+				if string(raw) != "1\r\nx\r\n" {
+					t.Fatalf("request 1: the wire is %q (read ended with %v), want the bare chunk alone", raw, rerr)
+				}
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("request 1: the handler did not finish")
+				}
+				c.send("/fl/flush")
+				r2 := c.readResponse()
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("request 2: the handler did not finish")
+				}
+				if r2.err != nil || r2.status != 200 || len(r2.body) != 0 || r2.hdr["content-length"] != "0" {
+					t.Errorf("request 2 on the same connection is %d %q (%v, headers %v), want the empty 200 with content-length 0; raw hex %s", r2.status, r2.body, r2.err, r2.hdr, hex120(r2.raw))
+				}
+				checkH1Next(t, c)
+			})
+		})
+	}
+}
+
 // TestStreamWriterNoStaleCountOnAKeepAliveConnection1766 (native HTTP/1): the byte
 // count the adapter keeps of a response is that response's: after a response that
 // began and wrote bytes, the next request on the same connection is answered like

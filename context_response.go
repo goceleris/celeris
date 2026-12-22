@@ -3087,6 +3087,14 @@ func (c *Context) StreamWriter() *StreamWriter {
 	if !ok {
 		return nil
 	}
+	if head == nil {
+		// The request's first writer: the native HTTP/1 writer forgets the body
+		// count of the response it served before (celeris#1766). Not for a second
+		// take: a bare chunk staged by the first writer stays counted.
+		if ea, ok := s.(stream.EmptyAnswerCloser); ok {
+			ea.ResponseTaken()
+		}
+	}
 	// A response that was written whole before this take (c.String, c.JSON, the
 	// WriteResponse path) is over: the writer is born closed, as one taken after a
 	// Close is (celeris#1766). Read before the take marks the response written;

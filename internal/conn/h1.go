@@ -1671,9 +1671,6 @@ func handleH1Request(ctx context.Context, state *H1State, body []byte,
 			err = errConnectionClose
 			state.serverClose = false
 		}
-		// The body count is this response's: not the next request's (it tells
-		// AnswerPending that a bare chunk was staged, celeris#1766).
-		rw.streamWritten = 0
 		// A request-scoped response is over: do not keep a large chunk's
 		// scratch for the rest of a keep-alive connection.
 		if cap(rw.chunkBuf) > chunkScratchKeep {

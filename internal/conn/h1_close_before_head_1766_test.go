@@ -250,3 +250,29 @@ func TestH1BareChunkIsNotAnsweredBehind1766(t *testing.T) {
 		t.Fatal("after the bare chunk's Close the count must be reset: AnswerPending = false")
 	}
 }
+
+// The body count of an earlier response is not this request's: a bare chunk that
+// was never closed leaves the count set; the first take of the next request
+// (ResponseTaken) clears it, so that request's writer is answered if it sends
+// nothing, and the earlier chunk keeps main's wire (nothing was appended to it).
+func TestH1ResponseTakenClearsTheCountOfTheEarlierResponse1766(t *testing.T) {
+	var out []byte
+	a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
+	if err := a.Write(nil, []byte("x")); err != nil { // request 1: a bare chunk, never closed
+		t.Fatal(err)
+	}
+	if string(out) != "1\r\nx\r\n" {
+		t.Fatalf("request 1 staged %q, want the bare chunk alone", out)
+	}
+	if p, _ := a.AnswerPending(); p {
+		t.Fatal("request 1: AnswerPending = true behind a bare chunk")
+	}
+	a.ResponseTaken() // request 2 takes its first writer
+	if p, _ := a.AnswerPending(); !p {
+		t.Fatal("request 2: AnswerPending = false: the earlier response's count is stale")
+	}
+	n := len(out)
+	if done, err := a.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, false); !done || err != nil || !strings.HasPrefix(string(out[n:]), "HTTP/1.1 200 OK\r\n") {
+		t.Fatalf("request 2: AnswerEmptyOnClose = %v, %v, staged %q", done, err, out[n:])
+	}
+}

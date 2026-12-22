@@ -431,6 +431,7 @@ type emptyCloser1766 struct {
 	swapped bool // the writer is on the detached side of its connection (the stream gate has swapped)
 	answers []emptyAnswer1766
 
+	takenCalls   int // ResponseTaken: once per request, at its first take
 	pendingCalls int // AnswerPending: the cheap question every Close asks
 	answerCalls  int // AnswerEmptyOnClose: the answer, built and written
 }
@@ -446,6 +447,7 @@ func (e *emptyCloser1766) WriteHeader(s *stream.Stream, status int, h [][2]strin
 	e.begun = true
 	return e.closer1766.WriteHeader(s, status, h)
 }
+func (e *emptyCloser1766) ResponseTaken() { e.takenCalls++ }
 func (e *emptyCloser1766) AnswerPending() (pending, detached bool) {
 	e.pendingCalls++
 	return !e.begun, e.swapped
@@ -978,4 +980,33 @@ func TestStreamWriterCloseOfABegunResponseWithTwoWriters1766(t *testing.T) {
 			t.Errorf("a stale writer's closeWriters refused the live one: %v", live.refused.Load())
 		}
 	})
+}
+
+// ResponseTaken (the native HTTP/1 writer forgets the body count of its earlier
+// response) is called once per request, at its FIRST take, whether or not a
+// response was written before it, and not at a second take (a bare chunk the
+// first writer staged stays counted).
+func TestStreamWriterResponseTakenOncePerRequest1766(t *testing.T) {
+	c, rec := newEmptyCloser1766(t, "GET")
+	_ = c.StreamWriter()
+	_ = c.StreamWriter()
+	if rec.takenCalls != 1 {
+		t.Errorf("ResponseTaken ran %d times for two takes, want 1", rec.takenCalls)
+	}
+	c2, rec2 := newEmptyCloser1766(t, "GET")
+	if err := c2.String(200, "whole"); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.StreamWriter()
+	if rec2.takenCalls != 1 {
+		t.Errorf("ResponseTaken ran %d times for a take after a whole response, want 1", rec2.takenCalls)
+	}
+	// A request that takes no writer never calls it.
+	c3, rec3 := newEmptyCloser1766(t, "GET")
+	if err := c3.String(200, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if rec3.takenCalls != 0 {
+		t.Errorf("ResponseTaken ran for a request that took no writer")
+	}
 }
