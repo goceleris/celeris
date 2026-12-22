@@ -367,7 +367,7 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		if !answer && c.streamTakenOnly {
 			if c.reclaimUnusedStreamWriter() {
 				answer = true
-			} else if sw := c.streamWriter.Load(); sw != nil && sw.bytesWritten.Load() == 0 {
+			} else if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
 				// A writer was taken on an unwritten response and used only in ways
 				// that put nothing on the wire (a Flush: streamUsed is set, so the
 				// reclaim above does not take it): the native HTTP/1 writer's own

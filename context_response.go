@@ -1763,8 +1763,8 @@ func (c *Context) BytesWritten() int {
 	if keptContextCheck {
 		c.panicIfKept("BytesWritten")
 	}
-	if sw := c.streamWriter.Load(); sw != nil {
-		return int(sw.bytesWritten.Load())
+	if c.streamWriter != nil {
+		return int(c.streamWriter.bytesWritten.Load())
 	}
 	return c.bytesWritten
 }
@@ -2245,7 +2245,7 @@ func (c *Context) Detach() (done func()) {
 		// guards that make a second done, or one after the release, write nothing.
 		answered := false
 		if c.streamTakenOnly {
-			if sw := c.streamWriter.Load(); sw != nil && sw.bytesWritten.Load() == 0 {
+			if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
 				answered = c.answerOnDone(ch)
 			}
 		}
@@ -2831,18 +2831,35 @@ func (sw *StreamWriter) Close() error {
 // path; calls on the writers of one request are not concurrent (see
 // [StreamWriter]).
 //
+// The head is read plainly (Context.streamWriter is a plain field, as on main), by
+// whichever goroutine closes. In the supported orders that read is ordered after
+// the take (Detach, or the take itself, happens before the goroutine that uses the
+// writer starts), and before the release (this Close happens before done, and the
+// waiter reads detachDone before it releases the Context); a Close concurrent with
+// another take or Close of the same request is the documented misuse, which -race
+// reports (celeris#1575).
+//
 //go:noinline
 func (c *Context) closeWriters(sw *StreamWriter) {
 	// A load first: the locked store only for a writer that holds nothing yet.
 	if sw.refused.Load() == nil {
 		sw.refused.CompareAndSwap(nil, errClosed)
 	}
-	head := c.streamWriter.Load()
+	head := c.streamWriter
 	if head == sw && sw.prev == nil {
 		// The request's only writer (nearly every streamed response): sw is the
 		// chain, nothing to walk and nothing else to refuse.
 		return
 	}
+	c.closeWritersWalk(sw, head)
+}
+
+// closeWritersWalk is the walk of closeWriters for a chain of more than one
+// writer: if sw is in the chain that starts at head, every writer of it is
+// refused (each store a load first, then a CompareAndSwap from nil). For a chain
+// of the one writer sw it does what closeWriters' fast path does (the tests call
+// it on such a chain and compare).
+func (c *Context) closeWritersWalk(sw, head *StreamWriter) {
 	for w := head; w != nil; w = w.prev {
 		if w != sw {
 			continue
@@ -2929,7 +2946,7 @@ func (c *Context) answerOnDone(ch chan struct{}) bool {
 	if c.detachDone != ch || c.released() || !c.streamTakenOnly || c.hijacked {
 		return false
 	}
-	sw := c.streamWriter.Load()
+	sw := c.streamWriter
 	if sw == nil || sw.refused.Load() != nil {
 		return false
 	}
@@ -3027,8 +3044,8 @@ func chainClosed(sw *StreamWriter) bool {
 // written. A Context that was detached before the handler returned is the
 // goroutine's to end: nothing is sent at the handler's return.
 // On epoll, io_uring and Adaptive over HTTP/1.1, done answers a detached request
-// that has sent nothing with an empty 200 and Connection: close. A response that
-// was refused, hijacked or already written is left as it is.
+// whose StreamWriter has sent nothing with an empty 200 and Connection: close. A
+// response that was refused, hijacked or already written is left as it is.
 func (c *Context) StreamWriter() *StreamWriter {
 	if keptContextCheck {
 		c.panicIfKept("StreamWriter")
@@ -3044,7 +3061,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// a second writer cannot send what the first was refused.
 	// (A writer that a Close ended, errClosed, is not handed back: the take gets
 	// a writer of its own, born closed, below, celeris#1766.)
-	head := c.streamWriter.Load()
+	head := c.streamWriter
 	if head != nil {
 		if r := head.refused.Load(); r != nil && r != errClosed {
 			return head
@@ -3123,7 +3140,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	if wholeBefore || (head != nil && chainClosed(head)) {
 		sw.refused.Store(errClosed)
 	}
-	c.streamWriter.Store(sw)
+	c.streamWriter = sw
 	return sw
 }
 
@@ -3135,7 +3152,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 func closedStreamWriter(c *Context, head *StreamWriter) *StreamWriter {
 	sw := &StreamWriter{ctx: c, prev: head}
 	sw.refused.Store(errClosed)
-	c.streamWriter.Store(sw)
+	c.streamWriter = sw
 	return sw
 }
 
@@ -3168,7 +3185,7 @@ func endedStreamWriter(c *Context) *StreamWriter {
 // reuses: without this, a writer kept past its handler wrote into the next
 // response. A writer a before-send function refused keeps its own error.
 func (c *Context) endStreamWriters() {
-	for sw := c.streamWriter.Load(); sw != nil; sw = sw.prev {
+	for sw := c.streamWriter; sw != nil; sw = sw.prev {
 		if !sw.refused.CompareAndSwap(nil, errStreamEnded) {
 			// A closed writer (errClosed) answers nil while the request lasts;
 			// once it has ended every call returns ErrStreamEnded, closed or
@@ -3201,7 +3218,7 @@ func (c *Context) reclaimUnusedStreamWriter() bool {
 func (c *Context) giveBackStreamWriters() bool {
 	c.endStreamWriters()
 	c.streamTakenOnly = false
-	c.streamWriter.Store(nil)
+	c.streamWriter = nil
 	c.written = false
 	return true
 }

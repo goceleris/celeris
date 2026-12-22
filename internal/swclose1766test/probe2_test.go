@@ -42,6 +42,8 @@ func register1766b(s *celeris.Server, rec *rec1766) {
 	s.GET("/err/:mode/:kind", errHandler1766(rec)).Async()
 	s.GET("/fl/:kind", flushHandler1766(rec)).Async()
 	s.GET("/bare/:mode", bareHandler1766(rec)).Async()
+	s.HEAD("/bare/:mode", bareHandler1766(rec)).Async()
+	s.HEAD("/det/:kind/:variant", detHandler1766(rec)).Async()
 	s.GET("/whole/:kind", wholeHandler1766(rec)).Async()
 	s.GET("/dtake", detTakeHandler1766(rec)).Async()
 	s.GET("/cmp/:kind", cmpHandler1766(rec)).Async()
@@ -347,6 +349,32 @@ func readBounded1766(c *h1c1766, d time.Duration) (raw []byte, took time.Duratio
 // logEnd1766 logs the end of a bounded read: the terminal error says an EOF (the
 // peer or the server closed the connection, at took) from a deadline (nothing
 // came within the bound), which "NO END WITHIN 2 s" alone could not tell apart.
+// readWant1766 reads until want bytes have arrived (or hard has passed: a slow
+// runner is not a failure of the read), then for a short quiet period more, so that
+// bytes that follow the expected ones are seen too: the exact wire a bare chunk
+// leaves, which has no end to read to. It returns what arrived.
+func readWant1766(c *h1c1766, want int, hard, quiet time.Duration) []byte {
+	var raw []byte
+	tmp := make([]byte, 4096)
+	deadline := time.Now().Add(hard)
+	for len(raw) < want {
+		_ = c.conn.SetReadDeadline(deadline)
+		n, err := c.br.Read(tmp)
+		raw = append(raw, tmp[:n]...)
+		if err != nil {
+			return raw
+		}
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(quiet))
+	for {
+		n, err := c.br.Read(tmp)
+		raw = append(raw, tmp[:n]...)
+		if err != nil {
+			return raw
+		}
+	}
+}
+
 func logEnd1766(t *testing.T, label string, raw []byte, took time.Duration, consumed int, ended bool, rerr error) {
 	t.Helper()
 	how := "no read error"
@@ -577,13 +605,15 @@ func runDetachedH1Native(t *testing.T, srv *server1766, path, kind string) resul
 	if kind == "bare" {
 		// A Write with no head, then done(): main's wire, the bare chunk alone: no
 		// empty 200 behind it, no last chunk.
-		raw, _, _, _, rerr := readBounded1766(c, 700*time.Millisecond)
-		if string(raw) != "1\r\nx\r\n" {
-			t.Errorf("the wire is %q (read ended with %v), want the bare chunk alone", raw, rerr)
-		}
+		// done() has run when the goroutine's result arrives (it is sent after it):
+		// read the wire after that evidence, not after a pause.
 		res, ok := srv.rec.wait()
 		if !ok {
 			t.Error("the goroutine did not finish")
+		}
+		raw := readWant1766(c, len("1\r\nx\r\n"), 3*time.Second, 200*time.Millisecond)
+		if string(raw) != "1\r\nx\r\n" {
+			t.Errorf("the wire is %q, want the bare chunk alone", raw)
 		}
 		return res
 	}
@@ -845,16 +875,27 @@ func TestStreamWriterBareChunk1766(t *testing.T) {
 			srv := startServer1766(t, cell, register1766b)
 			for _, tc := range []struct{ mode, want string }{{"return", "1\r\nx\r\n"}, {"close", "1\r\nx\r\n0\r\n\r\n"}} {
 				t.Run("h1/"+tc.mode, func(t *testing.T) {
-					if !srv.native() {
-						t.Logf("std: net/http answers for the handler; not compared")
-						return
-					}
 					srv.rec.drain()
 					c := dialH1(t, srv.addr)
 					c.send("/bare/" + tc.mode)
-					raw, _, _, _, rerr := readBounded1766(c, 700*time.Millisecond)
+					if !srv.native() {
+						// std (a fact for celeris#1770): net/http writes the implicit head for
+						// a Write with no WriteHeader, so the response is a whole 200 with the
+						// body "x" (Close is a no-op there), and the connection serves the
+						// next request.
+						r := c.readResponse()
+						if _, ok := srv.rec.wait(); !ok {
+							t.Fatal("the handler did not finish")
+						}
+						if r.err != nil || r.status != 200 || string(r.body) != "x" {
+							t.Errorf("std: the response is %d %q (%v), want a whole 200 with the body x; raw hex %s", r.status, r.body, r.err, hex120(r.raw))
+						}
+						checkH1Next(t, c)
+						return
+					}
+					raw := readWant1766(c, len(tc.want), 3*time.Second, 200*time.Millisecond)
 					if string(raw) != tc.want {
-						t.Errorf("the wire is %q (read ended with %v), want %q (main's)", raw, rerr, tc.want)
+						t.Errorf("the wire is %q, want %q (main's)", raw, tc.want)
 					}
 					if _, ok := srv.rec.wait(); !ok {
 						t.Error("the handler did not finish")
@@ -876,16 +917,21 @@ func TestStreamWriterBareChunkThenAnotherRequest1766(t *testing.T) {
 		t.Run(cell.name, func(t *testing.T) {
 			srv := startServer1766(t, cell, register1766b)
 			t.Run("h1", func(t *testing.T) {
-				if !srv.native() {
-					t.Logf("std: net/http answers for the handler; not compared")
-					return
-				}
 				srv.rec.drain()
 				c := dialH1(t, srv.addr)
 				c.send("/bare/return")
-				raw, _, _, _, rerr := readBounded1766(c, 500*time.Millisecond)
-				if string(raw) != "1\r\nx\r\n" {
-					t.Fatalf("request 1: the wire is %q (read ended with %v), want the bare chunk alone", raw, rerr)
+				if srv.native() {
+					raw := readWant1766(c, len("1\r\nx\r\n"), 3*time.Second, 200*time.Millisecond)
+					if string(raw) != "1\r\nx\r\n" {
+						t.Errorf("request 1: the wire is %q, want the bare chunk alone", raw)
+					}
+				} else {
+					// std (a fact for celeris#1770): net/http writes the implicit head, so
+					// request 1 is a whole 200 with the body x.
+					r := c.readResponse()
+					if r.err != nil || r.status != 200 || string(r.body) != "x" {
+						t.Errorf("std request 1: %d %q (%v), want a whole 200 with the body x", r.status, r.body, r.err)
+					}
 				}
 				if _, ok := srv.rec.wait(); !ok {
 					t.Fatal("request 1: the handler did not finish")
@@ -895,11 +941,72 @@ func TestStreamWriterBareChunkThenAnotherRequest1766(t *testing.T) {
 				if _, ok := srv.rec.wait(); !ok {
 					t.Fatal("request 2: the handler did not finish")
 				}
-				if r2.err != nil || r2.status != 200 || len(r2.body) != 0 || r2.hdr["content-length"] != "0" {
-					t.Errorf("request 2 on the same connection is %d %q (%v, headers %v), want the empty 200 with content-length 0; raw hex %s", r2.status, r2.body, r2.err, r2.hdr, hex120(r2.raw))
+				if r2.err != nil || r2.status != 200 || len(r2.body) != 0 {
+					t.Errorf("request 2 on the same connection is %d %q (%v, headers %v), want an empty 200; raw hex %s", r2.status, r2.body, r2.err, r2.hdr, hex120(r2.raw))
+				}
+				if srv.native() && r2.hdr["content-length"] != "0" {
+					t.Errorf("request 2's answer has headers %v, want content-length 0", r2.hdr)
 				}
 				checkH1Next(t, c)
 			})
+		})
+	}
+}
+
+// TestStreamWriterHeadWriteBeforeWriteHeader1766 PINS A MISBEHAVIOUR (main's, a
+// misuse): on a HEAD request a Write with no WriteHeader stages nothing on the
+// native HTTP/1 writer (the response has no body), so the response is never
+// answered: with a Write then a return, a Write then a Close, and a detached
+// Write then done(). The wire is empty for a bounded wait. EXPECTED UNANSWERED
+// UNTIL celeris#1770 (implicit head): FLIP THESE ASSERTIONS THEN. std answers a
+// HEAD itself (net/http: a head with no body), asserted as such.
+func TestStreamWriterHeadWriteBeforeWriteHeader1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			cases := []struct{ name, path string }{
+				{"return", "/bare/return"}, {"close", "/bare/close"},
+				{"detached-after", "/det/bare/after"}, {"detached-joined", "/det/bare/joined"},
+			}
+			for _, tc := range cases {
+				t.Run("h1/"+tc.name, func(t *testing.T) {
+					if !srv.native() && strings.HasPrefix(tc.name, "detached") {
+						t.Logf("std: the detached bare cells are native-only")
+						return
+					}
+					srv.rec.drain()
+					c := dialH1(t, srv.addr)
+					c.sendMethod("HEAD", tc.path)
+					if !srv.native() {
+						var head strings.Builder
+						_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+						for !strings.HasSuffix(head.String(), "\r\n\r\n") {
+							l, err := c.br.ReadString('\n')
+							head.WriteString(l)
+							if err != nil {
+								t.Fatalf("std: the HEAD answer is not whole: %v, got %q", err, head.String())
+							}
+						}
+						if !strings.HasPrefix(head.String(), "HTTP/1.1 200 OK\r\n") {
+							t.Errorf("std: the HEAD answer is %q, want a 200 head", head.String())
+						}
+						if _, ok := srv.rec.wait(); !ok {
+							t.Error("the handler did not finish")
+						}
+						checkH1Next(t, c)
+						return
+					}
+					// Native: unanswered. Wait for the handler (and done() for the detached
+					// cells), then a bounded wait for any byte.
+					if _, ok := srv.rec.wait(); !ok {
+						t.Error("the handler did not finish")
+					}
+					raw, _, _, _, rerr := readBounded1766(c, 500*time.Millisecond)
+					if len(raw) != 0 {
+						t.Errorf("a HEAD request with a Write before any WriteHeader put %q on the wire (read ended with %v): the pinned misbehaviour (unanswered until celeris#1770) changed; flip this cell if it was fixed", raw, rerr)
+					}
+				})
+			}
 		})
 	}
 }

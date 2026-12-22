@@ -2050,8 +2050,9 @@ func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
 	// stages a bare chunk and leaves streamBegun false, and an answer behind it
 	// would be a second head in the middle of a body (main's wire: the chunk alone,
 	// and the last chunk if the writer is closed). streamWritten is the body bytes
-	// the chunk path already counts; it is reset when a response ends (h1.go) and
-	// by every WriteHeader, so it is not another request's.
+	// the chunk path already counts; it is reset by every WriteHeader and by
+	// ResponseTaken, at a request's first take of a writer, so it is not another
+	// request's.
 	return !a.streamBegun && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
 }
 

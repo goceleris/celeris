@@ -17,9 +17,9 @@ import (
 
 // A StreamWriter stays in its 80-byte class (compile-time pin: a size over 80
 // makes the array length negative; before_send_test.go's TestStreamWriterSize
-// holds the same at run time) and the Context's streamWriter word keeps its
-// place: it became an atomic.Pointer in place, so the Context is the size and
-// the offsets it had on main 2c937fdf (1672 bytes, streamWriter at 616).
+// holds the same at run time) and the Context keeps the size and the offsets it
+// had on main 2c937fdf (1672 bytes, streamWriter, a plain pointer as on main, at
+// 616).
 var _ [80 - unsafe.Sizeof(StreamWriter{})]byte
 
 // The Context pins, both directions at compile time (a size or offset other
@@ -236,7 +236,7 @@ func TestStreamWriterClosedWriterAfterTheHandlerReturned1766(t *testing.T) {
 	boom := errors.New("before-send refusal")
 	other := &StreamWriter{streamer: rec, ctx: c, prev: sw2}
 	other.refused.Store(&boom)
-	c.streamWriter.Store(other)
+	c.streamWriter = other
 
 	c.endStreamWriters() // the handler returned
 
@@ -345,7 +345,7 @@ func TestStreamWriterLateCloseAfterReuseLeavesTheNextRequestAlone1766(t *testing
 		t.Fatal(err)
 	}
 	c.endStreamWriters() // the release of the first request
-	c.streamWriter.Store(nil)
+	c.streamWriter = nil
 
 	// The next request on the same Context takes its writer.
 	next := c.StreamWriter()
@@ -411,7 +411,7 @@ func TestStreamWriterThreeWritersOneClose1766(t *testing.T) {
 	if !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Close"}) {
 		t.Errorf("the engine saw %v", rec.streamed)
 	}
-	if c.streamWriter.Load() != sw3 {
+	if c.streamWriter != sw3 {
 		t.Error("the born-closed writer is not the head of the chain")
 	}
 	c.endStreamWriters()
@@ -428,6 +428,8 @@ func TestStreamWriterThreeWritersOneClose1766(t *testing.T) {
 type emptyCloser1766 struct {
 	closer1766
 	begun   bool
+	head    bool // a HEAD request: Write stages nothing
+	staged  int  // body bytes staged, the adapter's streamWritten
 	swapped bool // the writer is on the detached side of its connection (the stream gate has swapped)
 	answers []emptyAnswer1766
 
@@ -445,16 +447,29 @@ type emptyAnswer1766 struct {
 func (e *emptyCloser1766) NeedsEmptyAnswer() {}
 func (e *emptyCloser1766) WriteHeader(s *stream.Stream, status int, h [][2]string) error {
 	e.begun = true
+	e.staged = 0
 	return e.closer1766.WriteHeader(s, status, h)
 }
-func (e *emptyCloser1766) ResponseTaken() { e.takenCalls++ }
+func (e *emptyCloser1766) ResponseTaken() { e.takenCalls++; e.staged = 0 }
+
+// Write counts the body bytes it stages, as the adapter's chunk path does
+// (streamWritten), and WriteHeader starts the count again; a HEAD response stages
+// nothing (the adapter's Write returns nil for it).
+func (e *emptyCloser1766) Write(s *stream.Stream, data []byte) error {
+	if !e.head {
+		e.staged += len(data)
+	}
+	return e.closer1766.Write(s, data)
+}
+
 func (e *emptyCloser1766) AnswerPending() (pending, detached bool) {
 	e.pendingCalls++
-	return !e.begun, e.swapped
+	// As the adapter: not begun and no byte of the response staged.
+	return !e.begun && e.staged == 0, e.swapped
 }
 func (e *emptyCloser1766) AnswerEmptyOnClose(_ *stream.Stream, status int, h [][2]string, closeConn bool) (bool, error) {
 	e.answerCalls++
-	if e.begun {
+	if e.begun || e.staged != 0 {
 		return false, nil
 	}
 	e.begun = true
@@ -468,7 +483,7 @@ func newEmptyCloser1766(t *testing.T, method string) (*Context, *emptyCloser1766
 	t.Helper()
 	s, _ := newTestStream(method, "/")
 	t.Cleanup(s.Release)
-	rec := &emptyCloser1766{}
+	rec := &emptyCloser1766{head: method == "HEAD"}
 	s.ResponseWriter = rec
 	c := acquireContext(s)
 	t.Cleanup(func() { releaseContext(c) })
@@ -951,6 +966,31 @@ func TestStreamWriterCloseOfABegunResponseWithTwoWriters1766(t *testing.T) {
 		})
 	}
 	t.Run("single writer equals the walk", func(t *testing.T) {
+		// The same one-writer chain twice: closed through closeWriters (the fast
+		// path) and through the walk called directly. The outcomes must be equal,
+		// and a fast path that left the writer unrefused fails both comparisons.
+		fast, _ := newEmptyCloser1766(t, "GET")
+		fastW := fast.StreamWriter()
+		walk, _ := newEmptyCloser1766(t, "GET")
+		walkW := walk.StreamWriter()
+		for _, w := range []*StreamWriter{fastW, walkW} {
+			if w.refused.Load() != nil || w.prev != nil {
+				t.Fatalf("setup: writer holds %v, prev %p", w.refused.Load(), w.prev)
+			}
+		}
+		fast.closeWriters(fastW)
+		walk.closeWritersWalk(walkW, walk.streamWriter)
+		if fastW.refused.Load() != errClosed {
+			t.Errorf("the fast path left the writer holding %v, want errClosed", fastW.refused.Load())
+		}
+		if walkW.refused.Load() != errClosed {
+			t.Errorf("the walk left the writer holding %v, want errClosed", walkW.refused.Load())
+		}
+		if fastW.refused.Load() != walkW.refused.Load() || fast.streamWriter != fastW || walk.streamWriter != walkW || fastW.prev != walkW.prev {
+			t.Errorf("fast path and walk differ: refused %v / %v, head %p / %p, prev %p / %p",
+				fastW.refused.Load(), walkW.refused.Load(), fast.streamWriter, walk.streamWriter, fastW.prev, walkW.prev)
+		}
+		// And through Close, on a begun response.
 		c, _ := newEmptyCloser1766(t, "GET")
 		only := c.StreamWriter()
 		if err := only.WriteHeader(200, nil); err != nil {
@@ -959,8 +999,8 @@ func TestStreamWriterCloseOfABegunResponseWithTwoWriters1766(t *testing.T) {
 		if err := only.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if only.refused.Load() != errClosed || c.streamWriter.Load() != only || only.prev != nil {
-			t.Errorf("single writer: refused %v, head %p, prev %p", only.refused.Load(), c.streamWriter.Load(), only.prev)
+		if only.refused.Load() != errClosed || c.streamWriter != only || only.prev != nil {
+			t.Errorf("single writer: refused %v, head %p, prev %p", only.refused.Load(), c.streamWriter, only.prev)
 		}
 		// A writer that already holds a refusal keeps it: no store over it.
 		boom := errors.New("before-send refusal")
@@ -1008,5 +1048,74 @@ func TestStreamWriterResponseTakenOncePerRequest1766(t *testing.T) {
 	}
 	if rec3.takenCalls != 0 {
 		t.Errorf("ResponseTaken ran for a request that took no writer")
+	}
+}
+
+// A Write with no WriteHeader stages a bare chunk (the fake counts staged bytes as
+// the adapter's streamWritten): nothing of the answer path is added behind it, by
+// the handler's return, a Close or a done; a HEAD request stages nothing for such a
+// Write (main's behaviour: it stays unanswered until celeris#1770).
+func TestBareChunkIsNotAnsweredBehindAtTheRoot1766(t *testing.T) {
+	for _, method := range []string{"GET", "HEAD"} {
+		t.Run(method+"/return", func(t *testing.T) {
+			s := New(Config{})
+			s.GET("/x", func(c *Context) error {
+				sw := c.StreamWriter()
+				_, _ = sw.Write([]byte("x"))
+				return nil
+			})
+			s.HEAD("/x", func(c *Context) error {
+				sw := c.StreamWriter()
+				_, _ = sw.Write([]byte("x"))
+				return nil
+			})
+			adapter := &routerAdapter{server: s}
+			st := stream.NewStream(1)
+			defer st.Release()
+			st.Headers = [][2]string{{":method", method}, {":path", "/x"}, {":scheme", "http"}, {":authority", "localhost"}}
+			rw := &emptyCloser1766{head: method == "HEAD"}
+			st.ResponseWriter = rw
+			if err := adapter.HandleStream(context.Background(), st); err != nil {
+				t.Fatal(err)
+			}
+			if len(rw.answers) != 0 || len(rw.responses) != 0 {
+				t.Errorf("%s: an answer was added behind a bare chunk: answers %v, responses %v", method, rw.answers, rw.responses)
+			}
+			wantStaged := 1
+			if method == "HEAD" {
+				wantStaged = 0
+			}
+			if rw.staged != wantStaged {
+				t.Errorf("%s: staged %d body bytes, want %d", method, rw.staged, wantStaged)
+			}
+		})
+		t.Run(method+"/close", func(t *testing.T) {
+			c, rec := newEmptyCloser1766(t, method)
+			sw := c.StreamWriter()
+			if _, err := sw.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if err := sw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if len(rec.answers) != 0 {
+				t.Errorf("%s: a Close answered behind a bare chunk: %v", method, rec.answers)
+			}
+			if !slices.Equal(rec.streamed, []string{"Write x", "Close"}) {
+				t.Errorf("%s: the engine saw %v", method, rec.streamed)
+			}
+		})
+		t.Run(method+"/done", func(t *testing.T) {
+			c, rec := newEmptyCloser1766(t, method)
+			sw := c.StreamWriter()
+			done := c.Detach()
+			if _, err := sw.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			done()
+			if len(rec.answers) != 0 {
+				t.Errorf("%s: done answered behind a bare chunk: %v", method, rec.answers)
+			}
+		})
 	}
 }

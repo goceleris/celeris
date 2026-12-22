@@ -199,10 +199,18 @@ type Context struct {
 	buffered     bool
 	bytesWritten int
 	// streamWriter is the latest StreamWriter taken on this request (its prev
-	// chain holds the earlier ones). Atomic: StreamWriter.Close walks the chain
-	// from its own goroutine to refuse the other writers of the request
-	// (celeris#1766); the store is on the take, once per streamed request.
-	streamWriter atomic.Pointer[StreamWriter]
+	// chain holds the earlier ones). A plain field, as it always was: the take
+	// and the release write it, and StreamWriter.Close reads it (to refuse the
+	// request's other writers, celeris#1766) from whichever goroutine closes. In
+	// the supported orders those accesses are ordered: the take happens before the
+	// goroutine that uses the writer starts (Detach before the goroutine; or the
+	// goroutine started after the take), that goroutine's Close happens before its
+	// done and before the release (the waiter reads detachDone), and the release
+	// happens after. A take or a Close that runs concurrently with another take or
+	// Close of the same request is the documented misuse (calls on the writers of
+	// one request count as one for the concurrency rule), and -race reports it
+	// (celeris#1575, #1618).
+	streamWriter *StreamWriter
 	// streamTakenOnly: StreamWriter was taken while nothing was written, so
 	// the response is marked written by the take alone. streamUsed: a
 	// StreamWriter taken on this request has been used (shared by all of
@@ -952,13 +960,8 @@ func (c *Context) resetExtended() {
 	c.buffered = false
 	// After the onRelease hooks (they run first, in reset), which may
 	// still end a stream through its writer.
-	// One load, and the locked store only for a request that took a writer
-	// (celeris#1766: the field is atomic since Close walks it from its own
-	// goroutine): a request that never streamed pays the load and no store.
-	if c.streamWriter.Load() != nil {
-		c.endStreamWriters()
-		c.streamWriter.Store(nil)
-	}
+	c.endStreamWriters()
+	c.streamWriter = nil
 	c.streamTakenOnly = false
 	c.streamUsed.Store(false)
 	c.detached = false

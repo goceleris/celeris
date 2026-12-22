@@ -140,7 +140,7 @@ func TestReleasedContextRefusesAResponseInTheGap1598(t *testing.T) {
 			}
 			if c2.written || c2.aborted || c2.bytesWritten != 0 || len(c2.respHeaders) != 0 ||
 				c2.statusCode != 200 || c2.index != -1 || c2.extended || c2.bufferDepth != 0 ||
-				c2.captureBody || c2.buffered || c2.streamWriter.Load() != nil || len(c2.onRelease) != 0 {
+				c2.captureBody || c2.buffered || c2.streamWriter != nil || len(c2.onRelease) != 0 {
 				t.Fatalf("the next request inherited state: written=%v aborted=%v bytes=%d headers=%q status=%d index=%d extended=%v bufferDepth=%d capture=%v buffered=%v onRelease=%d",
 					c2.written, c2.aborted, c2.bytesWritten, c2.respHeaders, c2.statusCode, c2.index, c2.extended,
 					c2.bufferDepth, c2.captureBody, c2.buffered, len(c2.onRelease))
@@ -321,7 +321,7 @@ func gapInherited(t *testing.T, name string, c *Context, s *stream.Stream) {
 	chk(c.bytesWritten == 0 && len(c.respHeaders) == 0, "bytesWritten/respHeaders")
 	chk(c.statusCode == 200 && c.index == -1 && !c.extended, "statusCode/index/extended")
 	chk(c.bufferDepth == 0 && !c.captureBody && !c.buffered && len(c.capturedBody) == 0, "buffering/capture")
-	chk(c.streamWriter.Load() == nil && !c.streamTakenOnly && !c.streamUsed.Load(), "streamWriter")
+	chk(c.streamWriter == nil && !c.streamTakenOnly && !c.streamUsed.Load(), "streamWriter")
 	chk(len(c.onRelease) == 0 && c.beforeSend.Load() == nil, "onRelease/beforeSend")
 	chk(c.requestID == "" && c.rawQuery == "" && c.method == "GET" && c.path == "/r", "requestID/rawQuery/method/path")
 	chk(len(c.keys) == 0 && len(c.stringKeys) == 0, "keys")
