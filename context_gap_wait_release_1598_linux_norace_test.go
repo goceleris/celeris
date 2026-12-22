@@ -39,12 +39,12 @@ func gapRow1598(c *celeris.Context, tag string) string {
 	if sw == nil {
 		return "StreamWriter() == nil"
 	}
-	if err := sw.WriteHeader(200, [][2]string{{"x-late", tag}}); err == nil {
+	err := sw.WriteHeader(200, [][2]string{{"x-late", tag}})
+	if err == nil {
 		return "WriteHeader nil"
-	} else {
-		_, werr := sw.Write([]byte(tag))
-		return fmt.Sprintf("WriteHeader %v; Write %v", err, werr)
 	}
+	_, werr := sw.Write([]byte(tag))
+	return fmt.Sprintf("WriteHeader %v; Write %v", err, werr)
 }
 
 func TestGapLingerWaitsForRelease1598(t *testing.T) {
