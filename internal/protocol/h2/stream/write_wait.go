@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
 	"os"
@@ -360,6 +361,19 @@ func (s *Stream) awaitSendWindowRate(m *Manager, id uint32, done <-chan struct{}
 			return errStillWaiting
 		}
 	}
+	// The owner's intent to end the stream (AbortIntentUse) is read inside the
+	// loop, after the waiter has registered above: a call that sets the flag
+	// and wakes the waiters either finds this waiter registered (its wake
+	// leaves a token for the select below) or came before the registration,
+	// and the read finds the flag. The abort timer is made only then; a wait
+	// of a stream nobody has said is over never reaches it.
+	var abortTimer *time.Timer
+	var abortC <-chan time.Time
+	defer func() {
+		if abortTimer != nil {
+			abortTimer.Stop()
+		}
+	}()
 	for {
 		if s.IsCancelled() {
 			return context.Canceled
@@ -375,17 +389,67 @@ func (s *Stream) awaitSendWindowRate(m *Manager, id uint32, done <-chan struct{}
 		if open() {
 			return nil
 		}
+		if abortC == nil && s.flags.Load()&flagAbortIntent != 0 {
+			abortTimer = time.NewTimer(abortStallBound())
+			abortC = abortTimer.C
+		}
 		select {
 		case <-sw.ch:
 		case <-expired:
 			if err := fire(); err != errStillWaiting {
 				return err
 			}
+		case <-abortC:
+			if s.IsCancelled() {
+				return context.Canceled
+			}
+			if open() {
+				return nil // a grant that came as the bound ended is progress
+			}
+			return ErrAbortStall
 		case <-done:
 			return context.Canceled
 		}
 	}
 }
+
+// abortStallBound is how long a Write parked for the peer's window, on a stream
+// whose owner has said it is over (AbortIntentUse), waits for the next grant. A
+// grant that lets bytes go ends the wait (the Write sends them and, if more is
+// left, waits again, with a fresh bound); the bound that runs out ends it with
+// ErrAbortStall (celeris#1759). 2 s in production; a test can shorten it
+// (SetAbortStallBoundForTest). It is read only where the wait arms the abort timer
+// (awaitSendWindowRate, once the wait has seen the intent): nothing on a write that
+// does not wait.
+func abortStallBound() time.Duration { return time.Duration(abortStallNs.Load()) }
+
+// abortStallNs is abortStallBound in nanoseconds, atomic so that a test's change of
+// it is ordered against the waits that read it.
+var abortStallNs atomic.Int64
+
+func init() { abortStallNs.Store(int64(2 * time.Second)) }
+
+// SetAbortStallBoundForTest sets, until the returned function is called, how long
+// a Write parked on a stream whose owner closed it waits for the next grant, so
+// that a test of the rule does not spend 2 s on every cell. The production value
+// is 2 s, and it is what ships: nothing but a test calls this setter (the
+// end-to-end tests of celeris#1759, middleware/sse/internal/h2cclose1759test).
+// The bound is read ONLY inside the blocked wait, in awaitSendWindowRate, when
+// the wait has registered its waiter and seen the abort intent and arms its
+// timer: never on a write that does not wait (StreamWrite, WriteUse's fast path
+// and the rest do not read it). It changes no behaviour but the length of the
+// bound, and a wait that is parked when it is called keeps the timer it armed.
+func SetAbortStallBoundForTest(d time.Duration) (restore func()) {
+	old := abortStallNs.Swap(int64(d))
+	return func() { abortStallNs.Store(old) }
+}
+
+// ErrAbortStall is what awaitSendWindowRate returns when the stream's owner has
+// said it is over (AbortIntentUse) and the peer granted no window for
+// abortStallBound. Its caller (conn.h2ResponseAdapter.WriteUse) resets the
+// stream with CANCEL. It is not os.ErrDeadlineExceeded: it is not the stall
+// judge's verdict.
+var ErrAbortStall = errors.New("h2: the stream was closed by its owner and the peer granted no window for 2 s")
 
 // errStillWaiting is fire's "held": the wait goes on.
 var errStillWaiting = &stillWaiting{}

@@ -29,6 +29,9 @@ type dlWriter855 struct {
 	park atomic.Bool
 	// inWrite, if set, runs in the middle of Write.
 	inWrite func()
+	// parkFor, if set, is how long a parked write is held when nothing cuts it,
+	// instead of parkLimit855 (a test whose cut comes late widens it).
+	parkFor time.Duration
 }
 
 // parkLimit855 is how long the fake holds a parked write that nothing cuts.
@@ -62,11 +65,15 @@ func (w *dlWriter855) Write(p []byte) (int, error) {
 	}
 	// A write nothing cuts must end the test, not hang it: a defect that
 	// leaves a stalled client uncut fails after parkLimit855.
+	limit := parkLimit855
+	if w.parkFor > 0 {
+		limit = w.parkFor
+	}
 	for start := time.Now(); w.park.Load(); time.Sleep(time.Millisecond) {
 		if w.deadlinePassed() {
 			return 0, os.ErrDeadlineExceeded
 		}
-		if time.Since(start) > parkLimit855 {
+		if time.Since(start) > limit {
 			return 0, errParkedUncut855
 		}
 	}

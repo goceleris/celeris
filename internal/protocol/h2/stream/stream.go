@@ -68,6 +68,18 @@ const (
 	// response; FailResponse): the response is truncated whatever it declared,
 	// and the processor resets it instead of ending it.
 	flagRespFailed uint32 = 1 << 8
+	// flagAbortIntent marks a use whose owner has decided it is over (a Close
+	// answer of the SSE package, Stream.AbortIntentUse, celeris#1759): a Write
+	// parked for the peer's window then waits only while the peer keeps granting
+	// it (awaitSendWindowRate, abortStallBound). Sticky until the stream's flags
+	// are cleared with the stream. Set and read only by that cold wait.
+	flagAbortIntent uint32 = 1 << 9
+	// flagAbortReset marks a stream whose cancellation is the abort's own: the
+	// reset the engine sent because the owner closed the stream and the peer then
+	// granted no window (CancelFirstAbort). A peer's RST_STREAM and the stall
+	// judge's verdict cancel the stream without it. Close reads it to tell its own
+	// abort from them (Stream.AbortReset, celeris#1759).
+	flagAbortReset uint32 = 1 << 10
 )
 
 // Stream represents an HTTP/2 stream with its associated state and data.
@@ -464,6 +476,61 @@ func (s *Stream) CancelFirst() bool {
 		c.cancel()
 	}
 	return true
+}
+
+// AbortIntentUse records that the owner of this use of s has decided the
+// stream is over, and wakes the Write parked for its window, if there is one
+// (celeris#1759). It sends nothing and does not cancel the stream: the parked
+// Write keeps waiting only while the peer keeps granting window, and when it
+// goes abortStallBound without a grant it ends with ErrAbortStall, which its
+// caller turns into the reset. A call whose use is over does nothing. It takes
+// the use's read lock only, which the parked wait does not hold.
+func (s *Stream) AbortIntentUse(gen uint64) {
+	if s.UseLock(gen) != nil {
+		return
+	}
+	m, id := s.manager, s.ID
+	s.flags.Or(flagAbortIntent)
+	s.UseUnlock()
+	if m != nil {
+		// After the flag: a wait that registered before this wakes and reads it, and
+		// one that registers after reads it itself (it checks after it registers).
+		m.notifyStreamWindow(id)
+	}
+}
+
+// CancelFirstAbort is CancelFirst for the abort's own reset (celeris#1759): it
+// cancels the stream and marks the cancellation as the abort's, in one step, and
+// only if the stream was not cancelled already (the peer's RST_STREAM, the stall
+// judge, a closed connection): a stream another cause cancelled first is not
+// marked, whoever sends a frame after. It reports whether this call cancelled it.
+func (s *Stream) CancelFirstAbort() bool {
+	for {
+		old := s.flags.Load()
+		if old&flagCancelled != 0 {
+			return false
+		}
+		if s.flags.CompareAndSwap(old, old|flagCancelled|flagAbortReset) {
+			if c := s.ctx.Load(); c != nil {
+				c.cancel()
+			}
+			return true
+		}
+	}
+}
+
+// AbortReset reports whether this use of s was cancelled by the abort's own reset
+// (CancelFirstAbort), and not by the peer or the stall judge. False once gen is no
+// longer the stream's use. Cold: only Client.Close asks, after a write that
+// returned a cancellation.
+//
+// It does not use UseLock: that refuses a stream that is cancelled (useErr returns
+// the context's error), and the stream this asks about is cancelled, by the abort.
+// The use is checked against gen under the read lock the release takes to write.
+func (s *Stream) AbortReset(gen uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen.Load() == gen && s.flags.Load()&flagAbortReset != 0
 }
 
 // endCtx ends this use's context: it is cancelled, if it is not yet, and

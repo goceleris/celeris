@@ -285,6 +285,25 @@ func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
 	return nil
 }
 
+// AbortWrite implements stream.WriteAborter: the stream's owner ended it (a
+// Close answer, celeris#1759). The write that a goroutine of a detached stream
+// is parked in is not cut at once: it gets 2 s, and so does each write after it
+// (detachedWriter.abortWrite), at every WriteTimeout, the negative one included
+// (the watchdog that cuts at WriteTimeout does not run there). When a bound runs
+// out the write is cut (detachedWriter.cutWrite) and the HTTP/2 server of x/net
+// resets the stream (INTERNAL_ERROR). A hijacked stream is left alone. An abort
+// that comes before the stream has detached (a Close answer given in OnConnect)
+// is remembered by the detachedWriter and StreamDetached applies it; for a stream
+// that never detaches it is never applied (no deadline machinery of ours).
+// rw.w is not written after the handler has taken its StreamWriter (StreamTaken
+// installs the detachedWriter; StreamDetached only fills it in), which comes
+// before anything that calls this.
+func (rw *stdResponseWriter) AbortWrite(_ *stream.Stream, _ uint64) {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.abortWrite()
+	}
+}
+
 func (rw *stdResponseWriter) Close(_ *stream.Stream) error {
 	if dw, ok := rw.w.(*detachedWriter); ok {
 		return dw.closed()
@@ -354,8 +373,14 @@ func (rw *stdResponseWriter) StreamDetached() {
 		}
 	}
 	if dw != nil {
-		if !dw.d.CompareAndSwap(nil, d) && d.stopPoke != nil {
-			d.stopPoke() // another Detach was first
+		if !dw.d.CompareAndSwap(nil, d) {
+			if d.stopPoke != nil {
+				d.stopPoke() // another Detach was first
+			}
+			return
+		}
+		if dw.abortPending.Load() {
+			dw.abortWrite() // a Close answer came before the detach (celeris#1759)
 		}
 		return
 	}
@@ -436,6 +461,7 @@ var _ stream.Hijacker = (*stdResponseWriter)(nil)
 var _ stream.Streamer = (*stdResponseWriter)(nil)
 var _ stream.DetachNotifier = (*stdResponseWriter)(nil)
 var _ stream.TakeNotifier = (*stdResponseWriter)(nil)
+var _ stream.WriteAborter = (*stdResponseWriter)(nil)
 
 // AppendRequestHeaders appends the fields of h to hdrs as the stream's request
 // headers: names lowercased, and several Cookie lines joined into one field
