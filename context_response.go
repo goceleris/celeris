@@ -2556,6 +2556,42 @@ func (sw *StreamWriter) Unsent() int {
 	return 0
 }
 
+// abortWrite tells the engine that the stream is over, for a write that
+// another goroutine is parked in, from outside it (middleware/sse, a Close
+// answer, celeris#1759; ctxkit.AbortStreamWrite). It is not public API and it
+// is not on the write path: nothing a Write or a Flush runs changes. The
+// engine's writer does the work if it can (stream.WriteAborter: the parked
+// write ends 2 s after the client's last progress, by an HTTP/2 reset with
+// CANCEL or, on std, a cut of the write); a writer without it has nothing to
+// abort. A writer
+// whose request has ended is refused first, so a Close that arrives late
+// never reaches the stream's next use. The type assertion is made at the call,
+// as Unsent's is: the struct, at 80 bytes, gains nothing.
+func (sw *StreamWriter) abortWrite() {
+	if sw.refused.Load() != nil {
+		return
+	}
+	if a, ok := sw.streamer.(stream.WriteAborter); ok {
+		a.AbortWrite(sw.stream, sw.gen)
+	}
+}
+
+// abortedByUs reports whether the stream's cancellation is the engine's own abort
+// reset (see abortWrite), not the peer's RST_STREAM or the stall judge's verdict:
+// for middleware/sse's Client.Close, which returns nil after its own abort and the
+// cancellation's error otherwise (celeris#1759; ctxkit.AbortedStreamWrite). Cold,
+// not public, and not on the write path. A writer whose request has ended, or
+// without the information, reports false.
+func (sw *StreamWriter) abortedByUs() bool {
+	if sw.refused.Load() != nil {
+		return false
+	}
+	if a, ok := sw.streamer.(stream.AbortResetReporter); ok {
+		return a.AbortReset(sw.stream, sw.gen)
+	}
+	return false
+}
+
 // WaitDrain blocks the calling goroutine until [StreamWriter.Unsent] is at
 // most maxUnsent, the connection ends, or ctx is done. It is how a handler
 // that produces a response faster than the client reads it (an export, a

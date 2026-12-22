@@ -844,6 +844,16 @@ func (a *h2InlineResponseAdapter) WaitDrainUse(ctx context.Context, s *stream.St
 	return a.queue.WaitDrainUse(ctx, s, gen, maxUnsent)
 }
 
+// AbortWrite implements stream.WriteAborter: the queue adapter's reset.
+func (a *h2InlineResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	a.queue.AbortWrite(s, gen)
+}
+
+// AbortReset implements stream.AbortResetReporter, as the queue adapter.
+func (a *h2InlineResponseAdapter) AbortReset(s *stream.Stream, gen uint64) bool {
+	return a.queue.AbortReset(s, gen)
+}
+
 // ResetStream queues the RST_STREAM behind the stream's own frames, which an
 // inline handler's streamed response sends through the queue (stream.Resetter).
 func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCode) {
@@ -852,6 +862,10 @@ func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCo
 
 var _ stream.Streamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2InlineResponseAdapter)(nil)
+var _ stream.WriteAborter = (*h2InlineResponseAdapter)(nil)
+var _ stream.WriteAborter = (*h2ResponseAdapter)(nil)
+var _ stream.AbortResetReporter = (*h2InlineResponseAdapter)(nil)
+var _ stream.AbortResetReporter = (*h2ResponseAdapter)(nil)
 var _ stream.Resetter = (*h2InlineResponseAdapter)(nil)
 var _ stream.Resetter = (*h2ResponseAdapter)(nil)
 
@@ -1110,6 +1124,15 @@ func (a *h2ResponseAdapter) sendRest(s *stream.Stream, rest []byte, maxFrame uin
 	for {
 		if err := s.AwaitSendWindowRate(&w, len(rest)); err != nil {
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				if err == stream.ErrAbortStall {
+					// The stream's owner closed it (stream.AbortIntentUse, celeris#1759)
+					// and the peer granted no window for the bound: reset it with CANCEL,
+					// through the same one-reset path as a judged wait (nothing else will
+					// end this response: it has no judge record to), and return as a
+					// reset stream does. Cold: after a wait that returned an error.
+					a.resetStreamOnceAbort(s)
+					return nil
+				}
 				return nil // reset by the peer, or the connection closed
 			}
 			a.resetStreamOnce(s, http2.ErrCodeInternal)
@@ -1166,11 +1189,26 @@ func (a *h2ResponseAdapter) resetStreamOnce(s *stream.Stream, code http2.ErrCode
 	if !s.CancelFirst() {
 		return
 	}
+	a.enqueueReset(s.ID, code)
+}
+
+// resetStreamOnceAbort is resetStreamOnce for the abort's own reset (CANCEL): the
+// stream is marked as cancelled by it (Stream.CancelFirstAbort), so that Client.Close
+// can tell it from the peer's reset and the judge's (celeris#1759).
+func (a *h2ResponseAdapter) resetStreamOnceAbort(s *stream.Stream) {
+	if !s.CancelFirstAbort() {
+		return
+	}
+	a.enqueueReset(s.ID, http2.ErrCodeCancel)
+}
+
+// enqueueReset queues a RST_STREAM for stream id behind its frames.
+func (a *h2ResponseAdapter) enqueueReset(id uint32, code http2.ErrCode) {
 	var payload [4]byte
 	binary.BigEndian.PutUint32(payload[:], uint32(code))
 	pooled := getH2FrameBuf()
-	*pooled = appendH2Frame((*pooled)[:0], h2FrameRSTStream, 0, s.ID, payload[:])
-	a.writeQueue.Enqueue(s.ID, pooled)
+	*pooled = appendH2Frame((*pooled)[:0], h2FrameRSTStream, 0, id, payload[:])
+	a.writeQueue.Enqueue(id, pooled)
 }
 
 // resetStream queues a RST_STREAM for s behind the frames s has queued (all of
@@ -1202,6 +1240,41 @@ func (a *h2ResponseAdapter) resetStreamUse(s *stream.Stream, gen uint64, code ht
 	}
 	defer s.UseUnlock()
 	a.resetStreamOnce(s, code)
+}
+
+// AbortWrite implements stream.WriteAborter: the stream's owner has decided it
+// is over (a Close answer of the SSE package, celeris#1759). It sends nothing
+// itself: it sets the stream's abort intent and wakes the Write parked for the
+// peer's window (Stream.AbortIntentUse). That Write then waits only while the
+// peer keeps granting window, so what is queued is flushed to a client that
+// reads, as on HTTP/1.1; when the peer grants none for 2 s the wait returns
+// stream.ErrAbortStall and WriteUse resets the stream with CANCEL (abortStalled),
+// which is what ends a stream whose client has stopped, at WriteTimeout -1 too.
+// A stream whose use is over (gen) is left alone.
+func (a *h2ResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	s.AbortIntentUse(gen)
+}
+
+// abortStalled is WriteUse's end for a wait that returned stream.ErrAbortStall:
+// the stream's owner closed it and the peer then granted no window for the
+// bound. The reset is CANCEL (the stall judge's is INTERNAL_ERROR), guarded as
+// every reset of a use (resetStreamUse: only the call that cancels the stream
+// first sends it, so a stall verdict or the peer's own reset sends no second).
+// The write returns the cancellation, as one woken by a reset does. It is not
+// logged as a judged reset. Cold: reached only after a wait.
+func (a *h2ResponseAdapter) abortStalled(s *stream.Stream, gen uint64) error {
+	if s.UseLock(gen) == nil { // as resetStreamUse: nothing once the use is over
+		a.resetStreamOnceAbort(s)
+		s.UseUnlock()
+	}
+	return context.Canceled
+}
+
+// AbortReset implements stream.AbortResetReporter: whether the stream's
+// cancellation is the abort's own reset (abortStalled, sendRest), not the peer's
+// RST_STREAM or the stall judge's verdict.
+func (a *h2ResponseAdapter) AbortReset(s *stream.Stream, gen uint64) bool {
+	return s.AbortReset(gen)
 }
 
 // SendGoAway writes a GOAWAY frame via the shared writer.
@@ -2065,6 +2138,9 @@ func (a *h2ResponseAdapter) WriteUse(s *stream.Stream, gen uint64, data []byte) 
 	for len(data) > 0 {
 		if err := s.AwaitSendWindowRateUse(gen, &w, len(data)); err != nil {
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				if err == stream.ErrAbortStall {
+					return a.abortStalled(s, gen) // closed by its owner, and the peer stopped granting
+				}
 				return err // reset by the peer, the connection closed, or the stream's use is over
 			}
 			a.resetStreamUse(s, gen, http2.ErrCodeInternal)

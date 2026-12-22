@@ -262,6 +262,42 @@ type UseStreamer interface {
 	CloseUse(stream *Stream, gen uint64) error
 }
 
+// WriteAborter is a Streamer whose owner can tell it that the stream is over,
+// from outside a write another goroutine is parked in (a Close answer of the SSE
+// package, celeris#1759). AbortWrite does not end the write at once: the write
+// goes on while the peer keeps taking data, so a client that reads gets what was
+// queued and the end of the response, as on HTTP/1.1, and ends it when the peer
+// takes nothing for 2 s. On HTTP/2 it sets the stream's abort intent and wakes
+// the write parked for the peer's window (Stream.AbortIntentUse), which then
+// waits abortStallBound for each grant and, when none comes, resets the stream
+// with CANCEL (RFC 9113 §7). On the std engine the write the response is parked
+// in is cut when it has been in flight for 2 s, or sooner at a shorter
+// WriteTimeout. gen is the use token of a UseStreamer (HTTP/2), 0 elsewhere; a
+// call whose use is over does nothing. It is safe from any goroutine and takes
+// none of the locks a write holds. For a stream whose handler runs on the worker
+// pool (the only one the SSE package reaches: it refuses a stream the event loop
+// would run) the reset is guarded by the stream's CancelFirst, so a repeat call,
+// a stall verdict or the peer's reset together send one RST_STREAM. An inline
+// (event loop) h2 stream with DATA buffered for the window is NOT covered: it
+// does not wait, so nothing ends it (inference from the code, not exercised:
+// nothing reaches it). A writer without it (HTTP/1 on the native engines, whose
+// Write does not wait) has nothing to abort: the call is a no-op.
+type WriteAborter interface {
+	Streamer
+	AbortWrite(stream *Stream, gen uint64)
+}
+
+// AbortResetReporter is a Streamer that can say whether a stream's cancellation
+// is the abort's own reset (WriteAborter, celeris#1759) and not the peer's
+// RST_STREAM or the stall judge's verdict: Client.Close returns nil after its own
+// abort and the cancellation's error otherwise, as it did before. A writer without
+// it (the std engine, where the abort is a cut of the write and Close ends with
+// no error) reports nothing.
+type AbortResetReporter interface {
+	Streamer
+	AbortReset(stream *Stream, gen uint64) bool
+}
+
 // DrainStreamer is a Streamer that can say how much of the response it holds
 // unsent and wait for it to go out (StreamWriter.Unsent, StreamWriter.WaitDrain).
 // A writer without it holds nothing the writer must wait for: the std engine's
