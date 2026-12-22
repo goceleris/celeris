@@ -59,9 +59,11 @@
 //     default, and [celeris.Config.SocketSendBuf] does not apply to std), so
 //     for an SSE event, which is small, a client that reads nothing is first
 //     noticed when that buffer is full. Until the write fails, the handler, or
-//     the queue's drain goroutine, is parked in that write, so returning or
-//     [ClientPolicyClose] cannot end the stream sooner. When Shutdown's budget
-//     runs out, the writes of the streams still running fail too.
+//     the queue's drain goroutine, is parked in that write, so over HTTP/1.1
+//     returning or [ClientPolicyClose] cannot end the stream sooner
+//     (celeris#1760). Over HTTP/2 a close can, as described below. When
+//     Shutdown's budget runs out, the writes of the streams still running fail
+//     too.
 //   - epoll, io_uring and adaptive: a write queues and returns, so a client
 //     that reads nothing does not make one fail, and a few events never wait
 //     for it: [Client.Send] in blocking mode, and the queue's drain goroutine
@@ -150,6 +152,16 @@
 // Adaptive, and after about 1.1 s on io_uring, where the connection is
 // closed about max(5s, WriteTimeout) after the stream ends.
 //
+// A close ([ClientPolicyClose], [BrokerPolicyClose] or [Client.Close]) ends an
+// HTTP/2 stream on every engine, at every WriteTimeout, -1 included. A client
+// that still reads gets the end of the stream instead of a reset, as over
+// HTTP/1.1. After [ClientPolicyClose] it first gets the events still in the
+// Client's queue. After [Client.Close] or [BrokerPolicyClose] those events are
+// dropped. A client that grants no window for 2 s after the close is reset,
+// with CANCEL on epoll, io_uring and Adaptive. On std the stream is reset with
+// INTERNAL_ERROR, and a single write that stays in flight for 2 s after the
+// close is cut even if the client reads (celeris#1759).
+//
 // A HEAD request to an SSE route (answered by its GET route) gets the stream's
 // response headers and no body. [Config.OnConnect] runs for it, and a rejection
 // is handled as for GET; when it accepts, [Config.OnDisconnect] runs right
@@ -233,7 +245,8 @@
 //   - HTTP/2 (h2c) on epoll, io_uring and adaptive: an event written from the
 //     worker pool, the route marked Async, waits for the peer's flow-control
 //     window in the write itself, bounded by WriteTimeout, and the middleware
-//     adds no wait.
+//     adds no wait. After a close, the wait also ends when the client grants no
+//     window for 2 s, as described above.
 //
 // # Documentation
 //
