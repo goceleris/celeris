@@ -127,8 +127,9 @@ func TestH1AnswerEmptyOnCloseRefusal1766(t *testing.T) {
 		if !done || !errors.Is(err, ErrWriteRefused) || staged != 0 {
 			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged, want true, ErrWriteRefused and nothing staged", done, err, staged)
 		}
-		if got := q.asked; len(got) != 1 || got[0] != emptyAnswerBound {
-			t.Fatalf("the query was asked %v, want [%d]", got, emptyAnswerBound)
+		hdrs := [][2]string{{"content-length", "0"}}
+		if got := q.asked; len(got) != 1 || got[0] != emptyAnswerBound(hdrs) {
+			t.Fatalf("the query was asked %v, want [%d]", got, emptyAnswerBound(hdrs))
 		}
 		if err := a.Close(nil); err != nil || staged != 0 {
 			t.Fatalf("second Close = %v with %d staged, want nil and nothing", err, staged)
@@ -154,4 +155,66 @@ func TestH1AnswerEmptyOnCloseRefusal1766(t *testing.T) {
 			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged", done, err, staged)
 		}
 	})
+}
+
+// The query is asked with a size that covers the headers the answer carries: a
+// head with a 300-byte header of the handler's is refused where the fixed part
+// alone would have fitted, and staged where the limit leaves room for it.
+func TestH1AnswerEmptyOnCloseAsksForTheHeadersToo1766(t *testing.T) {
+	big := [][2]string{{"x-mw", strings.Repeat("v", 300)}, {"content-length", "0"}}
+	if n := emptyAnswerBound(big); n < 300+emptyAnswerFixed {
+		t.Fatalf("emptyAnswerBound = %d for a 300-byte header, want at least %d", n, 300+emptyAnswerFixed)
+	}
+	t.Run("refused", func(t *testing.T) {
+		staged := 0
+		q := &fakeQuery884{staged: &staged, limit: 300} // the fixed part alone (128) would fit
+		a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+		done, err := a.AnswerEmptyOnClose(nil, 200, big, false)
+		if !done || !errors.Is(err, ErrWriteRefused) || staged != 0 {
+			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged, want true, ErrWriteRefused and nothing staged", done, err, staged)
+		}
+		if len(q.asked) != 1 || q.asked[0] < 300 {
+			t.Fatalf("the query was asked %v, want a size of at least 300", q.asked)
+		}
+	})
+	t.Run("staged", func(t *testing.T) {
+		staged := 0
+		q := &fakeQuery884{staged: &staged, limit: 1000}
+		a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+		done, err := a.AnswerEmptyOnClose(nil, 200, big, false)
+		if !done || err != nil || staged < 300 {
+			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged, want true, nil and the whole head", done, err, staged)
+		}
+	})
+}
+
+// AnswerPending is the cheap question every Close asks: the writer's own state
+// and nothing else; the detached side is the gate's swap.
+func TestH1AnswerPending1766(t *testing.T) {
+	var out []byte
+	a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
+	if p, d := a.AnswerPending(); !p || d {
+		t.Fatalf("AnswerPending of a fresh writer = %v, %v, want true, false", p, d)
+	}
+	if err := a.WriteHeader(nil, 200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := a.AnswerPending(); p {
+		t.Fatal("AnswerPending after WriteHeader = true, want false")
+	}
+	b := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
+	b.holdStream()
+	b.switchStream(func(p []byte) { out = append(out, p...) }, nil)
+	b.releaseStream(true)
+	if p, d := b.AnswerPending(); !p || !d {
+		t.Fatalf("AnswerPending of a detached writer = %v, %v, want true, true", p, d)
+	}
+	// A writer on the detached side answers with Connection: close by itself.
+	out = nil
+	if done, err := b.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, false); !done || err != nil {
+		t.Fatalf("AnswerEmptyOnClose = %v, %v", done, err)
+	}
+	if !strings.Contains(string(out), "connection: close\r\n") {
+		t.Fatalf("the detached writer's answer %q has no connection: close", out)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -427,7 +428,11 @@ func TestStreamWriterThreeWritersOneClose1766(t *testing.T) {
 type emptyCloser1766 struct {
 	closer1766
 	begun   bool
+	swapped bool // the writer is on the detached side of its connection (the stream gate has swapped)
 	answers []emptyAnswer1766
+
+	pendingCalls int // AnswerPending: the cheap question every Close asks
+	answerCalls  int // AnswerEmptyOnClose: the answer, built and written
 }
 
 type emptyAnswer1766 struct {
@@ -441,12 +446,17 @@ func (e *emptyCloser1766) WriteHeader(s *stream.Stream, status int, h [][2]strin
 	e.begun = true
 	return e.closer1766.WriteHeader(s, status, h)
 }
+func (e *emptyCloser1766) AnswerPending() (pending, detached bool) {
+	e.pendingCalls++
+	return !e.begun, e.swapped
+}
 func (e *emptyCloser1766) AnswerEmptyOnClose(_ *stream.Stream, status int, h [][2]string, closeConn bool) (bool, error) {
+	e.answerCalls++
 	if e.begun {
 		return false, nil
 	}
 	e.begun = true
-	e.answers = append(e.answers, emptyAnswer1766{status, slices.Clone(h), closeConn})
+	e.answers = append(e.answers, emptyAnswer1766{status, slices.Clone(h), closeConn || e.swapped})
 	return true, nil
 }
 
@@ -567,12 +577,19 @@ func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		sw := c.StreamWriter()
 		done := c.Detach()
+		rec.swapped = true // what Detach's hook does to the adapter's gate
+		c.statusCode = 500
 		if err := sw.Close(); err != nil {
 			t.Fatal(err)
 		}
 		done()
 		if len(rec.answers) != 1 || !rec.answers[0].closeConn {
 			t.Errorf("answers %+v, want one with closeConn", rec.answers)
+		}
+		// The goroutine of a detached request does not write the Context's status
+		// field: the handler goroutine's middleware read it after Next.
+		if c.statusCode != 500 {
+			t.Errorf("a detached Close wrote c.statusCode = %d", c.statusCode)
 		}
 	})
 	t.Run("done answers a response that never began", func(t *testing.T) {
@@ -622,6 +639,233 @@ func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
 		done()
 		if len(rec.answers) != 0 {
 			t.Errorf("done answered a request that took no StreamWriter: %+v", rec.answers)
+		}
+	})
+}
+
+// The common Close, a response that began (an SSE stream, a chunked body), asks the
+// writer one cheap question and builds nothing: no answer, no header list (the
+// handler's headers are not read), no status write.
+func TestStreamWriterCloseOfABegunResponseBuildsNoAnswer1766(t *testing.T) {
+	c, rec := newEmptyCloser1766(t, "GET")
+	c.SetHeader("x-mw", "1")
+	c.statusCode = 500
+	sw := c.StreamWriter()
+	if err := sw.WriteHeader(200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rec.pendingCalls != 1 || rec.answerCalls != 0 || len(rec.answers) != 0 {
+		t.Errorf("AnswerPending asked %d times and AnswerEmptyOnClose %d (answers %v), want 1 and 0", rec.pendingCalls, rec.answerCalls, rec.answers)
+	}
+	if c.statusCode != 500 {
+		t.Errorf("a Close of a begun response wrote c.statusCode = %d", c.statusCode)
+	}
+	// A writer that is not the native HTTP/1 one is not even asked.
+	c2, rec2 := newCloser1766(t)
+	if err := c2.StreamWriter().Close(); err != nil || !slices.Equal(rec2.streamed, []string{"Close"}) {
+		t.Errorf("Close = %v, engine %v", err, rec2.streamed)
+	}
+}
+
+// A second done() (a misuse, which panics at the close of the channel) writes no
+// answer, and neither does a done() that comes after the Context was released
+// (and may belong to another request by then): the answer goes into this
+// request's connection or nowhere.
+func TestStreamWriterDoneAnswersOnlyOnce1766(t *testing.T) {
+	t.Run("a second done", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		_ = c.StreamWriter()
+		done := c.Detach()
+		done()
+		if len(rec.answers) != 1 {
+			t.Fatalf("the first done answered %d times, want 1", len(rec.answers))
+		}
+		func() {
+			defer func() { _ = recover() }() // close of closed channel: the existing misuse
+			done()
+		}()
+		if len(rec.answers) != 1 {
+			t.Errorf("a second done answered again: %+v", rec.answers)
+		}
+	})
+	t.Run("a done after the release", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		_ = c.StreamWriter()
+		done := c.Detach()
+		releaseContext(c) // the Context is back in the pool (or taken by another request)
+		done()
+		if len(rec.answers) != 0 {
+			t.Errorf("a done after the release answered: %+v", rec.answers)
+		}
+	})
+}
+
+// The handler's return answers a native HTTP/1 response that has not begun on the
+// wire, whatever the writer was used for: a Flush with nothing begun is the case
+// (a handler that flushes to send headers early and then returns without any).
+// HandleStream is driven with a writer that answers like the adapter. The
+// documented rule for an error after a use stands: the error is not written, the
+// empty 200 is the response.
+func TestHandlerReturnAnswersAWriterThatSentNothing1766(t *testing.T) {
+	cases := []struct {
+		name    string
+		handler HandlerFunc
+		answers int
+		resp    string // WriteResponse calls
+		stream  string // streamed calls
+	}{
+		{"flush then return", func(c *Context) error {
+			sw := c.StreamWriter()
+			_ = sw.Flush()
+			return nil
+		}, 1, "", "Flush"},
+		{"flush then error", func(c *Context) error {
+			sw := c.StreamWriter()
+			_ = sw.Flush()
+			return errors.New("after a flush")
+		}, 1, "", "Flush"},
+		{"taken and returned (the unused writer is reclaimed: the handler-return answer as before)", func(c *Context) error {
+			_ = c.StreamWriter()
+			return nil
+		}, 0, "200 ", ""},
+		{"head sent then return", func(c *Context) error {
+			sw := c.StreamWriter()
+			_ = sw.WriteHeader(200, nil)
+			_ = sw.Flush()
+			return nil
+		}, 0, "", "WriteHeader 200|Flush"},
+		{"closed (answered at Close)", func(c *Context) error {
+			sw := c.StreamWriter()
+			_ = sw.Close()
+			return nil
+		}, 1, "", ""},
+		{"written whole then taken", func(c *Context) error {
+			_ = c.String(200, "whole")
+			sw := c.StreamWriter()
+			_ = sw.Flush()
+			return nil
+		}, 0, "200 whole", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Config{})
+			s.GET("/x", tc.handler)
+			adapter := &routerAdapter{server: s}
+			st := stream.NewStream(1)
+			defer st.Release()
+			st.Headers = [][2]string{{":method", "GET"}, {":path", "/x"}, {":scheme", "http"}, {":authority", "localhost"}}
+			rw := &emptyCloser1766{}
+			st.ResponseWriter = rw
+			if err := adapter.HandleStream(context.Background(), st); err != nil {
+				t.Fatalf("HandleStream: %v", err)
+			}
+			if len(rw.answers) != tc.answers || strings.Join(rw.responses, "|") != tc.resp || strings.Join(rw.streamed, "|") != tc.stream {
+				t.Errorf("answers %d, responses %q, streamed %q; want %d, %q, %q", len(rw.answers), strings.Join(rw.responses, "|"), strings.Join(rw.streamed, "|"), tc.answers, tc.resp, tc.stream)
+			}
+			if tc.answers == 1 && len(rw.answers) == 1 && (rw.answers[0].status != 200 || rw.answers[0].closeConn) {
+				t.Errorf("the answer is %+v, want an empty 200 on a keep-alive connection", rw.answers[0])
+			}
+		})
+	}
+}
+
+// A writer taken after a response that was written whole is born closed (the
+// response is over): WriteHeader is ErrStreamEnded, Write (len, nil) and counted,
+// Flush and Close nil, and nothing reaches the engine. A second take on a request
+// whose first take found nothing written is not this.
+func TestStreamWriterTakenAfterAWholeResponseIsClosed1766(t *testing.T) {
+	c, rec := newCloser1766(t)
+	if err := c.String(200, "whole"); err != nil {
+		t.Fatal(err)
+	}
+	sw := c.StreamWriter()
+	if sw == nil || sw.refused.Load() != errClosed {
+		t.Fatalf("the writer taken after a whole response holds %v, want errClosed", sw.refused.Load())
+	}
+	if err := sw.WriteHeader(200, nil); !errors.Is(err, ErrStreamEnded) {
+		t.Errorf("WriteHeader = %v, want ErrStreamEnded", err)
+	}
+	if n, err := sw.Write([]byte("y")); n != 1 || err != nil || sw.BytesWritten() != 1 {
+		t.Errorf("Write = (%d, %v), BytesWritten %d, want (1, nil) and 1", n, err, sw.BytesWritten())
+	}
+	if err := sw.Flush(); err != nil {
+		t.Errorf("Flush = %v", err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Errorf("Close = %v", err)
+	}
+	if len(rec.streamed) != 0 {
+		t.Errorf("the engine saw %v after a whole response", rec.streamed)
+	}
+	c.endStreamWriters()
+	if err := sw.Close(); !errors.Is(err, ErrStreamEnded) {
+		t.Errorf("Close after the handler returned = %v, want ErrStreamEnded", err)
+	}
+
+	// Not that: two takes of a request that wrote nothing before them.
+	c2, rec2 := newCloser1766(t)
+	a, b := c2.StreamWriter(), c2.StreamWriter()
+	if a.refused.Load() != nil || b.refused.Load() != nil {
+		t.Errorf("writers of a request that wrote nothing before the take are closed: %v %v", a.refused.Load(), b.refused.Load())
+	}
+	_ = rec2
+}
+
+// A take on a DETACHED Context after the stream's use has ended (HTTP/2: the
+// handler returned) and before done: while the request's writers are closed the
+// new one answers as they do (Write nil); when none was closed it is the ended
+// writer it always was; after the request ends (done) it is ended like the others.
+func TestStreamWriterTakeAfterTheUseEndedOnADetachedContext1766(t *testing.T) {
+	newDetached := func(t *testing.T) (*Context, *useStreamer, *StreamWriter, func()) {
+		t.Helper()
+		s, _ := newTestStream("GET", "/")
+		t.Cleanup(s.Release)
+		u := &useStreamer{}
+		s.ResponseWriter = u
+		c := acquireContext(s)
+		t.Cleanup(func() { releaseContext(c) })
+		sw := c.StreamWriter()
+		t.Cleanup(c.Detach())
+		return c, u, sw, func() { s.EndUse() }
+	}
+	t.Run("after a Close", func(t *testing.T) {
+		c, u, sw, endUse := newDetached(t)
+		if err := sw.WriteHeader(200, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		endUse() // the handler returned
+		sw2 := c.StreamWriter()
+		if sw2 == nil || sw2 == sw || sw2.refused.Load() != errClosed {
+			t.Fatalf("the take after the Close holds %v (same writer: %v), want a writer of its own that is closed", sw2.refused.Load(), sw2 == sw)
+		}
+		if n, err := sw2.Write([]byte("x")); n != 1 || err != nil {
+			t.Errorf("Write on the take after the Close = (%d, %v), want (1, nil)", n, err)
+		}
+		if err := sw2.WriteHeader(200, nil); !errors.Is(err, ErrStreamEnded) {
+			t.Errorf("WriteHeader = %v, want ErrStreamEnded", err)
+		}
+		if !slices.Equal(u.streamed, []string{"WriteHeader 200", "Close"}) {
+			t.Errorf("the engine saw %v", u.streamed)
+		}
+		c.endStreamWriters() // done: the request ends
+		for i, w := range []*StreamWriter{sw, sw2} {
+			if n, err := w.Write([]byte("x")); n != 0 || !errors.Is(err, ErrStreamEnded) {
+				t.Errorf("writer %d after done: Write = (%d, %v), want (0, ErrStreamEnded)", i+1, n, err)
+			}
+		}
+	})
+	t.Run("without a Close", func(t *testing.T) {
+		c, _, _, endUse := newDetached(t)
+		endUse()
+		sw2 := c.StreamWriter()
+		if n, err := sw2.Write([]byte("x")); n != 0 || !errors.Is(err, ErrStreamEnded) {
+			t.Errorf("Write = (%d, %v), want (0, ErrStreamEnded)", n, err)
 		}
 	})
 }

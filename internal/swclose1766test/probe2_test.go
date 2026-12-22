@@ -40,8 +40,101 @@ func register1766b(s *celeris.Server, rec *rec1766) {
 	register1766(s, rec)
 	s.GET("/det/:kind/:variant", detHandler1766(rec)).Async()
 	s.GET("/err/:mode/:kind", errHandler1766(rec)).Async()
+	s.GET("/fl/:kind", flushHandler1766(rec)).Async()
+	s.GET("/whole/:kind", wholeHandler1766(rec)).Async()
+	s.GET("/dtake", detTakeHandler1766(rec)).Async()
 	s.GET("/cmp/:kind", cmpHandler1766(rec)).Async()
 	s.HEAD("/cmp/:kind", cmpHandler1766(rec)).Async()
+}
+
+// flushHandler1766: a writer taken and used only in ways that put nothing on the
+// wire (a Flush), then the handler returns, with no error ("flush") or with one
+// ("flusherr"; the documented rule is that once the writer was used the error is
+// not written: the response is the empty 200).
+func flushHandler1766(rec *rec1766) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		var res result1766
+		defer func() { rec.results <- res }()
+		sw := c.StreamWriter()
+		if sw == nil {
+			res.fatal = "StreamWriter() returned nil"
+			return nil
+		}
+		res.calls = append(res.calls, callRes1766{name: "Flush", err: sw.Flush()})
+		if c.Param("kind") == "flusherr" {
+			return errors.New("after a flush")
+		}
+		return nil
+	}
+}
+
+// wholeHandler1766: a response written whole (c.String), then a StreamWriter taken
+// and used: it is born closed, so the response stays the one "x".
+func wholeHandler1766(rec *rec1766) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		var res result1766
+		defer func() { rec.results <- res }()
+		if err := c.String(200, "x"); err != nil {
+			res.fatal = "String: " + err.Error()
+			return nil
+		}
+		sw := c.StreamWriter()
+		if sw == nil {
+			res.fatal = "StreamWriter() returned nil"
+			return nil
+		}
+		res.calls = lateCalls1766(c, sw, c.Param("kind"))
+		return nil
+	}
+}
+
+// detTakeHandler1766: a detached Context whose writer was closed, and a take after
+// the handler returned (HTTP/2: the stream's use has ended) and before done.
+func detTakeHandler1766(rec *rec1766) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		var res result1766
+		sw := c.StreamWriter()
+		if sw == nil {
+			res.fatal = "StreamWriter() returned nil"
+			rec.results <- res
+			return nil
+		}
+		done := c.Detach()
+		ctx := c.Context()
+		res.calls = append(res.calls, callRes1766{name: "Close", err: sw.Close()})
+		returned := make(chan struct{})
+		go func() {
+			<-returned
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+				res.fatal = "the request's context did not end after the handler returned"
+			}
+			sw2 := c.StreamWriter()
+			if sw2 == nil {
+				res.fatal = "StreamWriter() after the return returned nil"
+				done()
+				rec.results <- res
+				return
+			}
+			// Before done: the request's writers are closed, so is this one.
+			res.calls = append(res.calls, write1766(sw2, "take Write before done", []byte("x")))
+			res.calls = append(res.calls, callRes1766{name: "take WriteHeader before done", err: sw2.WriteHeader(200, headers1766), ended: true})
+			done()
+			// After done the request ends (the Context is released by a goroutine of its
+			// own): the same writer, then, is an ended request's.
+			var last error
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+				if _, last = sw2.Write([]byte("x")); last != nil {
+					break
+				}
+			}
+			res.calls = append(res.calls, callRes1766{name: "take Write after done", err: last})
+			rec.results <- res
+		}()
+		defer close(returned)
+		return nil
+	}
 }
 
 // cmpHandler1766: the Close answer compared with the handler-return answer.
@@ -284,7 +377,7 @@ func runH1Answer(t *testing.T, srv *server1766, path string, status int, body st
 // status, DATA that adds up to body, END_STREAM once and on the last frame, no
 // RST_STREAM. With an empty body and END_STREAM on the HEADERS (an empty answer)
 // there is no DATA at all.
-func checkH2Answer(t *testing.T, id uint32, fs []frame1766, status, body string) {
+func checkH2Answer(t *testing.T, id uint32, fs []frame1766, status, body string, loose ...bool) {
 	t.Helper()
 	var heads, ends, rsts, other int
 	var got []byte
@@ -319,14 +412,14 @@ func checkH2Answer(t *testing.T, id uint32, fs []frame1766, status, body string)
 	if ends != 1 || endAt != len(fs)-1 || rsts != 0 || other != 0 {
 		t.Errorf("stream %d: want END_STREAM once and last, no RST_STREAM, no other frame; got %d END_STREAM (first at %d of %d), %d RST_STREAM, %d other: %s", id, ends, endAt, len(fs), rsts, other, describe1766(fs))
 	}
-	if body == "" && status == "200" && len(fs) != 1 {
+	if body == "" && status == "200" && len(fs) != 1 && len(loose) == 0 {
 		t.Errorf("stream %d: an empty answer is one HEADERS frame with END_STREAM: %s", id, describe1766(fs))
 	}
 }
 
 // runH2Answer is the h2c cell that asserts one stream's answer, then the control
 // on stream 3.
-func runH2Answer(t *testing.T, srv *server1766, path string, status int, body string) result1766 {
+func runH2Answer(t *testing.T, srv *server1766, path string, status int, body string, loose ...bool) result1766 {
 	t.Helper()
 	srv.rec.drain()
 	c := dialH2(t, srv.addr)
@@ -339,7 +432,7 @@ func runH2Answer(t *testing.T, srv *server1766, path string, status int, body st
 	if !c.settle(3) {
 		t.Errorf("the control stream did not end: stream 3 %s", describe1766(c.stream(3)))
 	}
-	checkH2Answer(t, 1, c.stream(1), strconv.Itoa(status), body)
+	checkH2Answer(t, 1, c.stream(1), strconv.Itoa(status), body, loose...)
 	checkH2Whole(t, 3, c.stream(3), markNext1766)
 	if s := c.connIssues(); s != "" {
 		t.Errorf("connection: %s", s)
@@ -552,15 +645,101 @@ func TestStreamWriterCloseAnswerParity1766(t *testing.T) {
 				checkH1Next(t, c)
 			})
 			t.Run("h2/written-then-close", func(t *testing.T) {
-				srv.rec.drain()
-				c := dialH2(t, srv.addr)
-				c.get(1, "/cmp/written")
-				if _, ok := srv.rec.wait(); !ok {
-					t.Fatal("the handler did not finish")
+				// A Close on a stream that is not a streamed response sends nothing
+				// (it was a second END_STREAM DATA behind the response's own): the
+				// one response, then the next request's.
+				res := runH2Answer(t, srv, "/cmp/written", 200, "x")
+				checkCloseReturns1766(t, res, 1)
+			})
+		})
+	}
+}
+
+// TestStreamWriterFlushOnly1766: a writer taken and only Flushed (nothing began on
+// the wire), then the handler returns: the client gets the empty 200 and the next
+// request on the connection is served (on the native engines the handler-return
+// answer used to be skipped because Flush marked the writer used, and the client
+// waited). With an error returned after the Flush the documented rule stands: the
+// writer was used, the error is not written, the response is the empty 200.
+func TestStreamWriterFlushOnly1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			for _, kind := range []string{"flush", "flusherr"} {
+				t.Run("h1/"+kind, func(t *testing.T) {
+					// std: net/http's own Flush puts the head on the wire (chunked or
+					// not), so the answer is an empty 200 of its own framing there.
+					res := runH1Answer(t, srv, "/fl/"+kind, 200, "", srv.native())
+					if len(res.calls) != 1 || res.calls[0].err != nil {
+						t.Errorf("Flush returned %s, want nil", callsString1766(res))
+					}
+				})
+				t.Run("h2/"+kind, func(t *testing.T) {
+					var loose []bool
+					if !srv.native() {
+						loose = []bool{true} // HEADERS, then an empty DATA with END_STREAM
+					}
+					res := runH2Answer(t, srv, "/fl/"+kind, 200, "", loose...)
+					if len(res.calls) != 1 || res.calls[0].err != nil {
+						t.Errorf("Flush returned %s, want nil", callsString1766(res))
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestStreamWriterTakenAfterAWholeResponse1766: a StreamWriter taken after a
+// response was written whole (c.String) is born closed: WriteHeader returns
+// ErrStreamEnded, Write (len, nil) counted, Flush and Close nil, and nothing of it
+// reaches the wire (on main a Write staged a chunk after the response and a
+// WriteHeader a second head on native HTTP/1, DATA and HEADERS after END_STREAM on
+// HTTP/2, bytes in net/http's body on std): the response is the one "x" and the
+// next request on the connection is answered normally.
+func TestStreamWriterTakenAfterAWholeResponse1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			for _, k := range []lateKind1766{{"write", 1, false}, {"header", 1, false}, {"flush", 1, false}, {"close", 1, false}, {"newwriter", 4, false}} {
+				t.Run("h1/"+k.name, func(t *testing.T) {
+					res := runH1Answer(t, srv, "/whole/"+k.name, 200, "x", false)
+					checkCalls1766(t, res, k.calls)
+				})
+				t.Run("h2/"+k.name, func(t *testing.T) {
+					res := runH2Answer(t, srv, "/whole/"+k.name, 200, "x")
+					checkCalls1766(t, res, k.calls)
+				})
+			}
+		})
+	}
+}
+
+// TestStreamWriterDetachedTake1766 (HTTP/2): a detached Context whose writer was
+// closed, the handler returns (the stream's use ends), and a new writer is taken
+// before done: it behaves as the closed one does (Write nil, WriteHeader
+// ErrStreamEnded) until the request ends; after done it is an ended request's
+// (ErrStreamEnded).
+func TestStreamWriterDetachedTake1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			t.Run("h2", func(t *testing.T) {
+				res := runH2Answer(t, srv, "/dtake", 200, "")
+				if res.fatal != "" || len(res.calls) != 4 {
+					t.Fatalf("recorded %s (fatal %q), want four calls", callsString1766(res), res.fatal)
 				}
-				c.get(3, "/next")
-				c.settle(3)
-				t.Logf("PROBE %s h2 a Close after a whole response: stream 1 %s (a second END_STREAM DATA is the h2 adapter's, not changed here)", cell.name, describe1766(c.stream(1)))
+				if res.calls[0].err != nil {
+					t.Errorf("Close = %v, want nil", res.calls[0].err)
+				}
+				if w := res.calls[1]; w.err != nil || w.n != 1 || w.delta != 1 {
+					t.Errorf("Write on the take before done = (%d, %v), +%d, want (1, nil), +1", w.n, w.err, w.delta)
+				}
+				if !errors.Is(res.calls[2].err, celeris.ErrStreamEnded) {
+					t.Errorf("WriteHeader on the take before done = %v, want ErrStreamEnded", res.calls[2].err)
+				}
+				if !errors.Is(res.calls[3].err, celeris.ErrStreamEnded) {
+					t.Errorf("Write on the take after done = %v, want ErrStreamEnded", res.calls[3].err)
+				}
 			})
 		})
 	}

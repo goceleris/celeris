@@ -952,8 +952,13 @@ func (c *Context) resetExtended() {
 	c.buffered = false
 	// After the onRelease hooks (they run first, in reset), which may
 	// still end a stream through its writer.
-	c.endStreamWriters()
-	c.streamWriter.Store(nil)
+	// One load, and the locked store only for a request that took a writer
+	// (celeris#1766: the field is atomic since Close walks it from its own
+	// goroutine): a request that never streamed pays the load and no store.
+	if c.streamWriter.Load() != nil {
+		c.endStreamWriters()
+		c.streamWriter.Store(nil)
+	}
 	c.streamTakenOnly = false
 	c.streamUsed.Store(false)
 	c.detached = false

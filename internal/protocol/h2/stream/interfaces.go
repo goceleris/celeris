@@ -309,18 +309,29 @@ type DrainStreamer interface {
 	WaitDrainUse(ctx context.Context, stream *Stream, gen uint64, maxUnsent int) error
 }
 
-// EmptyAnswerCloser is a Streamer that answers a Close made before any
-// WriteHeader with the empty answer the caller built (celeris#1766): the native
-// HTTP/1 writer. AnswerEmptyOnClose writes the answer (status, headers, no body)
-// as the response and marks the response ended, and reports true; it reports
-// false, writing nothing, when the response has begun (WriteHeader was called),
-// so that the caller closes it the ordinary way. closeConn says that the answer
-// is the last one the connection serves (a detached connection is single-response
-// by contract): it carries Connection: close. The error is the writer's
-// refusal of the bytes (the 64 MiB limit, a connection the engine has closed). It
-// is cold: called once, by StreamWriter.Close, only for a response that began
-// with that Close.
+// EmptyAnswerCloser is a Streamer that can answer a response that never began
+// with the empty answer the caller built (celeris#1766): the native HTTP/1
+// writer. It is asked in three places, all cold: StreamWriter.Close (a Close
+// before any WriteHeader), the done function of a detached Context, and the
+// handler's return for a writer that was taken and used only in ways that put
+// nothing on the wire (a Flush).
+//
+// AnswerPending is the cheap question, asked first and on every such Close (a
+// response that began, the common case, ends it there): whether the response has
+// not begun (no WriteHeader, no answer yet), and whether the writer is on the
+// detached side of its connection. It reads the writer's own state and nothing
+// else. Only when it says pending does the caller build the answer.
+//
+// AnswerEmptyOnClose writes the answer (status, headers, no body) as the response
+// and marks the response ended, and reports true; it reports false, writing
+// nothing, when the response has begun, so that the caller closes it the ordinary
+// way. closeConn says that the answer is the last one the connection serves (a
+// detached connection is single-response by contract): it carries
+// Connection: close, and a writer that is on the detached side says so itself.
+// The error is the writer's refusal of the bytes (the 64 MiB limit, a connection
+// the engine has closed).
 type EmptyAnswerCloser interface {
 	Streamer
+	AnswerPending() (pending, detached bool)
 	AnswerEmptyOnClose(stream *Stream, status int, headers [][2]string, closeConn bool) (answered bool, err error)
 }

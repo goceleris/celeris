@@ -2017,8 +2017,20 @@ func (a *h1ResponseAdapter) countedClose() error {
 	return a.askWriteErr(0)
 }
 
+// AnswerPending implements stream.EmptyAnswerCloser: whether the response has not
+// begun (no WriteHeader and no answer), and whether the writer is on the
+// detached side of its connection (the stream gate has swapped: a detached
+// connection serves one response). The writer's own state, plain reads, nothing
+// built: it is what every Close of a native HTTP/1 StreamWriter asks first, and a
+// response that began (an SSE stream, a chunked body) ends the question there.
+func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
+	return !a.streamBegun, a.gate.Load()&gateSwapped != 0
+}
+
 // AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
-// answer to a Close made before any WriteHeader. The caller (StreamWriter.Close)
+// answer to a Close made before any WriteHeader, to the done of a detached
+// request that never began its response, and to the return of a handler that
+// took a writer and sent nothing. The caller (StreamWriter.Close)
 // builds it as handler.go's handler-return path does, for a handler that sent
 // nothing (status 200 and emptyAnswerHeaders: the handler's own headers, and a
 // content-length of 0, or the declared one for a HEAD), and this writes it through
@@ -2047,21 +2059,37 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 	if a.werr != nil {
 		return true, a.werr
 	}
-	// The size of the head is not known before it is built: ask with a bound
-	// that every empty answer is under.
-	if err := a.askWriteErr(emptyAnswerBound); err != nil {
+	// The head is asked for before it is staged, like any write: its size is bounded
+	// by the fixed part of an empty answer plus every header it carries (the
+	// handler's own headers are in it: a 300-byte one counts).
+	if err := a.askWriteErr(emptyAnswerBound(headers)); err != nil {
 		return true, err
 	}
-	if closeConn {
+	if closeConn || a.gate.Load()&gateSwapped != 0 {
+		// A detached connection serves one response: its answer says so.
 		a.keepAlive = false
 	}
 	_ = a.WriteResponse(nil, status, headers, nil)
 	return true, a.askWriteErr(0)
 }
 
-// emptyAnswerBound is an upper bound of the empty 200's size for askWriteErr
-// (status line, date, content-length, connection: close).
-const emptyAnswerBound = 128
+// emptyAnswerFixed is the fixed part of an empty answer's head, with room to
+// spare: status line, date, content-length, connection: close, the blank line.
+const emptyAnswerFixed = 128
+
+// emptyAnswerBound is an upper bound of the answer's size for askWriteErr: the
+// fixed part and, for every header the answer carries, its name, its value and
+// the ": " and CRLF around them. An upper bound, not the exact length (the head
+// is built by WriteResponse, which writes it whole): the query may refuse within
+// a header's size of the limit, never past it (celeris#884: a Close never stages
+// bytes it reports refused).
+func emptyAnswerBound(headers [][2]string) int {
+	n := emptyAnswerFixed
+	for _, h := range headers {
+		n += len(h[0]) + len(h[1]) + 4
+	}
+	return n
+}
 
 // NeedsEmptyAnswer marks this writer as the native HTTP/1 engines': they send
 // nothing for a handler that returns without answering, so the router answers
@@ -2264,7 +2292,7 @@ func (a *h2ResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 	if m := a.manager; m != nil {
 		return m.EndOutbound(s, gen, a.sendData)
 	}
-	if !s.GetHeadersSent() { // no HEADERS yet: the handler's return answers (celeris#1766)
+	if !s.Streamed() { // no HEADERS yet, or a whole response: nothing to end (celeris#1766)
 		return nil
 	}
 	a.sendData(s.ID, true, nil)
