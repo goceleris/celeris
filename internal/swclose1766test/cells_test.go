@@ -350,6 +350,8 @@ func checkCloseReturns1766(t *testing.T, res result1766, want int) {
 // with one Close and with two are compared: the Date header is dropped from the
 // bytes, the h2 frames are compared as type, flags and length). It does not
 // assert what a Close before the head puts on the wire, nor what it returns.
+var headersLen1766 = regexp.MustCompile(`HEADERS\[([^\]]*)\] len=[0-9]+`)
+
 func TestStreamWriterCloseTwice1766(t *testing.T) {
 	for _, cell := range cells1766(t) {
 		t.Run(cell.name, func(t *testing.T) {
@@ -369,6 +371,10 @@ func TestStreamWriterCloseTwice1766(t *testing.T) {
 				captureH2(t, srv, "/cb/1")
 				a, _, _, _ := captureH2(t, srv, "/cb/1")
 				b, _, _, _ := captureH2(t, srv, "/cb/2")
+				// The length of a HEADERS block is not compared: the first block of
+				// a connection can carry one more byte (a dynamic table size update
+				// when the client's SETTINGS were read first), at random.
+				a, b = headersLen1766.ReplaceAllString(a, "HEADERS[$1]"), headersLen1766.ReplaceAllString(b, "HEADERS[$1]")
 				if a != b {
 					t.Errorf("a second Close put more on stream 1.\none Close: %s\ntwo Closes: %s", a, b)
 				}
