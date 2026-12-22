@@ -365,6 +365,8 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				c.written = true
 			}
 		} else if c.streamTakenOnly {
+			// (Three loads and no call for a response that began and wrote bytes,
+			// the common streamed request: the writer's bytesWritten is not zero.)
 			// A writer was taken on an unwritten response and used only in ways
 			// that put nothing on the wire (a Flush: streamUsed is set, so the
 			// branch above does not take it): the native HTTP/1 writer's own state
@@ -372,7 +374,9 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// answered like one the handler never touched (celeris#1766). A begun
 			// response is ended as before; a Close already answered (it holds a
 			// refusal).
-			c.answerUnbegunWriter()
+			if sw := c.streamWriter.Load(); sw != nil && sw.bytesWritten.Load() == 0 {
+				c.answerUnbegunWriter(sw)
+			}
 		}
 	}
 	return nil

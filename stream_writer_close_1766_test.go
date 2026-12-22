@@ -869,3 +869,113 @@ func TestStreamWriterTakeAfterTheUseEndedOnADetachedContext1766(t *testing.T) {
 		}
 	})
 }
+
+// The common Close of a response that began and wrote bytes (an SSE stream, a
+// chunked body) asks the writer nothing: bytesWritten is not zero, so there is no
+// AnswerPending, no answer, no header list; the writer is closed, and the done of
+// a detached request with such a writer asks nothing either.
+func TestStreamWriterCloseOfAWrittenResponseAsksNothing1766(t *testing.T) {
+	c, rec := newEmptyCloser1766(t, "GET")
+	c.SetHeader("x-mw", "1")
+	sw := c.StreamWriter()
+	if err := sw.WriteHeader(200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sw.Write([]byte("part")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rec.pendingCalls != 0 || rec.answerCalls != 0 {
+		t.Errorf("a Close of a written response asked AnswerPending %d times and AnswerEmptyOnClose %d, want 0 and 0", rec.pendingCalls, rec.answerCalls)
+	}
+	if sw.refused.Load() != errClosed {
+		t.Errorf("the writer holds %v after Close, want errClosed", sw.refused.Load())
+	}
+	if !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Write part", "Close"}) {
+		t.Errorf("the engine saw %v", rec.streamed)
+	}
+	// The done of a detached request whose writer wrote bytes.
+	c2, rec2 := newEmptyCloser1766(t, "GET")
+	sw2 := c2.StreamWriter()
+	done := c2.Detach()
+	if err := sw2.WriteHeader(200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sw2.Write([]byte("part")); err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if rec2.pendingCalls != 0 || len(rec2.answers) != 0 {
+		t.Errorf("the done of a written response asked %d times and answered %v, want nothing", rec2.pendingCalls, rec2.answers)
+	}
+}
+
+// A Close of a response that began, with two writers on the request, refuses the
+// other one (the chain walk): the single-writer fast path and the walk give the
+// same state, either order, a stale writer outside the chain refuses nothing.
+func TestStreamWriterCloseOfABegunResponseWithTwoWriters1766(t *testing.T) {
+	for _, closeOlder := range []bool{false, true} {
+		t.Run(map[bool]string{false: "newer closes", true: "older closes"}[closeOlder], func(t *testing.T) {
+			c, rec := newEmptyCloser1766(t, "GET")
+			older := c.StreamWriter()
+			newer := c.StreamWriter()
+			if older == newer || newer.prev != older {
+				t.Fatal("want two writers linked")
+			}
+			closer, other := newer, older
+			if closeOlder {
+				closer, other = older, newer
+			}
+			if err := closer.WriteHeader(200, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := closer.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			if err := closer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if closer.refused.Load() != errClosed || other.refused.Load() != errClosed {
+				t.Errorf("closer holds %v, the other writer %v, want errClosed for both", closer.refused.Load(), other.refused.Load())
+			}
+			if n, err := other.Write([]byte("late")); n != 4 || err != nil {
+				t.Errorf("Write on the other writer = (%d, %v), want (4, nil)", n, err)
+			}
+			if !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Write x", "Close"}) {
+				t.Errorf("the engine saw %v", rec.streamed)
+			}
+		})
+	}
+	t.Run("single writer equals the walk", func(t *testing.T) {
+		c, _ := newEmptyCloser1766(t, "GET")
+		only := c.StreamWriter()
+		if err := only.WriteHeader(200, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := only.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if only.refused.Load() != errClosed || c.streamWriter.Load() != only || only.prev != nil {
+			t.Errorf("single writer: refused %v, head %p, prev %p", only.refused.Load(), c.streamWriter.Load(), only.prev)
+		}
+		// A writer that already holds a refusal keeps it: no store over it.
+		boom := errors.New("before-send refusal")
+		c2, _ := newEmptyCloser1766(t, "GET")
+		w := c2.StreamWriter()
+		w.refused.Store(&boom)
+		c2.closeWriters(w)
+		if r := w.refused.Load(); r == nil || *r != boom {
+			t.Errorf("closeWriters replaced a refusal: %v", r)
+		}
+		// A stale writer outside the chain refuses nothing of the request's.
+		c3, _ := newEmptyCloser1766(t, "GET")
+		live := c3.StreamWriter()
+		stale := &StreamWriter{ctx: c3}
+		c3.closeWriters(stale)
+		if live.refused.Load() != nil {
+			t.Errorf("a stale writer's closeWriters refused the live one: %v", live.refused.Load())
+		}
+	})
+}

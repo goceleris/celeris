@@ -41,6 +41,7 @@ func register1766b(s *celeris.Server, rec *rec1766) {
 	s.GET("/det/:kind/:variant", detHandler1766(rec)).Async()
 	s.GET("/err/:mode/:kind", errHandler1766(rec)).Async()
 	s.GET("/fl/:kind", flushHandler1766(rec)).Async()
+	s.GET("/bare/:mode", bareHandler1766(rec)).Async()
 	s.GET("/whole/:kind", wholeHandler1766(rec)).Async()
 	s.GET("/dtake", detTakeHandler1766(rec)).Async()
 	s.GET("/cmp/:kind", cmpHandler1766(rec)).Async()
@@ -63,6 +64,27 @@ func flushHandler1766(rec *rec1766) celeris.HandlerFunc {
 		res.calls = append(res.calls, callRes1766{name: "Flush", err: sw.Flush()})
 		if c.Param("kind") == "flusherr" {
 			return errors.New("after a flush")
+		}
+		return nil
+	}
+}
+
+// bareHandler1766: a Write with no WriteHeader (main's native HTTP/1 stages the
+// bare chunk and leaves the response not begun), then the handler returns
+// ("return") or closes the writer first ("close").
+func bareHandler1766(rec *rec1766) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		var res result1766
+		defer func() { rec.results <- res }()
+		sw := c.StreamWriter()
+		if sw == nil {
+			res.fatal = "StreamWriter() returned nil"
+			return nil
+		}
+		_, err := sw.Write([]byte("x"))
+		res.calls = append(res.calls, callRes1766{name: "Write", err: err})
+		if c.Param("mode") == "close" {
+			res.calls = append(res.calls, callRes1766{name: "Close", err: sw.Close()})
 		}
 		return nil
 	}
@@ -195,6 +217,10 @@ func detHandler1766(rec *rec1766) celeris.HandlerFunc {
 			switch kind {
 			case "close":
 				res.calls = append(res.calls, callRes1766{name: "Close", err: sw.Close()})
+			case "bare":
+				// A Write with no head: a bare chunk, and done() must add nothing.
+				_, err := sw.Write([]byte("x"))
+				res.calls = append(res.calls, callRes1766{name: "Write", err: err})
 			case "body":
 				// A response that begins: the done path must add nothing to it.
 				res.calls = append(res.calls, callRes1766{name: "WriteHeader", err: sw.WriteHeader(200, headers1766)})
@@ -459,9 +485,17 @@ func detachedReturns1766(t *testing.T, res result1766, kind, variant string, mod
 		want = 2
 	case "body":
 		want = 3
+	case "bare":
+		want = 2
 	}
 	if res.fatal != "" || len(res.calls) != want {
 		t.Errorf("recorded %d calls (fatal %q), want %d: %s", len(res.calls), res.fatal, want, callsString1766(res))
+		return
+	}
+	if kind == "bare" {
+		if res.calls[0].err != nil {
+			t.Errorf("Write returned %v, want nil", res.calls[0].err)
+		}
 		return
 	}
 	if kind == "body" {
@@ -493,11 +527,11 @@ func TestStreamWriterDetached1766(t *testing.T) {
 	for _, cell := range cells1766(t) {
 		t.Run(cell.name, func(t *testing.T) {
 			srv := startServer1766(t, cell, register1766b)
-			for _, kind := range []string{"close", "noclose", "body"} {
+			for _, kind := range []string{"close", "noclose", "body", "bare"} {
 				for _, variant := range []string{"after", "joined"} {
 					name := kind + "-" + variant
 					path := "/det/" + kind + "/" + variant
-					if kind == "body" && !srv.native() {
+					if (kind == "body" || kind == "bare") && !srv.native() {
 						continue // the control of the native HTTP/1 done path
 					}
 					t.Run("h1/"+name, func(t *testing.T) {
@@ -510,7 +544,7 @@ func TestStreamWriterDetached1766(t *testing.T) {
 						res := runH1Answer(t, srv, path, 200, "", true)
 						detachedReturns1766(t, res, kind, variant, modeStdH1)
 					})
-					if kind == "body" {
+					if kind == "body" || kind == "bare" {
 						continue
 					}
 					t.Run("h2/"+name, func(t *testing.T) {
@@ -540,6 +574,19 @@ func runDetachedH1Native(t *testing.T, srv *server1766, path, kind string) resul
 	srv.rec.drain()
 	c := dialH1(t, srv.addr)
 	c.send(path)
+	if kind == "bare" {
+		// A Write with no head, then done(): main's wire, the bare chunk alone: no
+		// empty 200 behind it, no last chunk.
+		raw, _, _, _, rerr := readBounded1766(c, 700*time.Millisecond)
+		if string(raw) != "1\r\nx\r\n" {
+			t.Errorf("the wire is %q (read ended with %v), want the bare chunk alone", raw, rerr)
+		}
+		res, ok := srv.rec.wait()
+		if !ok {
+			t.Error("the goroutine did not finish")
+		}
+		return res
+	}
 	if kind == "body" {
 		raw, _, _, _, rerr := readBounded1766(c, 700*time.Millisecond)
 		got := string(raw)
@@ -781,6 +828,90 @@ func TestStreamWriterErrorReturn1766(t *testing.T) {
 					})
 				}
 			}
+		})
+	}
+}
+
+// TestStreamWriterBareChunk1766 (native HTTP/1): a Write with no WriteHeader stages a
+// bare chunk and leaves the response not begun. Nothing of the answer path may be
+// added behind a byte of the response: the handler-return answer, the Close answer
+// and done() all see the writer's staged bytes and stay out, so the wire is main's:
+// the chunk alone on return, the chunk and the last chunk after a Close (the
+// detached done() case is in TestStreamWriterDetached1766 as the "bare" kind). On
+// the other engines the response is net/http's or the h2 processor's own.
+func TestStreamWriterBareChunk1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			for _, tc := range []struct{ mode, want string }{{"return", "1\r\nx\r\n"}, {"close", "1\r\nx\r\n0\r\n\r\n"}} {
+				t.Run("h1/"+tc.mode, func(t *testing.T) {
+					if !srv.native() {
+						t.Logf("std: net/http answers for the handler; not compared")
+						return
+					}
+					srv.rec.drain()
+					c := dialH1(t, srv.addr)
+					c.send("/bare/" + tc.mode)
+					raw, _, _, _, rerr := readBounded1766(c, 700*time.Millisecond)
+					if string(raw) != tc.want {
+						t.Errorf("the wire is %q (read ended with %v), want %q (main's)", raw, rerr, tc.want)
+					}
+					if _, ok := srv.rec.wait(); !ok {
+						t.Error("the handler did not finish")
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestStreamWriterNoStaleCountOnAKeepAliveConnection1766 (native HTTP/1): the byte
+// count the adapter keeps of a response is that response's: after a response that
+// began and wrote bytes, the next request on the same connection is answered like
+// any other (a Flush-only writer gets the empty 200; a whole response followed by
+// a Close gets nothing more).
+func TestStreamWriterNoStaleCountOnAKeepAliveConnection1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			t.Run("h1/flush-only after a streamed response", func(t *testing.T) {
+				srv.rec.drain()
+				c := dialH1(t, srv.addr)
+				c.send("/ctl/unclosed")
+				r := c.readResponse()
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				checkH1First(t, srv, r)
+				c.send("/fl/flush")
+				r2 := c.readResponse()
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				if r2.err != nil || r2.status != 200 || len(r2.body) != 0 {
+					t.Errorf("the Flush-only answer on the same connection is %d %q (%v), want an empty 200", r2.status, r2.body, r2.err)
+				}
+				checkH1Next(t, c)
+			})
+			t.Run("h1/whole response then Close after a streamed response", func(t *testing.T) {
+				srv.rec.drain()
+				c := dialH1(t, srv.addr)
+				c.send("/ctl/closed")
+				r := c.readResponse()
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				checkH1First(t, srv, r)
+				c.send("/cmp/written")
+				r2 := c.readResponse()
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				if r2.err != nil || r2.status != 200 || string(r2.body) != "x" {
+					t.Errorf("the whole response on the same connection is %d %q (%v), want 200 x", r2.status, r2.body, r2.err)
+				}
+				checkH1Next(t, c)
+			})
 		})
 	}
 }

@@ -1513,8 +1513,16 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 	return nil
 }
 
-// The stream gate: what makes "take the StreamWriter, start a goroutine that
-// writes, then Detach" safe on the native HTTP/1 engines.
+// The stream gate: what lets a call on the StreamWriter that is inside WriteHeader,
+// Write or Close while Context.Detach swaps the adapter finish on one side or the
+// other, never both. The supported order on the native HTTP/1 engines is the one
+// the StreamWriter godoc gives: call Detach BEFORE starting a goroutine that uses
+// the StreamWriter. The order "take the writer, start a goroutine, then Detach" is
+// the std engine's (Detach waits for the goroutine there); on the native engines
+// it is not supported, and the gate only keeps it from corrupting the connection's
+// buffer (the #1577 rigs and TestDetachAfterTakingTheWriterWhileAWriteIsParked run
+// it on purpose). Nothing built on the gate (the answer to a Close, the done answer)
+// is promised for it.
 //
 // Context.Detach swaps four things on the adapter (switchStream): the write hook,
 // the write-error query, the chunk scratch and the flag that shrinks it. A
@@ -1959,12 +1967,12 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 	// response that another path wrote whole has nothing to end. Not a bare last
 	// chunk, which a client reads as the start of the next response
 	// (celeris#1766).
-	if !a.streamBegun {
+	if !a.streamBegun && a.streamWritten == 0 {
 		return a.werr
 	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
-	if a.headResponse() || !a.streamOpen {
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
 		return nil
 	}
 	a.streamOpen = false
@@ -1979,6 +1987,9 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 		return err
 	}
 	a.write(last)
+	if !a.streamBegun {
+		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
+	}
 	return a.askWriteErr(0)
 }
 
@@ -1994,12 +2005,12 @@ func (a *h1ResponseAdapter) countedClose() error {
 	// response that another path wrote whole has nothing to end. Not a bare last
 	// chunk, which a client reads as the start of the next response
 	// (celeris#1766).
-	if !a.streamBegun {
+	if !a.streamBegun && a.streamWritten == 0 {
 		return a.werr
 	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
-	if a.headResponse() || !a.streamOpen {
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
 		return nil
 	}
 	a.streamOpen = false
@@ -2014,6 +2025,9 @@ func (a *h1ResponseAdapter) countedClose() error {
 		return err
 	}
 	a.write(last)
+	if !a.streamBegun {
+		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
+	}
 	return a.askWriteErr(0)
 }
 
@@ -2024,7 +2038,13 @@ func (a *h1ResponseAdapter) countedClose() error {
 // built: it is what every Close of a native HTTP/1 StreamWriter asks first, and a
 // response that began (an SSE stream, a chunked body) ends the question there.
 func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
-	return !a.streamBegun, a.gate.Load()&gateSwapped != 0
+	// Not begun, and no byte of the response staged: a Write with no WriteHeader
+	// stages a bare chunk and leaves streamBegun false, and an answer behind it
+	// would be a second head in the middle of a body (main's wire: the chunk alone,
+	// and the last chunk if the writer is closed). streamWritten is the body bytes
+	// the chunk path already counts; it is reset when a response ends (h1.go) and
+	// by every WriteHeader, so it is not another request's.
+	return !a.streamBegun && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
 }
 
 // AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
@@ -2050,7 +2070,7 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 			defer a.leaveStream()
 		}
 	}
-	if a.streamBegun {
+	if a.streamBegun || a.streamWritten != 0 {
 		return false, nil
 	}
 	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false

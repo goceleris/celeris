@@ -218,3 +218,35 @@ func TestH1AnswerPending1766(t *testing.T) {
 		t.Fatalf("the detached writer's answer %q has no connection: close", out)
 	}
 }
+
+// A Write with no WriteHeader stages a bare chunk and leaves the response not
+// begun (main's wire). Nothing may be appended behind it as an answer: AnswerPending
+// says no and AnswerEmptyOnClose writes nothing; a Close ends it with the last
+// chunk, as on main, and a second Close stages nothing; the count is reset when
+// the Close ends it, so it is not the next request's.
+func TestH1BareChunkIsNotAnsweredBehind1766(t *testing.T) {
+	var out []byte
+	a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
+	if err := a.Write(nil, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "1\r\nx\r\n" {
+		t.Fatalf("a Write with no head staged %q, want the bare chunk", out)
+	}
+	if p, _ := a.AnswerPending(); p {
+		t.Fatal("AnswerPending after a bare chunk = true, want false")
+	}
+	if done, err := a.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, false); done || err != nil || string(out) != "1\r\nx\r\n" {
+		t.Fatalf("AnswerEmptyOnClose = %v, %v, wire %q, want false, nil and the chunk alone", done, err, out)
+	}
+	if err := a.Close(nil); err != nil || string(out) != "1\r\nx\r\n0\r\n\r\n" {
+		t.Fatalf("Close = %v, wire %q, want the chunk and the last chunk (main's wire)", err, out)
+	}
+	n := len(out)
+	if err := a.Close(nil); err != nil || len(out) != n {
+		t.Fatalf("second Close = %v, staged %q more", err, out[n:])
+	}
+	if p, _ := a.AnswerPending(); !p {
+		t.Fatal("after the bare chunk's Close the count must be reset: AnswerPending = false")
+	}
+}

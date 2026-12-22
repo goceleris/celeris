@@ -2239,7 +2239,16 @@ func (c *Context) Detach() (done func()) {
 		// answered here (answerOnDone), before the snapshot, so that it records
 		// the 200 (in the snapshot: not in the Context's field, which the
 		// handler goroutine's middleware read).
-		answered := c.answerOnDone(ch)
+		// The cheap tests first: a detached request that took no writer (the
+		// WebSocket upgrade) pays one load and a branch, and one whose writer wrote
+		// bytes (an SSE stream) has begun and pays three. answerOnDone keeps the
+		// guards that make a second done, or one after the release, write nothing.
+		answered := false
+		if c.streamTakenOnly {
+			if sw := c.streamWriter.Load(); sw != nil && sw.bytesWritten.Load() == 0 {
+				answered = c.answerOnDone(ch)
+			}
+		}
 		// Snapshot status + elapsed BEFORE close so the metrics goroutine
 		// can read these without racing late writes from a handler that
 		// touches Context fields after calling done() (contract violation
@@ -2790,10 +2799,18 @@ func (sw *StreamWriter) Close() error {
 	var err error
 	if sw.use != nil {
 		err = sw.use.CloseUse(sw.stream, sw.gen)
-	} else if done, aerr := sw.ctx.answerEmpty(sw, false); done {
-		err = aerr
 	} else {
-		err = sw.streamer.Close(sw.stream)
+		// A writer that has written bytes has begun its response (the common Close:
+		// an SSE stream, a chunked body): one load and no question to the adapter.
+		// Only a writer with nothing written asks whether the response is still to
+		// be answered (celeris#1766).
+		done := false
+		if sw.bytesWritten.Load() == 0 {
+			done, err = sw.ctx.answerEmpty(sw, false)
+		}
+		if !done {
+			err = sw.streamer.Close(sw.stream)
+		}
 	}
 	if err == nil {
 		// Only a Close that succeeded ends the response for the calls after it.
@@ -2816,14 +2833,24 @@ func (sw *StreamWriter) Close() error {
 //
 //go:noinline
 func (c *Context) closeWriters(sw *StreamWriter) {
-	sw.refused.CompareAndSwap(nil, errClosed)
+	// A load first: the locked store only for a writer that holds nothing yet.
+	if sw.refused.Load() == nil {
+		sw.refused.CompareAndSwap(nil, errClosed)
+	}
 	head := c.streamWriter.Load()
+	if head == sw && sw.prev == nil {
+		// The request's only writer (nearly every streamed response): sw is the
+		// chain, nothing to walk and nothing else to refuse.
+		return
+	}
 	for w := head; w != nil; w = w.prev {
 		if w != sw {
 			continue
 		}
 		for o := head; o != nil; o = o.prev {
-			o.refused.CompareAndSwap(nil, errClosed)
+			if o.refused.Load() == nil {
+				o.refused.CompareAndSwap(nil, errClosed)
+			}
 		}
 		return
 	}
@@ -2920,13 +2947,11 @@ func (c *Context) answerOnDone(ch chan struct{}) bool {
 // only for a Context whose writer was taken on an unwritten response.
 //
 //go:noinline
-func (c *Context) answerUnbegunWriter() {
-	if c.hijacked {
+func (c *Context) answerUnbegunWriter(sw *StreamWriter) {
+	if c.hijacked || sw.refused.Load() != nil {
 		return
 	}
-	if sw := c.streamWriter.Load(); sw != nil && sw.refused.Load() == nil {
-		_, _ = c.answerEmpty(sw, false)
-	}
+	_, _ = c.answerEmpty(sw, false)
 }
 
 // chainClosed reports whether a writer in the chain that ends at sw holds
@@ -3002,7 +3027,8 @@ func chainClosed(sw *StreamWriter) bool {
 // written. A Context that was detached before the handler returned is the
 // goroutine's to end: nothing is sent at the handler's return.
 // On epoll, io_uring and Adaptive over HTTP/1.1, done answers a detached request
-// whose StreamWriter has sent nothing with an empty 200 and Connection: close.
+// that has sent nothing with an empty 200 and Connection: close. A response that
+// was refused, hijacked or already written is left as it is.
 func (c *Context) StreamWriter() *StreamWriter {
 	if keptContextCheck {
 		c.panicIfKept("StreamWriter")
