@@ -37,8 +37,10 @@ import (
 //     interval with fewer than minRevertFaults faults reads rate 0, so one
 //     stray accept error does not revert an engine (celeris#886 item 29).
 //
-// The oscillation lock (3 switches in 5 min → 5 min lock) and the post-switch
-// cooldown bound any residual thrash and hold io_uring after the fast snap.
+// The oscillation lock (3 switches in 5 min) refuses down switches for at
+// least 5 min, and up switches too when an error-rate revert set it. Except
+// after an error-rate revert, it does not hold epoll against a load that would
+// switch up outside the lock.
 //
 // The unit of every threshold below is connections per loop THE ACTIVE
 // SUB-ENGINE STARTED (EngineMetrics.Workers, telemetry.go), not per requested
@@ -102,6 +104,16 @@ type controllerState struct {
 	// cancelBlockLogged: the Warn that the switch back is held for want of an
 	// async-cancel answer has been written (once per controller).
 	cancelBlockLogged bool
+
+	// lastRecommendedFault says the last switch evaluate RECOMMENDED was the
+	// error-rate safety revert (true) and not a load-driven switch (false). It is
+	// written only by evaluate, where it recommends a switch, and cleared when
+	// the oscillation lock expires; the one reader is the lock check in evaluate:
+	// a lock that follows an error revert holds epoll too (no up switch back onto
+	// the engine that just erred), while a lock that follows a load-driven switch
+	// lets an up switch through. Last field, in the padding after the bool above,
+	// so no other field of the struct moves.
+	lastRecommendedFault bool
 }
 
 // resumeBackoff is how long evaluate recommends no switch after one was aborted
@@ -201,12 +213,29 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		return false
 	}
 
-	if c.state.locked && now.Before(c.state.lockUntil) {
-		return false
-	}
-	if c.state.locked && !now.Before(c.state.lockUntil) {
-		c.state.locked = false
-		c.logger.Info("oscillation lock expired")
+	if c.state.locked {
+		if now.Before(c.state.lockUntil) {
+			// Locked. On io_uring nothing is recommended: neither the load-driven
+			// switch back nor the error-rate revert, and this returns before
+			// Sample, as it always has. On epoll the only switch evaluate can
+			// recommend is the UP switch, and that one goes on through the
+			// cooldown and evaluateUp below, with the sustain count: the lock
+			// bounds the switches (an up taken here is recorded and re-arms the
+			// lock, so io_uring is then held for lockUntil) and a load that stays
+			// high does not wait out the lock on the slower engine. The one
+			// exception is a lock that follows an error-rate revert: epoll stays
+			// held, as before.
+			if c.activeEngine().Type() == engine.IOUring || c.state.lastRecommendedFault {
+				return false
+			}
+		} else {
+			c.state.locked = false
+			c.state.lastRecommendedFault = false
+			if lockPad98Keep == nil { // never true: only keeps lockPad98 in the binary (lockpad_98_linux.go)
+				lockPad98()
+			}
+			c.logger.Info("oscillation lock expired")
+		}
 	}
 
 	if !c.state.lastSwitch.IsZero() && now.Sub(c.state.lastSwitch) < c.cooldown {
@@ -249,6 +278,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.downTicks = 0
 			c.state.upTicks = 0
 			c.state.faultSwitch = true
+			c.state.lastRecommendedFault = true
 			c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
 			return true
 		}
@@ -277,13 +307,21 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.upTicks = 0
 			return false
 		}
-		return c.evaluateDown(snap, cpw)
+		if c.evaluateDown(snap, cpw) {
+			c.state.lastRecommendedFault = false
+			return true
+		}
+		return false
 	}
 	// epoll active.
 	if !c.connSwitchEnabled {
 		return false
 	}
-	return c.evaluateUp(snap, cpw)
+	if c.evaluateUp(snap, cpw) {
+		c.state.lastRecommendedFault = false
+		return true
+	}
+	return false
 }
 
 // evaluateUp runs while epoll is active and considers a switch UP to io_uring.
