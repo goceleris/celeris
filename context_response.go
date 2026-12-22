@@ -3186,12 +3186,22 @@ func endedStreamWriter(c *Context) *StreamWriter {
 // response. A writer a before-send function refused keeps its own error.
 func (c *Context) endStreamWriters() {
 	for sw := c.streamWriter; sw != nil; sw = sw.prev {
-		if !sw.refused.CompareAndSwap(nil, errStreamEnded) {
-			// A closed writer (errClosed) answers nil while the request lasts;
-			// once it has ended every call returns ErrStreamEnded, closed or
-			// not (the coordinator's ruling, celeris#1766). Only that value is
-			// replaced: a before-send refusal keeps its own error.
-			sw.refused.CompareAndSwap(errClosed, errStreamEnded)
+		// One load, then one CAS from the value that was read: a writer never
+		// closed (nil) or closed (errClosed) costs a single locked operation,
+		// as main's CAS did. A closed writer (errClosed) answers nil while the
+		// request lasts; once it has ended every call returns ErrStreamEnded,
+		// closed or not (the coordinator's ruling, celeris#1766). Only those
+		// two values are replaced: a before-send refusal keeps its own error.
+		// A failed CAS means another goroutine changed the value (a Close
+		// racing the end of the request): read it again.
+		for {
+			r := sw.refused.Load()
+			if r != nil && r != errClosed {
+				break
+			}
+			if sw.refused.CompareAndSwap(r, errStreamEnded) {
+				break
+			}
 		}
 	}
 }
