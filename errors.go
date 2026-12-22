@@ -56,6 +56,7 @@ var ErrDetached = errors.New("celeris: cannot write standard response on detache
 // detached or not; see [Context.Detach] and [Context.EngineSupportsAsyncDetach])
 // and called it afterwards. The call sends nothing: no byte reaches the
 // response, or the response of another request. Test for it with errors.Is.
+// [StreamWriter.WriteHeader] after [StreamWriter.Close] returns it too.
 var ErrStreamEnded = stream.ErrStreamEnded
 
 // ErrStreamRefused is what a [StreamWriter] write returns on an HTTP/1.1

@@ -198,7 +198,11 @@ type Context struct {
 	bufferDepth  int
 	buffered     bool
 	bytesWritten int
-	streamWriter *StreamWriter
+	// streamWriter is the latest StreamWriter taken on this request (its prev
+	// chain holds the earlier ones). Atomic: StreamWriter.Close walks the chain
+	// from its own goroutine to refuse the other writers of the request
+	// (celeris#1766); the store is on the take, once per streamed request.
+	streamWriter atomic.Pointer[StreamWriter]
 	// streamTakenOnly: StreamWriter was taken while nothing was written, so
 	// the response is marked written by the take alone. streamUsed: a
 	// StreamWriter taken on this request has been used (shared by all of
@@ -949,7 +953,7 @@ func (c *Context) resetExtended() {
 	// After the onRelease hooks (they run first, in reset), which may
 	// still end a stream through its writer.
 	c.endStreamWriters()
-	c.streamWriter = nil
+	c.streamWriter.Store(nil)
 	c.streamTakenOnly = false
 	c.streamUsed.Store(false)
 	c.detached = false

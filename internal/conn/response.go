@@ -1953,9 +1953,16 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedClose()
 	}
+	// A Close before any WriteHeader answers with the empty 200 that a handler
+	// which sends nothing gets (celeris#1766): not a bare last chunk, which a
+	// client reads as the start of the next response. HEAD included: its
+	// answer is the head alone.
+	if !a.streamBegun {
+		return a.closeBeforeHead()
+	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
-	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+	if a.headResponse() || !a.streamOpen {
 		return nil
 	}
 	a.streamOpen = false
@@ -1979,9 +1986,16 @@ func (a *h1ResponseAdapter) countedClose() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
+	// A Close before any WriteHeader answers with the empty 200 that a handler
+	// which sends nothing gets (celeris#1766): not a bare last chunk, which a
+	// client reads as the start of the next response. HEAD included: its
+	// answer is the head alone.
+	if !a.streamBegun {
+		return a.closeBeforeHead()
+	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
-	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+	if a.headResponse() || !a.streamOpen {
 		return nil
 	}
 	a.streamOpen = false
@@ -1998,6 +2012,37 @@ func (a *h1ResponseAdapter) countedClose() error {
 	a.write(last)
 	return a.askWriteErr(0)
 }
+
+// closeBeforeHead is Close of a response whose WriteHeader was never called:
+// it writes the empty answer a handler that sends nothing gets from
+// handleStream (status 200, content-length: 0; the headers the handler set are
+// not known to the adapter, so they are not in it: handler.go's emptyAnswerHeaders
+// has them), through WriteResponse, as h1.go's handler-return path does, and
+// marks the response ended: begun, with no body and no last chunk to send, so the
+// handler's return writes nothing more and a later Write, Flush or Close finds the
+// response ended (celeris#1766). A second Close finds streamBegun set and stages
+// nothing. The 64 MiB limit is asked for like any other write: a response that
+// would take the unsent bytes past it is not staged and Close reports it
+// refused.
+func (a *h1ResponseAdapter) closeBeforeHead() error {
+	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
+	a.streamInterim, a.streamBroken = false, false
+	a.streamDeclared, a.streamWritten = 0, 0
+	if a.werr != nil {
+		return a.werr
+	}
+	// The size of the head is not known before it is built: ask with a bound
+	// that every empty answer is under.
+	if err := a.askWriteErr(emptyAnswerBound); err != nil {
+		return err
+	}
+	_ = a.WriteResponse(nil, 200, [][2]string{{"content-length", "0"}}, nil)
+	return a.askWriteErr(0)
+}
+
+// emptyAnswerBound is an upper bound of the empty 200's size for askWriteErr
+// (status line, date, content-length, connection: close).
+const emptyAnswerBound = 128
 
 // NeedsEmptyAnswer marks this writer as the native HTTP/1 engines': they send
 // nothing for a handler that returns without answering, so the router answers
@@ -2199,6 +2244,9 @@ func (a *h2ResponseAdapter) Close(s *stream.Stream) error {
 func (a *h2ResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 	if m := a.manager; m != nil {
 		return m.EndOutbound(s, gen, a.sendData)
+	}
+	if !s.GetHeadersSent() { // no HEADERS yet: the handler's return answers (celeris#1766)
+		return nil
 	}
 	a.sendData(s.ID, true, nil)
 	return nil

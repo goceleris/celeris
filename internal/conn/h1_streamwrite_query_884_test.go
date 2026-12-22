@@ -191,7 +191,10 @@ func TestH1StreamCloseEdge884(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			staged := tc.staged
 			q := &fakeQuery884{staged: &staged, limit: 100}
-			a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+			// A response under way (its head was sent, the body is open): a Close with no
+			// WriteHeader before it answers with the empty 200 instead of the last chunk
+			// (celeris#1766), which TestH1CloseBeforeHead1766 covers.
+			a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q, streamBegun: true, streamOpen: true, streamDeclared: -1}
 			err := a.Close(nil)
 			if tc.ok {
 				if err != nil || staged != 100 {
