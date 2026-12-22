@@ -308,3 +308,19 @@ type DrainStreamer interface {
 	UnsentUse(stream *Stream, gen uint64) int
 	WaitDrainUse(ctx context.Context, stream *Stream, gen uint64, maxUnsent int) error
 }
+
+// EmptyAnswerCloser is a Streamer that answers a Close made before any
+// WriteHeader with the empty answer the caller built (celeris#1766): the native
+// HTTP/1 writer. AnswerEmptyOnClose writes the answer (status, headers, no body)
+// as the response and marks the response ended, and reports true; it reports
+// false, writing nothing, when the response has begun (WriteHeader was called),
+// so that the caller closes it the ordinary way. closeConn says that the answer
+// is the last one the connection serves (a detached connection is single-response
+// by contract): it carries Connection: close. The error is the writer's
+// refusal of the bytes (the 64 MiB limit, a connection the engine has closed). It
+// is cold: called once, by StreamWriter.Close, only for a response that began
+// with that Close.
+type EmptyAnswerCloser interface {
+	Streamer
+	AnswerEmptyOnClose(stream *Stream, status int, headers [][2]string, closeConn bool) (answered bool, err error)
+}

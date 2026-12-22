@@ -1,61 +1,157 @@
 package conn
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
 
-// celeris#1766: a Close before any WriteHeader on an HTTP/1 response writes the
-// empty 200 that a handler which sends nothing gets, whole and at once, and the
-// response is over: a second Close, a Write and a Flush stage nothing, and the
-// connection is not left with a bare last chunk (which a client reads as the
-// start of the next response).
-func TestH1CloseBeforeHead1766(t *testing.T) {
+// celeris#1766: the native HTTP/1 writer's part of a Close made before any
+// WriteHeader. StreamWriter.Close builds the empty answer as the handler-return
+// path does (status 200, the handler's headers, content-length 0 or the declared
+// one for a HEAD) and the adapter writes it through AnswerEmptyOnClose, whole and
+// at once, and marks the response ended; the adapter's own Close with no
+// WriteHeader stages nothing (not a bare last chunk, which a client reads as the
+// start of the next response, and not a second head behind a response that
+// another path wrote whole).
+func TestH1AnswerEmptyOnClose1766(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		head bool
-	}{{"GET", false}, {"HEAD", true}} {
+		name    string
+		head    bool
+		headers [][2]string
+		want    string // a header line the answer must carry
+	}{
+		{"GET", false, [][2]string{{"content-length", "0"}}, "content-length: 0\r\n"},
+		{"middleware header", false, [][2]string{{"x-mw", "1"}, {"content-length", "0"}}, "x-mw: 1\r\n"},
+		{"HEAD keeps the declared size", true, [][2]string{{"content-length", "42"}}, "content-length: 42\r\n"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out []byte
 			a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true, isHEAD: tc.head}
-			if err := a.Close(nil); err != nil {
-				t.Fatalf("Close: %v", err)
+			done, err := a.AnswerEmptyOnClose(nil, 200, tc.headers, false)
+			if !done || err != nil {
+				t.Fatalf("AnswerEmptyOnClose = %v, %v, want true, nil", done, err)
 			}
 			got := string(out)
 			if !strings.HasPrefix(got, "HTTP/1.1 200 OK\r\n") || !strings.HasSuffix(got, "\r\n\r\n") ||
-				!strings.Contains(got, "content-length: 0\r\n") || strings.Contains(strings.ToLower(got), "transfer-encoding") ||
-				strings.Count(got, "\r\n\r\n") != 1 {
-				t.Fatalf("Close before WriteHeader staged %q, want one empty 200 head with content-length: 0", got)
+				!strings.Contains(got, tc.want) || strings.Contains(strings.ToLower(got), "transfer-encoding") ||
+				strings.Contains(strings.ToLower(got), "connection: close") || strings.Count(got, "\r\n\r\n") != 1 {
+				t.Fatalf("the answer is %q, want one empty 200 head with %q and no connection: close", got, tc.want)
 			}
 			if !a.streamBegun || a.streamOpen {
-				t.Fatalf("after Close streamBegun=%v streamOpen=%v, want a begun response that is over", a.streamBegun, a.streamOpen)
+				t.Fatalf("after the answer streamBegun=%v streamOpen=%v, want a begun response that is over", a.streamBegun, a.streamOpen)
 			}
 			n := len(out)
+			// A second answer, Close, Write and Flush stage nothing.
+			if done, err := a.AnswerEmptyOnClose(nil, 200, tc.headers, false); done || err != nil {
+				t.Fatalf("a second AnswerEmptyOnClose = %v, %v, want false, nil", done, err)
+			}
 			if err := a.Close(nil); err != nil {
-				t.Fatalf("second Close: %v", err)
+				t.Fatalf("Close after the answer: %v", err)
 			}
 			if err := a.Write(nil, []byte("late")); err != nil {
-				t.Fatalf("Write after Close: %v", err)
+				t.Fatalf("Write after the answer: %v", err)
 			}
 			if err := a.Flush(nil); err != nil {
-				t.Fatalf("Flush after Close: %v", err)
+				t.Fatalf("Flush after the answer: %v", err)
 			}
 			if len(out) != n {
-				t.Fatalf("a second Close, a Write and a Flush staged %q more", out[n:])
+				t.Fatalf("a second answer, Close, Write and Flush staged %q more", out[n:])
 			}
 		})
 	}
 }
 
-// With the connection closing (keepAlive false) the empty answer carries
-// Connection: close, as every head of such a response does.
-func TestH1CloseBeforeHeadClosing1766(t *testing.T) {
+// Close of the adapter with no WriteHeader and no answer stages nothing: neither
+// the bare terminator of main nor a head (the answer is StreamWriter.Close's),
+// and a response begun by WriteHeader is closed as before.
+func TestH1CloseWithoutHeadStagesNothing1766(t *testing.T) {
 	var out []byte
-	a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: false}
+	a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
 	if err := a.Close(nil); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if err := a.Close(nil); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("Close with no WriteHeader staged %q, want nothing", out)
+	}
+	// With a head: the last chunk, once.
+	b := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
+	if err := b.WriteHeader(nil, 200, nil); err != nil {
+		t.Fatal(err)
+	}
+	n := len(out)
+	if err := b.Close(nil); err != nil || string(out[n:]) != "0\r\n\r\n" {
+		t.Fatalf("Close after WriteHeader: %v, staged %q, want the last chunk", err, out[n:])
+	}
+	if err := b.Close(nil); err != nil || len(out) != n+5 {
+		t.Fatalf("second Close staged %q more (%v)", out[n+5:], err)
+	}
+}
+
+// closeConn (a detached connection serves one response): the answer carries
+// Connection: close, as every head of a closing connection does.
+func TestH1AnswerEmptyOnCloseClosing1766(t *testing.T) {
+	var out []byte
+	a := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: true}
+	if done, err := a.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, true); !done || err != nil {
+		t.Fatalf("AnswerEmptyOnClose = %v, %v", done, err)
+	}
+	if !strings.Contains(string(out), "connection: close\r\n") || a.keepAlive {
+		t.Fatalf("staged %q (keepAlive %v), want a connection: close line", out, a.keepAlive)
+	}
+	// A connection that is closing anyway says so too.
+	out = nil
+	b := &h1ResponseAdapter{write: func(p []byte) { out = append(out, p...) }, keepAlive: false}
+	if done, err := b.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, false); !done || err != nil {
+		t.Fatalf("AnswerEmptyOnClose = %v, %v", done, err)
 	}
 	if !strings.Contains(string(out), "connection: close\r\n") {
 		t.Fatalf("staged %q, want a connection: close line", out)
 	}
+}
+
+// The refusal arm: an answer that would take the unsent bytes past the engine's
+// limit is not staged and its error is returned (the engine marks the connection
+// closing in its own query); the response is still marked ended, so a second
+// Close returns nil and stages nothing. A latched error of the connection is
+// returned the same way, and a closed connection is reported.
+func TestH1AnswerEmptyOnCloseRefusal1766(t *testing.T) {
+	t.Run("over the limit", func(t *testing.T) {
+		staged := 0
+		q := &fakeQuery884{staged: &staged, limit: 10}
+		a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+		done, err := a.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, false)
+		if !done || !errors.Is(err, ErrWriteRefused) || staged != 0 {
+			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged, want true, ErrWriteRefused and nothing staged", done, err, staged)
+		}
+		if got := q.asked; len(got) != 1 || got[0] != emptyAnswerBound {
+			t.Fatalf("the query was asked %v, want [%d]", got, emptyAnswerBound)
+		}
+		if err := a.Close(nil); err != nil || staged != 0 {
+			t.Fatalf("second Close = %v with %d staged, want nil and nothing", err, staged)
+		}
+	})
+	t.Run("the connection is closed", func(t *testing.T) {
+		staged := 0
+		q := &fakeQuery884{staged: &staged, limit: 100, closed: true}
+		a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+		done, err := a.AnswerEmptyOnClose(nil, 200, [][2]string{{"content-length", "0"}}, false)
+		if !done || !errors.Is(err, ErrConnClosed) || staged != 0 {
+			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged, want true, ErrConnClosed and nothing staged", done, err, staged)
+		}
+		if err := a.Close(nil); err != nil {
+			t.Fatalf("second Close = %v, want nil", err)
+		}
+	})
+	t.Run("a latched error", func(t *testing.T) {
+		staged := 0
+		a := &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, werr: ErrWriteRefused}
+		done, err := a.AnswerEmptyOnClose(nil, 200, nil, false)
+		if !done || !errors.Is(err, ErrWriteRefused) || staged != 0 {
+			t.Fatalf("AnswerEmptyOnClose = %v, %v with %d staged", done, err, staged)
+		}
+	})
 }

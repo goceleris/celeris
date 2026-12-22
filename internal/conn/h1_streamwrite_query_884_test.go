@@ -134,7 +134,9 @@ func TestH1FlushBeforeDetachAsksNoQuery1583(t *testing.T) {
 	flushQuietly(ErrWriteRefused) // the refusal is latched
 
 	// The engine closes the conn: Flush does not see it, Close does.
-	a = &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q}
+	// (A response under way: a Close with no WriteHeader has nothing to stage and
+	// asks nothing, celeris#1766; the answer to it is AnswerEmptyOnClose's.)
+	a = &h1ResponseAdapter{write: func(p []byte) { staged += len(p) }, keepAlive: true, writeErr: q, streamBegun: true, streamOpen: true, streamDeclared: -1}
 	q.closed = true
 	flushQuietly(nil)
 	if err := a.Close(nil); !errors.Is(err, ErrConnClosed) {

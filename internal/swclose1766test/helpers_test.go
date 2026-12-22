@@ -140,10 +140,12 @@ func dialH1(tb testing.TB, addr string) *h1c1766 {
 	return &h1c1766{tb: tb, conn: conn, br: bufio.NewReader(conn)}
 }
 
-func (c *h1c1766) send(path string) {
+func (c *h1c1766) send(path string) { c.sendMethod("GET", path) }
+
+func (c *h1c1766) sendMethod(method, path string) {
 	c.tb.Helper()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if _, err := fmt.Fprintf(c.conn, "GET %s HTTP/1.1\r\nHost: swclose1766\r\n\r\n", path); err != nil {
+	if _, err := fmt.Fprintf(c.conn, "%s %s HTTP/1.1\r\nHost: swclose1766\r\n\r\n", method, path); err != nil {
 		c.tb.Fatalf("send %s: %v", path, err)
 	}
 }

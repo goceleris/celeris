@@ -150,8 +150,11 @@ func TestStreamWriterClosedReturns1766(t *testing.T) {
 	}
 	check("the closed writer", sw)
 	sw2 := c.StreamWriter()
-	if sw2 == nil {
-		t.Fatal("StreamWriter after Close returned nil")
+	if sw2 == nil || sw2 == sw {
+		t.Fatalf("StreamWriter after Close returned %p, want a writer of its own (the closed one is %p)", sw2, sw)
+	}
+	if sw2.refused.Load() != errClosed || sw2.prev != sw {
+		t.Fatalf("the writer taken after Close holds %v with prev %p, want errClosed and the closed writer", sw2.refused.Load(), sw2.prev)
 	}
 	check("a writer taken after Close", sw2)
 }
@@ -221,13 +224,16 @@ func TestStreamWriterClosedWriterAfterTheHandlerReturned1766(t *testing.T) {
 	if err := sw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sw2 := c.StreamWriter() // the same writer: head, closed
+	sw2 := c.StreamWriter() // a writer of its own, born closed, linked ahead of sw
+	if sw2 == sw {
+		t.Fatal("want a writer of its own after Close")
+	}
 	if _, err := sw2.Write([]byte("while the request lasts")); err != nil {
 		t.Fatalf("Write while the request lasts: %v", err)
 	}
-	// A refused writer of the request, with its own error.
+	// A refused writer of the request, with its own error, at the head.
 	boom := errors.New("before-send refusal")
-	other := &StreamWriter{streamer: rec, ctx: c, prev: sw}
+	other := &StreamWriter{streamer: rec, ctx: c, prev: sw2}
 	other.refused.Store(&boom)
 	c.streamWriter.Store(other)
 
@@ -308,7 +314,7 @@ func TestStreamWriterCloseRefusesTheOtherWritersOfTheRequest1766(t *testing.T) {
 		// the head's take).
 		first.refused.Store(errClosed)
 		third := c.StreamWriter()
-		if third == second || third.refused.Load() != errClosed || third.prev != second {
+		if third == first || third == second || third.refused.Load() != errClosed || third.prev != second {
 			t.Fatalf("want a new head, born closed and linked ahead of the old head: %v", third.refused.Load())
 		}
 		if n, err := third.Write([]byte("late")); n != 4 || err != nil {
@@ -360,4 +366,262 @@ func TestStreamWriterLateCloseAfterReuseLeavesTheNextRequestAlone1766(t *testing
 	if fresh.refused.Load() != errClosed {
 		t.Fatal("the closing writer itself is closed")
 	}
+}
+
+// Three writers of one request: two taken before the Close, one after. The Close
+// of the first closes the second; the third is born closed, a writer of its own,
+// linked ahead of the others; none of them sends anything the engine sees but the
+// first's own calls; and the request's end reaches all three.
+func TestStreamWriterThreeWritersOneClose1766(t *testing.T) {
+	c, rec := newCloser1766(t)
+	sw1 := c.StreamWriter()
+	sw2 := c.StreamWriter()
+	if sw2 == sw1 || sw2.prev != sw1 {
+		t.Fatal("want a second writer linked ahead of the first")
+	}
+	if err := sw1.WriteHeader(200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sw3 := c.StreamWriter()
+	if sw3 == sw1 || sw3 == sw2 || sw3.prev != sw2 {
+		t.Fatalf("want a third writer linked ahead of the second (sw3 %p sw2 %p prev %p)", sw3, sw2, sw3.prev)
+	}
+	all := []*StreamWriter{sw1, sw2, sw3}
+	for i, w := range all {
+		if r := w.refused.Load(); r != errClosed {
+			t.Errorf("writer %d holds %v, want errClosed", i+1, r)
+		}
+		if n, err := w.Write([]byte("late")); n != 4 || err != nil {
+			t.Errorf("writer %d: Write after Close = (%d, %v), want (4, nil)", i+1, n, err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Errorf("writer %d: Flush = %v", i+1, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Errorf("writer %d: Close = %v", i+1, err)
+		}
+		if err := w.WriteHeader(200, nil); !errors.Is(err, ErrStreamEnded) {
+			t.Errorf("writer %d: WriteHeader = %v", i+1, err)
+		}
+	}
+	if !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Close"}) {
+		t.Errorf("the engine saw %v", rec.streamed)
+	}
+	if c.streamWriter.Load() != sw3 {
+		t.Error("the born-closed writer is not the head of the chain")
+	}
+	c.endStreamWriters()
+	for i, w := range all {
+		if err := w.Close(); !errors.Is(err, ErrStreamEnded) {
+			t.Errorf("writer %d after the handler returned: Close = %v, want ErrStreamEnded", i+1, err)
+		}
+	}
+}
+
+// emptyCloser1766 is the native HTTP/1 writer's part of the Close answer: it
+// implements stream.EmptyAnswerCloser as the adapter does (not begun: record the
+// answer and mark the response begun; begun: false) and records what it was given.
+type emptyCloser1766 struct {
+	closer1766
+	begun   bool
+	answers []emptyAnswer1766
+}
+
+type emptyAnswer1766 struct {
+	status    int
+	headers   [][2]string
+	closeConn bool
+}
+
+func (e *emptyCloser1766) NeedsEmptyAnswer() {}
+func (e *emptyCloser1766) WriteHeader(s *stream.Stream, status int, h [][2]string) error {
+	e.begun = true
+	return e.closer1766.WriteHeader(s, status, h)
+}
+func (e *emptyCloser1766) AnswerEmptyOnClose(_ *stream.Stream, status int, h [][2]string, closeConn bool) (bool, error) {
+	if e.begun {
+		return false, nil
+	}
+	e.begun = true
+	e.answers = append(e.answers, emptyAnswer1766{status, slices.Clone(h), closeConn})
+	return true, nil
+}
+
+var _ stream.EmptyAnswerCloser = (*emptyCloser1766)(nil)
+
+func newEmptyCloser1766(t *testing.T, method string) (*Context, *emptyCloser1766) {
+	t.Helper()
+	s, _ := newTestStream(method, "/")
+	t.Cleanup(s.Release)
+	rec := &emptyCloser1766{}
+	s.ResponseWriter = rec
+	c := acquireContext(s)
+	t.Cleanup(func() { releaseContext(c) })
+	return c, rec
+}
+
+func hasHeader1766(h [][2]string, k, v string) bool {
+	return slices.Contains(h, [2]string{k, v})
+}
+
+// A Close before any WriteHeader on the native HTTP/1 writer is answered with the
+// empty answer of the handler-return path: status 200 recorded, the headers the
+// handler (middleware) set, content-length 0 (a HEAD keeps the size the handler
+// declared); the engine's own Close is not called for it; a second Close sends
+// nothing more.
+func TestStreamWriterCloseBeforeHeadAnswersLikeTheHandlerReturn1766(t *testing.T) {
+	t.Run("GET: headers, content-length 0, status 200", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		c.SetHeader("x-mw", "1")
+		c.SetHeader("content-length", "42") // dropped: two framings differ
+		c.statusCode = 500                  // what a failed earlier step left behind
+		sw := c.StreamWriter()
+		if err := sw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.answers) != 1 {
+			t.Fatalf("answers %v, want one", rec.answers)
+		}
+		a := rec.answers[0]
+		if a.status != 200 || a.closeConn || !hasHeader1766(a.headers, "x-mw", "1") || !hasHeader1766(a.headers, "content-length", "0") || hasHeader1766(a.headers, "content-length", "42") {
+			t.Errorf("the answer is %+v, want 200 with x-mw and content-length 0, no connection close", a)
+		}
+		if c.StatusCode() != 200 {
+			t.Errorf("c.StatusCode() = %d after the answer, want 200 (what the logger and metrics record)", c.StatusCode())
+		}
+		if len(rec.streamed) != 0 {
+			t.Errorf("the engine's Close ran as well: %v", rec.streamed)
+		}
+		if err := sw.Close(); err != nil || len(rec.answers) != 1 || len(rec.streamed) != 0 {
+			t.Errorf("a second Close = %v, answers %d, engine %v", err, len(rec.answers), rec.streamed)
+		}
+		if n, err := sw.Write([]byte("late")); n != 4 || err != nil {
+			t.Errorf("Write after the answer = (%d, %v)", n, err)
+		}
+	})
+	t.Run("HEAD keeps the declared content-length", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "HEAD")
+		c.SetHeader("content-length", "42")
+		if err := c.StreamWriter().Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.answers) != 1 || !hasHeader1766(rec.answers[0].headers, "content-length", "42") || hasHeader1766(rec.answers[0].headers, "content-length", "0") {
+			t.Errorf("answers %v, want one with the declared content-length 42", rec.answers)
+		}
+	})
+	t.Run("a response written before the take is not answered again", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		if err := c.String(200, "x"); err != nil {
+			t.Fatal(err)
+		}
+		sw := c.StreamWriter()
+		if err := sw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.answers) != 0 {
+			t.Errorf("a Close after a whole response was answered: %v", rec.answers)
+		}
+	})
+	t.Run("a begun response is closed the ordinary way", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		sw := c.StreamWriter()
+		if err := sw.WriteHeader(200, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if len(rec.answers) != 0 || !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Close"}) {
+			t.Errorf("answers %v, engine %v, want none and the ordinary Close", rec.answers, rec.streamed)
+		}
+	})
+	t.Run("after a Flush with no head it is still answered", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		sw := c.StreamWriter()
+		if err := sw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sw.Close(); err != nil || len(rec.answers) != 1 {
+			t.Errorf("Close = %v, answers %v, want one", err, rec.answers)
+		}
+	})
+	t.Run("a writer that is not the native HTTP/1 one is not answered here", func(t *testing.T) {
+		c, rec := newCloser1766(t)
+		if err := c.StreamWriter().Close(); err != nil || !slices.Equal(rec.streamed, []string{"Close"}) {
+			t.Errorf("Close = %v, engine %v", err, rec.streamed)
+		}
+	})
+}
+
+// A detached native HTTP/1 connection serves one response: the answer of a Close
+// before the head carries Connection: close; and a done() that finds the response
+// not begun (the StreamWriter taken, nothing sent) writes the empty answer once,
+// with Connection: close, and records 200; a writer that began its response, one
+// whose Close answered, and a detached Context that took no writer (the WebSocket
+// upgrade writes its own bytes) get nothing from done().
+func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
+	t.Run("Close answers with connection close", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		sw := c.StreamWriter()
+		done := c.Detach()
+		if err := sw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if len(rec.answers) != 1 || !rec.answers[0].closeConn {
+			t.Errorf("answers %+v, want one with closeConn", rec.answers)
+		}
+	})
+	t.Run("done answers a response that never began", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		c.SetHeader("x-mw", "1")
+		c.statusCode = 500
+		_ = c.StreamWriter()
+		done := c.Detach()
+		done()
+		if len(rec.answers) != 1 || !rec.answers[0].closeConn || rec.answers[0].status != 200 || !hasHeader1766(rec.answers[0].headers, "x-mw", "1") {
+			t.Errorf("answers %+v, want one empty 200 with the middleware header and closeConn", rec.answers)
+		}
+		if c.detachSnap == nil || c.detachSnap.status != 200 {
+			t.Errorf("the done snapshot records %+v, want status 200", c.detachSnap)
+		}
+	})
+	t.Run("done writes nothing for a response that began", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		sw := c.StreamWriter()
+		done := c.Detach()
+		if err := sw.WriteHeader(200, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sw.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if len(rec.answers) != 0 {
+			t.Errorf("done answered a response that began: %+v", rec.answers)
+		}
+	})
+	t.Run("done writes nothing after a Close that answered", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		sw := c.StreamWriter()
+		done := c.Detach()
+		if err := sw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		done()
+		if len(rec.answers) != 1 {
+			t.Errorf("answers %+v, want the Close's only", rec.answers)
+		}
+	})
+	t.Run("done writes nothing for a detached Context that took no writer", func(t *testing.T) {
+		c, rec := newEmptyCloser1766(t, "GET")
+		done := c.Detach()
+		done()
+		if len(rec.answers) != 0 {
+			t.Errorf("done answered a request that took no StreamWriter: %+v", rec.answers)
+		}
+	})
 }

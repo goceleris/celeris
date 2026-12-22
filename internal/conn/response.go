@@ -1953,12 +1953,14 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedClose()
 	}
-	// A Close before any WriteHeader answers with the empty 200 that a handler
-	// which sends nothing gets (celeris#1766): not a bare last chunk, which a
-	// client reads as the start of the next response. HEAD included: its
-	// answer is the head alone.
+	// A Close with no WriteHeader before it has no last chunk to send: the
+	// answer to it is the empty 200 that StreamWriter.Close writes first, through
+	// AnswerEmptyOnClose, when this response is the handler's to answer, and a
+	// response that another path wrote whole has nothing to end. Not a bare last
+	// chunk, which a client reads as the start of the next response
+	// (celeris#1766).
 	if !a.streamBegun {
-		return a.closeBeforeHead()
+		return a.werr
 	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
@@ -1986,12 +1988,14 @@ func (a *h1ResponseAdapter) countedClose() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
-	// A Close before any WriteHeader answers with the empty 200 that a handler
-	// which sends nothing gets (celeris#1766): not a bare last chunk, which a
-	// client reads as the start of the next response. HEAD included: its
-	// answer is the head alone.
+	// A Close with no WriteHeader before it has no last chunk to send: the
+	// answer to it is the empty 200 that StreamWriter.Close writes first, through
+	// AnswerEmptyOnClose, when this response is the handler's to answer, and a
+	// response that another path wrote whole has nothing to end. Not a bare last
+	// chunk, which a client reads as the start of the next response
+	// (celeris#1766).
 	if !a.streamBegun {
-		return a.closeBeforeHead()
+		return a.werr
 	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
@@ -2013,31 +2017,46 @@ func (a *h1ResponseAdapter) countedClose() error {
 	return a.askWriteErr(0)
 }
 
-// closeBeforeHead is Close of a response whose WriteHeader was never called:
-// it writes the empty answer a handler that sends nothing gets from
-// handleStream (status 200, content-length: 0; the headers the handler set are
-// not known to the adapter, so they are not in it: handler.go's emptyAnswerHeaders
-// has them), through WriteResponse, as h1.go's handler-return path does, and
-// marks the response ended: begun, with no body and no last chunk to send, so the
-// handler's return writes nothing more and a later Write, Flush or Close finds the
-// response ended (celeris#1766). A second Close finds streamBegun set and stages
-// nothing. The 64 MiB limit is asked for like any other write: a response that
-// would take the unsent bytes past it is not staged and Close reports it
-// refused.
-func (a *h1ResponseAdapter) closeBeforeHead() error {
+// AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
+// answer to a Close made before any WriteHeader. The caller (StreamWriter.Close)
+// builds it as handler.go's handler-return path does, for a handler that sent
+// nothing (status 200 and emptyAnswerHeaders: the handler's own headers, and a
+// content-length of 0, or the declared one for a HEAD), and this writes it through
+// WriteResponse, whole, and marks the response ended: begun, with no body and no
+// last chunk to send, so the handler's return writes nothing more and a later
+// Write, Flush or Close finds the response ended. A response that has begun
+// (WriteHeader was called) is left to Close. The 64 MiB limit is asked for like any
+// other write: an answer that would take the unsent bytes past it is not staged,
+// the error is returned, and the response is still marked ended (a second Close
+// returns nil and stages nothing). closeConn (a detached connection, which serves
+// one response) clears keepAlive first, so that the head carries Connection: close
+// (closing(), as for any response of a closing connection). Cold.
+func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, headers [][2]string, closeConn bool) (bool, error) {
+	if a.gate.Load()&gateSwapped == 0 {
+		// The pre-Detach side counts itself like countedClose does.
+		if a.enterStream() {
+			defer a.leaveStream()
+		}
+	}
+	if a.streamBegun {
+		return false, nil
+	}
 	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
 	a.streamInterim, a.streamBroken = false, false
 	a.streamDeclared, a.streamWritten = 0, 0
 	if a.werr != nil {
-		return a.werr
+		return true, a.werr
 	}
 	// The size of the head is not known before it is built: ask with a bound
 	// that every empty answer is under.
 	if err := a.askWriteErr(emptyAnswerBound); err != nil {
-		return err
+		return true, err
 	}
-	_ = a.WriteResponse(nil, 200, [][2]string{{"content-length", "0"}}, nil)
-	return a.askWriteErr(0)
+	if closeConn {
+		a.keepAlive = false
+	}
+	_ = a.WriteResponse(nil, status, headers, nil)
+	return true, a.askWriteErr(0)
 }
 
 // emptyAnswerBound is an upper bound of the empty 200's size for askWriteErr
@@ -2283,6 +2302,7 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
+var _ stream.EmptyAnswerCloser = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2InlineResponseAdapter)(nil)

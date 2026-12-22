@@ -40,6 +40,40 @@ func register1766b(s *celeris.Server, rec *rec1766) {
 	register1766(s, rec)
 	s.GET("/det/:kind/:variant", detHandler1766(rec)).Async()
 	s.GET("/err/:mode/:kind", errHandler1766(rec)).Async()
+	s.GET("/cmp/:kind", cmpHandler1766(rec)).Async()
+	s.HEAD("/cmp/:kind", cmpHandler1766(rec)).Async()
+}
+
+// cmpHandler1766: the Close answer compared with the handler-return answer.
+//
+//	written: c.String(200, "x"), then a StreamWriter taken and closed: a response
+//	         that another path wrote whole has nothing for the Close to answer;
+//	mwhdr:   a header middleware would set, then a StreamWriter closed before any
+//	         WriteHeader: the answer carries it, as the handler-return answer does;
+//	declared: content-length 42 set (a HEAD handler's size), then the same.
+func cmpHandler1766(rec *rec1766) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		var res result1766
+		defer func() { rec.results <- res }()
+		switch c.Param("kind") {
+		case "written":
+			if err := c.String(200, "x"); err != nil {
+				res.fatal = "String: " + err.Error()
+				return nil
+			}
+		case "mwhdr":
+			c.SetHeader("x-mw", "1")
+		case "declared":
+			c.SetHeader("content-length", "42")
+		}
+		sw := c.StreamWriter()
+		if sw == nil {
+			res.fatal = "StreamWriter() returned nil"
+			return nil
+		}
+		res.calls = append(res.calls, callRes1766{name: "Close", err: sw.Close()})
+		return nil
+	}
 }
 
 func detHandler1766(rec *rec1766) celeris.HandlerFunc {
@@ -53,10 +87,26 @@ func detHandler1766(rec *rec1766) celeris.HandlerFunc {
 			return c.String(500, "no stream writer")
 		}
 		done := c.Detach()
+		// How the "after" goroutine knows that the engine has finished with the
+		// handler. HTTP/2: the request's context ends when the stream is released,
+		// after the use ended and the answer was queued (processor.go: EndUse, the
+		// 200 for a stream with no headers, then Release): deterministic. A native
+		// HTTP/1 connection is the goroutine's from Detach on and the engine reads
+		// nothing of it after the return: nothing to wait for. std HTTP/1: the
+		// stream's context is not the request's and no hook runs after the bridge
+		// marks the request over, so there is no signal: a short pause stands in,
+		// and the cell accepts either answer of a Close made in that window.
+		ctx, native, h2 := c.Context(), c.EngineSupportsAsyncDetach(), c.Protocol() == "2"
 		returned, finished := make(chan struct{}), make(chan struct{})
 		work := func() {
-			if kind == "close" {
+			switch kind {
+			case "close":
 				res.calls = append(res.calls, callRes1766{name: "Close", err: sw.Close()})
+			case "body":
+				// A response that begins: the done path must add nothing to it.
+				res.calls = append(res.calls, callRes1766{name: "WriteHeader", err: sw.WriteHeader(200, headers1766)})
+				_, err := sw.Write([]byte("x"))
+				res.calls = append(res.calls, callRes1766{name: "Write", err: err})
 			}
 			done()
 			res.calls = append(res.calls, callRes1766{name: "done() (returns nothing)"})
@@ -70,7 +120,16 @@ func detHandler1766(rec *rec1766) celeris.HandlerFunc {
 		go func() {
 			defer close(finished)
 			<-returned
-			time.Sleep(20 * time.Millisecond)
+			switch {
+			case h2:
+				select {
+				case <-ctx.Done():
+				case <-time.After(5 * time.Second):
+					res.fatal = "the request's context did not end after the handler returned"
+				}
+			case !native:
+				time.Sleep(50 * time.Millisecond)
+			}
 			work()
 			rec.results <- res
 		}()
@@ -291,25 +350,49 @@ func runH2Answer(t *testing.T, srv *server1766, path string, status int, body st
 // detachedReturns1766 asserts what the detached goroutine's calls returned: a
 // Close after the handler returned finds the response ended (ErrStreamEnded), one
 // before it succeeds (nil); done() returns nothing. The control has no Close.
-func detachedReturns1766(t *testing.T, res result1766, kind, variant string) {
+// Modes of detachedReturns1766: what the engine does with a Close made after the
+// handler returned.
+const (
+	modeNativeH1 = iota // the connection is the goroutine's until done(): nil
+	modeStdH1           // std HTTP/1: ErrStreamEnded, or nil if the Close beat the bridge's end
+	modeH2              // HTTP/2 (native, std): ErrStreamEnded, deterministically
+)
+
+func detachedReturns1766(t *testing.T, res result1766, kind, variant string, mode int) {
 	t.Helper()
 	want := 1
-	if kind == "close" {
+	switch kind {
+	case "close":
 		want = 2
+	case "body":
+		want = 3
 	}
 	if res.fatal != "" || len(res.calls) != want {
 		t.Errorf("recorded %d calls (fatal %q), want %d: %s", len(res.calls), res.fatal, want, callsString1766(res))
+		return
+	}
+	if kind == "body" {
+		for _, k := range res.calls[:2] {
+			if k.err != nil {
+				t.Errorf("%s returned %v, want nil", k.name, k.err)
+			}
+		}
 		return
 	}
 	if kind != "close" {
 		return
 	}
 	err := res.calls[0].err
-	if variant == "after" && !errors.Is(err, celeris.ErrStreamEnded) {
+	// On HTTP/2 and std the response ends with the handler: a Close after it finds
+	// it ended. A native HTTP/1 connection is the goroutine's until done(): the
+	// Close succeeds (and is answered).
+	switch {
+	case variant == "after" && mode == modeH2 && !errors.Is(err, celeris.ErrStreamEnded):
 		t.Errorf("Close after the handler returned = %v, want ErrStreamEnded", err)
-	}
-	if variant == "joined" && err != nil {
-		t.Errorf("Close before the handler returned = %v, want nil", err)
+	case variant == "after" && mode == modeStdH1 && err != nil && !errors.Is(err, celeris.ErrStreamEnded):
+		t.Errorf("Close after the handler returned = %v, want ErrStreamEnded or nil", err)
+	case (variant == "joined" || mode == modeNativeH1) && err != nil:
+		t.Errorf("Close = %v, want nil", err)
 	}
 }
 
@@ -317,25 +400,32 @@ func TestStreamWriterDetached1766(t *testing.T) {
 	for _, cell := range cells1766(t) {
 		t.Run(cell.name, func(t *testing.T) {
 			srv := startServer1766(t, cell, register1766b)
-			for _, kind := range []string{"close", "noclose"} {
+			for _, kind := range []string{"close", "noclose", "body"} {
 				for _, variant := range []string{"after", "joined"} {
 					name := kind + "-" + variant
 					path := "/det/" + kind + "/" + variant
+					if kind == "body" && !srv.native() {
+						continue // the control of the native HTTP/1 done path
+					}
 					t.Run("h1/"+name, func(t *testing.T) {
 						if srv.native() {
-							probeDetachedH1(t, srv, cell, name, path)
+							res := runDetachedH1Native(t, srv, path, kind)
+							detachedReturns1766(t, res, kind, variant, modeNativeH1)
 							return
 						}
 						// std: the empty 200 at once, the connection serves the next request.
 						res := runH1Answer(t, srv, path, 200, "", true)
-						detachedReturns1766(t, res, kind, variant)
+						detachedReturns1766(t, res, kind, variant, modeStdH1)
 					})
+					if kind == "body" {
+						continue
+					}
 					t.Run("h2/"+name, func(t *testing.T) {
 						// The stream ends with the handler, detached or not: one HEADERS with
 						// END_STREAM and :status 200, the empty answer of a handler that sent
 						// nothing, whether the goroutine's Close came before or after the return.
 						res := runH2Answer(t, srv, path, 200, "")
-						detachedReturns1766(t, res, kind, variant)
+						detachedReturns1766(t, res, kind, variant, modeH2)
 					})
 				}
 			}
@@ -343,25 +433,137 @@ func TestStreamWriterDetached1766(t *testing.T) {
 	}
 }
 
-// probeDetachedH1 is the held case (ruling R5): a detached native HTTP/1
-// connection whose stream never began writing. It asserts nothing and logs what
-// the client gets (up to 2 s), then what a next request gets.
-func probeDetachedH1(t *testing.T, srv *server1766, cell cell1766, name, path string) {
+// runDetachedH1Native asserts the answer of a detached native HTTP/1 request
+// (the coordinator's R5 ruling, option X-small): a request whose StreamWriter
+// was taken and whose response never began is answered once, whether the Close
+// before the head or the done() writes it, with ONE complete empty 200 carrying
+// content-length 0 and Connection: close, and no more bytes after it (a detached
+// connection serves one response; the client closes after reading
+// Connection: close, the server side stays as it is). The control ("body": the
+// goroutine writes a head and a chunk, then done()) gets exactly those bytes and
+// nothing from done().
+func runDetachedH1Native(t *testing.T, srv *server1766, path, kind string) result1766 {
 	t.Helper()
 	srv.rec.drain()
 	c := dialH1(t, srv.addr)
 	c.send(path)
-	raw, took, n, ended, rerr := readBounded1766(c, 2*time.Second)
-	logEnd1766(t, "PROBE "+cell.name+" h1 detached "+name+": the response", raw, took, n, ended, rerr)
-	res, ok := srv.rec.wait()
-	t.Logf("PROBE %s h1 detached %s: the goroutine/handler returns %s (recorded: %v)", cell.name, name, callsString1766(res), ok)
-	c.send("/next")
-	raw2, took2, n2, ended2, rerr2 := readBounded1766(c, 2*time.Second)
-	rest := raw2
-	if ended && n < len(raw) {
-		rest = append(append([]byte(nil), raw[n:]...), raw2...)
+	if kind == "body" {
+		raw, _, _, _, rerr := readBounded1766(c, 700*time.Millisecond)
+		got := string(raw)
+		if !strings.HasPrefix(got, "HTTP/1.1 200 OK\r\n") || !strings.Contains(strings.ToLower(got), "transfer-encoding: chunked") ||
+			!strings.HasSuffix(got, "\r\n\r\n1\r\nx\r\n") || strings.Count(got, "HTTP/1.1") != 1 || strings.Contains(strings.ToLower(got), "content-length") {
+			t.Errorf("the response is %q (read ended with %v), want exactly the head and the chunk \"x\" and nothing from done()", got, rerr)
+		}
+		res, ok := srv.rec.wait()
+		if !ok {
+			t.Error("the goroutine did not finish")
+		}
+		return res
 	}
-	logEnd1766(t, "PROBE "+cell.name+" h1 detached "+name+": after /next (marker "+markNext1766+" means the connection served it)", rest, took2, n2, ended2, rerr2)
+	raw, took, n, ended, rerr := readBounded1766(c, 2*time.Second)
+	if !ended {
+		logEnd1766(t, "the answer", raw, took, n, ended, rerr)
+		t.Errorf("NO END WITHIN 2 s: no complete response (%d bytes, read ended with %v)", len(raw), rerr)
+	} else {
+		head := strings.ToLower(string(raw[:n]))
+		if !strings.HasPrefix(string(raw), "HTTP/1.1 200 OK\r\n") || !strings.Contains(head, "\r\ncontent-length: 0\r\n") ||
+			!strings.Contains(head, "\r\nconnection: close\r\n") || strings.Contains(head, "transfer-encoding") {
+			t.Errorf("the answer is %q, want an empty 200 with content-length: 0 and connection: close", raw[:n])
+		}
+		if len(raw) != n {
+			t.Errorf("%d bytes after the end of the answer: %q", len(raw)-n, raw[n:])
+		}
+	}
+	// No more bytes after it (the server does not close, the client does).
+	_ = c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if extra, err := c.br.Peek(1); err == nil {
+		t.Errorf("more bytes after the answer: %q", extra)
+	}
+	res, ok := srv.rec.wait()
+	if !ok {
+		t.Error("the goroutine did not finish")
+	}
+	return res
+}
+
+// TestStreamWriterCloseAnswerParity1766: the answer of a Close before any
+// WriteHeader is the handler-return answer on the native HTTP/1 writer: nothing
+// when the response was already written whole by another path (a keep-alive
+// client would read a second response as the next one), the headers middleware
+// set, and for a HEAD the size the handler declared. On std the writer's own Close
+// is a no-op and net/http answers at the return (observed, not compared); on HTTP/2
+// the processor answers with no headers (a log line: a Close after a whole response
+// is the case the h2 adapter does not guard).
+func TestStreamWriterCloseAnswerParity1766(t *testing.T) {
+	for _, cell := range cells1766(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1766(t, cell, register1766b)
+			t.Run("h1/written-then-close", func(t *testing.T) {
+				// Exactly the one response, then the next request's response.
+				res := runH1Answer(t, srv, "/cmp/written", 200, "x", false)
+				checkCloseReturns1766(t, res, 1)
+			})
+			t.Run("h1/middleware-header", func(t *testing.T) {
+				srv.rec.drain()
+				c := dialH1(t, srv.addr)
+				c.send("/cmp/mwhdr")
+				r := c.readResponse()
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				if r.err != nil || r.status != 200 || len(r.body) != 0 {
+					t.Errorf("the answer is %d %q (%v), want an empty 200", r.status, r.body, r.err)
+				}
+				if srv.native() {
+					if r.hdr["x-mw"] != "1" || r.hdr["content-length"] != "0" {
+						t.Errorf("the answer's headers are %v, want x-mw: 1 and content-length: 0", r.hdr)
+					}
+				} else {
+					t.Logf("std: the answer's headers are %v (net/http answers at the return; not compared)", r.hdr)
+				}
+				checkH1Next(t, c)
+			})
+			t.Run("h1/head-declared-length", func(t *testing.T) {
+				srv.rec.drain()
+				c := dialH1(t, srv.addr)
+				c.sendMethod("HEAD", "/cmp/declared")
+				_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+				var head strings.Builder
+				for !strings.HasSuffix(head.String(), "\r\n\r\n") {
+					l, err := c.br.ReadString('\n')
+					head.WriteString(l)
+					if err != nil {
+						t.Fatalf("the HEAD answer is not whole: %v, got %q", err, head.String())
+					}
+				}
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				h := strings.ToLower(head.String())
+				switch {
+				case srv.native():
+					if !strings.HasPrefix(h, "http/1.1 200 ok\r\n") || !strings.Contains(h, "\r\ncontent-length: 42\r\n") || strings.Count(h, "content-length") != 1 {
+						t.Errorf("the HEAD answer is %q, want 200 with the declared content-length: 42 once", head.String())
+					}
+				default:
+					t.Logf("std: the HEAD answer is %q (not compared)", head.String())
+				}
+				// No body followed it: the next response is the control's.
+				checkH1Next(t, c)
+			})
+			t.Run("h2/written-then-close", func(t *testing.T) {
+				srv.rec.drain()
+				c := dialH2(t, srv.addr)
+				c.get(1, "/cmp/written")
+				if _, ok := srv.rec.wait(); !ok {
+					t.Fatal("the handler did not finish")
+				}
+				c.get(3, "/next")
+				c.settle(3)
+				t.Logf("PROBE %s h2 a Close after a whole response: stream 1 %s (a second END_STREAM DATA is the h2 adapter's, not changed here)", cell.name, describe1766(c.stream(1)))
+			})
+		})
+	}
 }
 
 // TestStreamWriterErrorReturn1766: the handler takes the StreamWriter and returns
