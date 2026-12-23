@@ -2829,7 +2829,7 @@ func (sw *StreamWriter) Close() error {
 	}
 	if err == nil {
 		// Only a Close that succeeded ends the response for the calls after it.
-		if c := sw.ctx; c.streamWriter == sw && sw.prev == nil {
+		if c := sw.ctx; c.headBesideRelease() == sw && sw.prev == nil {
 			// The request's only writer (nearly every streamed response): refused
 			// was nil at the top of this Close, so one CAS, no call, no second load.
 			sw.refused.CompareAndSwap(nil, errClosed)
@@ -2851,6 +2851,17 @@ func refusedAnswer(r *error) error {
 	return *r
 }
 
+// headBesideRelease and clearStreamWriter are the accesses of
+// Context.streamWriter that a Close and the release can make at once: see the
+// field. Every other access is plain, the take's above all.
+func (c *Context) headBesideRelease() *StreamWriter {
+	return (*StreamWriter)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&c.streamWriter))))
+}
+
+func (c *Context) clearStreamWriter() {
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&c.streamWriter)), nil)
+}
+
 // closeWriters is what a Close that returned nil does (celeris#1766): sw, and
 // every other writer of the request, answer from now on as a closed writer.
 // The others are found by walking the chain from the Context's head, and only
@@ -2863,13 +2874,15 @@ func refusedAnswer(r *error) error {
 // path; calls on the writers of one request are not concurrent (see
 // [StreamWriter]).
 //
-// The head is read plainly (Context.streamWriter is a plain field, as on main), by
-// whichever goroutine closes. In the supported orders that read is ordered after
-// the take (Detach, or the take itself, happens before the goroutine that uses the
-// writer starts), and before the release (this Close happens before done, and the
-// waiter reads detachDone before it releases the Context); a Close concurrent with
-// another take or Close of the same request is the documented misuse, which -race
-// reports (celeris#1575).
+// The head is loaded once, by whichever goroutine closes. In the supported
+// orders that load is ordered after the take (Detach, or the take itself, happens
+// before the goroutine that uses the writer starts), and before the release (this
+// Close happens before done, and the waiter reads detachDone before it releases
+// the Context). It is atomic (headBesideRelease) for the one misuse where it runs
+// beside the release, a handler that returned without Detach: it finds the chain
+// or nil, and the CompareAndSwap from nil keeps either harmless. A Close
+// concurrent with another take or Close of the same request is the documented
+// misuse, which -race reports: the take is plain (celeris#1575).
 //
 //go:noinline
 func (c *Context) closeWriters(sw *StreamWriter) {
@@ -2877,7 +2890,7 @@ func (c *Context) closeWriters(sw *StreamWriter) {
 	if sw.refused.Load() == nil {
 		sw.refused.CompareAndSwap(nil, errClosed)
 	}
-	head := c.streamWriter
+	head := c.headBesideRelease()
 	if head == sw && sw.prev == nil {
 		// The request's only writer (nearly every streamed response): sw is the
 		// chain, nothing to walk and nothing else to refuse.
@@ -2937,17 +2950,28 @@ func (c *Context) closeWritersWalk(sw, head *StreamWriter) {
 // nothing, and the field's default is 200). c.written is already true here (the
 // take marks it). Cold.
 //
+// The stream comes from the writer: the object c.stream holds for as long as the
+// request lasts, and a field nothing writes after the take. What is left of the
+// Context here (c.streamTakenOnly, c.method, c.respHeaders, c.statusCode) is
+// plain, and one misuse reaches it beside the release: a handler that returns
+// without Detach while a goroutine of its is inside a Close with nothing
+// written. -race reports that, and the adapter's own fields with it. Such a
+// Close, once past its test of refused, is not tested again: if it stalls until
+// the connection serves its next request, it can write an empty answer into that
+// request's response, ahead of its head or behind a response already written
+// whole. Keeping it out would take a lock shared with the release.
+//
 //go:noinline
 func (c *Context) answerEmpty(sw *StreamWriter, force bool) (bool, error) {
 	ea, ok := sw.streamer.(stream.EmptyAnswerCloser)
-	if !ok || !c.streamTakenOnly || c.stream == nil {
+	if !ok || !c.streamTakenOnly {
 		return false, nil
 	}
 	pending, detached := ea.AnswerPending()
 	if !pending {
 		return false, nil
 	}
-	done, err := ea.AnswerEmptyOnClose(c.stream, 200, emptyAnswerHeaders(c, c.method == "HEAD"), force || detached)
+	done, err := ea.AnswerEmptyOnClose(sw.stream, 200, emptyAnswerHeaders(c, c.method == "HEAD"), force || detached)
 	if done && !force && !detached {
 		c.statusCode = 200
 	}
@@ -3260,7 +3284,7 @@ func (c *Context) reclaimUnusedStreamWriter() bool {
 func (c *Context) giveBackStreamWriters() bool {
 	c.endStreamWriters()
 	c.streamTakenOnly = false
-	c.streamWriter = nil
+	c.clearStreamWriter()
 	c.written = false
 	return true
 }
