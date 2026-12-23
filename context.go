@@ -217,8 +217,8 @@ type Context struct {
 	// them). Together they let an error before the first use still be
 	// answered (celeris#835, reclaimUnusedStreamWriter).
 	streamTakenOnly bool
-	// upgraded is set by UpgradeWebSocket. It is read when the request ends, to
-	// clear the WebSocket hooks of a request that did not call Detach.
+	// upgraded is set by UpgradeWebSocket, so that it registers releaseUpgrade
+	// once per request. releaseUpgrade clears it.
 	upgraded   bool
 	streamUsed atomic.Bool
 

@@ -317,10 +317,10 @@ type H1State struct {
 	// not for the idle deadline's close. epoll also calls it on the peer's
 	// half-close of a detached conn that is not a WebSocket, without closing, so
 	// a later read error can call it again; io_uring can call it twice when a
-	// send fails after a receive end. It stays set for the life of the
-	// conn, across requests. The one exception is an upgraded request that ends
-	// without Detach: it clears the handler, even one an earlier request set.
-	// Called under cs.detachMu when the conn has one, on
+	// send fails after a receive end. It stays set across requests until
+	// SetWSErrorHandler replaces or clears it. An upgraded request that ends
+	// without Detach or Hijack also clears it, even a handler that an earlier
+	// request set. Called under cs.detachMu when the conn has one, on
 	// the engine's thread or, for a refused or failed guarded write, on the
 	// goroutine that wrote: it must not block. A conn with no detachMu (sync
 	// mode, no Detach) gets it too, called inline on the engine's thread: epoll

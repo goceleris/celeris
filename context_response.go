@@ -1874,8 +1874,8 @@ func (c *Context) Hijack() (net.Conn, error) {
 //  4. WSRawWriteFn() — returns the raw write fn (Hijack-like; nil before Detach)
 //  5. WSReadPauser() — returns engine pause/resume callbacks (after Detach)
 //
-// A handler that calls UpgradeWebSocket must call Detach before it returns.
-// Without Detach, the delivery function never receives data.
+// If UpgradeWebSocket returns true, the handler must call Detach before it
+// returns. Without Detach, the delivery function never receives data.
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	if keptContextCheck {
 		c.panicIfKept("UpgradeWebSocket")
@@ -1972,8 +1972,12 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // The engine calls it before it closes the connection, and before the function
 // given to [Context.SetWSDetachClose] runs. The close at the idle deadline set
 // with [Context.SetWSIdleDeadline] does not call it and runs the detach-close
-// function only. The handler stays installed for the rest of the connection,
-// across the requests of a keep-alive connection.
+// function only.
+//
+// The handler stays installed across the requests of a keep-alive connection.
+// A later call replaces it, and a nil handler removes it. It is also removed
+// when a request for which UpgradeWebSocket returned true ends without Detach
+// or Hijack.
 //
 // The call holds the connection's detach mutex when the connection has one.
 // A connection that has not detached and is served without async handlers has
@@ -2005,8 +2009,7 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // Call it on the handler's own goroutine and before [Context.Detach], as the
 // middleware do. A call from another goroutine, or after Detach, can race with
 // the engine's reads of the handler, and an error that arrives before the
-// handler is installed is not reported. The error handler is removed when a
-// request that called UpgradeWebSocket ends without Detach.
+// handler is installed is not reported.
 func (c *Context) SetWSErrorHandler(fn func(error)) {
 	if keptContextCheck {
 		c.panicIfKept("SetWSErrorHandler")
