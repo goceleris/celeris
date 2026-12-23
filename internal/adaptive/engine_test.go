@@ -163,15 +163,24 @@ func TestSwitchFastPath(t *testing.T) {
 }
 
 // TestNoSwitchInHysteresisBand: conns/worker between the down and up
-// thresholds (12–20) must not switch in either direction.
+// thresholds (12 to 24) must not switch in either direction, whichever engine
+// is active.
 func TestNoSwitchInHysteresisBand(t *testing.T) {
+	now := time.Now()
+
 	e, sampler := newAdaptiveStartingOnEpoll(t)
 	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 16})
-
-	now := time.Now()
 	for i := range 5 {
 		if e.ctrl.evaluate(now.Add(time.Duration(i)*time.Second), false) {
-			t.Fatal("must not switch up inside the 12–20 hysteresis band")
+			t.Fatal("must not switch up inside the 12-24 hysteresis band")
+		}
+	}
+
+	e, sampler = newAdaptiveStartingOnIOUring(t)
+	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 16})
+	for i := range 5 {
+		if e.ctrl.evaluate(now.Add(time.Duration(i)*time.Second), false) {
+			t.Fatal("must not switch back inside the 12-24 hysteresis band")
 		}
 	}
 }
@@ -251,6 +260,56 @@ func TestCooldownGate(t *testing.T) {
 	}
 }
 
+// TestNoSwitchBackWhileLoadStaysHighAfterUpSwitch (item 98, ruling 3): after
+// the up switch the active io_uring engine holds the load, keep-alives that
+// the switch moved onto it included, and while that load stays at or above the
+// down threshold (12 per loop) the controller never recommends the switch back:
+// not inside the 30 s cooldown, not after it, however long it stays high, and
+// the down count stays at zero the whole time. The control is the same engine
+// with the load then dropped under the threshold, which reverts on the second
+// tick, so the test can tell "no recommendation" from "never able to
+// recommend".
+func TestNoSwitchBackWhileLoadStaysHighAfterUpSwitch(t *testing.T) {
+	e, sampler := newAdaptiveStartingOnEpoll(t)
+	e.ctrl.cooldown = 30 * time.Second
+
+	start := time.Now()
+	sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 50})
+	if !e.ctrl.evaluate(start, false) {
+		t.Fatal("expected the fast-path up switch")
+	}
+	e.performSwitch()
+	if e.ActiveEngine().Type() != engine.IOUring {
+		t.Fatalf("active = %v after the up switch, want io_uring", e.ActiveEngine().Type())
+	}
+
+	// 13 per loop is just above the down threshold; 40 is a busy engine.
+	for _, cpw := range []float64{13, 40} {
+		sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: cpw})
+		// One tick a second from just after the switch to ten minutes on:
+		// through the cooldown, past it, and across the oscillation window.
+		for i := 1; i <= 600; i++ {
+			if e.ctrl.evaluate(start.Add(time.Duration(i)*time.Second), false) {
+				t.Fatalf("cpw %.0f: switch back recommended at tick %d with the load above the down threshold", cpw, i)
+			}
+			if e.ctrl.state.downTicks != 0 {
+				t.Fatalf("cpw %.0f: downTicks = %d at tick %d, want 0 while the load is high", cpw, e.ctrl.state.downTicks, i)
+			}
+		}
+	}
+
+	// The control: the load falls under the threshold, and the revert fires
+	// once it has been low for sustainTicks ticks.
+	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 11})
+	at := start.Add(601 * time.Second)
+	if e.ctrl.evaluate(at, false) {
+		t.Fatal("control: one low tick must not revert")
+	}
+	if !e.ctrl.evaluate(at.Add(time.Second), false) {
+		t.Fatal("control: the load fell under the down threshold for two ticks and the switch back was not recommended")
+	}
+}
+
 func TestConnectionDraining(t *testing.T) {
 	e, sampler := newAdaptiveStartingOnEpoll(t)
 	primary := e.primary.(*mockEngine)
@@ -299,15 +358,25 @@ func TestOscillationLock(t *testing.T) {
 		now = now.Add(10 * time.Second)
 	}
 
-	// Fourth switch should be locked (3 switches within 5 minutes).
-	switch e.ActiveEngine().Type() {
-	case engine.Epoll:
-		sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 50})
-	case engine.IOUring:
-		sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 40, ErrorRate: 0.5})
+	// The fourth switch is locked (3 switches within 5 minutes): io_uring is
+	// active, and the load-driven switch back to epoll is refused however many
+	// ticks the load stays low.
+	if e.ActiveEngine().Type() != engine.IOUring {
+		t.Fatalf("setup: active %v, want io_uring after up, revert, up", e.ActiveEngine().Type())
 	}
-	if e.ctrl.evaluate(now, false) {
-		t.Error("expected oscillation lock to prevent switch")
+	if !e.ctrl.state.locked {
+		t.Fatal("expected locked state")
+	}
+	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 0})
+	for range 5 {
+		if e.ctrl.evaluate(now, false) {
+			t.Fatal("expected oscillation lock to prevent the load-driven switch back")
+		}
+	}
+	// The error-rate revert goes through the lock.
+	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 40, ErrorRate: 0.5})
+	if !e.ctrl.evaluate(now, false) {
+		t.Error("expected the error-rate revert to go through the oscillation lock")
 	}
 	if !e.ctrl.state.locked {
 		t.Error("expected locked state")
