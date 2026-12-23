@@ -1873,6 +1873,9 @@ func (c *Context) Hijack() (net.Conn, error) {
 //  3. Detach() — engine takes ownership of the connection
 //  4. WSRawWriteFn() — returns the raw write fn (Hijack-like; nil before Detach)
 //  5. WSReadPauser() — returns engine pause/resume callbacks (after Detach)
+//
+// If UpgradeWebSocket returns true, the handler must call Detach before it
+// returns. Without Detach, the delivery function never receives data.
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	if keptContextCheck {
 		c.panicIfKept("UpgradeWebSocket")
@@ -1895,6 +1898,12 @@ func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 		}
 	}
 	c.stream.OnWSUpgrade(delivery)
+	// Once per request: releaseUpgrade clears the WebSocket hooks if the request
+	// ends without Detach (celeris#1775).
+	if !c.upgraded {
+		c.upgraded = true
+		c.OnRelease(c.releaseUpgrade)
+	}
 	return true
 }
 
@@ -1963,8 +1972,12 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // The engine calls it before it closes the connection, and before the function
 // given to [Context.SetWSDetachClose] runs. The close at the idle deadline set
 // with [Context.SetWSIdleDeadline] does not call it and runs the detach-close
-// function only. The handler stays installed for the rest of the connection,
-// across the requests of a keep-alive connection.
+// function only.
+//
+// The handler stays installed across the requests of a keep-alive connection.
+// A later call replaces it, and a nil handler removes it. It is also removed
+// when a request for which UpgradeWebSocket returned true ends without Detach
+// or Hijack.
 //
 // The call holds the connection's detach mutex when the connection has one.
 // A connection that has not detached and is served without async handlers has
