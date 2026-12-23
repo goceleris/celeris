@@ -66,7 +66,7 @@ func (t EngineType) String() string { return engine.EngineType(t).String() }
 type WorkloadHint resource.WorkloadHint
 
 const (
-	// WorkloadUnspecified, the default, starts on epoll.
+	// WorkloadUnspecified (the default) starts on epoll.
 	WorkloadUnspecified WorkloadHint = WorkloadHint(resource.WorkloadUnspecified)
 	// WorkloadLowConcurrency starts on epoll, like the default.
 	WorkloadLowConcurrency WorkloadHint = WorkloadHint(resource.WorkloadLowConcurrency)

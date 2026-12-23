@@ -11,7 +11,7 @@ import "time"
 type WorkloadHint int
 
 const (
-	// WorkloadUnspecified, the default, starts on epoll.
+	// WorkloadUnspecified (the default) starts on epoll.
 	WorkloadUnspecified WorkloadHint = iota
 	// WorkloadLowConcurrency starts on epoll, like the default.
 	WorkloadLowConcurrency
