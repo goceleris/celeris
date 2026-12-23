@@ -19,6 +19,7 @@ import (
 	"github.com/goceleris/celeris/internal/portcheck"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
+	"github.com/goceleris/celeris/internal/safefmt"
 
 	// golang.org/x/net/http2's Server, ServeConn and ConfigureServer are
 	// deprecated, and their replacement
@@ -615,7 +616,16 @@ func (e *Engine) connectCallback(fn func(string), arg string) {
 func (e *Engine) safeCallback(fn func(string), arg string) {
 	defer func() {
 		if r := recover(); r != nil {
-			e.logger.Error("callback panic", "error", r)
+			// An error reads as its Error method says, anything else as fmt
+			// prints it; a value that cannot be printed gets its type
+			// (celeris#1651).
+			var text string
+			if err, ok := r.(error); ok {
+				text = safefmt.Error(err)
+			} else {
+				text = safefmt.Sprint(r)
+			}
+			e.logger.Error("callback panic", "error", text)
 		}
 	}()
 	fn(arg)

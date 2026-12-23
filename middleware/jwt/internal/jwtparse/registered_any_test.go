@@ -293,7 +293,7 @@ func TestParseNilEmbeddedRegisteredClaims(t *testing.T) {
 				if err == nil {
 					t.Fatal("token accepted")
 				}
-				if !strings.Contains(err.Error(), "the token has no registered claims (claims type ") || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
+				if !isNilEmbeddedRefusal(err) {
 					t.Errorf("error does not say what is wrong: %v", err)
 				}
 			})
@@ -355,10 +355,30 @@ func TestParseNilEmbeddedOwnValidThatPanics(t *testing.T) {
 	if err == nil {
 		t.Fatal("token accepted")
 	}
-	want := "has a nil pointer on the way to its RegisteredClaims) and Valid panicked: "
-	if !strings.Contains(err.Error(), want) {
-		t.Errorf("error %q does not contain %q", err, want)
+	if !isNilEmbeddedRefusal(err) {
+		t.Errorf("error %q is not the refusal of a token without registered claims", err)
 	}
+}
+
+// isNilEmbeddedRefusal reports whether err is the refusal of a token that
+// carries no registered claims by a claims type that reaches RegisteredClaims
+// through a nil pointer and whose Valid cannot run on it: it names the token's
+// lack and the remedy, matches no sentinel, and does not speak of a panic.
+func isNilEmbeddedRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, s := range []error{ErrTokenMalformed, ErrTokenUnverifiable, ErrTokenSignatureInvalid, ErrTokenExpired, ErrTokenNotValidYet, ErrTokenUsedBeforeIssued, ErrAlgNone, ErrInvalidIssuer, ErrInvalidAudience, ErrInvalidSubject} {
+		if errors.Is(err, s) {
+			return false
+		}
+	}
+	return strings.HasPrefix(msg, "the token carries no registered claims: claims type ") &&
+		strings.Contains(msg, " embeds RegisteredClaims through a pointer, which stays nil for such a token") &&
+		strings.Contains(msg, "embed RegisteredClaims by value or give ") &&
+		strings.Contains(msg, " a Valid of its own that does not read through the nil pointer") &&
+		!strings.Contains(msg, "panic")
 }
 
 // Outside the nil case nothing is recovered: a panic in a struct's own Valid
@@ -572,7 +592,7 @@ func TestParseNilPointerAboveRegisteredClaims(t *testing.T) {
 			for n, opt := range all {
 				t.Run(n, func(t *testing.T) {
 					err := parseWith(t, opt, fresh(), payload)
-					if err == nil || !strings.Contains(err.Error(), "the token has no registered claims (claims type ") || !strings.Contains(err.Error(), "has a nil pointer on the way to its RegisteredClaims) and Valid panicked") {
+					if err == nil || !isNilEmbeddedRefusal(err) {
 						t.Fatalf("got %v, want the refusal with the reason", err)
 					}
 				})

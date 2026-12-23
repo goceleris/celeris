@@ -13,6 +13,7 @@ import (
 
 	"github.com/goceleris/celeris/internal/protocol/h2/frame"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/internal/wakefd"
 
 	"golang.org/x/net/http2"
@@ -321,6 +322,19 @@ func putH2StreamEncoder(enc *h2StreamEncoder) {
 // return without ever allocating the encoder's internal dynamic table. On
 // workloads like the h2c upgrade bench (where every response matches the fast
 // path), this saves ~8% of server-side allocations per connection.
+//
+// Every response header block that is not pre-encoded is built here, so this is
+// where connection-specific fields are left out (celeris#1695): a handler, or
+// Adapt copying a net/http handler's headers, may have set one, and a client
+// takes a response that carries it as malformed. headers is not modified.
+//
+// The common block has no such field, and it is encoded in one pass: a field
+// whose name has the length of no forbidden name costs one shift and a test. At
+// the first field that is connection-specific, what was written is discarded
+// and the block is encoded again by encodeHeadersFiltered. That is exact because
+// the dynamic table size is 0: no field is indexed, so WriteField keeps no state
+// between fields, except the one table size update before the first field of the
+// encoder's first block (see encodeHeadersFiltered).
 func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	if e.hpackEnc == nil {
 		e.hpackEnc = hpack.NewEncoder(&e.hpackBuf)
@@ -328,6 +342,32 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 	}
 	e.hpackBuf.Reset()
 	for _, h := range headers {
+		if stream.MayBeConnectionSpecific(h[0]) && stream.ConnectionSpecific(h[0], h[1]) {
+			return e.encodeHeadersFiltered(headers)
+		}
+		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
+			return nil, err
+		}
+	}
+	return e.hpackBuf.Bytes(), nil
+}
+
+// encodeHeadersFiltered discards what encodeHeaders wrote of the block and
+// encodes all of it again, leaving out every field stream.OmittedOverH2 names.
+func (e *h2StreamEncoder) encodeHeadersFiltered(headers [][2]string) ([]byte, error) {
+	// The first field an encoder writes is preceded by a table size update (a
+	// byte of the form 001xxxxx, which no field representation starts with).
+	// If it is in what is discarded, the encoder has spent it, so the block would
+	// lose it: ask for the size update again (the same size, 0, which changes no
+	// table: nothing is ever indexed), and the next field is preceded by it.
+	if b := e.hpackBuf.Bytes(); len(b) > 0 && b[0]&0xe0 == 0x20 {
+		e.hpackEnc.SetMaxDynamicTableSize(0)
+	}
+	e.hpackBuf.Reset()
+	for _, h := range headers {
+		if stream.OmittedOverH2(headers, h[0], h[1]) {
+			continue
+		}
 		if err := e.hpackEnc.WriteField(hpack.HeaderField{Name: h[0], Value: h[1]}); err != nil {
 			return nil, err
 		}
@@ -644,7 +684,7 @@ func NewH2State(handler stream.Handler, cfg H2Config, write func([]byte), wake *
 		proc.OnHandlerPanic = func(id uint32, r any, stack []byte) {
 			lg.Error("h2 handler panicked",
 				"stream", id,
-				"panic", panicText(r),
+				"panic", safefmt.Sprint(r),
 				"stack", string(stack),
 			)
 		}
@@ -720,19 +760,6 @@ func NewH2State(handler stream.Handler, cfg H2Config, write func([]byte), wake *
 	s.parser = p
 
 	return s
-}
-
-// panicText formats a panic value for a log record. fmt recovers a panic out
-// of the value's Error or String method, but only one level deep; the second
-// level is recovered here, and the type name stands in for the text (the
-// engines' abortAsyncHandler does the same, celeris#844).
-func panicText(r any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("%T (its Error or String method panicked)", r)
-		}
-	}()
-	return fmt.Sprint(r)
 }
 
 // NewH2StateFromUpgrade constructs an H2State that has already absorbed
@@ -1245,8 +1272,11 @@ func (s *H2State) NextDeadline(now int64) int64 {
 // at the pace of its round trip, and that must not count as taking the response.
 // A client that has stopped reading (a closed window) acknowledges nothing, one
 // that pings faster than its round trip acknowledges about what it is sent, and
-// neither is closed later than a few periods; a reader that is slow but reading
-// acknowledges its bytes at every period and is never cut. The bytes held are not
+// neither is closed later than a few periods; a reader that reads as data arrives
+// acknowledges its bytes at every period and is never cut. A client whose receive
+// buffer has filled acknowledges nothing until it has read enough for its kernel
+// to reopen its TCP receive window, so one that reads in smaller pieces is cut
+// like one that has stopped. The bytes held are not
 // the measure: on io_uring the SEND in flight and the kernel's queue hold the same
 // bytes, and the count went up while the client read (celeris#889, review r5).
 // Any stream activity clears the baseline.

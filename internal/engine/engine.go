@@ -23,9 +23,12 @@ type Engine interface {
 	// nil at once (celeris#759, celeris#760); adaptive hands ctx to its
 	// sub-engines, then cancels its own Listen and waits for it, bounded by
 	// ctx. An HTTP/1 handler runs to completion on every engine whatever
-	// ctx (celeris#753); a handler of an HTTP/2 stream on the shared worker
-	// pool can still be running when the native engines close its
-	// connection at the end of the budget. On std overlapping calls share
+	// ctx (celeris#753): it is never stopped, so one that is still running
+	// when the budget ends is left running. The Server then stops waiting for
+	// Listen and calls Abandon on an engine that has it (std has none: its
+	// drain ends at the budget and net/http leaves the connections open); a handler of an HTTP/2
+	// stream on the shared worker pool can still be running when the native
+	// engines close its connection at the end of the budget. On std overlapping calls share
 	// one drain and the shortest budget governs; a call whose own ctx is
 	// still live when another's ends the drain gets an error wrapping that
 	// call's ctx error, not nil (celeris#879).
@@ -36,6 +39,22 @@ type Engine interface {
 	Type() EngineType
 	// Addr returns the bound listener address, or nil if not yet listening.
 	Addr() net.Addr
+}
+
+// Abandoner is implemented by engines that can stop waiting for the handlers
+// of a shutdown that has run out of time. Abandon is called once the ctx of a
+// Shutdown is done while Listen has not returned, and the Server then stops
+// waiting for Listen. It releases what can be released without a running
+// handler's help: the listening sockets, so that the address can be bound at
+// once, and the connections still open, shut down for reading and writing but
+// not closed, because a handler that is still running writes to its connection
+// and the descriptor number must not be reused under it. The engine's own
+// teardown (Listen) finishes, in the goroutine the Server runs it in, when the
+// handlers have returned. Abandon never blocks on a handler and never waits for
+// Listen. It may be called from any goroutine, more than once, and before,
+// during or after Listen.
+type Abandoner interface {
+	Abandon()
 }
 
 // AcceptController is implemented by engines that support dynamic accept
@@ -62,6 +81,22 @@ type AcceptController interface {
 	PauseAccept() error
 	// ResumeAccept resumes accepting new connections after a pause.
 	ResumeAccept() error
+}
+
+// ResumePreparer is implemented by an engine that can make, before a resume,
+// the part of its listeners' re-create that can fail for a reason outside the
+// process (a descriptor limit, a refused bind), so that the caller learns of
+// such a failure before it commits to the engine. The adaptive engine calls
+// PrepareResume before ResumeAccept and before it makes the engine the active
+// one; an engine that does not implement it is resumed as before.
+type ResumePreparer interface {
+	// PrepareResume binds, for each loop that may need one, the socket of its
+	// next listener. It does not listen: nothing is accepted and no connection
+	// is queued on the sockets it makes. On an error it leaves nothing behind
+	// and the engine is as it was.
+	PrepareResume() error
+	// AbortResume closes the sockets PrepareResume made that no loop has taken.
+	AbortResume()
 }
 
 // SwitchFreezer is implemented by the adaptive engine to allow external code

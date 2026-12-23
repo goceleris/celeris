@@ -32,8 +32,8 @@ import (
 // InheritListener and starts the same way. Once the new process serves, the
 // old one drains and exits. A client opens new connections the whole time.
 // That works on std only; on the native engines the old process's own start
-// is refused with an error that says why and names the restart that works
-// there (TestNativeRestartWithReusePort1589).
+// is refused with an error that says why and that the std engine is the way
+// to serve a socket shared with another process (celeris#1654).
 
 const handoffEnv1589 = "CELERIS_LISTENER_FD"
 
@@ -243,14 +243,20 @@ func TestInheritedListenerHandOff1589(t *testing.T) {
 				// old process's kept copy of its listener keeps a socket without
 				// SO_REUSEPORT listening, and no loop can bind beside it (the same
 				// on main and v1.5.11). The start must fail and say so, naming
-				// the restart that works (celeris#1589).
+				// the std engine as the way to serve a shared socket (celeris#1589,
+				// celeris#1654).
 				if ok && strings.HasSuffix(l0, "READY") {
 					t.Fatalf("the old process started on %s although it keeps a copy of its listener: %s", name, l0)
 				}
-				for _, want := range []string{"still open elsewhere", "start the new process with Config.ReusePort", "std engine only"} {
+				for _, want := range []string{"still open elsewhere", "The std engine is the way to serve a socket shared with another process", "std engine only"} {
 					if !strings.Contains(l0, want) {
 						t.Errorf("the start error does not say %q: %s", want, l0)
 					}
+				}
+				// celeris#1654: Config.ReusePort cannot serve a socket that is
+				// still open in another process, and the text does not offer it.
+				if strings.Contains(l0, "ReusePort") {
+					t.Errorf("the start error sends the reader to Config.ReusePort for a socket open elsewhere: %s", l0)
 				}
 				t.Logf("celeris1589 handoff: engine=%s old start refused as designed: %s", name, l0)
 				return

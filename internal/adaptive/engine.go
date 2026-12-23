@@ -27,6 +27,7 @@ var (
 	_ engine.Engine           = (*Engine)(nil)
 	_ engine.SwitchFreezer    = (*Engine)(nil)
 	_ engine.AcceptController = (*Engine)(nil)
+	_ engine.Abandoner        = (*Engine)(nil)
 )
 
 // Engine is an adaptive meta-engine that switches between io_uring and epoll.
@@ -43,9 +44,12 @@ var (
 // (tests) populates BOTH slots eagerly, exercising the standby-already-exists
 // switch path.
 //
-// Lifecycle: the engine starts on epoll under the default policy and promotes
-// NEW connections to io_uring once a sustained high-concurrency ramp develops
-// (established connections are pinned and never migrate). Live switching is the
+// Lifecycle: the engine starts on epoll under the default policy, promotes
+// NEW connections to io_uring once a sustained high-concurrency ramp develops,
+// and sends new connections back to epoll when the load falls under the down
+// threshold (a switch moves where new connections land: HTTP/1 keep-alives at
+// a clean request boundary follow it, and the connections that do not stay on
+// the engine that holds them and keep being served). Live switching is the
 // most complex path in this package and has historically been the source of
 // rare, hard-to-reproduce issues; the SwitchRejectedCount /
 // EngineMetrics.AdaptiveSwitches counters exist so a throughput anomaly can be
@@ -77,6 +81,24 @@ type Engine struct {
 	mu        sync.Mutex
 	switchMu  sync.Mutex // protects evaluate + performSwitch coordination
 	slotsMu   sync.Mutex // leaf: guards the primary/secondary slots against Metrics; see the field comment on primary
+	// abandoned, standbyMu and standbys (celeris#1573). standbys holds every
+	// lazy standby buildAndStartStandby has built, recorded BEFORE its Listen
+	// goroutine starts, so that Abandon reaches a standby a switch is still
+	// starting (not yet in a slot: the switch publishes it only after it has
+	// bound). standbyMu is a leaf of its own, NOT slotsMu: a switch that waits
+	// behind slotsMu to publish (a Metrics poll, a test) must not hold up the
+	// record that precedes its Listen. abandoned goes up FIRST in Abandon, before
+	// any lock; buildAndStartStandby reads it without a lock before it builds
+	// (a cheap early exit) and again under standbyMu where it records, and that
+	// second read decides: Abandon stores the flag and then takes standbyMu to
+	// read the list, the record takes standbyMu and then reads the flag, so a
+	// record that read the flag down finished before Abandon took the lock, and
+	// Abandon's list holds the standby; one that read it up starts nothing. A
+	// standby that bound after the flag is reported as stopped, not published.
+	// Cold: read and written by Abandon and by a standby's build only.
+	abandoned atomic.Bool
+	standbyMu sync.Mutex
+	standbys  []engine.Engine
 	frozen    atomic.Bool
 	logger    *slog.Logger
 
@@ -138,10 +160,15 @@ type Engine struct {
 	// where two goroutines observe counters==0 and simultaneously transition
 	// frozen in opposite directions.
 	freezeState     sync.Mutex
-	userFreezes     atomic.Int32  // calls to FreezeSwitching not yet matched by UnfreezeSwitching
-	driverFDs       atomic.Int32  // driver FDs currently registered via the provider
-	cooldownFreezes atomic.Int32  // post-switch cooldown timers currently holding the freeze
-	switchRejected  atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
+	userFreezes     atomic.Int32 // calls to FreezeSwitching not yet matched by UnfreezeSwitching
+	driverFDs       atomic.Int32 // driver FDs currently registered via the provider
+	cooldownFreezes atomic.Int32 // post-switch cooldown timers currently holding the freeze
+	// resumeAborts counts the switches aborted because the incoming engine could
+	// not prepare its listeners (abortResume), every one; resumeLogAt is when the
+	// next of them is logged, one line per backoff period (under mu).
+	resumeAborts   atomic.Uint64
+	resumeLogAt    time.Time
+	switchRejected atomic.Uint64 // telemetry: how many switches were blocked by driver FDs or by the connection limit
 
 	// listenWait counts what performSwitch's wait for the incoming engine's
 	// listener did (celeris#683, listenwait.go).
@@ -184,6 +211,10 @@ type Engine struct {
 	// was written for the episode in progress (one line per episode, not one per
 	// recommendation). Cleared once a switch finds headroom.
 	limitDeferLogged atomic.Bool
+
+	// cancelBlockLogged: the Warn of a switch back refused for want of an
+	// async-cancel answer has been written (once).
+	cancelBlockLogged atomic.Bool
 
 	// refused is New's address check's refusal (celeris#1589), returned by
 	// Listen before the start engine binds anything; nil otherwise.
@@ -483,6 +514,14 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// with SO_REUSEPORT (see epoll/iouring createListenSocket). The only
 	// listener shape adaptive genuinely cannot serve is a non-TCP one, and
 	// reusePortAddr above rejects that at New() rather than at switch time.
+	//
+	// The caller's ReusePort turns the capacity weighting off for both
+	// sub-engines: the group may hold other processes' listeners. Read before
+	// the lines below set ReusePort for the adaptive engine's own reasons,
+	// which resource.Config.CapacityWeighted does not count.
+	if cfg.ReusePort {
+		cfg.DisableCapacityWeighting = true
+	}
 	startCfg := cfg
 	standbyCfg := cfg
 	standbyCfg.Listener = nil
@@ -578,25 +617,28 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// records which slot the start engine occupies (primary==epoll).
 	e.ctrl = newController(e.primary, e.secondary, sampler, logger)
 	e.ctrl.state.activeIsPrimary = e.startType == engine.Epoll
-	// Re-enable the conns-per-worker UP switch ONLY on the epoll-start path with
+	// Enable the conns-per-worker switches ONLY on the epoll-start path with
 	// io_uring viable and a non-h2c protocol. Rationale from the sweep:
 	//   - When we START on epoll (the new default), a sustained high-concurrency
 	//     ramp should promote NEW connections to io_uring (it wins ≥~24 conns/
-	//     worker for h1 small payloads). The switch routes new SYNs only —
-	//     pinned conns stay on epoll — so it helps ramps/churn, and is inert for
-	//     a pure keep-alive burst (which is fine; that case wants WorkloadHint).
+	//     worker for h1 small payloads). The switch routes new SYNs, and drains
+	//     idle HTTP/1 keep-alives at a clean request boundary onto io_uring; the
+	//     other conns stay on epoll and are served there.
 	//   - When we START on io_uring there is nothing better to switch UP to, and
-	//     a load-driven DOWN-revert would only strand pinned io_uring conns — so
+	//     the owner's scope for the switch back is the epoll-start path, so
 	//     leave switching OFF there (the always-on error-revert still applies).
 	//   - h2c never benefits from io_uring, so never switch up for it.
-	// The controller's load-driven DOWN-revert is disabled regardless (pinning);
-	// only the always-on io_uring error-revert can move us back to epoll.
+	// The same flag scopes the switch back (loadDownRevert, below).
 	e.ctrl.connSwitchEnabled = e.startType == engine.Epoll &&
 		ioUringViable(profile, cfg) &&
 		cfg.Protocol != engine.H2C
-	// Load-driven down-revert is always off in production (pinning makes it
-	// harmful); only the always-on io_uring error-revert can return us to epoll.
-	e.ctrl.loadDownRevert = false
+	// The load-driven switch back to epoll is on, within connSwitchEnabled's
+	// scope: new connections return to epoll when the load of the active
+	// io_uring engine falls under the down threshold (12 per loop, sustained,
+	// after the cooldown), while the always-on io_uring error-revert also
+	// returns us to epoll. Connections held by the engine that is paused stay
+	// on it and keep being served.
+	e.ctrl.loadDownRevert = true
 
 	e.active.Store(&startEngine)
 	e.portHold.Store(hold)
@@ -664,7 +706,19 @@ func (e *Engine) Listen(ctx context.Context) error {
 
 	// Publish ctx + wg so performSwitch can launch the lazily-built standby's
 	// Listen goroutine under the same lifetime (Shutdown joins it via wg.Wait).
+	//
+	// A Shutdown that has already taken mu is over, or past the point where it
+	// reads Listen's cancel, and nothing would stop what this Listen starts but
+	// a context the caller may never cancel (the sub-engines' own Shutdown only
+	// raises their flags): start nothing and report an ordinary stop, as std's
+	// Listen does after its Shutdown (celeris#886). The cancel was published
+	// above, before mu is taken, so a Shutdown that takes mu after this check
+	// finds it (see Shutdown).
 	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return nil
+	}
 	e.listenCtx = innerCtx
 	e.listenWG = &wg
 	e.mu.Unlock()
@@ -849,6 +903,13 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		return nil, fmt.Errorf("cannot build standby before Listen has started")
 	}
 
+	// celeris#1573: after an Abandon nothing is built (the early exit, without a
+	// lock; the check that decides is the one under standbyMu below, before the
+	// standby's Listen starts).
+	if e.abandoned.Load() {
+		return nil, fmt.Errorf("%s standby not built: the engine was abandoned", wantType.String())
+	}
+
 	built, err := e.buildStandby()
 	if err != nil {
 		return nil, fmt.Errorf("build %s standby: %w", wantType.String(), err)
@@ -869,6 +930,16 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		}
 	}()
 	wg := e.listenWG
+	// celeris#1573: record the standby for Abandon BEFORE its Listen starts, and
+	// start nothing once Abandon has run (standbyMu orders the two: either
+	// Abandon sees this standby and abandons it, or this sees the flag).
+	e.standbyMu.Lock()
+	if e.abandoned.Load() {
+		e.standbyMu.Unlock()
+		return nil, fmt.Errorf("%s standby not started: the engine was abandoned", wantType.String())
+	}
+	e.standbys = append(e.standbys, built)
+	e.standbyMu.Unlock()
 	listenErr := make(chan error, 1)
 	wg.Go(func() {
 		lerr := built.Listen(ctx)
@@ -904,6 +975,12 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		case <-tick.C:
 		}
 	}
+	// After the bind (celeris#1573): an Abandon that ran meanwhile has abandoned
+	// this standby (it was recorded before its Listen started), so it is not
+	// published and no switch goes on to it.
+	if e.abandoned.Load() {
+		return nil, fmt.Errorf("%s standby stopped after it bound: the engine was abandoned", wantType.String())
+	}
 	started = true
 	e.standbyCancels = append(e.standbyCancels, cancel)
 	return built, nil
@@ -928,6 +1005,33 @@ func (e *Engine) abortStandbyBuild(standby engine.EngineType, err error) {
 		"standby", standby.String(), "error", err,
 		"consecutive_failures", failures, "retry_in", retryIn.String())
 }
+
+// abortResume records a switch abandoned because the incoming engine could not
+// prepare its listeners, before anything was resumed or committed: the old
+// engine stays active and accepting. Every abort is counted (ResumeAborts); the
+// controller holds off for resumeBackoff (recordResumeFailure), and the line is
+// logged at most once per backoff period, so a ForceSwitch loop cannot flood the
+// log. Not counted in the error-rate revert's input (revertErrors). Caller holds
+// mu.
+func (e *Engine) abortResume(incoming engine.Engine, err error) {
+	e.resumeAborts.Add(1)
+	now := time.Now()
+	e.switchMu.Lock()
+	retryIn := e.ctrl.recordResumeFailure(now)
+	failures := e.ctrl.state.resumeFailures
+	e.switchMu.Unlock()
+	if now.Before(e.resumeLogAt) {
+		return
+	}
+	e.resumeLogAt = now.Add(retryIn)
+	e.logger.Error("aborting switch: the incoming engine could not prepare its listeners; staying on the current active, which keeps accepting",
+		"incoming", incoming.Type().String(), "error", err,
+		"consecutive_failures", failures, "retry_in", retryIn.String())
+}
+
+// ResumeAborts is the number of switches aborted because the incoming engine
+// could not prepare its listeners.
+func (e *Engine) ResumeAborts() uint64 { return e.resumeAborts.Load() }
 
 func (e *Engine) performSwitch() {
 	e.performSwitchFor(false)
@@ -955,9 +1059,33 @@ func (e *Engine) performSwitchFor(fault bool) {
 		return
 	}
 
-	// Driver FDs are pinned to whichever sub-engine's worker they were
-	// registered on — they cannot migrate across epoll ↔ io_uring. If any
-	// driver has live FDs we refuse the switch rather than orphan them.
+	// The switch back from an io_uring engine that got no async-cancel answer
+	// is held (evaluate does not recommend it, this is the backstop for a
+	// recommendation that raced the answer and for ForceSwitch). A fault-driven
+	// switch is never held, as at the limiter below: a server must not stay on
+	// an engine that is erroring. The check is on the engine being left, not on
+	// a slot, and it comes before any standby build so nothing needs undoing.
+	if !fault {
+		if out := *e.active.Load(); switchBackBlockedByNoCancel(out) {
+			e.switchRejected.Add(1)
+			if e.cancelBlockLogged.CompareAndSwap(false, true) {
+				e.logger.Warn("refusing switch back to epoll: the io_uring engine has no async-cancel answer, so it cannot hand its connections back")
+			}
+			return
+		}
+	}
+
+	// A driver FD is pinned to the sub-engine worker it was registered on, and
+	// stays there: it cannot migrate across epoll and io_uring. It is not
+	// orphaned by a switch, because the pause is accept-only and a worker or
+	// loop that holds a driver FD does not park, so the FD is still served on
+	// the paused engine. The refusal is the freeze that protects what the
+	// driver provider assumes while it holds FDs: the engine behind CPUID()
+	// and NumWorkers() is the active one, so after a switch a pool's FDs would
+	// sit on both engines and the CPU hint of worker n could name the other
+	// engine's worker, and the CPU of a pinned FD is documented as stable for
+	// its lifetime (provider.go). If any driver has live FDs we refuse the
+	// switch, in either direction.
 	// Hold freezeState while we (a) check the driver-FD count and
 	// (b) commit the active.Store swap, so a concurrent acquireDriverFD
 	// either observes the old active and registers on it before the
@@ -1099,7 +1227,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 		)
 		e.freezeState.Unlock()
 		if freshlyBuilt {
-			beginPause(newActive)
+			beginSwitchPause(newActive, newStandby)
 			e.applyTransplant(newStandby, newActive)
 		}
 		return
@@ -1131,6 +1259,21 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// for. The outgoing engine is paused below as usual.
 	var watch *listenWatch
 	if !e.userPaused {
+		// Before anything is resumed or committed: bind the sockets of the
+		// incoming engine's next listeners (it may need them: it was paused). A
+		// failure here leaves the outgoing engine active and accepting, and
+		// nothing to undo: no engine was resumed. A standby built a moment ago
+		// has its listeners and needs none.
+		if rp, ok := newActive.(engine.ResumePreparer); ok && !freshlyBuilt {
+			if err := rp.PrepareResume(); err != nil {
+				e.freezeState.Unlock()
+				e.abortResume(newActive, err)
+				return
+			}
+			e.switchMu.Lock()
+			e.ctrl.recordResumeOK()
+			e.switchMu.Unlock()
+		}
 		watch = e.watchIncomingListener(newActive, newStandby, freshlyBuilt)
 		if ac, ok := newActive.(engine.AcceptController); ok {
 			_ = ac.ResumeAccept()
@@ -1165,7 +1308,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// the option on the same listeners. Inline (not in a goroutine) so unit
 	// tests observing pauseCalls right after performSwitch returns see the
 	// effect.
-	beginPause(newStandby)
+	beginSwitchPause(newStandby, newActive)
 
 	e.logger.Info("engine switch completed",
 		"now_active", newActive.Type().String(),
@@ -1225,6 +1368,26 @@ func beginPause(eng engine.Engine) {
 	}
 }
 
+// beginSwitchPause is beginPause for the engine a switch leaves, with the
+// switch's close gate: at the end of its linger the outgoing engine keeps its
+// listeners open while the incoming engine is meant to accept and has none (its
+// loops could not re-create theirs), so that the port stays served. The gate
+// asks the incoming engine whether it is not paused and has no listener, so a
+// user's PauseAccept, which pauses both sub-engines, never holds a listener
+// open. Nothing is reverted: the incoming engine stays the active one, and the
+// outgoing engine's listeners close at the next check after it has one. The
+// caller holds e.mu.
+func beginSwitchPause(outgoing, incoming engine.Engine) {
+	if gs, ok := outgoing.(engine.CloseGateSetter); ok {
+		var fn func() bool
+		if lw, ok := incoming.(engine.ListenerWatcher); ok {
+			fn = lw.LacksListener
+		}
+		gs.SetCloseGate(fn)
+	}
+	beginPause(outgoing)
+}
+
 // maybeThawLocked clears the frozen gate only when no freeze reason remains —
 // no external freezes, no live driver FDs, and no in-flight post-switch
 // cooldown timers. Callers must hold freezeState. This is the single chokepoint
@@ -1233,6 +1396,33 @@ func beginPause(eng engine.Engine) {
 func (e *Engine) maybeThawLocked() {
 	if e.userFreezes.Load() == 0 && e.driverFDs.Load() == 0 && e.cooldownFreezes.Load() == 0 {
 		e.frozen.Store(false)
+	}
+}
+
+// Abandon implements engine.Abandoner: the shutdown has run out of time with
+// handlers still running. It abandons both sub-engines, reading the two slots
+// under slotsMu, the leaf that never waits behind a switch, and every standby a
+// switch has started (recorded under standbyMu before its Listen starts, so one
+// that is still binding and not yet in a slot is reached too, celeris#1573), and
+// releases the port hold, so that the address can be bound at once. From then on
+// a switch builds and starts no standby. It never waits for Listen or a
+// handler. Idempotent.
+func (e *Engine) Abandon() {
+	// First, before any lock (see the field comment on abandoned).
+	e.abandoned.Store(true)
+	e.releasePortHold()
+	e.slotsMu.Lock()
+	primary, secondary := e.primary, e.secondary
+	e.slotsMu.Unlock()
+	e.standbyMu.Lock()
+	subs := make([]engine.Engine, 0, 2+len(e.standbys))
+	subs = append(subs, primary, secondary)
+	subs = append(subs, e.standbys...)
+	e.standbyMu.Unlock()
+	for _, sub := range subs {
+		if a, ok := sub.(engine.Abandoner); ok {
+			a.Abandon()
+		}
 	}
 }
 
@@ -1281,10 +1471,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	// returns, which this Shutdown makes happen, and also here.
 	e.releasePortHold()
 
-	e.listenMu.Lock()
-	cancel := e.listenCancel
-	done := e.listenDone
-	e.listenMu.Unlock()
+	cancel, _ := e.listenHandles()
 
 	// The sub-engines raise their shutdown flags (every HTTP/1 response from then
 	// on carries Connection: close, celeris#884) in their Shutdown below, which
@@ -1306,6 +1493,10 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	e.shuttingDown = true
 	subs := [2]engine.Engine{e.primary, e.secondary}
 	e.mu.Unlock()
+	// Read again what Listen published: a Listen that began after the read
+	// above published its cancel before it took mu, and it took mu before this
+	// Shutdown did, or it will see the flag (celeris#886).
+	cancel, done := e.listenHandles()
 	for _, sub := range subs {
 		if sub != nil {
 			_ = sub.Shutdown(ctx)
@@ -1441,6 +1632,14 @@ func (e *Engine) lockForShutdown(ctx context.Context, cancelListen context.Cance
 	}
 }
 
+// listenHandles returns the cancel and the done channel of the Listen that has
+// published them (nil before one has).
+func (e *Engine) listenHandles() (cancel context.CancelFunc, done chan struct{}) {
+	e.listenMu.Lock()
+	defer e.listenMu.Unlock()
+	return e.listenCancel, e.listenDone
+}
+
 // finishShutdownLate is the part of Shutdown that a Shutdown which gave up on
 // its ctx (lockForShutdown) did not do. The caller holds e.mu and finishShutdownLate
 // releases it: it marks the engine as shutting down and takes the snapshot
@@ -1452,6 +1651,11 @@ func (e *Engine) finishShutdownLate(ctx context.Context) {
 	standbyCancels := e.standbyCancels
 	e.standbyCancels = nil
 	e.mu.Unlock()
+	// The give-up cancelled the Listen it had read; one that published its
+	// cancel after that read is stopped here (celeris#886).
+	if cancel, _ := e.listenHandles(); cancel != nil {
+		cancel()
+	}
 	_ = stopSubEngines(ctx, primary, secondary, standbyCancels)
 
 	e.listenMu.Lock()

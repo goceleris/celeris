@@ -224,8 +224,12 @@ type stdResponseWriter struct {
 
 func (rw *stdResponseWriter) WriteResponse(s *stream.Stream, status int, headers [][2]string, body []byte) error {
 	h := rw.w.Header()
-	for _, hdr := range headers {
-		h.Add(hdr[0], hdr[1])
+	if s.ProtoMajor() == 2 {
+		AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
 	}
 
 	if len(body) > 0 && h.Get("Content-Length") == "" {
@@ -254,8 +258,12 @@ func (rw *stdResponseWriter) WriteHeader(s *stream.Stream, status int, headers [
 		return dw.streamHeader(s, status, headers)
 	}
 	h := rw.w.Header()
-	for _, hdr := range headers {
-		h.Add(hdr[0], hdr[1])
+	if s.ProtoMajor() == 2 {
+		AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
 	}
 	rw.w.WriteHeader(status)
 	s.SetHeadersSent()
@@ -275,6 +283,25 @@ func (rw *stdResponseWriter) Flush(_ *stream.Stream) error {
 		f.Flush()
 	}
 	return nil
+}
+
+// AbortWrite implements stream.WriteAborter: the stream's owner ended it (a
+// Close answer, celeris#1759). The write that a goroutine of a detached stream
+// is parked in is not cut at once: it gets 2 s, and so does each write after it
+// (detachedWriter.abortWrite), at every WriteTimeout, the negative one included
+// (the watchdog that cuts at WriteTimeout does not run there). When a bound runs
+// out the write is cut (detachedWriter.cutWrite) and the HTTP/2 server of x/net
+// resets the stream (INTERNAL_ERROR). A hijacked stream is left alone. An abort
+// that comes before the stream has detached (a Close answer given in OnConnect)
+// is remembered by the detachedWriter and StreamDetached applies it; for a stream
+// that never detaches it is never applied (no deadline machinery of ours).
+// rw.w is not written after the handler has taken its StreamWriter (StreamTaken
+// installs the detachedWriter; StreamDetached only fills it in), which comes
+// before anything that calls this.
+func (rw *stdResponseWriter) AbortWrite(_ *stream.Stream, _ uint64) {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.abortWrite()
+	}
 }
 
 func (rw *stdResponseWriter) Close(_ *stream.Stream) error {
@@ -346,8 +373,14 @@ func (rw *stdResponseWriter) StreamDetached() {
 		}
 	}
 	if dw != nil {
-		if !dw.d.CompareAndSwap(nil, d) && d.stopPoke != nil {
-			d.stopPoke() // another Detach was first
+		if !dw.d.CompareAndSwap(nil, d) {
+			if d.stopPoke != nil {
+				d.stopPoke() // another Detach was first
+			}
+			return
+		}
+		if dw.abortPending.Load() {
+			dw.abortWrite() // a Close answer came before the detach (celeris#1759)
 		}
 		return
 	}
@@ -428,6 +461,7 @@ var _ stream.Hijacker = (*stdResponseWriter)(nil)
 var _ stream.Streamer = (*stdResponseWriter)(nil)
 var _ stream.DetachNotifier = (*stdResponseWriter)(nil)
 var _ stream.TakeNotifier = (*stdResponseWriter)(nil)
+var _ stream.WriteAborter = (*stdResponseWriter)(nil)
 
 // AppendRequestHeaders appends the fields of h to hdrs as the stream's request
 // headers: names lowercased, and several Cookie lines joined into one field
@@ -446,4 +480,40 @@ func AppendRequestHeaders(hdrs [][2]string, h http.Header) [][2]string {
 		}
 	}
 	return hdrs
+}
+
+// AddH2ResponseFields copies the handler's response fields into h for an
+// HTTP/2 response, leaving out the fields HTTP/2 must not carry: the
+// connection-specific ones (RFC 9113 section 8.2.2) and any field a connection
+// value names (RFC 9110 section 7.6.1). Go's HTTP/2 server removes Connection
+// and Transfer-Encoding itself but passes the others through (celeris#1712).
+// The classification is the one the native engines' HTTP/2 writer uses
+// (celeris#1695): stream.ConnectionSpecific and stream.OmittedOverH2.
+//
+// Only the handler's fields are filtered, not h: a Connection: close the bridge
+// set itself on h (the drain GOAWAY, celeris#878) is not in headers and stays.
+// A handler's own Connection: close is left out like any connection field, so it
+// no longer ends the HTTP/2 connection. The callers use it for HTTP/2 only; an
+// HTTP/1 response copies every field as before.
+//
+// The common response has no such field and costs one pass over headers to look
+// for one, a length-and-first-byte test per field
+// (stream.MayBeConnectionSpecific, inlined), and no allocation of its own; the
+// fields are then added to h in a second loop. At the first field that is
+// connection-specific the loop that looks stops, and the fields are added to h
+// leaving out those stream.OmittedOverH2 names, in place of the plain loop.
+func AddH2ResponseFields(h http.Header, headers [][2]string) {
+	for _, hdr := range headers {
+		if stream.MayBeConnectionSpecific(hdr[0]) && stream.ConnectionSpecific(hdr[0], hdr[1]) {
+			for _, hdr := range headers {
+				if !stream.OmittedOverH2(headers, hdr[0], hdr[1]) {
+					h.Add(hdr[0], hdr[1])
+				}
+			}
+			return
+		}
+	}
+	for _, hdr := range headers {
+		h.Add(hdr[0], hdr[1])
+	}
 }

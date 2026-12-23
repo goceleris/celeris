@@ -534,8 +534,11 @@ func testCarryFlushError908(t *testing.T, e *Engine, h *onErr908Handler) {
 	}
 	select {
 	case err := <-h.errs:
-		if err == nil {
-			t.Errorf("the error callback got a nil error")
+		// The godoc of Context.SetWSErrorHandler (celeris#886) says a failed
+		// send is reported as the operating system's error.
+		var errno syscall.Errno
+		if err == nil || !errors.As(err, &errno) {
+			t.Errorf("the error callback got %v, want a syscall.Errno (a failed send)", err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Errorf("the replay's flush failed (the peer had reset the conn) and the error callback was never called")

@@ -45,7 +45,7 @@ func BenchmarkRequestLoop884(b *testing.B) {
 					WriteTimeout:      30 * time.Second,
 				}, newCarry543Handler())
 				if err != nil {
-					b.Skipf("engine unavailable: %v", err)
+					skipHost(b, "engine unavailable: %v", err)
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan struct{})

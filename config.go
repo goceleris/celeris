@@ -164,7 +164,17 @@ type Config struct {
 	// count is honoured and never left unpinned: the extra loops wrap
 	// round-robin over the non-little CPUs, each pinned, so the CPUs that get a
 	// second loop (4 of 8 for Workers 12) take about twice the connections of
-	// the others, which get one. On io_uring a count is still capped by
+	// the others, which get one. With Workers not set, new connections are
+	// also shared among those loops in proportion to the capacity of each
+	// loop's CPU, where the kernel alone would spread them evenly: a classic
+	// BPF program on the address's SO_REUSEPORT group (SO_ATTACH_REUSEPORT_CBPF,
+	// no privilege needed, Linux 4.6 or later) picks loop i with probability
+	// w_i / sum(w), w_i being the capacity of loop i's CPU divided by the loops
+	// on that CPU. It is not attached on a host whose CPUs are alike or that
+	// exports no capacity, with a Workers you set, or with [Config.ReusePort]
+	// (the group may then hold another process's listeners); when it cannot
+	// be attached the even spread stays and the engine logs one line saying
+	// why. On io_uring a count is still capped by
 	// RLIMIT_MEMLOCK. The loops started are Metrics.Workers of
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and
@@ -370,18 +380,22 @@ type Config struct {
 	// that begins with a HEADERS frame without END_HEADERS and is not complete this
 	// long after that frame ends the connection with GOAWAY(ENHANCE_YOUR_CALM).
 	ReadHeaderTimeout time.Duration
-	// WriteTimeout is the max duration for writing the response; what it
-	// bounds differs by engine, as the paragraphs below set out.
+	// WriteTimeout is, on the native engines (epoll, io_uring, adaptive), a
+	// bound on how long a queued response may go without progress, not a limit
+	// on the whole response (on the std engine it is net/http's deadline for
+	// writing the whole response); what counts as progress, and the bound a
+	// closing connection gets, differ by engine, as the paragraphs below set
+	// out.
 	// Zero uses the default (60s). Set to -1 for no timeout. A value below -1
 	// is refused when the server starts.
 	//
 	// A detached stream (see [Context.Detach]; the SSE middleware detaches)
 	// is not cut at ReadTimeout or WriteTimeout as a whole on any engine, so
-	// an SSE stream stays open for as long as its client keeps reading,
+	// an SSE stream stays open for as long as its client reads as data arrives,
 	// without setting WriteTimeout to -1. The native engines (epoll, io_uring,
 	// adaptive) apply ReadTimeout and IdleTimeout to a detached connection
 	// not at all, and WriteTimeout as "no progress for WriteTimeout": a
-	// detached connection with bytes queued for its peer, which takes none of
+	// detached connection with bytes queued for its peer, which acknowledges none of
 	// them for WriteTimeout, is closed (the stream's context ends and its
 	// OnDisconnect runs), whatever the middleware's idle deadline or the last
 	// read of the connection. "Queued" means bytes the engine holds because
@@ -389,16 +403,27 @@ type Config struct {
 	// takes is not queued, so a client that reads nothing is first noticed
 	// when that buffer is full, and the buffer grows on its own up to the
 	// maximum of net.ipv4.tcp_wmem (4 MiB by default); [Config.SocketSendBuf]
-	// fixes its size. A peer that reads, however slowly, and a
-	// connection with nothing queued are not closed (there is no minimum
-	// rate; an HTTP/2 stream whose client lets its flow-control window run out
-	// is bounded by the minimum rate described below); -1 sets no such bound. Once the
-	// clock runs, the close comes between about 3/4
-	// and 5/4 of WriteTimeout after the peer last took a byte (its progress
+	// fixes its size. The bound watches what the peer's TCP stack
+	// acknowledges, not what the peer reads. A peer that reads as data arrives
+	// is not closed. A peer whose receive buffer has filled acknowledges
+	// nothing until it has read enough for its kernel to reopen its TCP receive
+	// window, so one that keeps reading in smaller pieces is closed like one
+	// that has stopped. A connection with nothing queued is not closed. There is no
+	// minimum rate. WriteTimeout -1 sets no stall bound at all. An HTTP/2 stream
+	// whose client lets its flow-control window run out is bounded by the
+	// minimum rate described below. Once the clock runs, the close comes between about 3/4
+	// and 5/4 of WriteTimeout after the peer last acknowledged a byte (its progress
 	// is sampled every quarter of WriteTimeout; on io_uring a send completion
 	// that took bytes restarts the clock at once), plus the engine's sweep interval (25 ms on
 	// epoll, up to 2 s on io_uring; a WriteTimeout shorter than that can
-	// double). An h2c stream is not covered yet (celeris#884).
+	// double). An h2c stream is not detached, and this does not apply to it. When
+	// its client stops reading, what cuts it depends on what runs out first. If
+	// the stream's flow-control window does, the HTTP/2 minimum rate below
+	// resets the stream. If the TCP buffers fill first, the rules below for a
+	// response that is not detached apply: the minimum rate on epoll (and
+	// adaptive while it runs on epoll), and the send clock on io_uring, where
+	// the stream ends when the clock runs out and the connection is closed about
+	// max(5s, WriteTimeout) later.
 	// On the std engine net/http arms WriteTimeout as one deadline for the
 	// whole response and Detach clears it for that request (ReadTimeout never
 	// cuts a stream there: net/http has stopped it by the time the handler
@@ -579,10 +604,13 @@ type Config struct {
 	// max(5s, WriteTimeout) (io_uring), and for 5 s on either when WriteTimeout
 	// is -1. A byte taken is a flush or send completion that moved the
 	// response, or bytes the client acknowledged (tcp_info, sampled about every
-	// quarter of that bound), so a client that reads steadily, however slowly,
-	// is not cut, and holds the connection and the unsent response for as long
-	// as it does. Each byte taken restarts that clock: there is no absolute
-	// limit on such a connection.
+	// quarter of that bound). Both signs follow the client's TCP stack, not what
+	// the client reads. A client that reads as data arrives is not cut, and
+	// holds the connection and the unsent response for as long as it does. A
+	// client whose receive buffer has filled acknowledges nothing until it has
+	// read enough for its kernel to reopen its TCP receive window, so one that
+	// reads in smaller pieces is cut like one that has stopped. Each byte taken
+	// restarts that clock: there is no absolute limit on such a connection.
 	//
 	// With -1, an HTTP/2 response that has to wait for the client's
 	// flow-control window has no deadline either on epoll, io_uring and
@@ -611,7 +639,9 @@ type Config struct {
 	// (PING and SETTINGS acknowledgements, WINDOW_UPDATEs) the server sent it, as a
 	// client that has stopped reading and one that pings faster than its round
 	// trip leave it; so is one that has acknowledged nothing at all. A client that
-	// reads, however slowly, acknowledges more. Where the bytes the peer has
+	// reads as data arrives acknowledges more. One whose receive buffer has
+	// filled acknowledges nothing until it has read enough for its kernel to
+	// reopen its TCP receive window. Where the bytes the peer has
 	// acknowledged cannot be read (a host whose TCP stack does not report them, a
 	// failed getsockopt) the period is always extended. A frame for a stream the server reset moves the period only for a
 	// request that expired at ReadTimeout, for the 2 x ReadTimeout its late DATA may
@@ -622,7 +652,36 @@ type Config struct {
 	// ShutdownTimeout is the deadline of the graceful shutdown that cancelling
 	// the context of StartWithContext or StartWithListenerAndContext starts
 	// (default 30s): one deadline for the drain of in-flight requests and then
-	// the OnShutdown hooks, which run with what is left of it.
+	// the OnShutdown hooks, which run with what is left of it (a context that
+	// is already done, when the drain used all of it: the hooks run all the
+	// same, and the Start call returns after them).
+	//
+	// When the timeout runs out with a handler still running, the Start call
+	// returns anyway, after the OnShutdown hooks. A handler cannot be stopped:
+	// it keeps running.
+	//
+	// On epoll, io_uring and adaptive, from that return on:
+	//   - the server has no listener and creates none: the address can be
+	//     bound again at once;
+	//   - no connection is accepted;
+	//   - the connections the engine holds are shut down, and their clients see
+	//     the end of the stream; the exceptions are in docs/shutdown-timeout.md.
+	//     A hijacked connection stays the application's.
+	//
+	// A handler that outlives the timeout keeps its [Context], request and
+	// response. What it writes after its connection was shut down is discarded.
+	// A worker that was busy at that moment may still start handlers for
+	// requests that had already arrived. What the OnShutdown hooks released is
+	// gone, so a program that gets the timeout error should exit, not keep
+	// serving.
+	//
+	// A worker stuck in a handler releases its sockets and goroutines only
+	// when that handler returns. std leaves the connections of running handlers
+	// open, as net/http does.
+	//
+	// [Server.Shutdown] does the same when its ctx is done (a deadline, or a
+	// cancel); a ctx that is never done waits for the handler. Set the timeout
+	// above the time the longest request you want to finish needs.
 	ShutdownTimeout time.Duration
 
 	// MaxFormSize is the maximum memory used for multipart form parsing
@@ -947,8 +1006,9 @@ type Config struct {
 	// and a Goexit ends that loop for good, leaving its connections and its
 	// SO_REUSEPORT listener unserved. The engine logs an Error and cannot
 	// recover; see [Route.Sync]. The global middleware and the NotFound or
-	// MethodNotAllowed handler of a request no route matches run inline too
-	// (see below), so they must not call it either. An [Route.Async] route's
+	// MethodNotAllowed handler of a request no route matches run inline too,
+	// at least until a run of them blocks (see below), so they must not call
+	// it either. An [Route.Async] route's
 	// handler does not run on the loop, so a Goexit there leaves the loop
 	// serving: on HTTP/1.1 the native engines close that connection and log an
 	// Error; on HTTP/2 the stream gets no answer and nothing is logged (see
@@ -984,17 +1044,22 @@ type Config struct {
 	//
 	// A request no route matches (a 404, a 405, the automatic OPTIONS
 	// answer) runs the global middleware ([Server.Use]) and any NotFound /
-	// MethodNotAllowed handler. With this set it is dispatched like a route
-	// that inherits this default: inline until a timed run of that chain
+	// MethodNotAllowed handler. With this set, or with at least one route
+	// marked [Route.Async] / [Route.UsesDriver], it is dispatched like a route
+	// that inherits an async default: inline until a timed run of that chain
 	// blocks, then async. All unmatched requests share that one state, and
 	// unlike a route's it never settles: every unmatched request is timed
-	// (two clock reads), so a blocking one is caught however many fast ones
-	// came before it, though the first such request still runs inline and
-	// holds its worker until it returns. With this unset it always runs
-	// inline, even when routes are .Async(). So a global middleware that can
-	// block (a remote session store, an auth upstream, pprof's profile) can
-	// hold a worker for unmatched requests; mount it on .Async() routes where
-	// that matters.
+	// (two clock reads), so a chain that blocks for 10 ms or more is caught
+	// on its first such run however many fast ones came before it, and one
+	// that blocks for less is caught once its slow runs reach a tenth of a
+	// loop's time or 8 slow runs come in a row; a chain that blocks less
+	// often than that is not caught. On HTTP/2 and on the std engine the
+	// runs of all loops count together. The first such request still runs
+	// inline and holds its worker until it returns, as does the first after
+	// a promotion expires (a few seconds). With this unset and no async
+	// route it always runs inline. So a global middleware that can block (a remote session
+	// store, an auth upstream, pprof's profile) can hold a worker for
+	// unmatched requests; mount it on .Async() routes where that matters.
 	//
 	// DRIVERS: celeris drivers opened WithEngine(srv) pick their netpoll-park
 	// fast path from the server's EFFECTIVE async state — true when this flag
@@ -1052,6 +1117,9 @@ type Config struct {
 	//
 	// The same contract as [Config.OnConnect]: it runs on the event-loop
 	// goroutine on the native engines and must not call runtime.Goexit.
+	//
+	// OnDisconnect can run after Start has returned, for a connection abandoned
+	// at the ShutdownTimeout, as the driver onClose callbacks already do.
 	OnDisconnect func(addr string)
 
 	// TrustedProxies is a list of trusted proxy CIDR ranges (e.g., "10.0.0.0/8",

@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/deferlinger"
@@ -32,6 +33,7 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/detect"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
+	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/internal/sockopts"
 	"github.com/goceleris/celeris/internal/tcpack"
 	"github.com/goceleris/celeris/internal/wakefd"
@@ -405,6 +407,45 @@ type Loop struct {
 	limiter     *limit.Limiter
 	limWaiter   *limit.Waiter
 	acceptGated bool
+
+	// abandonSwept is set once the marked loop has shut its table down
+	// (shutdownConnsMarked, celeris#1573). Loop thread. It sits in the padding
+	// after acceptGated, so no offset moves.
+	abandonSwept bool
+
+	// abandoned points at the engine's mark of an Abandon that has run
+	// (Engine.abandoned, celeris#1573). Read once per shutdown drain, after the
+	// accept pass and before the drained connections are served
+	// (drainQueueAtShutdown), never on the serving path. nil in a loop built
+	// without an engine (tests). Declared last, cold, so that no other field
+	// moves.
+	abandoned *atomic.Bool
+
+	// listenRef is the loop's listener as Engine.Abandon needs it: the number
+	// and the inode, published once at the loop's start (publishListenRef,
+	// abandon_1573_linux.go). Declared last, cold, so that no other field moves.
+	listenRef atomic.Pointer[listenRef]
+
+	// prebound is a socket Engine.PrepareResume bound for this loop's next
+	// listener, as fd+1 (0: none): the loop takes it with Swap at its re-create
+	// (createResumeListener), and whoever finds it first closes it otherwise
+	// (closePrebound: the loop's exit, AbortResume, Listen's end, Abandon).
+	// Declared last, cold, so that no other field moves.
+	prebound atomic.Int32
+	// listenFails counts the re-creates of the listener that failed in a row,
+	// and listenRetryAt is when the next may run (loop thread only). A loop
+	// whose re-create failed keeps serving the connections it holds with no
+	// listener and tries again later (listenFailed), where it used to shut down
+	// and close them. A resume (a prepared socket in prebound) retries at once.
+	listenFails   int32
+	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
+	// hasListener is true while the loop holds an open listener (set when it
+	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
+	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
+	// linger (holdListenerOpen). Both declared last, cold, so that no other field
+	// moves.
+	hasListener atomic.Bool
+	gate        *engine.CloseGate
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -482,10 +523,26 @@ func newLoop(id, cpuID int, handler stream.Handler,
 // method of its own so that run keeps the number of returns that lets the
 // compiler open-code its defers.
 func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
+	// The listener is published for Engine.Abandon and the mark read after it
+	// (celeris#1573): Abandon raises the mark and then reads the published
+	// listeners, this loop publishes and then reads the mark, so one sees the
+	// other. If an Abandon ran before this bind, no listener of an abandoned
+	// engine is left: the socket and the epoll descriptor are closed and the
+	// loop reports it as its ready. Here and not in runLoop, which keeps its
+	// text (and its open-coded defers).
+	l.publishListenRef(listenFD)
+	if l.abandonedUp() {
+		_ = unix.Close(listenFD)
+		l.listenFD = -1
+		l.closeEpollFD()
+		l.ready <- errAbandonedStart1573
+		return false
+	}
 	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, listenFD, &unix.EpollEvent{
 		Events: unix.EPOLLIN | unix.EPOLLET,
 		Fd:     int32(listenFD),
 	}); err != nil {
+		capweight.Leave(listenFD)
 		_ = unix.Close(listenFD)
 		l.listenFD = -1
 		l.closeEpollFD()
@@ -507,6 +564,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 		}
 	}
 	if efd < 0 && l.limiter != nil {
+		capweight.Leave(listenFD)
 		_ = unix.Close(listenFD)
 		l.listenFD = -1
 		l.closeEpollFD()
@@ -519,6 +577,7 @@ func (l *Loop) registerListenAndWake(epollFD, listenFD int) bool {
 	if !l.wakeFD.Set(efd) && efd >= 0 {
 		_ = unix.Close(efd)
 	}
+	l.hasListener.Store(true)
 	return true
 }
 
@@ -687,29 +746,39 @@ func (l *Loop) runLoop(ctx context.Context) {
 
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
-		if l.listenFD < 0 && !paused && ctx.Err() == nil {
-			fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+		if l.listenFD < 0 && !paused && ctx.Err() == nil && l.listenRetryDue() {
+			// recreateListenSocket is createListenSocket for this loop, and refuses
+			// once an Abandon has run (celeris#1573).
+			fd, err := l.recreateListenSocket()
 			l.deferCapable = !l.cfg.DisableDeferAccept
+			what := "re-create listen socket"
+			if err == nil {
+				if err = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
+					Events: unix.EPOLLIN | unix.EPOLLET,
+					Fd:     int32(fd),
+				}); err != nil {
+					what = "epoll_ctl re-add listen"
+					capweight.Leave(fd) // it listened: the group's model records the leave
+					_ = unix.Close(fd)
+				}
+			}
 			if err != nil {
-				// This loop is about to stop accepting for good, so
-				// the bump is not a rate: it is the one record that
-				// the engine lost a listener (celeris#645).
-				l.errs.ListenerRecreate.Add(1)
-				l.logger.Error("re-create listen socket", "loop", l.id, "err", err)
-				l.shutdown()
-				return
+				if errors.Is(err, errAbandonedStart1573) {
+					// The engine is given up: nothing will listen again.
+					l.errs.ListenerRecreate.Add(1)
+					l.logger.Error(what, "loop", l.id, "err", err)
+					l.shutdown()
+					return
+				}
+				// The loop keeps the connections it holds and serves them
+				// with no listener, and tries again later (listenFailed).
+				l.listenFailed(what, err)
+			} else {
+				l.listenFD = fd
+				l.hasListener.Store(true)
+				l.listenFails = 0
+				l.listenRetryAt = 0
 			}
-			if err := unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{
-				Events: unix.EPOLLIN | unix.EPOLLET,
-				Fd:     int32(fd),
-			}); err != nil {
-				l.errs.ListenerRecreate.Add(1)
-				l.logger.Error("epoll_ctl re-add listen", "loop", l.id, "err", err)
-				_ = unix.Close(fd)
-				l.shutdown()
-				return
-			}
-			l.listenFD = fd
 		}
 
 		timeoutMs := l.adaptiveTimeoutMs(activeTimeoutMs)
@@ -1173,6 +1242,16 @@ func (l *Loop) onPeerHalfClose(fd int) {
 		return
 	}
 	cs := l.conns[fd]
+	if cs != nil && cs.linger == lingerActive {
+		// The peer's FIN ends a lingering close (celeris#1695), unless the
+		// conn has stopped reading at the byte bound with its response still
+		// queued: its unread bytes would make the close a reset that cuts the
+		// response. lingerStep ends it once delivered, or by the clock.
+		if !lingerHolds(cs) {
+			l.endLinger(cs)
+		}
+		return
+	}
 	if cs == nil || cs.detachClosed || cs.asyncClosed.Load() {
 		return
 	}
@@ -1581,11 +1660,16 @@ func (l *Loop) acceptQueuedOnPause(ctx context.Context) {
 //   - LINGERING, before the deadline: nothing.
 //   - LINGERING → CLOSED at the deadline: the drain-and-close.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
-//     the same descriptor, which is never closed.
+//     the same descriptor, which is never closed, and the member weighs again
+//     in the group's model (capweight.Resume; capweight.Pause marked it at the
+//     LINGERING step).
 func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 	switch {
 	case !paused:
 		deferlinger.Leave(l.listenFD, l.deferCapable, l.pause, l.logger, "loop", l.id)
+		// The pause is withdrawn before its deadline: the member weighs again in
+		// the group's model, the same step as the option goes back.
+		capweight.Resume(l.listenFD)
 		l.lingerUntil = 0
 	case l.lingerUntil == 0:
 		if !l.pause.Observed() {
@@ -1593,6 +1677,10 @@ func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 		}
 		if l.lingerUntil = deferlinger.Enter(l.listenFD, l.deferCapable, l.pause, l.logger, "loop", l.id); l.lingerUntil == 0 {
 			l.closeListenerAfterDrain(ctx)
+		} else {
+			// The listener lingers: new connections go to the members that stay
+			// (internal/capweight), until it closes or a resume ends the pause.
+			capweight.Pause(l.listenFD)
 		}
 	case l.lingerUntil.Passed():
 		l.closeListenerAfterDrain(ctx)
@@ -1606,14 +1694,60 @@ func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 // the value the iteration's own store sets right after -- before it wakes a
 // PauseAccept waiting for it.
 func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
+	// An adaptive switch's outgoing engine keeps its listener open while the
+	// incoming engine has none (CloseGate): the port stays served.
+	if l.holdListenerOpen(ctx) {
+		return
+	}
 	// Connections still in the kernel accept queue completed their
 	// handshake before the close and may already have sent a request.
 	// Accept them through the normal path and serve them before the listen
 	// socket goes: the close would otherwise abort them (celeris#662).
+	first := len(l.liveConns) // the pass appends to liveConns; what it took is [first:]
 	l.acceptQueuedOnPause(ctx)
+	// Marked by an Abandon (celeris#1573): the pass registered connections that
+	// Abandon's walk may have read the set before, and this iteration's
+	// epoll_wait would read and answer them. The registration is before this
+	// load and Abandon's mark before its walk, so a connection the walk missed
+	// is dealt with here. The ones the pass took are CLOSED, on this thread
+	// (fresh, no dispatch goroutine yet), so the epoll_wait that follows finds
+	// no conn for their readiness and starts no handler for them. The rest of
+	// the table is only shut down (shutdownConnsMarked, site "pause-table"),
+	// not closed: those conns stay registered. This close is reached when the
+	// loop top found the context live (a cancelled one sweeps and shuts down
+	// there instead), and the same iteration goes on to epoll_wait, since the
+	// context is read only at the top. Linux still returns a request already
+	// queued on a socket that was shut down, so a handler may start
+	// for such a conn, with its writes refused (EPIPE), and the conn then
+	// ends. That includes a conn an ordinary acceptAll registered after the
+	// mark in the previous iteration, in its batch or in the listenHot
+	// re-drain after it (acceptAll reads no mark): it is a request that
+	// arrived before the listeners were shut, the soft window of
+	// celeris#1573. Once per pause close, never in acceptAll.
+	if a := l.abandoned; a != nil && a.Load() {
+		var taken []int
+		if first <= len(l.liveConns) {
+			for _, cs := range l.liveConns[first:] {
+				taken = append(taken, cs.fd)
+			}
+		}
+		closed := 0
+		for _, fd := range taken {
+			if fd >= 0 && fd < len(l.conns) && l.conns[fd] != nil {
+				l.closeConn(fd)
+				closed++
+			}
+		}
+		if h := testHookMarked.Load(); h != nil {
+			(*h)("pause", closed)
+		}
+		l.shutdownConnsMarked("pause-table")
+	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
+	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
+	l.hasListener.Store(false)
 	// No listen fd to drain — clear the re-arm flag so it doesn't pin
 	// epoll_wait at 0ms (busy-spin) while paused/suspended.
 	l.listenHot = false
@@ -2490,7 +2624,7 @@ func (l *Loop) closeWhenFlushed(cs *connState) {
 		(*h)(cs)
 	}
 	if (cs.h1State != nil && cs.h1State.Detached.Load()) || !csWritePending(cs) {
-		l.closeConn(cs.fd)
+		l.closeDrained(cs.fd)
 		return
 	}
 	l.markClosing(cs, csPendingBytes(cs))
@@ -2685,7 +2819,9 @@ func (l *Loop) noteClosingAcked(cs *connState, now int64) {
 // never the stalled peer this bounds. WriteTimeout 0 is "no bound" for a live
 // conn, but a closing conn has no handler and no request to wait for, so one
 // whose peer reads nothing would hold its descriptor for ever; it gets
-// closingDrainFloor, as io_uring's drain does.
+// closingDrainFloor. io_uring's bound is not the same: it is the larger of its
+// 5 s floor and WriteTimeout (iouring's closingDrainBound), so with a
+// WriteTimeout under 5 s this engine cuts a stalled closing drain sooner.
 func (l *Loop) closingDrainBound() time.Duration {
 	if wt := l.cfg.WriteTimeout; wt > 0 {
 		return wt
@@ -3111,9 +3247,9 @@ func (l *Loop) initProtocol(cs *connState) {
 		// not served, and the conn is closed once they have gone out.
 		cs.h1State.WriteBacklogged = cs.overBacklogH1
 		// The streaming write-error query (celeris#884 item 45, #885 item
-		// 30): a StreamWriter's Write, Flush and Close ask it after the
-		// write hook, which has no error return. Detach swaps in one that
-		// takes detachMu.
+		// 30): a StreamWriter's Write and Close ask it after the write
+		// hook, which has no error return (Flush asks it only after Detach).
+		// Detach swaps in one that takes detachMu.
 		cs.h1State.SetWriteErrQuery(cs)
 		// Scatter-gather body writer: handler hands large bodies to the
 		// engine as a zero-copy slice, which it writes at once with
@@ -3141,6 +3277,15 @@ func (l *Loop) initProtocol(cs *connState) {
 			// below): the hook runs on a conn that goes on after the panic unless it
 			// is on the promoted async path.
 			h1 := cs.h1State
+			// A StreamWriter call that a goroutine already has in flight runs the
+			// pre-Detach write hook and query, which read this conn's state (detachMu,
+			// the pending bytes) with no lock: hold new calls off and wait for that one
+			// before anything below changes, and let the calls go on, on the detached
+			// side, only when this hook is done, or on the old side again if it panicked
+			// and was rolled back (#1577). Registered first, so it runs last.
+			cs.h1State.HoldStream()
+			streamSwitched := false
+			defer func() { cs.h1State.ReleaseStream(streamSwitched) }()
 			prevWrite, prevMu, prevPending := cs.writeFn, cs.detachMu, cs.asyncDetachPending
 			var prevRaw func([]byte)
 			var prevPause, prevResume func()
@@ -3170,14 +3315,15 @@ func (l *Loop) initProtocol(cs *connState) {
 				// promoted path closes the conn instead (the deferred hook below).
 				// Assignments only, under no lock: this goroutine owns the conn's
 				// state here, as it did when the hook installed it (#889 item 34).
+				// The adapter's part is under the stream hold taken above.
 				defer func() {
 					if finished {
 						return
 					}
 					cs.writeFn = prevWrite
 					if h1 != nil {
-						h1.UpdateWriteFn(prevWrite)
-						h1.SetWriteErrQuery(cs)
+						h1.SwitchStreamHooks(prevWrite, cs)
+						streamSwitched = false
 						h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv = prevRaw, prevPause, prevResume
 					}
 					cs.detachMu = prevMu
@@ -3378,8 +3524,11 @@ func (l *Loop) initProtocol(cs *connState) {
 			cs.writeFn = guarded
 			// Also update the response adapter so StreamWriter writes
 			// go through the guarded path (not the stale pre-Detach writeFn).
-			cs.h1State.UpdateWriteFn(guarded)
-			cs.h1State.SetWriteErrQuery(&detachedStreamErr{cs: cs, mu: mu})
+			// The hook and the query together, under the stream hold: a call that
+			// found the new hook with the old query would read the engine's state
+			// with no lock (#1577).
+			cs.h1State.SwitchStreamHooks(guarded, &detachedStreamErr{cs: cs, mu: mu})
+			streamSwitched = true
 			if unlockDetachMu {
 				if f := detachPreFlagHook.Load(); f != nil {
 					(*f)() // test seam, celeris#844 item 2 (before the flag)
@@ -3840,7 +3989,7 @@ func (l *Loop) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	if l.logger != nil {
 		stack = string(debug.Stack())
 		if r != nil {
-			msg = panicText(r)
+			msg = safefmt.Sprint(r)
 		}
 	}
 	if holds.detachMu && !cs.asyncDetachUnlocked {
@@ -3876,21 +4025,6 @@ func (l *Loop) abortAsyncHandler(cs *connState, r any, holds *dispatchHolds) {
 	// fd from this goroutine — races with drainRead on the
 	// worker's stale l.conns slot).
 	l.enqueueDetach(cs)
-}
-
-// panicText formats a panic value for the abort's log record. fmt recovers
-// a panic out of the value's Error or String method, but only one level deep: a
-// method that panics with a value whose own method panics is re-raised out of
-// Sprint. The abort runs that under detachMu inside a deferred function nothing
-// recovers, so the second level is recovered here, and the type name stands in
-// for the text (celeris#844).
-func panicText(r any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("%T (its Error or String method panicked)", r)
-		}
-	}()
-	return fmt.Sprint(r)
 }
 
 // serveAsync is the dispatch goroutine's loop (see runAsyncHandler). It
@@ -4402,6 +4536,13 @@ func (l *Loop) drainDetachQueue() {
 				}
 				l.closeConn(cs.fd)
 			} else {
+				// The goroutine has gone (asyncRun read false under asyncInMu,
+				// which its exit cleared it under), so its verdict is read
+				// here: a close the server decided after a response lingers
+				// (celeris#1695).
+				if h := cs.h1State; h != nil && h.EndedByServer() && !cs.writeRefused {
+					cs.linger = lingerOwed
+				}
 				l.closeWhenFlushed(cs)
 			}
 			continue
@@ -4562,7 +4703,7 @@ func (l *Loop) flushDirty() {
 			l.removeDirty(cs)
 			// Deferred peer-close (EPOLLRDHUP arrived mid-response): now flushed.
 			if cs.peerClosed {
-				l.closeConn(cs.fd)
+				l.closeDrained(cs.fd)
 			}
 		} else {
 			// Partial write: kernel send buffer full. Sync pendingBytes,
@@ -4798,7 +4939,7 @@ func (l *Loop) handleWritable(cs *connState) {
 		// Deferred peer-close (EPOLLRDHUP arrived mid-response): the response is
 		// now fully flushed, so close the conn rather than strand it.
 		if cs.peerClosed {
-			l.closeConn(cs.fd)
+			l.closeDrained(cs.fd)
 		}
 	}
 }
@@ -5017,7 +5158,9 @@ const sweepFloor = 25 * time.Millisecond
 // sweep on the loop's own goroutine, with the loop. The cadence tests count
 // sweeps and read the conns through it (celeris#885 item 29). An atomic pointer,
 // not a plain variable: a test sets it while loops of an earlier engine of the
-// package may still be winding down. A load and a nil test per sweep.
+// package may still be winding down. A load and a nil test per sweep. It runs
+// after the walk has set nextDue to its horizon, so a lowerNextDue made in it is
+// one made during the walk (celeris#1636's test).
 var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 
 // checkTimeouts scans active connections and closes any that have exceeded
@@ -5053,9 +5196,6 @@ var testHookCheckTimeouts atomic.Pointer[func(*Loop)]
 func (l *Loop) checkTimeouts() {
 	now := mono.Now()
 	l.lastSweep = now
-	if h := testHookCheckTimeouts.Load(); h != nil {
-		(*h)(l)
-	}
 	// The earliest time at which a later walk has anything to do (celeris#1430),
 	// as far as this walk can tell: each connection lowers it by what it holds
 	// (a deadline, or rearm when the walk cannot date what a state will decide
@@ -5064,6 +5204,14 @@ func (l *Loop) checkTimeouts() {
 	due := now + l.sweepHorizon()
 	rearm := now
 	idle := l.idleBound()
+	// nextDue starts the walk at the horizon too, so that it holds, at the end,
+	// only what was lowered DURING the walk (lowerNextDue from a hook the walk
+	// reaches): what it held before is the last walk's answer, which this walk
+	// replaces. The store at the end keeps the earlier of the two (celeris#1636).
+	l.nextDue = due
+	if h := testHookCheckTimeouts.Load(); h != nil {
+		(*h)(l)
+	}
 	// The deadlines of the HTTP/2 streams and of the h2 conns' idle clock come
 	// first, before the scan of the conns' own clocks below: a request that has
 	// expired is answered 408 and reset, ONE stream, and the scan then finds the
@@ -5198,6 +5346,17 @@ func (l *Loop) checkTimeouts() {
 		// Keyed on the clock, not peerClosed: a conn that carries
 		// peerClosed without it (a test fixture) takes the scan below.
 		if cs.closeSince != 0 {
+			if cs.linger == lingerActive {
+				// A lingering close (celeris#1695) is dated by its own step:
+				// not every tick, so a server that closes every conn does not
+				// hold the sweep at the floor.
+				if done, next := l.lingerStep(cs, now); done {
+					l.endLinger(cs)
+				} else {
+					due = min(due, next)
+				}
+				continue
+			}
 			// Sampled at every tick, as before: its first look was owed from
 			// markClosing (lowerNextDue).
 			due = min(due, rearm)
@@ -5287,7 +5446,13 @@ func (l *Loop) checkTimeouts() {
 			due = min(due, last+idle+1)
 		}
 	}
-	l.nextDue = due
+	// The earlier of the walk's answer and a lowerNextDue made during the walk
+	// (celeris#1636): a deadline armed or moved while the walk runs survives the
+	// store by construction, not only because no hook the walk reaches arms one
+	// for a conn it can skip. One comparison: nextDue was set to the horizon at
+	// the walk's start, which due never exceeds, so with no lowering this
+	// stores due, as before.
+	l.nextDue = min(l.nextDue, due)
 }
 
 // holdsOutput reports whether the conn still has bytes to get to its peer: in
@@ -5585,7 +5750,18 @@ func (l *Loop) sweepWriteClock(cs *connState, fd int, now, last int64) (from int
 	return last, false
 }
 
-func (l *Loop) closeConn(fd int) {
+func (l *Loop) closeConn(fd int) { l.closeConnAfter(fd, false) }
+
+// closeDrained is closeConn at the sites where the conn's response has all
+// reached the kernel and its close was deferred behind it (closeWhenFlushed
+// with nothing queued, the drained EPOLLOUT and dirty-list passes of a closing
+// conn): the only sites where a close the server decided after a response
+// (linger owed, endH1Verdict) begins the lingering close (celeris#1695). Every
+// other close (an error, a hang-up, a stalled drain, a timeout) closes as
+// before, owed or not.
+func (l *Loop) closeDrained(fd int) { l.closeConnAfter(fd, true) }
+
+func (l *Loop) closeConnAfter(fd int, drained bool) {
 	// Capture the slot under driverMu rather than bare. Every other l.conns
 	// reader on this path is the worker itself, but hijackConn nils this slot
 	// from the DISPATCH goroutine under the write lock (celeris#654), so an
@@ -5601,6 +5777,16 @@ func (l *Loop) closeConn(fd int) {
 	}
 	l.driverMu.RUnlock()
 	if cs == nil {
+		return
+	}
+	if cs.linger == lingerActive {
+		// The second close of a lingering conn is its real one (celeris#1695):
+		// its protocol state was torn down when the linger began. Not while it
+		// holds (lingerHolds: the EPOLLHUP of a peer's FIN after the byte
+		// bound, with the response still queued); lingerStep ends it.
+		if !lingerHolds(cs) {
+			l.endLinger(cs)
+		}
 		return
 	}
 	detached := cs.detachMu != nil
@@ -5799,6 +5985,13 @@ func (l *Loop) closeConn(fd int) {
 		conn.CloseH2(cs.h2State)
 		l.removeH2Conn(fd)
 	}
+	// A close the server decided after a response it has all handed to the
+	// kernel lingers (celeris#1695): SHUT_WR now, the descriptor and every
+	// count kept until the peer's FIN or the bounds (endLinger). An HTTP/1
+	// conn only, not truly detached (its middleware owns the close).
+	if drained && cs.linger == lingerOwed && cs.h1State != nil && !trulyDetached && cs.h2State == nil && l.beginLinger(cs) {
+		return
+	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, fd, nil)
 	// Clear the slot before the descriptor is closed, and under driverMu
 	// (celeris#775). The number is free to be reissued the moment the close
@@ -5836,6 +6029,15 @@ func (l *Loop) closeConn(fd int) {
 		sockopts.CloseDrain(fd, "epoll/closeConn", cs.remoteAddr)
 		_ = unix.Close(fd)
 	}
+	l.finishClose(cs, fd, detached)
+}
+
+// finishClose is the end of every close of a conn that was in the table, once
+// its descriptor is closed: the live set, the counters, the Config.MaxConns
+// slot, OnDisconnect and the pool. closeConn's tail, and endLinger's
+// (celeris#1695), so that a lingering conn is counted, and holds its slot,
+// until its descriptor is really closed. Loop thread.
+func (l *Loop) finishClose(cs *connState, fd int, detached bool) {
 	if h := testHookConnClosed; h != nil {
 		h(l, fd)
 	}
@@ -5872,10 +6074,26 @@ func (l *Loop) shutdown() {
 	// loop's own flush is untouched.
 	defer l.flushBatchedCounters()
 
+	// A listener re-created at a resume that met the abandon mark of
+	// celeris#1573 was closed in the loop, without a Leave, right before this
+	// shutdown: the group's model drops it now, before the handlers and the
+	// send drain below are waited for (internal/capweight).
+	capweight.Sweep()
+
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet (celeris#658).
 	l.closeAdoptQueue()
+	// The onClose callbacks of the driver conns run here, on this thread, before
+	// anything else of the shutdown (celeris#1573): a loop blocked in one goes no
+	// further and cannot exit until it returns. Unlike on io_uring the abandon
+	// still reaches this loop's connections, because its walk needs only the epoll
+	// descriptor, which is closed last (closeEpollFD), and a readable
+	// /proc/self/fdinfo. Accepted: the callbacks of the in-tree drivers (postgres,
+	// redis, memcached and the shared async bridge) hold only short locks and wait
+	// on no lock or channel that a stuck handler can hold (read from the code, not
+	// run), and internal/engine/provider.go says that a callback must not block on
+	// application code.
 	l.shutdownDrivers()
 
 	// Phase 0 (celeris#1104): close the HTTP/1 conns that hold nothing, now,
@@ -5916,6 +6134,9 @@ func (l *Loop) shutdown() {
 		cs := l.liveConns[i]
 		if cs.hijacked.Load() {
 			continue // the application's since the Hijack (celeris#668)
+		}
+		if cs.linger == lingerActive {
+			continue // torn down when its linger began (celeris#1695)
 		}
 		detached := cs.detachMu != nil
 		if detached {
@@ -5986,7 +6207,14 @@ func (l *Loop) shutdown() {
 	// them, as io_uring does before its shutdown (celeris#595). Closing at
 	// once cut off the tail of any response larger than the socket buffers
 	// to a client that reads more slowly than the loop shuts down.
-	l.drainSends()
+	drainStart := l.drainSends()
+
+	// Phase 2c (celeris#1695): every HTTP/1 conn the shutdown closes, and every
+	// one already lingering, lingers together, within what is left of the
+	// budget: SHUT_WR, then the peers' FINs, read and discarded, so that
+	// phase 3's close(2) finds no unread byte and sends no reset that would
+	// destroy a response still in the send queue.
+	l.lingerAtShutdown(drainStart)
 
 	// Phase 3: now that the async dispatch goroutines have exited (phase 2),
 	// close the fds and release the connState back to the pool. The pool
@@ -6011,7 +6239,15 @@ func (l *Loop) shutdown() {
 		l.driverMu.Lock()
 		l.conns[fd] = nil
 		l.driverMu.Unlock()
+		if cs.linger >= lingerActive {
+			l.lingerDiscard(cs) // what came since phase 2c, within the byte bound
+		}
 		_ = unix.Close(fd)
+		if cs.linger == lingerActive && l.cfg.OnDisconnect != nil {
+			// Closed by the server before the shutdown and lingering since
+			// (celeris#1695): its close would have told OnDisconnect.
+			l.cfg.OnDisconnect(cs.remoteAddr)
+		}
 		if l.limiter != nil {
 			// The slot of Config.MaxConns. At the end of the engine this is
 			// moot; for a loop that stops alone (a listener re-create failure)
@@ -6031,8 +6267,10 @@ func (l *Loop) shutdown() {
 	l.sweepRetract()
 
 	if l.listenFD >= 0 {
+		capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Close(l.listenFD)
 		l.listenFD = -1 // a Goexit in a later step must not close the number twice (reportLoopExit)
+		l.hasListener.Store(false)
 	}
 	// The loop has left the SO_REUSEPORT group for good. PauseAccept waits
 	// for this flag, and a loop that exits in the middle of a pause linger
@@ -6159,6 +6397,12 @@ func (l *Loop) h2PoolSettled() bool {
 // closes at once, and what is still in the kernel's accept queue is reset, as
 // the close in shutdown did. Idempotent. Loop thread.
 func (l *Loop) stopAccepting() {
+	// Marked by an Abandon (celeris#1573): serve nothing more, whatever the
+	// loop holds. Once per loop; read only here, after the cancel.
+	if a := l.abandoned; a != nil && !l.abandonSwept && a.Load() {
+		l.abandonSwept = true
+		l.shutdownConnsMarked("sweep")
+	}
 	if l.listenFD < 0 {
 		return
 	}
@@ -6179,8 +6423,10 @@ func (l *Loop) closeListenerNow() {
 		return
 	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, l.listenFD, nil)
+	capweight.Leave(l.listenFD) // the group's model records the leave (internal/capweight)
 	_ = unix.Close(l.listenFD)
 	l.listenFD = -1
+	l.hasListener.Store(false)
 	l.listenHot = false
 	l.lingerUntil = 0
 }
@@ -6196,8 +6442,8 @@ func (l *Loop) closeListenerNow() {
 // detached conn's middleware finds detachClosed set by phase 1 and writes
 // nothing more. detachMu is still taken around each flush, as every flush
 // site does.
-func (l *Loop) drainSends() {
-	start := time.Now()
+func (l *Loop) drainSends() (start time.Time) {
+	start = time.Now()
 	var fds []unix.PollFd
 	for {
 		fds = fds[:0]
@@ -6273,12 +6519,38 @@ func (l *Loop) sendDrainWait(start time.Time) (time.Duration, bool) {
 	return min(left, shutdownSendDrainPoll), true
 }
 
+// listenedHook is called by createListenSocket each time a listen socket of
+// this engine starts listening: a test measures the moment between the close of
+// a listener handed to StartWithListener and the first one (celeris#1654).
+// nil outside tests. Atomic: an engine of an earlier test may still be
+// re-creating a listen socket while a test sets it.
+var listenedHook atomic.Pointer[func()]
+
 // createListenSocket binds and listens on addr. deferAccept asks for
 // TCP_DEFER_ACCEPT (resource.Config.DisableDeferAccept turns it off). A
 // pause clears the option on this socket and lingers before it closes it
 // (stepAcceptPause), so the option costs a pause time, not connections
 // (celeris#662).
 func createListenSocket(addr string, deferAccept bool) (int, error) {
+	fd, err := bindListenSocket(addr, deferAccept)
+	if err != nil {
+		return -1, err
+	}
+	if err := startListening(fd, addr); err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// bindListenSocket is the first half of createListenSocket: the socket, its
+// options and the bind, and no listen(2). A bound socket that does not listen
+// is in the port's bind table only, not in the SO_REUSEPORT group: it takes no
+// connection and queues nothing, so closing it costs no client a reset. It is
+// what Engine.PrepareResume makes on the switching goroutine, before an
+// adaptive switch commits: every failure that is likely (no
+// descriptor left, a bind refused) is then known before the incoming engine is
+// resumed. The caller owns fd.
+func bindListenSocket(addr string, deferAccept bool) (int, error) {
 	sa, err := parseAddr(addr)
 	if err != nil {
 		return -1, err
@@ -6322,12 +6594,28 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
-		diag := bindiag.Format(fd, sa)
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
-	}
 	return fd, nil
+}
+
+// startListening is the second half of createListenSocket: listen(2) on the
+// bound fd, through the model of the address's group when the address is
+// weighted by CPU capacity (internal/capweight): the join is recorded and the
+// program attached again. It must run on the loop's own pinned thread, because
+// the model records the calling thread's CPU (capweight.join). On an error it
+// closes fd.
+func startListening(fd int, addr string) error {
+	if err := capweight.Listen(fd, 4096, addr); err != nil {
+		diag := ""
+		if sa, perr := parseAddr(addr); perr == nil {
+			diag = bindiag.Format(fd, sa)
+		}
+		_ = unix.Close(fd)
+		return fmt.Errorf("listen: %w [%s]", err, diag)
+	}
+	if h := listenedHook.Load(); h != nil {
+		(*h)()
+	}
+	return nil
 }
 
 // listenAddrOf is boundAddr behind a var so a test can make every loop fail

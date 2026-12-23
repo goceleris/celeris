@@ -1203,6 +1203,10 @@ func (c *pgConn) driveDirect(ctx context.Context, req *pgRequest) error {
 	// is recognised by the clock against the context's deadline, not by ctx.Err(),
 	// which a timer context may not have set yet. The startup is bounded by
 	// startupBound and is left alone.
+	// Where there is no tcpFd peek (Windows, or a conn whose tcpFd is 0) rolling() is false: no
+	// rolling deadline is put on the socket, and prepareRead does at once what
+	// watchPastBound does after the bound (#1673); the loop below is the same
+	// (rollOn stays false).
 	dl, hasDL := ctx.Deadline()
 	if req.kind != reqStartup {
 		c.prepareRead(ctx, dl, hasDL)
@@ -1330,9 +1334,20 @@ func (c *pgConn) closeDirect() error {
 // The reader uses a short read deadline (50ms) to periodically check
 // the stop signal — this avoids needing a separate wakeup path while
 // keeping worst-case shutdown latency bounded.
+//
+// Where rolling() is false (Windows, #1673; a conn with no tcpFd) the reader sets no read
+// deadline at all: a read that timed out on a deadline set in the instants before
+// the reply and the reset arrived can leave the reset undelivered by the Go net
+// poller, and a loop that re-arms 50 ms for ever would then time out for ever, a
+// COPY that waits for its end without one. It blocks in a plain read instead, which
+// the reset ends. Nothing needs the deadline: the context is watched by the caller's
+// own select (copyFrom, awaitDirectWithCancel), which fails the conn or runs the
+// cancel exchange on its own, and the returned stop func sets the deadline to now
+// to end the read.
 func (c *pgConn) startDirectReader() func() {
 	// The reader sets its own deadlines on the socket: the rolling one ends here.
 	c.setReadDeadline(time.Time{})
+	rolling := c.rolling()
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -1344,13 +1359,17 @@ func (c *pgConn) startDirectReader() func() {
 				return
 			default:
 			}
-			_ = c.tcp.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			if rolling {
+				setCtxReadDeadline(c.tcp, time.Now().Add(50*time.Millisecond))
+			}
 			n, err := c.tcp.Read(buf)
 			if n > 0 {
 				c.onRecv(buf[:n])
 			}
 			if err != nil {
 				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					// With the 50 ms loop: the period ended. Without it: the stop
+					// func's deadline, which the check of stop above ends.
 					continue
 				}
 				c.failAll(err)
@@ -2541,7 +2560,11 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 	// re-prepare fallback, so a server-side statement loss self-heals.
 	if c.autoCache && len(args) > 0 && isCacheableWrite(query) {
 		if stmt, ok := c.stmtCache.get(query); ok {
-			return c.extendedExec(ctx, stmt.Name, query, args)
+			res, err := c.extendedExec(ctx, stmt.Name, query, args)
+			if err != nil && isCachedPlanChanged(err) {
+				c.dropChangedPlan(query, stmt)
+			}
+			return res, err
 		}
 		name := c.mintStmtName()
 		prep, err := c.prepareStatement(ctx, name, query)
@@ -2553,7 +2576,14 @@ func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.Na
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.extendedExec(ctx, name, query, args)
+			res, err := c.extendedExec(ctx, name, query, args)
+			if err != nil && isCachedPlanChanged(err) {
+				// A schema change committed between the Parse above and the Bind:
+				// the statement just cached is already stale. Drop it as a cached
+				// one is dropped, so the next call does not meet the error again.
+				c.dropChangedPlan(query, prep)
+			}
+			return res, err
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2600,8 +2630,7 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 				// columns and result formats of the new description. This call
 				// returns the server's error, as before; it is not retried (inside a
 				// transaction the error has aborted it).
-				c.stmtCache.remove(query)
-				c.dropPreparedAsync(stmt)
+				c.dropChangedPlan(query, stmt)
 			}
 			return rows, err
 		}
@@ -2616,7 +2645,15 @@ func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.N
 			if err := ctxEndedErr(ctx); err != nil {
 				return nil, err // ended during the prepare: the statement is not sent
 			}
-			return c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
+			rows, err := c.doExtendedQuery(ctx, name, query, args, prep.Columns, prep.ResultFormats)
+			if err != nil && isCachedPlanChanged(err) {
+				// A schema change committed between the Parse above and the Bind
+				// (two requests): the statement just cached is already stale. Drop
+				// it as the cache hit above does; the call returns the server's
+				// error, not retried.
+				c.dropChangedPlan(query, prep)
+			}
+			return rows, err
 		}
 		if errors.Is(err, ErrRowsOpen) {
 			return nil, err
@@ -2796,6 +2833,15 @@ func hasPrefixFold(s, prefix string) bool {
 		}
 	}
 	return true
+}
+
+// dropChangedPlan drops a statement the server refused with SQLSTATE 0A000 (its
+// result type changed): the cache entry of query and the server's copy. The
+// next call prepares the query again and takes the columns and result formats of
+// the new description. Callers have checked isCachedPlanChanged.
+func (c *pgConn) dropChangedPlan(query string, prep *protocol.PreparedStmt) {
+	c.stmtCache.remove(query)
+	c.dropPreparedAsync(prep)
 }
 
 // dropPreparedAsync drops an evicted prepared statement on the server with a
@@ -3278,6 +3324,11 @@ func (c *pgConn) extendedQuery(ctx context.Context, stmtName, query string, args
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
 		rows, err = c.doExtendedQuery(ctx, stmtName, query, args, fresh.Columns, fresh.ResultFormats)
+		if err != nil && isCachedPlanChanged(err) {
+			// The statement cached just above is already stale (a schema change
+			// between its Parse and this Bind): drop it, as the cached path does.
+			c.dropChangedPlan(query, fresh)
+		}
 	}
 	return rows, err
 }
@@ -3449,6 +3500,9 @@ func (c *pgConn) extendedExec(ctx context.Context, stmtName, query string, args 
 			return nil, err // ended during the re-prepare: the statement is not sent
 		}
 		result, err = c.doExtendedExec(ctx, stmtName, query, args)
+		if err != nil && isCachedPlanChanged(err) {
+			c.dropChangedPlan(query, prep)
+		}
 	}
 	return result, err
 }

@@ -804,3 +804,233 @@ func TestIdleAllowanceStartsAgainWithEachRun1170(t *testing.T) {
 		t.Fatalf("reset in window %d, want %d: the second run (window 4 on, nothing in flight) must have the minimum allowance, not the first run's", got, want)
 	}
 }
+
+// celeris#1759: the abort intent of a stream whose owner has closed it.
+
+// abortSlack1759 is how much earlier than abortStallBound a test lets a cut come
+// before it calls it a cut at once (the timer and the scheduler).
+const abortSlack1759 = 300 * time.Millisecond
+
+// AbortIntentUse sets the bit under the use lock, a call whose use is over (a
+// stale gen, or the use ended) is refused and sets nothing, and the bit is
+// cleared with the stream's flags when the object is reset for its next use
+// (resetLocked, which resetAndPool runs, and ResetH2StreamInline).
+func TestAbortIntentUseSetsAClearableBit1759(t *testing.T) {
+	m, s := waitRig1170(t, wait1170, 0)
+	bit := func(s *Stream) bool { return s.flags.Load()&flagAbortIntent != 0 }
+	if bit(s) {
+		t.Fatal("a new stream has the abort intent")
+	}
+	// A gen that is not the use's: refused.
+	s.AbortIntentUse(s.Gen() + 1)
+	if bit(s) {
+		t.Fatal("a call with a stale gen set the intent")
+	}
+	s.AbortIntentUse(s.Gen())
+	if !bit(s) {
+		t.Fatal("AbortIntentUse did not set the intent")
+	}
+	// Sticky, and idempotent.
+	s.AbortIntentUse(s.Gen())
+	if !bit(s) {
+		t.Fatal("a second call cleared the intent")
+	}
+	// The bit shares the word with the flags a reset clears: resetLocked is what
+	// resetAndPool runs under s.mu.
+	s.mu.Lock()
+	s.resetLocked()
+	s.mu.Unlock()
+	if bit(s) || s.flags.Load() != 0 {
+		t.Fatalf("flags %#x after the reset, want 0: the intent would reach the stream's next use", s.flags.Load())
+	}
+	// The use that has ended refuses the call.
+	s2 := openStream893(t, m, 3)
+	gen := s2.Gen()
+	s2.EndUse()
+	s2.AbortIntentUse(gen)
+	if bit(s2) {
+		t.Fatal("a call after the use ended set the intent")
+	}
+	// The inline reset (ResetH2StreamInline) clears it too.
+	s3 := openStream893(t, m, 5)
+	s3.AbortIntentUse(s3.Gen())
+	if !bit(s3) {
+		t.Fatal("AbortIntentUse did not set the intent on an inline stream")
+	}
+	ResetH2StreamInline(s3, 7)
+	if bit(s3) {
+		t.Fatal("ResetH2StreamInline left the abort intent")
+	}
+}
+
+// With the intent set the wait for the window ends with ErrAbortStall after
+// abortStallBound without a grant (and not before), is woken by the call that
+// sets the intent (a wait that began before it), and a grant before the bound is
+// progress: the wait returns nil. The 2 s bound is real time.
+func TestAbortIntentBoundsTheWaitForWindow1759(t *testing.T) {
+	t.Run("no-grant", func(t *testing.T) {
+		m, s := waitRig1170(t, 0, 0) // WriteTimeout off: only the abort bound ends the wait
+		_ = m
+		var w SendWait
+		type res struct {
+			took time.Duration
+			err  error
+		}
+		done := make(chan res, 1)
+		go func() {
+			took, err := func() (time.Duration, error) {
+				t0 := time.Now()
+				err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
+				return time.Since(t0), err
+			}()
+			done <- res{took, err}
+		}()
+		time.Sleep(100 * time.Millisecond) // the wait is parked
+		t0 := time.Now()
+		s.AbortIntentUse(s.Gen())
+		select {
+		case r := <-done:
+			w.End(s, s.Gen())
+			if !errors.Is(r.err, ErrAbortStall) {
+				t.Fatalf("err %v, want ErrAbortStall", r.err)
+			}
+			if since := time.Since(t0); since < abortStallBound()-200*time.Millisecond || since > abortStallBound()+1500*time.Millisecond {
+				t.Fatalf("the wait ended %v after the intent, want about %v", since, abortStallBound())
+			}
+		case <-time.After(abortStallBound() + 5*time.Second):
+			t.Fatal("the wait did not end")
+		}
+	})
+	t.Run("grant-is-progress", func(t *testing.T) {
+		m, s := waitRig1170(t, 0, 0)
+		var w SendWait
+		done := make(chan error, 1)
+		go func() { done <- s.AwaitSendWindowRateUse(s.Gen(), &w, 1000) }()
+		time.Sleep(50 * time.Millisecond)
+		s.AbortIntentUse(s.Gen())
+		time.Sleep(300 * time.Millisecond)
+		s.SetWindowSize(100000)
+		m.notifyStreamWindow(s.ID)
+		select {
+		case err := <-done:
+			w.End(s, s.Gen())
+			if err != nil {
+				t.Fatalf("err %v, want nil: a grant that opens the windows is progress", err)
+			}
+		case <-time.After(abortStallBound()):
+			t.Fatal("the wait did not return on the grant")
+		}
+	})
+	t.Run("intent-before-the-wait", func(t *testing.T) {
+		_, s := waitRig1170(t, 0, 0)
+		s.AbortIntentUse(s.Gen()) // before the wait registers: the wait reads it after it does
+		var w SendWait
+		t0 := time.Now()
+		err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
+		w.End(s, s.Gen())
+		took := time.Since(t0)
+		if !errors.Is(err, ErrAbortStall) {
+			t.Fatalf("err %v after %v, want ErrAbortStall", err, took)
+		}
+		if took < abortStallBound()-abortSlack1759 || took > abortStallBound()+1500*time.Millisecond {
+			t.Fatalf("the wait ended after %v, want about %v (not before %v: a cut at once, or a bound that was not armed)", took, abortStallBound(), abortStallBound()-abortSlack1759)
+		}
+	})
+	// A wake that does not open the windows is not progress: the bound is not
+	// restarted. The connection window is shut, a grant raises the stream's only
+	// (the windows are not open: both must be), and no more grants come: the cut
+	// is abortStallBound after the first sighting of the intent, not after the
+	// grant.
+	t.Run("a-grant-that-does-not-open-the-windows-does-not-restart-the-bound", func(t *testing.T) {
+		m, s := waitRig1170(t, 0, 0)
+		atomic.StoreInt32(&m.connectionWindow, 0)
+		var w SendWait
+		type res struct {
+			at  time.Time
+			err error
+		}
+		done := make(chan res, 1)
+		go func() {
+			err := s.AwaitSendWindowRateUse(s.Gen(), &w, 1000)
+			done <- res{time.Now(), err}
+		}()
+		time.Sleep(50 * time.Millisecond) // parked
+		t0 := time.Now()
+		s.AbortIntentUse(s.Gen())
+		time.Sleep(1500 * time.Millisecond)
+		s.SetWindowSize(100000) // the stream's window opens, the connection's does not
+		m.notifyStreamWindow(s.ID)
+		select {
+		case r := <-done:
+			w.End(s, s.Gen())
+			if !errors.Is(r.err, ErrAbortStall) {
+				t.Fatalf("err %v, want ErrAbortStall: a grant that did not open the windows ended the wait differently", r.err)
+			}
+			// The wake comes at 1.5 s; a restart of the bound would end the wait at
+			// about 3.5 s. The upper bound is 3.0 s (abortStallBound + 1 s): 0.5 s
+			// from a restart, and 1.0 s over the bound itself (the other bounds of
+			// this file allow 1.5 s, which would reach the restart).
+			if took := r.at.Sub(t0); took < abortStallBound()-abortSlack1759 || took > abortStallBound()+time.Second {
+				t.Fatalf("cut %v after the intent, want about %v: a grant that does not open the windows must not restart the bound (that would be about %v)", took, abortStallBound(), 1500*time.Millisecond+abortStallBound())
+			}
+		case <-time.After(abortStallBound() + 4*time.Second):
+			t.Fatal("the wait did not end")
+		}
+	})
+}
+
+// The mark of the abort's own reset (CancelFirstAbort, AbortReset): set when the
+// abort cancels the stream first, not when the peer's reset or the stall judge's
+// verdict did (CancelFirst), and not for a use that is over. Client.Close returns
+// nil only after its own abort (celeris#1759).
+func TestAbortResetMarkIsOursOnly1759(t *testing.T) {
+	m, _ := waitRig1170(t, wait1170, 0)
+	t.Run("our own abort", func(t *testing.T) {
+		s := openStream893(t, m, 3)
+		gen := s.Gen()
+		if s.AbortReset(gen) {
+			t.Fatal("a live stream is marked")
+		}
+		if !s.CancelFirstAbort() {
+			t.Fatal("CancelFirstAbort did not cancel a live stream")
+		}
+		if !s.IsCancelled() || !s.AbortReset(gen) {
+			t.Fatalf("cancelled %v, marked %v, want both", s.IsCancelled(), s.AbortReset(gen))
+		}
+		if s.CancelFirstAbort() || s.CancelFirst() {
+			t.Fatal("a second reset of the stream says it was first")
+		}
+		if s.AbortReset(gen + 1) {
+			t.Fatal("a call for another use reads the mark")
+		}
+	})
+	t.Run("the peer first", func(t *testing.T) {
+		s := openStream893(t, m, 5)
+		s.Cancel() // the peer's RST_STREAM, as the processor applies it
+		if s.CancelFirstAbort() {
+			t.Fatal("the abort says it cancelled a stream the peer had cancelled")
+		}
+		if s.AbortReset(s.Gen()) {
+			t.Fatal("a stream the peer reset is marked as the abort's")
+		}
+	})
+	t.Run("the judge", func(t *testing.T) {
+		s := openStream893(t, m, 7)
+		if !s.CancelFirst() { // the judge's reset: resetStreamOnce
+			t.Fatal("CancelFirst did not cancel")
+		}
+		if s.AbortReset(s.Gen()) {
+			t.Fatal("a stream the judge reset is marked as the abort's")
+		}
+	})
+	t.Run("the mark is cleared with the stream", func(t *testing.T) {
+		s := openStream893(t, m, 9)
+		s.CancelFirstAbort()
+		s.mu.Lock()
+		s.resetLocked()
+		s.mu.Unlock()
+		if s.flags.Load()&flagAbortReset != 0 {
+			t.Fatal("the mark outlived the use")
+		}
+	})
+}

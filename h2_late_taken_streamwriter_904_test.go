@@ -307,9 +307,13 @@ func TestDetachedStreamWriterTakenInHandler904(t *testing.T) {
 }
 
 // TestStreamWriterOfReleasedContext904: a Context used after it was released
-// (its stream is gone) gives a writer that refuses, not a nil-pointer panic.
+// (its stream is the read-only stand-in since celeris#1598) gives a writer
+// that refuses, not a nil-pointer panic.
 func TestStreamWriterOfReleasedContext904(t *testing.T) {
-	c := new(Context)
+	s, _ := newTestStream("GET", "/")
+	defer s.Release()
+	c := acquireContext(s)
+	releaseContext(c)
 	defer func() {
 		if r := recover(); r != nil {
 			t.Errorf("StreamWriter on a released Context panicked: %v", r)

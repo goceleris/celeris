@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -178,18 +179,24 @@ type h1ResponseAdapter struct {
 	sendFile func(header []byte, file *os.File, offset, length int64) error
 	// writeErr, when non-nil, is the engine's write-error query
 	// (H1State.SetWriteErrQuery): a streaming Write asks it with the size of
-	// the chunk before it stages it, and Write, Flush and Close ask it after
-	// the write hook, which cannot report an error itself. werr latches what it
-	// returned for the rest of the response (the engine closes a connection it
-	// reports on, so it never outlives one); WriteHeader starts a response and
-	// clears it. Only the streaming methods touch either: WriteResponse and
-	// the other whole-response paths are not affected. Like the rest of the
+	// the chunk before it stages it, and Write and Close ask it after the
+	// write hook, which cannot report an error itself (Flush asks it only
+	// after Detach). werr latches what it returned for the rest of the
+	// response (the engine closes a connection it reports on, so it never
+	// outlives one); WriteHeader starts a response and clears it. Only the
+	// streaming methods touch either: WriteResponse and the other
+	// whole-response paths are not affected. Like the rest of the
 	// adapter they are not safe for concurrent use: calls on one StreamWriter
 	// must be serialised.
 	writeErr  WriteErrQuery
 	werr      error
 	keepAlive bool
 	isHEAD    bool
+	// handlerCloseStays: a handler's Connection: close does not end the
+	// connection (H1State.HandlerCloseStays, io_uring's fixed-file mode,
+	// celeris#1695/#1699). Read only when the header scan says close. In the
+	// padding before shutdown.
+	handlerCloseStays bool
 	// shutdown is H1State.Shutdown, wired once with the write hook: a final
 	// response (status 200 and up) written while it is up says
 	// Connection: close and clears keepAlive, which handleH1Request turns into
@@ -232,7 +239,8 @@ type h1ResponseAdapter struct {
 	scratchDetached bool
 	hijackFn        func() (net.Conn, error)
 	hijacked        bool
-	respBuf         []byte // per-connection reusable response buffer, avoids sync.Pool per request
+	gate            atomic.Uint32 // orders a StreamWriter call in flight against Detach (holdStream); in what was padding
+	respBuf         []byte        // per-connection reusable response buffer, avoids sync.Pool per request
 }
 
 // sendfileThreshold is the minimum body size at which the H1 response
@@ -285,24 +293,49 @@ func mustFrameEmptyBody(status int) bool {
 	}
 }
 
-// closing reports whether the response being written with status ends the
-// connection: the request said so (keepAlive already false), or the engine's
-// shutdown has begun (celeris#884, celeris#885): every final response written
-// from then on says Connection: close and the connection ends after it, as the
-// engines' gate does for a request it meets (H1State.CloseAfter). It is read
-// when the head is built, so a handler that was already running when Shutdown
-// began (a sync handler holding its loop, an Async-route handler on its
-// goroutine) is covered, not just a request read after it. An interim response
-// (1xx, which includes 101 Switching Protocols of an upgrade) is not final: it
-// neither says close nor ends the connection. One nil test and, with the flag
-// wired, one atomic load of a word that is written once, per response.
-func (a *h1ResponseAdapter) closing(status int) bool {
+// closing reports whether the response being written with status and headers
+// ends the connection: the request said so (keepAlive already false), the
+// engine's shutdown has begun (celeris#884, celeris#885: every final response
+// written from then on says Connection: close and the connection ends after it,
+// as the engines' gate does for a request it meets, H1State.CloseAfter), or the
+// handler's own headers say Connection: close (celeris#1695, RFC 9112 section
+// 9.6, as net/http does). It is read when the head is built, so a handler that
+// was already running when Shutdown began (a sync handler holding its loop, an
+// Async-route handler on its goroutine) is covered, not just a request read
+// after it. An interim response (1xx, which includes 101 Switching Protocols of
+// an upgrade) is not final: it neither says close nor ends the connection.
+//
+// A response that closes clears keepAlive, which handleH1Request turns into the
+// end of the connection once the response has gone out. It does not read the
+// adapter of a handler that detached: that connection is closed by its owner.
+func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if !a.keepAlive {
 		return true
 	}
-	if sd := a.shutdown; sd != nil && status >= 200 && sd.Load() {
+	if status < 200 {
+		return false
+	}
+	if sd := a.shutdown; (sd != nil && sd.Load()) || (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
 		a.keepAlive = false
 		return true
+	}
+	return false
+}
+
+// h1HeadersSayClose reports whether "close" is a member of the comma-separated
+// value of any Connection field in headers, without regard to case
+// (celeris#1695). One length compare per field for the common response, which
+// has no Connection field.
+func h1HeadersSayClose(headers [][2]string) bool {
+	for _, h := range headers {
+		if len(h[0]) != len("connection") || !strings.EqualFold(h[0], "connection") {
+			continue
+		}
+		for member := range strings.SplitSeq(h[1], ",") {
+			if strings.EqualFold(strings.Trim(member, " \t"), "close") {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -339,7 +372,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	// per response (~40ns). The buffer grows as needed and persists
 	// across requests on the same keep-alive connection.
 	buf := a.respBuf[:0]
-	closing := a.closing(status)
+	closing := a.closing(status, headers)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
@@ -508,7 +541,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 // (non-fast) path of WriteResponse so a sendfile response is byte-for-byte
 // equivalent to the buffered response that would otherwise be emitted.
 func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, headers [][2]string, bodyLen int64) []byte {
-	closing := a.closing(status)
+	closing := a.closing(status, headers)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
@@ -811,6 +844,16 @@ func (a *h2InlineResponseAdapter) WaitDrainUse(ctx context.Context, s *stream.St
 	return a.queue.WaitDrainUse(ctx, s, gen, maxUnsent)
 }
 
+// AbortWrite implements stream.WriteAborter: the queue adapter's reset.
+func (a *h2InlineResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	a.queue.AbortWrite(s, gen)
+}
+
+// AbortReset implements stream.AbortResetReporter, as the queue adapter.
+func (a *h2InlineResponseAdapter) AbortReset(s *stream.Stream, gen uint64) bool {
+	return a.queue.AbortReset(s, gen)
+}
+
 // ResetStream queues the RST_STREAM behind the stream's own frames, which an
 // inline handler's streamed response sends through the queue (stream.Resetter).
 func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCode) {
@@ -819,6 +862,10 @@ func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCo
 
 var _ stream.Streamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2InlineResponseAdapter)(nil)
+var _ stream.WriteAborter = (*h2InlineResponseAdapter)(nil)
+var _ stream.WriteAborter = (*h2ResponseAdapter)(nil)
+var _ stream.AbortResetReporter = (*h2InlineResponseAdapter)(nil)
+var _ stream.AbortResetReporter = (*h2ResponseAdapter)(nil)
 var _ stream.Resetter = (*h2InlineResponseAdapter)(nil)
 var _ stream.Resetter = (*h2ResponseAdapter)(nil)
 
@@ -1077,6 +1124,15 @@ func (a *h2ResponseAdapter) sendRest(s *stream.Stream, rest []byte, maxFrame uin
 	for {
 		if err := s.AwaitSendWindowRate(&w, len(rest)); err != nil {
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				if err == stream.ErrAbortStall {
+					// The stream's owner closed it (stream.AbortIntentUse, celeris#1759)
+					// and the peer granted no window for the bound: reset it with CANCEL,
+					// through the same one-reset path as a judged wait (nothing else will
+					// end this response: it has no judge record to), and return as a
+					// reset stream does. Cold: after a wait that returned an error.
+					a.resetStreamOnceAbort(s)
+					return nil
+				}
 				return nil // reset by the peer, or the connection closed
 			}
 			a.resetStreamOnce(s, http2.ErrCodeInternal)
@@ -1133,11 +1189,26 @@ func (a *h2ResponseAdapter) resetStreamOnce(s *stream.Stream, code http2.ErrCode
 	if !s.CancelFirst() {
 		return
 	}
+	a.enqueueReset(s.ID, code)
+}
+
+// resetStreamOnceAbort is resetStreamOnce for the abort's own reset (CANCEL): the
+// stream is marked as cancelled by it (Stream.CancelFirstAbort), so that Client.Close
+// can tell it from the peer's reset and the judge's (celeris#1759).
+func (a *h2ResponseAdapter) resetStreamOnceAbort(s *stream.Stream) {
+	if !s.CancelFirstAbort() {
+		return
+	}
+	a.enqueueReset(s.ID, http2.ErrCodeCancel)
+}
+
+// enqueueReset queues a RST_STREAM for stream id behind its frames.
+func (a *h2ResponseAdapter) enqueueReset(id uint32, code http2.ErrCode) {
 	var payload [4]byte
 	binary.BigEndian.PutUint32(payload[:], uint32(code))
 	pooled := getH2FrameBuf()
-	*pooled = appendH2Frame((*pooled)[:0], h2FrameRSTStream, 0, s.ID, payload[:])
-	a.writeQueue.Enqueue(s.ID, pooled)
+	*pooled = appendH2Frame((*pooled)[:0], h2FrameRSTStream, 0, id, payload[:])
+	a.writeQueue.Enqueue(id, pooled)
 }
 
 // resetStream queues a RST_STREAM for s behind the frames s has queued (all of
@@ -1169,6 +1240,41 @@ func (a *h2ResponseAdapter) resetStreamUse(s *stream.Stream, gen uint64, code ht
 	}
 	defer s.UseUnlock()
 	a.resetStreamOnce(s, code)
+}
+
+// AbortWrite implements stream.WriteAborter: the stream's owner has decided it
+// is over (a Close answer of the SSE package, celeris#1759). It sends nothing
+// itself: it sets the stream's abort intent and wakes the Write parked for the
+// peer's window (Stream.AbortIntentUse). That Write then waits only while the
+// peer keeps granting window, so what is queued is flushed to a client that
+// reads, as on HTTP/1.1; when the peer grants none for 2 s the wait returns
+// stream.ErrAbortStall and WriteUse resets the stream with CANCEL (abortStalled),
+// which is what ends a stream whose client has stopped, at WriteTimeout -1 too.
+// A stream whose use is over (gen) is left alone.
+func (a *h2ResponseAdapter) AbortWrite(s *stream.Stream, gen uint64) {
+	s.AbortIntentUse(gen)
+}
+
+// abortStalled is WriteUse's end for a wait that returned stream.ErrAbortStall:
+// the stream's owner closed it and the peer then granted no window for the
+// bound. The reset is CANCEL (the stall judge's is INTERNAL_ERROR), guarded as
+// every reset of a use (resetStreamUse: only the call that cancels the stream
+// first sends it, so a stall verdict or the peer's own reset sends no second).
+// The write returns the cancellation, as one woken by a reset does. It is not
+// logged as a judged reset. Cold: reached only after a wait.
+func (a *h2ResponseAdapter) abortStalled(s *stream.Stream, gen uint64) error {
+	if s.UseLock(gen) == nil { // as resetStreamUse: nothing once the use is over
+		a.resetStreamOnceAbort(s)
+		s.UseUnlock()
+	}
+	return context.Canceled
+}
+
+// AbortReset implements stream.AbortResetReporter: whether the stream's
+// cancellation is the abort's own reset (abortStalled, sendRest), not the peer's
+// RST_STREAM or the stall judge's verdict.
+func (a *h2ResponseAdapter) AbortReset(s *stream.Stream, gen uint64) bool {
+	return s.AbortReset(gen)
 }
 
 // SendGoAway writes a GOAWAY frame via the shared writer.
@@ -1285,6 +1391,9 @@ func statusText(code int) string {
 // h1 streaming support — h1ResponseAdapter implements stream.Streamer.
 
 func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedHeader(status, headers)
+	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
@@ -1293,7 +1402,52 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	a.streamOpen = !a.streamNoBody
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
-	closing := a.closing(status)
+	closing := a.closing(status, headers)
+	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+		headers = withoutConnectionHeaders(headers)
+	}
+	buf = appendStatusLine(buf, status)
+	buf = appendCachedDate(buf)
+	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
+		buf = append(buf, "transfer-encoding: chunked\r\n"...)
+	}
+	for _, h := range headers {
+		// Same invariant as WriteResponse: headers reach this path
+		// pre-validated by celeris.Context's Set methods.
+		buf = append(buf, h[0]...)
+		buf = append(buf, ": "...)
+		buf = append(buf, h[1]...)
+		buf = append(buf, crlf...)
+	}
+	if closing {
+		buf = append(buf, "connection: close\r\n"...)
+	}
+	buf = append(buf, crlf...)
+	a.respBuf = buf
+	// Asked with the size of the head, as Write is with its chunk: a head that
+	// would take the response held unsent past the engine's limit is not staged.
+	if err := a.askWriteErr(len(buf)); err != nil {
+		return err
+	}
+	a.write(buf)
+	return a.askWriteErr(0)
+}
+
+// countedHeader is WriteHeader on the pre-Detach side: the same body, counted
+// (see the stream gate).
+func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
+	a.werr = nil
+	noContent := status < 200 || status == 204 || status == 304
+	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
+	a.streamBroken = false
+	a.streamInterim = status >= 100 && status < 200 && status != 101
+	a.streamOpen = !a.streamNoBody
+	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
+	buf := a.respBuf[:0]
+	closing := a.closing(status, headers)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
@@ -1359,6 +1513,158 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 	return nil
 }
 
+// The stream gate: what lets a call on the StreamWriter that is inside WriteHeader,
+// Write or Close while Context.Detach swaps the adapter finish on one side or the
+// other, never both. The supported order on the native HTTP/1 engines is the one
+// the StreamWriter godoc gives: call Detach BEFORE starting a goroutine that uses
+// the StreamWriter. The order "take the writer, start a goroutine, then Detach" is
+// the std engine's (Detach waits for the goroutine there); on the native engines
+// it is not supported, and the gate only keeps it from corrupting the connection's
+// buffer (the #1577 rigs and TestDetachAfterTakingTheWriterWhileAWriteIsParked run
+// it on purpose). Nothing built on the gate (the answer to a Close, the done answer)
+// is promised for it.
+//
+// Context.Detach swaps four things on the adapter (switchStream): the write hook,
+// the write-error query, the chunk scratch and the flag that shrinks it. A
+// goroutine that is inside WriteHeader, Write or Close then reads them.
+// Before Detach the write hook only appends to the connection's send buffer
+// and holds no lock; after it the hook is the engine's guarded one, which
+// locks detachMu. A stale hook that kept running beside the guarded one would
+// append to the same buffer unlocked, so the swap has to exclude a call in
+// flight, not only make the reads atomic.
+//
+// gate counts the calls that run on the hook's pre-Detach side (gateCount) and
+// carries two flags. gateClosing: a swap has begun, no new call enters the
+// pre-Detach side, and the swap waits for the calls inside to leave. gateSwapped:
+// the swap is done and the adapter is detached; a call neither counts nor locks,
+// it reads fields that nothing writes any more, ordered by the load that saw the
+// flag. A call that finds the gate closing waits for the swap to end and then
+// takes the new side, so a write that races with Detach goes through the old
+// hook (and finishes before the swap) or through the new one, never both.
+//
+// The gate is one word in the padding after hijacked: a sync.Mutex is
+// two words and would move the fields behind it, H1State's among them.
+//
+// Every write to the word after the adapter is allocated is an atomic
+// read-modify-write, so none of them can lose another: the count is changed
+// only by an Add of +1 and the Add of -1 that the same call makes for it, and
+// the flags only by an Or or an And that leaves the count bits as they are
+// (releaseStream says why the roll-back must not store).
+//
+// WriteHeader, Write and Close carry their body twice: after the test of
+// gateSwapped, where the detached side runs it as it ran before the gate, with
+// one load more and no other frame; and in countedHeader, countedChunk and
+// countedClose, which hold the count, its deferred leave (open-coded) and the
+// body in one frame. TestStreamBodiesAreOneCopy1577 holds the copies equal.
+// Flush is not counted: before Detach it returns werr, which Detach never
+// writes, and it stages no bytes and asks no query, so it has nothing to
+// order against the swap.
+const (
+	gateCount   = 1<<30 - 1
+	gateClosing = 1 << 30
+	gateSwapped = 1 << 31
+)
+
+// enterStream counts a call that found the adapter not yet detached (WriteHeader,
+// Write and Close look at gateSwapped first, inline, so that a call on the
+// detached side costs one load). It reports whether the call is counted: it runs
+// on the pre-Detach side and must be ended with leaveStream (deferred, so that a
+// panic out of the hook cannot leave the count up, which a swap would wait on
+// for good). False: the swap finished in between, the adapter is detached, and
+// there is nothing to leave.
+func (a *h1ResponseAdapter) enterStream() bool {
+	if a.gate.Add(1)&gateClosing == 0 {
+		return true
+	}
+	return a.enterStreamSlow()
+}
+
+// enterStreamSlow: a swap has closed the gate. The count taken is given back (a
+// swap that is waiting for the calls inside must not wait for this one), and the
+// call waits for the swap to end: for the detached side, or, if the swap was the
+// roll-back of a Detach that panicked, for the gate to open again.
+func (a *h1ResponseAdapter) enterStreamSlow() bool {
+	a.gate.Add(^uint32(0))
+	for n := 0; ; n++ {
+		g := a.gate.Load()
+		if g&gateSwapped != 0 {
+			return false
+		}
+		if g&gateClosing == 0 {
+			if a.gate.Add(1)&gateClosing == 0 {
+				return true
+			}
+			a.gate.Add(^uint32(0))
+		}
+		gateWait(n)
+	}
+}
+
+func (a *h1ResponseAdapter) leaveStream() {
+	a.gate.Add(^uint32(0))
+}
+
+// gateWait is the pause of the loops above and of holdStream between two looks
+// at the gate: it gives the goroutine that is being waited for the processor
+// (GOMAXPROCS may be 1), and after a while sleeps, so that waiting for a long
+// append (one chunk of a large Write is copied twice) does not burn a core.
+func gateWait(n int) {
+	if n < 64 {
+		runtime.Gosched()
+		return
+	}
+	time.Sleep(20 * time.Microsecond)
+}
+
+// holdStream closes the gate (no new call enters the pre-Detach side) and waits
+// for the calls inside to leave. They run only the pre-Detach hook and query,
+// and neither can park (see H1State.HoldStream), so the wait ends. A call that is
+// already on the detached side (gateSwapped) is not counted and not waited for;
+// the engines never hold a gate that has it, since only the release that ends
+// their one hold sets it and a Detach that completed is not run again. Holding
+// twice is holding once.
+func (a *h1ResponseAdapter) holdStream() {
+	a.gate.Or(gateClosing)
+	for n := 0; a.gate.Load()&gateCount != 0; n++ {
+		gateWait(n)
+	}
+}
+
+// switchStream installs the hook and the query, under holdStream.
+func (a *h1ResponseAdapter) switchStream(write func([]byte), q WriteErrQuery) {
+	a.write = write
+	a.writeErr = q
+	// The stream is detached from here on: its writer lives as long as the
+	// connection, so it keeps a small chunk scratch at most (a broadcast of one
+	// large event must not pin a large buffer on every connection).
+	a.scratchDetached = true
+	if cap(a.chunkBuf) > chunkScratchKeep {
+		a.chunkBuf = nil
+	}
+}
+
+// releaseStream ends holdStream: detached publishes the detached side (what
+// switchStream installed, ordered by the load of gateSwapped that every call
+// makes first); not detached (the roll-back of a Detach that panicked) opens the
+// pre-Detach side again.
+//
+// The roll-back clears the two flags and keeps the count. During the hold a call
+// that arrives still adds 1 (enterStream) before it sees gateClosing and gives
+// the 1 back (enterStreamSlow): the word holds that transient count between the
+// two adds. A Store(0) landing between them would lose it, and the call's
+// give-back would then wrap the word to 0xFFFFFFFF: gateSwapped and gateClosing
+// set with a count that never drains, so every later call would skip the count
+// and the next Detach on the connection would wait for good (on the loop thread
+// in sync mode). Each count is given back by the call that took it, so the
+// release touches only the flag bits.
+func (a *h1ResponseAdapter) releaseStream(detached bool) {
+	if detached {
+		a.gate.Or(gateSwapped)
+	} else {
+		a.gate.And(gateCount)
+	}
+}
+
 // maxChunkScratch bounds a connection's chunk scratch buffer: a chunk that
 // needs more is framed in a buffer of its own, as a chunk always was.
 const maxChunkScratch = 64 << 10
@@ -1382,6 +1688,9 @@ func (a *h1ResponseAdapter) headResponse() bool {
 }
 
 func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedChunk(data)
+	}
 	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
 	// the header block (transfer-encoding: chunked says what a GET would
 	// get); a chunk here would be read as the start of the next response
@@ -1403,7 +1712,150 @@ func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
 	// A chunk of more than 1 GiB goes out as several, so that the size of the
 	// buffer that frames one cannot overflow.
 	for len(data) > maxChunkData {
-		if err := a.Write(nil, data[:maxChunkData]); err != nil {
+		if err := a.streamChunk(data[:maxChunkData]); err != nil {
+			return err
+		}
+		data = data[maxChunkData:]
+	}
+	// Chunked transfer encoding: hex(len)\r\n data \r\n, built in the
+	// connection's scratch (see chunkBuf).
+	limit := maxChunkScratch
+	if a.scratchDetached {
+		limit = chunkScratchKeep
+	}
+	var chunk []byte
+	n := len(data)
+	if n <= limit-20 {
+		if need := n + 20; cap(a.chunkBuf) < need {
+			a.chunkBuf = make([]byte, 0, 1<<bits.Len(uint(need-1)))
+		}
+		chunk = a.chunkBuf[:0]
+		chunk = strconv.AppendInt(chunk, int64(n), 16)
+		chunk = append(chunk, '\r', '\n')
+		if err := a.askWriteErr(len(chunk) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(chunk, data...)
+	} else {
+		// Framed in a buffer of its own, grown from the prefix by append, which
+		// does not zero the bytes the copy overwrites (make would).
+		if cap(a.chunkBuf) < 32 {
+			a.chunkBuf = make([]byte, 0, 32)
+		}
+		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
+		prefix = append(prefix, '\r', '\n')
+		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(prefix[:len(prefix):len(prefix)], data...)
+	}
+	chunk = append(chunk, crlf...)
+	a.write(chunk)
+	a.streamWritten += int64(n)
+	// And again after the hook: a detached conn's hook refuses a write whose
+	// backlog is over the limit, and drops it.
+	return a.askWriteErr(0)
+}
+
+// countedChunk is Write on the pre-Detach side: the same body, counted (see the
+// stream gate).
+func (a *h1ResponseAdapter) countedChunk(data []byte) error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
+	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
+	// the header block (transfer-encoding: chunked says what a GET would
+	// get); a chunk here would be read as the start of the next response
+	// on the connection. Nor after the response was ended (Close): a chunk
+	// behind the last chunk is no chunk.
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+		return nil
+	}
+	// The engine refused an earlier write of this response, or the conn is
+	// gone: stage nothing more behind it.
+	if a.werr != nil {
+		return a.werr
+	}
+	// A zero-length chunk is the last chunk (RFC 9112 §7.1): an empty Write
+	// sends nothing, as net/http's does, and Close ends the response.
+	if len(data) == 0 {
+		return nil
+	}
+	// A chunk of more than 1 GiB goes out as several, so that the size of the
+	// buffer that frames one cannot overflow.
+	for len(data) > maxChunkData {
+		if err := a.streamChunk(data[:maxChunkData]); err != nil {
+			return err
+		}
+		data = data[maxChunkData:]
+	}
+	// Chunked transfer encoding: hex(len)\r\n data \r\n, built in the
+	// connection's scratch (see chunkBuf).
+	limit := maxChunkScratch
+	if a.scratchDetached {
+		limit = chunkScratchKeep
+	}
+	var chunk []byte
+	n := len(data)
+	if n <= limit-20 {
+		if need := n + 20; cap(a.chunkBuf) < need {
+			a.chunkBuf = make([]byte, 0, 1<<bits.Len(uint(need-1)))
+		}
+		chunk = a.chunkBuf[:0]
+		chunk = strconv.AppendInt(chunk, int64(n), 16)
+		chunk = append(chunk, '\r', '\n')
+		if err := a.askWriteErr(len(chunk) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(chunk, data...)
+	} else {
+		// Framed in a buffer of its own, grown from the prefix by append, which
+		// does not zero the bytes the copy overwrites (make would).
+		if cap(a.chunkBuf) < 32 {
+			a.chunkBuf = make([]byte, 0, 32)
+		}
+		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
+		prefix = append(prefix, '\r', '\n')
+		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+			return err
+		}
+		chunk = append(prefix[:len(prefix):len(prefix)], data...)
+	}
+	chunk = append(chunk, crlf...)
+	a.write(chunk)
+	a.streamWritten += int64(n)
+	// And again after the hook: a detached conn's hook refuses a write whose
+	// backlog is over the limit, and drops it.
+	return a.askWriteErr(0)
+}
+
+// streamChunk is the body of Write once more, with neither the gate's test nor
+// a count, for the pieces of a chunk over maxChunkData: they are written inside
+// the call that holds the count, or on the detached side, and a second count
+// inside the first would hold off a swap that waits for the first.
+func (a *h1ResponseAdapter) streamChunk(data []byte) error {
+	// RFC 9110 §9.3.2: a HEAD response has no content. WriteHeader sent
+	// the header block (transfer-encoding: chunked says what a GET would
+	// get); a chunk here would be read as the start of the next response
+	// on the connection. Nor after the response was ended (Close): a chunk
+	// behind the last chunk is no chunk.
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+		return nil
+	}
+	// The engine refused an earlier write of this response, or the conn is
+	// gone: stage nothing more behind it.
+	if a.werr != nil {
+		return a.werr
+	}
+	// A zero-length chunk is the last chunk (RFC 9112 §7.1): an empty Write
+	// sends nothing, as net/http's does, and Close ends the response.
+	if len(data) == 0 {
+		return nil
+	}
+	// A chunk of more than 1 GiB goes out as several, so that the size of the
+	// buffer that frames one cannot overflow.
+	for len(data) > maxChunkData {
+		if err := a.streamChunk(data[:maxChunkData]); err != nil {
 			return err
 		}
 		data = data[maxChunkData:]
@@ -1489,9 +1941,16 @@ func (a *h1ResponseAdapter) streamComplete() bool {
 
 // Flush has nothing to send: the write hook does not hold bytes back for it
 // (on the native engines before Detach they wait for the handler to return,
-// which a Flush cannot change, see StreamWriter.Flush). It reports what the
-// engine says of the connection, as Write does.
+// which a Flush cannot change, see StreamWriter.Flush). Before Detach it
+// returns only the error an earlier WriteHeader, Write or Close already
+// latched: it takes no count and asks no query, so a connection the engine has
+// torn down since the last Write is reported by the next Write or Close, not by
+// this Flush. After Detach it reports what the engine says of the connection,
+// as Write does.
 func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.werr
+	}
 	if a.werr != nil {
 		return a.werr
 	}
@@ -1499,6 +1958,18 @@ func (a *h1ResponseAdapter) Flush(_ *stream.Stream) error {
 }
 
 func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
+	if a.gate.Load()&gateSwapped == 0 {
+		return a.countedClose()
+	}
+	// A Close with no WriteHeader before it has no last chunk to send: the
+	// answer to it is the empty 200 that StreamWriter.Close writes first, through
+	// AnswerEmptyOnClose, when this response is the handler's to answer, and a
+	// response that another path wrote whole has nothing to end. Not a bare last
+	// chunk, which a client reads as the start of the next response
+	// (celeris#1766).
+	if !a.streamBegun && a.streamWritten == 0 {
+		return a.werr
+	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
 	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
@@ -1516,7 +1987,137 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 		return err
 	}
 	a.write(last)
+	if !a.streamBegun {
+		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
+	}
 	return a.askWriteErr(0)
+}
+
+// countedClose is Close on the pre-Detach side: the same body, counted (see the
+// stream gate).
+func (a *h1ResponseAdapter) countedClose() error {
+	if a.enterStream() {
+		defer a.leaveStream()
+	}
+	// A Close with no WriteHeader before it has no last chunk to send: the
+	// answer to it is the empty 200 that StreamWriter.Close writes first, through
+	// AnswerEmptyOnClose, when this response is the handler's to answer, and a
+	// response that another path wrote whole has nothing to end. Not a bare last
+	// chunk, which a client reads as the start of the next response
+	// (celeris#1766).
+	if !a.streamBegun && a.streamWritten == 0 {
+		return a.werr
+	}
+	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
+	// Write), and one that is already ended is not ended twice.
+	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
+		return nil
+	}
+	a.streamOpen = false
+	if a.werr != nil {
+		return a.werr
+	}
+	// The last chunk is asked for like any other write: one that would take
+	// the response past the engine's limit is not staged, so a Close never
+	// stages bytes and reports them refused.
+	last := []byte("0\r\n\r\n")
+	if err := a.askWriteErr(len(last)); err != nil {
+		return err
+	}
+	a.write(last)
+	if !a.streamBegun {
+		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
+	}
+	return a.askWriteErr(0)
+}
+
+// ResponseTaken implements stream.EmptyAnswerCloser: the first StreamWriter of a
+// request was taken, so the body count of the connection's earlier response (a
+// begun one, or a bare chunk that was never closed) is not this request's: the
+// count is what AnswerPending reads as "a byte was staged" (celeris#1766). One
+// plain store, once per streamed request, off the Write path and off every
+// request that takes no writer.
+func (a *h1ResponseAdapter) ResponseTaken() { a.streamWritten = 0 }
+
+// AnswerPending implements stream.EmptyAnswerCloser: whether the response has not
+// begun (no WriteHeader and no answer), and whether the writer is on the
+// detached side of its connection (the stream gate has swapped: a detached
+// connection serves one response). The writer's own state, plain reads, nothing
+// built: it is what every Close of a native HTTP/1 StreamWriter asks first, and a
+// response that began (an SSE stream, a chunked body) ends the question there.
+func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
+	// Not begun, and no byte of the response staged: a Write with no WriteHeader
+	// stages a bare chunk and leaves streamBegun false, and an answer behind it
+	// would be a second head in the middle of a body (main's wire: the chunk alone,
+	// and the last chunk if the writer is closed). streamWritten is the body bytes
+	// the chunk path already counts; it is reset by every WriteHeader and by
+	// ResponseTaken, at a request's first take of a writer, so it is not another
+	// request's.
+	return !a.streamBegun && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
+}
+
+// AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
+// answer to a Close made before any WriteHeader, to the done of a detached
+// request that never began its response, and to the return of a handler that
+// took a writer and sent nothing. The caller (StreamWriter.Close)
+// builds it as handler.go's handler-return path does, for a handler that sent
+// nothing (status 200 and emptyAnswerHeaders: the handler's own headers, and a
+// content-length of 0, or the declared one for a HEAD), and this writes it through
+// WriteResponse, whole, and marks the response ended: begun, with no body and no
+// last chunk to send, so the handler's return writes nothing more and a later
+// Write, Flush or Close finds the response ended. A response that has begun
+// (WriteHeader was called) is left to Close. The 64 MiB limit is asked for like any
+// other write: an answer that would take the unsent bytes past it is not staged,
+// the error is returned, and the response is still marked ended (a second Close
+// returns nil and stages nothing). closeConn (a detached connection, which serves
+// one response) clears keepAlive first, so that the head carries Connection: close
+// (closing(), as for any response of a closing connection). Cold.
+func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, headers [][2]string, closeConn bool) (bool, error) {
+	if a.gate.Load()&gateSwapped == 0 {
+		// The pre-Detach side counts itself like countedClose does.
+		if a.enterStream() {
+			defer a.leaveStream()
+		}
+	}
+	if a.streamBegun || a.streamWritten != 0 {
+		return false, nil
+	}
+	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
+	a.streamInterim, a.streamBroken = false, false
+	a.streamDeclared, a.streamWritten = 0, 0
+	if a.werr != nil {
+		return true, a.werr
+	}
+	// The head is asked for before it is staged, like any write: its size is bounded
+	// by the fixed part of an empty answer plus every header it carries (the
+	// handler's own headers are in it: a 300-byte one counts).
+	if err := a.askWriteErr(emptyAnswerBound(headers)); err != nil {
+		return true, err
+	}
+	if closeConn || a.gate.Load()&gateSwapped != 0 {
+		// A detached connection serves one response: its answer says so.
+		a.keepAlive = false
+	}
+	_ = a.WriteResponse(nil, status, headers, nil)
+	return true, a.askWriteErr(0)
+}
+
+// emptyAnswerFixed is the fixed part of an empty answer's head, with room to
+// spare: status line, date, content-length, connection: close, the blank line.
+const emptyAnswerFixed = 128
+
+// emptyAnswerBound is an upper bound of the answer's size for askWriteErr: the
+// fixed part and, for every header the answer carries, its name, its value and
+// the ": " and CRLF around them. An upper bound, not the exact length (the head
+// is built by WriteResponse, which writes it whole): the query may refuse within
+// a header's size of the limit, never past it (celeris#884: a Close never stages
+// bytes it reports refused).
+func emptyAnswerBound(headers [][2]string) int {
+	n := emptyAnswerFixed
+	for _, h := range headers {
+		n += len(h[0]) + len(h[1]) + 4
+	}
+	return n
 }
 
 // NeedsEmptyAnswer marks this writer as the native HTTP/1 engines': they send
@@ -1658,6 +2259,9 @@ func (a *h2ResponseAdapter) WriteUse(s *stream.Stream, gen uint64, data []byte) 
 	for len(data) > 0 {
 		if err := s.AwaitSendWindowRateUse(gen, &w, len(data)); err != nil {
 			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				if err == stream.ErrAbortStall {
+					return a.abortStalled(s, gen) // closed by its owner, and the peer stopped granting
+				}
 				return err // reset by the peer, the connection closed, or the stream's use is over
 			}
 			a.resetStreamUse(s, gen, http2.ErrCodeInternal)
@@ -1717,6 +2321,9 @@ func (a *h2ResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 	if m := a.manager; m != nil {
 		return m.EndOutbound(s, gen, a.sendData)
 	}
+	if !s.Streamed() { // no HEADERS yet, or a whole response: nothing to end (celeris#1766)
+		return nil
+	}
 	a.sendData(s.ID, true, nil)
 	return nil
 }
@@ -1752,6 +2359,7 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
+var _ stream.EmptyAnswerCloser = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2InlineResponseAdapter)(nil)

@@ -87,6 +87,11 @@ type Session struct {
 	destroyed   bool
 	readOnly    bool // true when session was obtained via Handler.GetByID
 	pooledMap   bool // data slice was drawn from sessionDataPool and must be returned
+	// copySnapshot is true for the read-only copy a Context.Copy holds
+	// (copy_snapshot.go): it also has readOnly set, and a change that reaches
+	// markModified, Save, Destroy or Regenerate panics there. No mutator tests
+	// it first.
+	copySnapshot bool
 
 	// Early cookie emission. The middleware installs the resolved cookie
 	// template before c.Next() so the FIRST mutation can put Set-Cookie on
@@ -175,7 +180,17 @@ func (s *Session) markModified() {
 // function that runs before the first byte of the response can leave. A
 // request that never mutates the session registers nothing.
 func (s *Session) armBeforeSend() {
-	if s.hooked || s.releaseCtx == nil || s.readOnly {
+	if s.hooked {
+		return
+	}
+	if s.releaseCtx == nil || s.readOnly {
+		// Not taken by a live session. The read-only copy a Context.Copy
+		// holds is: a change that reached here (Set, SetIdleTimeout, Clear,
+		// Reset, or a Delete of a key that was there) has been made on the
+		// copy's own data, which is never saved, and panics now.
+		if s.copySnapshot {
+			refuseCopyChange()
+		}
 		return
 	}
 	s.hooked = true
@@ -529,6 +544,9 @@ func (s *Session) Save() error {
 		return ErrSessionDestroyed
 	}
 	if s.readOnly {
+		if s.copySnapshot {
+			refuseCopyMethod("Save")
+		}
 		panic("session: Save called on a read-only session returned by GetByID; use the middleware pipeline for writes")
 	}
 	buf, err := store.EncodeJSON(s.data)
@@ -556,6 +574,9 @@ func (s *Session) Save() error {
 // cookie is emitted for the rest of the request.
 func (s *Session) Destroy() error {
 	if s.readOnly {
+		if s.copySnapshot {
+			refuseCopyMethod("Destroy")
+		}
 		panic("session: Destroy called on a read-only session returned by GetByID; use the middleware pipeline for writes")
 	}
 	s.data = make(map[string]any)
@@ -580,6 +601,9 @@ func (s *Session) Destroy() error {
 // (e.g., login, privilege escalation) to prevent session fixation attacks.
 func (s *Session) Regenerate() error {
 	if s.readOnly {
+		if s.copySnapshot {
+			refuseCopyMethod("Regenerate")
+		}
 		panic("session: Regenerate called on a read-only session returned by GetByID; use the middleware pipeline for writes")
 	}
 	oldID := s.id
@@ -620,6 +644,23 @@ func (s *Session) Reset() error {
 // FromContext retrieves the [Session] from the request context.
 // Returns nil if the session middleware was not applied or the request was
 // skipped.
+//
+// The Session goes back to a pool when the request ends (for a detached
+// handler, when done is called), so it may not be kept past that. A
+// [celeris.Context.Copy] holds a private snapshot of it, taken at the copy: its
+// ID and a copy of its data, read with Get(ContextKey). The snapshot is never
+// saved, and the live session is never affected by it. A call on the snapshot
+// that would change it panics: Save, Destroy and Regenerate before they change
+// anything; Set, SetIdleTimeout, Clear and Reset (and so Delete of a key the
+// snapshot holds) after the snapshot's own data has been written, which is
+// never saved; a Delete of a key the snapshot does not hold changes nothing and
+// does not panic. A change on the snapshot writes its map before it panics, and
+// a Copy may be read by several goroutines: another reader can see that write,
+// or the runtime can stop the process with "concurrent map read and map write"
+// (misuse only). The snapshot's map is its own, but the values in it (maps,
+// slices and pointers stored with Set) are shared with the live session, not
+// cloned. To change the session, do it before the handler returns, or through
+// Detach.
 func FromContext(c *celeris.Context) *Session {
 	v, ok := c.Get(ContextKey)
 	if !ok {

@@ -79,9 +79,9 @@ func (cs *connState) overBacklogH1() bool {
 
 // StreamWriteErr is the write-error query of an HTTP/1 conn that is not
 // detached (conn.WriteErrQuery, installed by conn.H1State.SetWriteErrQuery),
-// asked by a StreamWriter's WriteHeader, Write, Flush and Close: with n the
+// asked by a StreamWriter's WriteHeader, Write and Close: with n the
 // size of the head, chunk or last chunk about to be staged, and with 0 after
-// the write hook. It is nil
+// the write hook (a Flush before Detach does not ask it). It is nil
 // while the conn can take the response, conn.ErrConnClosed once the engine has
 // torn it down (or is closing it, where the write hook drops bytes), and
 // conn.ErrWriteRefused once bytes were refused or the response unsent plus n is
@@ -660,6 +660,16 @@ type connState struct {
 	// terminal CQE with nothing outstanding (0) are each observable —
 	// see Worker.recvArm (celeris#586). Worker-thread-only.
 	recvOutstanding int8
+
+	// The lingering close (celeris#1695, linger_close_1695.go): linger is its
+	// state (lingerNone, lingerOwed, lingerActive, lingerDone), lingerBytes what
+	// it has discarded, lingerDue the end of its 500 ms once the send queue is
+	// empty. Worker-thread-only; reset on release. Declared last, in what was
+	// the struct's tail padding (linger, lingerBytes) and one word after it: no
+	// field moved (TestConnStateLingerFieldsAreLast1695).
+	linger      uint8
+	lingerBytes uint32
+	lingerDue   int64
 }
 
 var connStatePool = sync.Pool{
@@ -829,6 +839,9 @@ func releaseConnState(cs *connState) {
 	cs.recvArmed = false
 	cs.cancelMissed = false
 	cs.recvOutstanding = 0
+	cs.linger = lingerNone
+	cs.lingerBytes = 0
+	cs.lingerDue = 0
 	cs.fd = 0
 	cs.liveIdx = -1
 	connStatePool.Put(cs)

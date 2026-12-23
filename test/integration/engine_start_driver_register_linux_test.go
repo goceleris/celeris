@@ -136,14 +136,14 @@ func oneStartRegisterIteration(f startRaceFakes, eng celeris.EngineType, async b
 	} else {
 		srv.GET("/ping", func(c *celeris.Context) error { return c.String(200, "ok") })
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return []string{"listen: " + err.Error()}, ""
-	}
+	// The engine binds Config.Addr's 127.0.0.1:0 and holds the port itself
+	// from the pick to its loops' bind. A listener of the test's handed to
+	// StartWithListener is closed and its port bound again, and another
+	// server can take the port in between (celeris#1653).
 	stopped := make(chan struct{})
 	var startErr error
 	go func() {
-		startErr = srv.StartWithListener(ln)
+		startErr = srv.Start()
 		close(stopped)
 	}()
 

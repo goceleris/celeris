@@ -346,12 +346,12 @@ func TestCeilingGrowsAgain(t *testing.T) {
 	for p.Stats().Open < 5 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	grown := p.Stats().Open
 	close(stop)
 	wg.Wait()
-	if grown != 5 {
-		t.Fatalf("Open = %d 10 s after the limit rose to 5, want 5", grown)
-	}
+	// Open counts a connection from before its dial, so while the callers run
+	// it reads 6 for the moment the ceiling's next probe dials past the limit
+	// and is refused. It is read here, with no dial in flight, where it is 5.
+	grown := p.Stats().Open
 	if pk := srv.peak.Load(); pk > 5 {
 		t.Fatalf("server peak %d, want <= 5", pk)
 	}
@@ -359,6 +359,9 @@ func TestCeilingGrowsAgain(t *testing.T) {
 		t.Fatalf("%d calls failed, first: %v", n, firstErr.Load())
 	}
 	checkTokens(t, p, 0)
+	if grown != 5 {
+		t.Fatalf("Open = %d 10 s after the limit rose to 5, want 5", grown)
+	}
 	t.Logf("dials %d, refusals %d", srv.dials.Load(), srv.refusals.Load())
 }
 
@@ -533,9 +536,12 @@ func TestCeilingContextEndsWhileQueuedBehindTheCeiling(t *testing.T) {
 // once, every dial is in flight together (the server answers after 10 to 150
 // ms) and every one is refused. A refusal that sees the others in flight
 // waits for their outcome (a connection being opened counts as open); the
-// last refusal finds nothing open and every caller returns the server's
-// error. The bound: the slowest in-flight dial's answer plus at most one dial
-// a probe started (here 150 + 150 ms); asserted with a margin for -race.
+// last refusal finds nothing open, dials again alone up to ceilingRetryMax
+// times while the others wait on it (#1637), and then every caller returns
+// the server's error. The bound: the slowest in-flight dial's answer, at most
+// one dial a probe started, and the dials again with their 175 ms of waits
+// (here about 150 + 150 + 175 ms plus three answers); asserted with a margin
+// for -race.
 func TestCeilingAllDialsInFlightAreRefused(t *testing.T) {
 	srv := &limitServer{delay: func(n int64) time.Duration {
 		return 10*time.Millisecond + time.Duration(n%8)*20*time.Millisecond
@@ -570,7 +576,10 @@ func TestCeilingAllDialsInFlightAreRefused(t *testing.T) {
 	if total > 2*time.Second {
 		t.Fatalf("the callers took %v, want the bound (300 ms, 2 s with the margin)", total)
 	}
-	if d := srv.dials.Load(); d > callers+2 {
+	// Each caller's dial, at most two a probe started, and the bounded dials
+	// again of the last refused caller while the others waited on it
+	// (ceilingRetryMax, #1637).
+	if d := srv.dials.Load(); d > callers+2+ceilingRetryMax {
 		t.Fatalf("%d dials for %d callers: a cascade of dials again", d, callers)
 	}
 	t.Logf("16 callers, every dial refused: fastest return %v, slowest %v, dials %d", lo.Round(time.Millisecond), hi.Round(time.Millisecond), srv.dials.Load())
