@@ -2,27 +2,21 @@ package resource
 
 import "time"
 
-// WorkloadHint is an OPTIONAL operator declaration of the expected steady-state
-// concurrency, consumed only by the adaptive engine's start-engine decision.
-//
-// Because established connections cannot migrate between epoll and io_uring,
-// the START engine decides keep-alive throughput; and the expected concurrency
-// is unknowable at Listen() time (no connections exist yet). This hint is the
-// ONLY input that can make the adaptive engine START on io_uring. Absent it,
-// the engine defaults to epoll (every server ramps from zero connections — the
-// low-concurrency regime where epoll wins on both throughput and tail latency)
-// and lets the runtime switch route NEW connections up to io_uring under load.
+// WorkloadHint tells the Adaptive engine how many connections to expect. It
+// only chooses the engine Adaptive starts on. The zero value and
+// WorkloadLowConcurrency start on epoll. WorkloadHighConcurrency starts on
+// io_uring when the kernel and RLIMIT_MEMLOCK allow it and Protocol is not
+// H2C. The environment variable CELERIS_ADAPTIVE_START, set to epoll or
+// iouring, overrides the hint. Adaptive says when a running server switches.
 type WorkloadHint int
 
 const (
-	// WorkloadUnspecified (zero value) leaves the start-engine choice to the
-	// default policy: start epoll, promote new conns to io_uring under load.
+	// WorkloadUnspecified, the default, starts on epoll.
 	WorkloadUnspecified WorkloadHint = iota
-	// WorkloadLowConcurrency explicitly declares thin/latency-sensitive traffic
-	// — start (and stay) on epoll.
+	// WorkloadLowConcurrency starts on epoll, like the default.
 	WorkloadLowConcurrency
-	// WorkloadHighConcurrency explicitly declares many h1 keep-alive
-	// connections per worker — start on io_uring (when kernel + memlock allow).
+	// WorkloadHighConcurrency starts on io_uring when the kernel and
+	// RLIMIT_MEMLOCK allow it and Protocol is not H2C.
 	WorkloadHighConcurrency
 )
 
@@ -52,8 +46,8 @@ type Resources struct {
 	// engines read it through Config.ConnLimit and never through Resolve, whose
 	// MaxConns is a default for sizing.
 	MaxConns int
-	// WorkloadHint is an OPTIONAL operator concurrency declaration; the only
-	// input that can make the adaptive engine START on io_uring (see WorkloadHint).
+	// WorkloadHint is an OPTIONAL operator concurrency declaration. It only
+	// chooses the engine the adaptive engine starts on (see WorkloadHint).
 	WorkloadHint WorkloadHint
 	// MemoryLimitBytes is an OPTIONAL soft heap ceiling (runtime/debug
 	// SetMemoryLimit). 0 = unset: celeris does not touch the process GC, so

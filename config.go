@@ -29,7 +29,13 @@ func (p Protocol) String() string { return engine.Protocol(p).String() }
 type EngineType engine.EngineType
 
 const (
-	// Adaptive dynamically switches between Epoll and IOUring based on load (default on Linux).
+	// Adaptive runs on Epoll or IOUring and can switch between them (default on
+	// Linux). Where io_uring can run, a server that starts on epoll switches to
+	// it when many connections are open on each event loop, and back to epoll
+	// when their number falls. Traffic that averages 8 KiB or more per request
+	// does not cause the switch to io_uring. A server that starts on io_uring,
+	// or whose Protocol is H2C, does not switch for load. When io_uring fails
+	// at a high rate, Adaptive goes back to epoll.
 	// With [Config.MaxConns] set, a switch driven by load waits while the limit
 	// is reached (including when idle connections have reached it and no client
 	// is waiting) and happens once a slot is free: the engine it leaves cannot
@@ -51,22 +57,21 @@ const (
 // String returns the engine type name.
 func (t EngineType) String() string { return engine.EngineType(t).String() }
 
-// WorkloadHint is an OPTIONAL declaration of expected steady-state concurrency,
-// used only by the Adaptive engine's start-engine decision. Because connections
-// cannot migrate between epoll and io_uring, the START engine decides keep-alive
-// throughput — and the concurrency is unknowable when the server binds. This
-// hint is the ONLY way to make Adaptive START on io_uring; without it Adaptive
-// starts on epoll (best for the ramp-from-zero / low-concurrency / latency case)
-// and promotes new connections to io_uring under sustained high load.
+// WorkloadHint tells the Adaptive engine how many connections to expect. It
+// only chooses the engine Adaptive starts on. The zero value and
+// WorkloadLowConcurrency start on epoll. WorkloadHighConcurrency starts on
+// io_uring when the kernel and RLIMIT_MEMLOCK allow it and Protocol is not
+// H2C. The environment variable CELERIS_ADAPTIVE_START, set to epoll or
+// iouring, overrides the hint. [Adaptive] says when a running server switches.
 type WorkloadHint resource.WorkloadHint
 
 const (
-	// WorkloadUnspecified (default) → start epoll, promote under load.
+	// WorkloadUnspecified, the default, starts on epoll.
 	WorkloadUnspecified WorkloadHint = WorkloadHint(resource.WorkloadUnspecified)
-	// WorkloadLowConcurrency → thin/latency-sensitive traffic; stay epoll.
+	// WorkloadLowConcurrency starts on epoll, like the default.
 	WorkloadLowConcurrency WorkloadHint = WorkloadHint(resource.WorkloadLowConcurrency)
-	// WorkloadHighConcurrency → many h1 keep-alive conns/worker; start io_uring
-	// (when the kernel and RLIMIT_MEMLOCK allow it).
+	// WorkloadHighConcurrency starts on io_uring when the kernel and
+	// RLIMIT_MEMLOCK allow it and Protocol is not H2C.
 	WorkloadHighConcurrency WorkloadHint = WorkloadHint(resource.WorkloadHighConcurrency)
 )
 
@@ -271,10 +276,8 @@ type Config struct {
 	// NIC file.
 	Workers int
 
-	// WorkloadHint optionally declares the expected steady-state concurrency.
-	// It only affects the Adaptive engine's start-engine choice (see WorkloadHint):
-	// the zero value starts on epoll; WorkloadHighConcurrency starts on io_uring
-	// when the kernel + memlock allow.
+	// WorkloadHint tells the Adaptive engine how many connections to expect. It
+	// only chooses the engine Adaptive starts on: see [WorkloadHint].
 	WorkloadHint WorkloadHint
 
 	// ReadTimeout is the max duration for reading the entire request.

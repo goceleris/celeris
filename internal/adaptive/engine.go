@@ -298,12 +298,9 @@ var maxWorkersForMemlock = iouring.MaxWorkersForMemlock
 // chooseStartEngine selects which sub-engine the adaptive meta-engine starts
 // (and builds eagerly), from facts knowable at Listen() time only.
 //
-// THE PINNING CONSTRAINT: an established connection cannot migrate between
-// epoll and io_uring, so the START engine decides keep-alive throughput; the
-// runtime switch can only route NEW connections. And the workload's
-// concurrency — the thing that actually decides which engine wins — is
-// unknowable here (no connections exist yet). So the start decision is gated
-// only on t0-knowable disqualifiers, with a safe default:
+// The workload's concurrency, which decides which engine wins, is unknowable
+// here: no connection exists yet. So the start decision looks only at what is
+// known now, with a safe default:
 //
 //  1. env override CELERIS_ADAPTIVE_START=iouring|epoll (operator escape hatch).
 //  2. io_uring not viable (old kernel / missing fast tier / memlock too low) → epoll.
@@ -636,8 +633,8 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// scope: new connections return to epoll when the load of the active
 	// io_uring engine falls under the down threshold (12 per loop, sustained,
 	// after the cooldown), while the always-on io_uring error-revert also
-	// returns us to epoll. Connections held by the engine that is paused stay
-	// on it and keep being served.
+	// returns us to epoll. Idle HTTP/1.1 keep-alive connections are handed to
+	// epoll. The others stay on io_uring and are served there.
 	e.ctrl.loadDownRevert = true
 
 	e.active.Store(&startEngine)
