@@ -1730,10 +1730,11 @@ func populateCachedStream(state *H1State, req *h1.Request, body []byte) *stream.
 			// the WS upgrade installs, so publishing WSReady here makes every
 			// prior wiring write (RawWriteFn, pause/resume, idle-deadline, and
 			// this OnDetachClose) visible to a closeConn that observes WSReady.
-			// A nil closeFn is the clear of an upgraded request that ended without
-			// Detach (Context.releaseUpgrade, celeris#1775): WSReady goes down
-			// with the function, so that closeConn does not take the conn for a
-			// wired one. No middleware passes nil.
+			// A nil closeFn (the clear of an upgraded request that ended without
+			// Detach, Context.releaseUpgrade, celeris#1775, or a user's
+			// SetWSDetachClose(nil)) takes WSReady down with the function, so
+			// that closeConn does not take the conn for a wired one. No
+			// middleware passes nil.
 			state.WSReady.Store(closeFn != nil)
 		}
 		s.OnWSSetError = func(errFn func(error)) {
