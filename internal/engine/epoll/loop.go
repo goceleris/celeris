@@ -6074,10 +6074,10 @@ func (l *Loop) shutdown() {
 	// loop's own flush is untouched.
 	defer l.flushBatchedCounters()
 
-	// A listener re-created at a resume whose epoll registration failed was
-	// closed in the loop, without a Leave, right before this shutdown: the
-	// group's model drops it now, before the handlers and the send drain
-	// below are waited for (internal/capweight).
+	// A listener re-created at a resume that met the abandon mark of
+	// celeris#1573 was closed in the loop, without a Leave, right before this
+	// shutdown: the group's model drops it now, before the handlers and the
+	// send drain below are waited for (internal/capweight).
 	capweight.Sweep()
 
 	// First: close every adoption still queued, and refuse every AdoptConn

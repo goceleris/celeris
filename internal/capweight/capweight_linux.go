@@ -451,11 +451,11 @@ func setPaused(fd int, paused bool) {
 // attaches the program again if it dropped one. Every Listen and Leave sweeps
 // too, before it records its own change.
 //
-// The closes that need it are epoll's, both of a listener re-created at a
-// resume and closed inside the loop, which then runs its shutdown (epoll
-// calls Sweep first thing there): one whose epoll registration fails, and one
-// that finds the abandon mark of celeris#1573 (recreateListenSocket). Until
-// then (microseconds) the model holds a member that has left: its index is
+// The close that needs it is epoll's, of a listener re-created at a resume
+// that finds the abandon mark of celeris#1573 (recreateListenSocket): it is
+// closed inside the loop, which then runs its shutdown (epoll calls Sweep
+// first thing there). Until then (microseconds) the model holds a member that
+// has left: its index is
 // past the kernel's group after the swap, so the program's weights are
 // skewed, and no connection goes to a closed socket. A Listen or Leave that
 // STARTS after that close sweeps first and stays exact.

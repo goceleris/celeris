@@ -2,8 +2,8 @@
 
 package adaptive
 
-// lockPad98 is never called. It keeps the code after it at the addresses the
-// v1.6.0 cost runs measured.
+// lockPad98 is never called. It keeps the code after it at the addresses,
+// modulo 64, the v1.6.0 cost runs measured.
 //
 // Its body is a run of stores, sized by measurement: when (*controller).evaluate
 // or this function changes, measure the symbols with `go tool nm -n -size` of a
