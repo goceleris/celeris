@@ -31,7 +31,17 @@ type readDeadlineLog struct {
 // logReadDeadlines starts a log, and installs testHookCtxWatch to mark where the
 // callback of the watch started (markWake): the deadline it sets is the next one
 // recorded. A test that installs a hook of its own after this calls markWake in it.
+// The log describes the rolling-deadline mode ("roll"), so it puts the test in that
+// mode (rollingReadDeadline true) whatever the platform's default;
+// logReadDeadlinesAsIs leaves the mode alone.
 func logReadDeadlines(t *testing.T) *readDeadlineLog {
+	t.Helper()
+	withRolling(t, true)
+	return logReadDeadlinesAsIs(t)
+}
+
+// logReadDeadlinesAsIs is logReadDeadlines in the mode the test is in.
+func logReadDeadlinesAsIs(t *testing.T) *readDeadlineLog {
 	t.Helper()
 	l := &readDeadlineLog{wake: -1}
 	h := func(d time.Time) {

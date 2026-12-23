@@ -79,8 +79,8 @@ func feed856Log(t *testing.T, logger *slog.Logger, delta func(m *engine.EngineMe
 	sampler := &lastSnapSampler{TelemetrySampler: live}
 	c := newController(iou, newMockEngine(engine.Epoll), sampler, logger)
 	c.cooldown = 0
-	// The production policy: only the error-revert can move an io_uring
-	// engine, so a low-load tick cannot recommend anything here.
+	// Only the error-revert is under test: the load-driven switch back is off
+	// here, so a low-load tick cannot recommend anything.
 	c.loadDownRevert = false
 
 	base := engine.EngineMetrics{RequestCount: 1000, ActiveConnections: 80, Workers: 1}
@@ -368,7 +368,7 @@ func TestLiveAbandonedDownloadsDoNotRevertIOUring856(t *testing.T) {
 	e.switchMu.Lock()
 	rec := &lastSnapSampler{TelemetrySampler: e.ctrl.sampler}
 	e.ctrl.sampler = rec
-	e.ctrl.loadDownRevert = false // production policy: only the error-revert can move io_uring
+	e.ctrl.loadDownRevert = false // only the error-revert is under test: no low-load switch back
 	e.switchMu.Unlock()
 	now := time.Now()
 	if eval(now) {

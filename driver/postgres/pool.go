@@ -193,7 +193,10 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // most 2 ms of waiting, plus the platform's timer latency: a read waits at most
 // that long before the watch of the context is armed. A statement that
 // finishes in that window returns its result (a result that arrived is a
-// result). A deadline is not delayed: it is noticed at the deadline.
+// result). A deadline is not delayed: it is noticed at the deadline. On a
+// platform without a non-blocking peek of the socket (Windows) the watch is
+// armed when the statement starts and the 2 ms wait does not exist: a cancel
+// is noticed at once.
 //
 // Once the context has ended, the driver sends the cancel request on a
 // connection of its own and waits for the server to close it (dial, write and
@@ -228,10 +231,19 @@ func WithHealthCheck(d time.Duration) Option { return func(o *options) { o.cfg.H
 // calls keep waiting: a call whose context ends while it waits gives its turn
 // back and lets the next queued call try once more, so each such call adds one
 // refused connection. With no connection open or being
-// opened, the server's error is returned to the call at once, as before.
-// MaxOpen does not change. When the Pool is closed, a call waiting at the
-// ceiling returns at once while the health check runs (the default); with the
-// health check turned off by a negative [WithHealthCheck], within 2 s.
+// opened, the server's error is returned to the call at once, as before, with
+// one exception: PostgreSQL counts a connection that is still starting against
+// the limit, so calls refused at the same moment can all be refused although
+// the server has room for one (two first calls on an empty pool, for
+// example). When a refusal finds no connection open or being opened while
+// another refused call waits on it, that call asks again alone, after 25 ms
+// (up to three times, 25, 50 and 100 ms), and the others wait on it: they run
+// one after the other on the connection it gets. If the server still refuses,
+// every one of them returns its error, about a quarter of a second later than
+// a single refused call does. MaxOpen does not change. When the Pool is
+// closed, a call waiting at the ceiling returns [ErrPoolClosed], at once while
+// the health check runs (the default); with the health check turned off by a
+// negative [WithHealthCheck], within 2 s.
 //
 // PgBouncer refuses a client over its max_client_conn (and over
 // max_db_client_connections and max_user_client_connections) with FATAL

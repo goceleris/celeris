@@ -15,10 +15,31 @@
 // [Config.OnSlowClient] (drop/close policy), and per-broker-subscriber via
 // [BrokerConfig.SubscriberBuffer].
 //
-// Reconnection replay is available via [Config.ReplayStore]: supply
-// [NewRingBuffer] for in-process replay or [NewKVReplayStore] for
-// distributed replay backed by a KV store. The middleware calls
-// [Client.LastEventID] and replays missed events automatically.
+// Reconnection replay is configured on the Broker: set
+// [BrokerConfig.ReplayStore] to [NewRingBuffer] (in process) or
+// [NewKVReplayStore] (backed by a KV store). [Broker.Publish] then records each
+// event under an id of the store's, and [Broker.Subscribe] sends a client that
+// reconnects with a Last-Event-ID the events it missed, once and in order,
+// ahead of the live ones, however many clients are connected and however many
+// events are published while it catches up (they are read from the store, not
+// queued for it, so the slow-subscriber policy does not apply to the catch-up,
+// except to a catch-up that cannot go live: 32 reads of the store past the
+// backlog (and past as many reads as the backlog took), or a queue that
+// overflows eight times in a row in its last read, go to the policy, which closes the client by default, and the client's reconnect
+// is caught up again; while the publish rate times the store's read time stays
+// above SubscriberBuffer, each reconnect ends the same way).
+// After the client is live, a Broker with a store closes a slow subscriber by
+// default ([BrokerPolicyClose]): the client reconnects and is caught up, and
+// loses nothing within the store's retention once it has received an event. A
+// callback that returns [BrokerPolicyDrop] keeps Drop, which stays lossy. The
+// catch-up reads the store in pieces, so a reconnect wave holds a piece per
+// client, not what the store retains; a store that fails during it ends the
+// stream, and the client's reconnect is caught up. A stream resumes from at most
+// one Broker with a store, subscribed once per connection. A per-client
+// [Client.Send] is never recorded, and a client is never sent another client's
+// events on a replay. The middleware itself does not replay: a route without a
+// Broker store reads [Client.LastEventID] and sends the missed events from its
+// own source. Resume for a private per-client stream is planned for v1.6.1.
 //
 // Heartbeat comments are sent every [DefaultHeartbeatInterval] (15 s) by
 // default; configure with [Config.HeartbeatInterval]. The middleware works
@@ -26,7 +47,7 @@
 //
 // An SSE stream is a detached stream, so the server's ReadTimeout does not end
 // it as a whole on any engine (HTTP/1) and neither does WriteTimeout
-// (celeris#855): it stays open for as long as the client keeps reading,
+// (celeris#855): it stays open for as long as the client reads as data arrives,
 // without setting WriteTimeout to -1. A client that stays connected and stops
 // reading is dealt with per engine:
 //
@@ -38,9 +59,11 @@
 //     default, and [celeris.Config.SocketSendBuf] does not apply to std), so
 //     for an SSE event, which is small, a client that reads nothing is first
 //     noticed when that buffer is full. Until the write fails, the handler, or
-//     the queue's drain goroutine, is parked in that write, so returning or
-//     [ClientPolicyClose] cannot end the stream sooner. When Shutdown's budget
-//     runs out, the writes of the streams still running fail too.
+//     the queue's drain goroutine, is parked in that write, so over HTTP/1.1
+//     returning or [ClientPolicyClose] cannot end the stream sooner
+//     (celeris#1760). Over HTTP/2 a close can, as described below. When
+//     Shutdown's budget runs out, the writes of the streams still running fail
+//     too.
 //   - epoll, io_uring and adaptive: a write queues and returns, so a client
 //     that reads nothing does not make one fail, and a few events never wait
 //     for it: [Client.Send] in blocking mode, and the queue's drain goroutine
@@ -50,7 +73,7 @@
 //     [ClientPolicyClose] ends it only earlier, when the queue overflows (a
 //     drain goroutine that lags behind the producer).
 //     WriteTimeout is the bound when it does not, as "no progress for
-//     WriteTimeout": a client that takes none of the bytes the engine has
+//     WriteTimeout": a client that acknowledges none of the bytes the engine has
 //     queued for it for WriteTimeout is disconnected, which cancels
 //     [Client.Context], and [Config.OnDisconnect] runs. The engine queues only
 //     what the kernel's send buffer for the connection did not take, so that
@@ -61,22 +84,27 @@
 //     for a stream that sends a few events a minute that can take hours.
 //     Setting [celeris.Config.SocketSendBuf] fixes the size of the buffer and
 //     so shortens it; or end streams yourself: return from the handler after a
-//     maximum age (the browser's EventSource reconnects, and with a
-//     [Config.ReplayStore] it resumes from its Last-Event-ID), or have the
+//     maximum age (the browser's EventSource reconnects, and a handler that
+//     subscribes to a [Broker] with a [BrokerConfig.ReplayStore] resumes from its
+//     Last-Event-ID), or have the
 //     page send a request now and then and close the stream of a client that
-//     has not. A client that keeps reading, however slowly (there is no
-//     minimum rate), is not disconnected, and neither is one with nothing
-//     queued for it (WriteTimeout -1 sets no such bound). A handler that
+//     has not. The bound watches what the client's TCP stack
+//     acknowledges, not what the client reads. A client that reads as data
+//     arrives is not disconnected (there is no minimum rate). A client whose
+//     receive buffer has filled acknowledges nothing until it has read enough
+//     for its kernel to reopen its TCP receive window, so one that keeps reading in smaller
+//     pieces is disconnected like one that has stopped. A client with nothing
+//     queued for it is not disconnected. WriteTimeout -1 sets no such bound. A handler that
 //     returns (its own bound, or its context) ends the stream sooner, and so
 //     does Shutdown. Once the clock runs, the disconnect comes between about
-//     3/4 and 5/4 of WriteTimeout after the client last took a byte (its
+//     3/4 and 5/4 of WriteTimeout after the client last acknowledged a byte (its
 //     progress is sampled every quarter of WriteTimeout; on io_uring a send
 //     completion that took bytes restarts the clock at once), plus the
 //     engine's sweep interval (up to about 0.1 s on epoll, up to 2 s on
 //     io_uring; a WriteTimeout shorter than that can double). This is for
 //     HTTP/1.1 streams. An h2c stream is not detached and this bound does not
-//     apply to it; what ends one whose client reads nothing is HTTP/2 flow
-//     control (see HTTP/2 below).
+//     apply to it: what ends one whose client reads nothing is described
+//     below.
 //
 // Over HTTP/2 (h2c) on epoll, io_uring and Adaptive, register the SSE route with
 // [celeris.Route.Async]. HTTP/2 has no hook that hands a stream to a goroutine,
@@ -113,14 +141,26 @@
 // io_uring: the stream ran the whole 8 s probe. Before #1134 the same probe
 // closed it at 2.0 s. std is not affected.
 //
-// A client of an async-route stream that stays connected and reads nothing more
-// than the headers is disconnected as well. With the default flow-control
-// window a write from the worker pool waits for the peer's window for at most
-// WriteTimeout and then resets the stream, which cancels [Client.Context] and
-// runs [Config.OnDisconnect]. Measured on epoll with WriteTimeout 1 s, the
-// disconnect came 1.4 s after connect with the default 64 KiB window, and 1.7 s
-// with a window of 1 GiB, which the stream does not fill: what ends that one is
-// not confirmed. io_uring is not measured.
+// A client of an async-route stream that stays connected and reads nothing
+// more than the headers is disconnected as well, which cancels
+// [Client.Context] and runs [Config.OnDisconnect]. What ends it depends on
+// what runs out first. If the stream's flow-control window does, the HTTP/2
+// minimum rate in [celeris.Config.WriteTimeout] resets the stream. If the TCP
+// buffers fill first, as with a window of 1 GiB, which the stream does not
+// fill, the server's write timeout ends it. Measured that way with
+// WriteTimeout 1 s, the stream ended after about 1.6 s on epoll and
+// Adaptive, and after about 1.1 s on io_uring, where the connection is
+// closed about max(5s, WriteTimeout) after the stream ends.
+//
+// A close ([ClientPolicyClose], [BrokerPolicyClose] or [Client.Close]) ends an
+// HTTP/2 stream on every engine, at every WriteTimeout, -1 included. A client
+// that still reads gets the end of the stream instead of a reset, as over
+// HTTP/1.1. After [ClientPolicyClose] it first gets the events still in the
+// Client's queue. After [Client.Close] or [BrokerPolicyClose] those events are
+// dropped. A client that grants no window for 2 s after the close is reset,
+// with CANCEL on epoll, io_uring and Adaptive. On std the stream is reset with
+// INTERNAL_ERROR, and a single write that stays in flight for 2 s after the
+// close is cut even if the client reads (celeris#1759).
 //
 // A HEAD request to an SSE route (answered by its GET route) gets the stream's
 // response headers and no body. [Config.OnConnect] runs for it, and a rejection
@@ -180,10 +220,13 @@
 //     event, and when more than 4 MiB of the response are unsent it waits
 //     until the client has read that down to 1 MiB. The subscriber's queue
 //     then fills and the [BrokerConfig.OnSlowSubscriber] policy runs
-//     ([BrokerPolicyDrop], which is also the default when no callback is set,
-//     [BrokerPolicyRemove], [BrokerPolicyClose]), so the engine holds a few
-//     MiB for a slow client and not the 64 MiB at which it cuts a stream. With
-//     no callback the default Drop discards the events of such a client, and
+//     ([BrokerPolicyDrop], [BrokerPolicyRemove], [BrokerPolicyClose]), so the
+//     engine holds a few MiB for a slow client and not the 64 MiB at which it
+//     cuts a stream. With no callback a Broker with a [BrokerConfig.ReplayStore]
+//     closes such a client, which reconnects and is caught up from the store
+//     (a client cut before its first event has no Last-Event-ID, see
+//     celeris#1733), and [Broker.ClosedSubscribers] counts it. Without a store
+//     the default is Drop, which discards the events of such a client, and
 //     [Broker.DroppedEvents] counts them. The wait is in the drain: a [Broker]
 //     has no block policy, and [Broker.Publish] does not wait for a drain or a
 //     client, except that off an event loop thread it waits for the
@@ -202,7 +245,8 @@
 //   - HTTP/2 (h2c) on epoll, io_uring and adaptive: an event written from the
 //     worker pool, the route marked Async, waits for the peer's flow-control
 //     window in the write itself, bounded by WriteTimeout, and the middleware
-//     adds no wait.
+//     adds no wait. After a close, the wait also ends when the client grants no
+//     window for 2 s, as described above.
 //
 // # Documentation
 //

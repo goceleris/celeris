@@ -41,6 +41,12 @@ const (
 	// StartWithListener, its descriptor still open elsewhere (a passed
 	// descriptor the old process kept, or a copy such as File() made).
 	ShareHandedOver
+	// ShareTakenInGap: the address was refused after the engine closed the
+	// listener handed to StartWithListener, and that listener's own bind had
+	// proved nothing else listened there (HandedAlone): another socket took
+	// the port in the moment it was free, before the engine's sockets bound it
+	// (celeris#1654).
+	ShareTakenInGap
 )
 
 // InUseError is the start error of a refused address. It matches
@@ -53,7 +59,7 @@ type InUseError struct {
 	// Err is the bind error.
 	Err error
 	// Share is what the error-path probe found (ShareUnknown, ShareOK,
-	// ShareNo, ShareHandedOver).
+	// ShareNo, ShareHandedOver, ShareTakenInGap).
 	Share int
 }
 
@@ -63,11 +69,18 @@ func (e *InUseError) Error() string {
 	case ShareNo:
 		return head + "; it does not share the address (it has no SO_REUSEPORT, or it belongs to another user), so Config.ReusePort cannot help: stop it first"
 	case ShareHandedOver:
-		return head + ": it is the listener handed to StartWithListener, whose descriptor is still open elsewhere (in another process, or a copy in this one). " +
-			"The epoll, io_uring and adaptive engines close the listener they are given and bind their own sockets, " +
-			"which cannot share a port with a listener that stays open elsewhere. " +
-			"To restart without refusing connections on these engines, start the new process with Config.ReusePort " +
-			"while the old one serves, then stop the old one; a descriptor hand-off works on the std engine only"
+		return head + ": it is the listener handed to StartWithListener, whose socket is still open elsewhere " +
+			"(a descriptor kept by or passed to another process, a socket-activation manager, or a copy in this one). " +
+			"The epoll, io_uring and adaptive engines close the listener they are given and bind sockets of their own, " +
+			"which cannot share a port with a socket that stays open elsewhere. " +
+			"The std engine is the way to serve a socket shared with another process: " +
+			"a descriptor hand-off works on the std engine only"
+	case ShareTakenInGap:
+		return head + ": the address had no listener for a moment, while the engine closed the listener handed to " +
+			"StartWithListener and bound sockets of its own (the epoll, io_uring and adaptive engines do not serve the " +
+			"given listener itself), and another socket took it then. " +
+			"Start the server on Config.Addr, where the engine holds its own port with no such moment, " +
+			"or hand the listener to the std engine, which serves it as given"
 	}
 	return head + "; set Config.ReusePort to share the address on purpose"
 }
@@ -77,3 +90,18 @@ func (e *InUseError) Is(target error) bool { return target == ErrAddrInUse }
 
 // Unwrap returns the bind error.
 func (e *InUseError) Unwrap() error { return e.Err }
+
+// TakenInGap returns err, a refusal of the address an engine met after it
+// closed a listener handed to StartWithListener, worded as ShareTakenInGap
+// when it is an *InUseError; any other error is returned as it is. The engine
+// calls it only for a listener whose own bind proved nothing else listened
+// there (HandedAlone) and that is not still open elsewhere (HandedOver), and
+// only when HandedOver could read /proc (ProcNetReadable): without it a copy
+// open elsewhere is refused alike, and the probe's wording is kept.
+func TakenInGap(err error) error {
+	var inUse *InUseError
+	if !errors.As(err, &inUse) {
+		return err
+	}
+	return &InUseError{Addr: inUse.Addr, Err: inUse.Err, Share: ShareTakenInGap}
+}

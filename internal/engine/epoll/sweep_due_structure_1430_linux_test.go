@@ -101,7 +101,10 @@ var sweepCallees1430 = map[string]string{
 	"detachedStalled": "scanned", "endDetachedStall": "scanned", "h2ServerOwes": "scanned",
 	"noteClosingAcked": "scanned", "closingDrainBound": "scanned", "timeoutsDue": "scanned",
 	"parkedBelowRate": "scanned", "noteH2Owed": "scanned", "h2OwedAt": "scanned", "clearH2Owed": "scanned",
-	"closeConn":        "acts on what the walk decided; the connection is gone",
+	"closeConn": "acts on what the walk decided; the connection is gone",
+	"endLinger": "acts on what the walk decided (a lingering close past its bound, celeris#1695); the connection is gone",
+	"lingerStep": "the lingering close's look (celeris#1695): it reads closeSince and closeSampled as the closing drain does, and drainDeadline as the end of its 500 ms " +
+		"once the send queue is empty; it returns the time of its next look (at most lingerPoll on, or that end), which the walk takes into due (min(due, next))",
 	"closeWhenFlushed": "acts on a connection the HTTP/2 sweep closes",
 	"flushH2Conn":      "writes; reads no clock",
 	"holdsOutput":      "queue state, no clock",

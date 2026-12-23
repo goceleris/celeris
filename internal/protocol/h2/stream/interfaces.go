@@ -225,6 +225,15 @@ type DetachNotifier interface {
 	StreamDetached()
 }
 
+// DetachOnNotifier is DetachNotifier for a ResponseWriter that needs the
+// stream it was detached from, passed rather than kept in a field:
+// celeris.ToHandler's writer, which stays the size it was before it could
+// stream (celeris#1615). Context.Detach calls it as it calls StreamDetached, and
+// only when the writer does not implement DetachNotifier.
+type DetachOnNotifier interface {
+	StreamDetachedOn(s *Stream)
+}
+
 // TakeNotifier is implemented by a ResponseWriter that has work to do when a
 // handler takes its StreamWriter (Context.StreamWriter): the std engine wraps
 // its net/http writer in a guard that refuses a call made after the handler
@@ -253,6 +262,42 @@ type UseStreamer interface {
 	CloseUse(stream *Stream, gen uint64) error
 }
 
+// WriteAborter is a Streamer whose owner can tell it that the stream is over,
+// from outside a write another goroutine is parked in (a Close answer of the SSE
+// package, celeris#1759). AbortWrite does not end the write at once: the write
+// goes on while the peer keeps taking data, so a client that reads gets what was
+// queued and the end of the response, as on HTTP/1.1, and ends it when the peer
+// takes nothing for 2 s. On HTTP/2 it sets the stream's abort intent and wakes
+// the write parked for the peer's window (Stream.AbortIntentUse), which then
+// waits abortStallBound for each grant and, when none comes, resets the stream
+// with CANCEL (RFC 9113 §7). On the std engine the write the response is parked
+// in is cut when it has been in flight for 2 s, or sooner at a shorter
+// WriteTimeout. gen is the use token of a UseStreamer (HTTP/2), 0 elsewhere; a
+// call whose use is over does nothing. It is safe from any goroutine and takes
+// none of the locks a write holds. For a stream whose handler runs on the worker
+// pool (the only one the SSE package reaches: it refuses a stream the event loop
+// would run) the reset is guarded by the stream's CancelFirst, so a repeat call,
+// a stall verdict or the peer's reset together send one RST_STREAM. An inline
+// (event loop) h2 stream with DATA buffered for the window is NOT covered: it
+// does not wait, so nothing ends it (inference from the code, not exercised:
+// nothing reaches it). A writer without it (HTTP/1 on the native engines, whose
+// Write does not wait) has nothing to abort: the call is a no-op.
+type WriteAborter interface {
+	Streamer
+	AbortWrite(stream *Stream, gen uint64)
+}
+
+// AbortResetReporter is a Streamer that can say whether a stream's cancellation
+// is the abort's own reset (WriteAborter, celeris#1759) and not the peer's
+// RST_STREAM or the stall judge's verdict: Client.Close returns nil after its own
+// abort and the cancellation's error otherwise, as it did before. A writer without
+// it (the std engine, where the abort is a cut of the write and Close ends with
+// no error) reports nothing.
+type AbortResetReporter interface {
+	Streamer
+	AbortReset(stream *Stream, gen uint64) bool
+}
+
 // DrainStreamer is a Streamer that can say how much of the response it holds
 // unsent and wait for it to go out (StreamWriter.Unsent, StreamWriter.WaitDrain).
 // A writer without it holds nothing the writer must wait for: the std engine's
@@ -262,4 +307,37 @@ type DrainStreamer interface {
 	Streamer
 	UnsentUse(stream *Stream, gen uint64) int
 	WaitDrainUse(ctx context.Context, stream *Stream, gen uint64, maxUnsent int) error
+}
+
+// EmptyAnswerCloser is a Streamer that can answer a response that never began
+// with the empty answer the caller built (celeris#1766): the native HTTP/1
+// writer. It is asked in three places, all cold: StreamWriter.Close (a Close
+// before any WriteHeader), the done function of a detached Context, and the
+// handler's return for a writer that was taken and used only in ways that put
+// nothing on the wire (a Flush).
+//
+// AnswerPending is the cheap question, asked first and on every such Close (a
+// response that began, the common case, ends it there): whether the response has
+// not begun (no WriteHeader, no answer yet), and whether the writer is on the
+// detached side of its connection. It reads the writer's own state and nothing
+// else. Only when it says pending does the caller build the answer.
+//
+// AnswerEmptyOnClose writes the answer (status, headers, no body) as the response
+// and marks the response ended, and reports true; it reports false, writing
+// nothing, when the response has begun, so that the caller closes it the ordinary
+// way. closeConn says that the answer is the last one the connection serves (a
+// detached connection is single-response by contract): it carries
+// Connection: close, and a writer that is on the detached side says so itself.
+// The error is the writer's refusal of the bytes (the 64 MiB limit, a connection
+// the engine has closed).
+type EmptyAnswerCloser interface {
+	Streamer
+	AnswerPending() (pending, detached bool)
+	// ResponseTaken is called once per request, when its first StreamWriter is
+	// taken (on the handler's goroutine, or the detached goroutine's first take),
+	// before the writer exists: the writer forgets the count of body bytes of the
+	// response it served before on this connection, which AnswerPending reads as
+	// "a byte of the response was staged". Cold: once per streamed request.
+	ResponseTaken()
+	AnswerEmptyOnClose(stream *Stream, status int, headers [][2]string, closeConn bool) (answered bool, err error)
 }

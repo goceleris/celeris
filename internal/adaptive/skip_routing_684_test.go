@@ -45,6 +45,7 @@ var rawSkips684 = map[string]string{
 	"ramp_transplant_test.go|derived bands collapse on this box (low=%d high=%d, epoll_workers=%d io_uring_workers=%d)": "a host with too few CPUs for the ramp's bands; the step above it already failed on a missing io_uring tier",
 	"revert_listener_gap_683_linux_test.go|net.Listen: %v":                                                              "a loopback listen failing, not io_uring",
 	"port_hold_616_linux_test.go|net.Listen(%q) fails on this host: %v":                                                 "a loopback listen of the test's own address failing, not io_uring",
+	"capweight_linux_test.go|PREMISE: the run starts on %v, this test starts on epoll":                                  "a start-engine premise (a run forced to start on io_uring), not a missing io_uring tier",
 	"revert_listener_gap_683_linux_test.go|reuseport listen: %v":                                                        "a loopback SO_REUSEPORT listen failing, not io_uring",
 }
 

@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/goceleris/celeris/internal/capweight"
 	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/deferlinger"
@@ -112,6 +113,11 @@ const envPbufCount = "CELERIS_IOURING_PBUF_COUNT"
 // the feature is incomplete (celeris#541) and the default single-shot recv
 // omits IOSQE_FIXED_FILE, so enabling it makes connections read from
 // unrelated descriptors.
+//
+// A stated limit (celeris#884 item 69, gap 3): a fixed-file connection has no
+// tcp_info sample, so the stall bound of a detached connection (a WebSocket or
+// an SSE stream whose peer takes nothing for WriteTimeout) counts only a
+// completed send as progress, and no test drives such a connection.
 const envFixedFiles = "CELERIS_IOURING_FIXED_FILES"
 
 // fixedFilesEnabled reports whether the registered-file path should actually
@@ -817,7 +823,7 @@ type Worker struct {
 	// zcHolds are the send buffers the pendingRelease backstop holds past
 	// its deadline for a SEND_ZC still owed on them (celeris#812), keyed by
 	// the closed identity (connOpKey) whose CQEs settle them
-	// (settleZCHolds, from noteStaleTerminalOp). Kept off pendingRelease,
+	// (settleZCHolds, from staleConnCQE). Kept off pendingRelease,
 	// which the loop walks every pass, because a hold lasts as long as the
 	// peer keeps its orphaned socket alive (see zc_send_buffer.go).
 	// zcHoldCount and zcHoldBytes are what they hold: the worker's share of
@@ -1033,6 +1039,53 @@ type Worker struct {
 	acceptGated       bool
 	acceptPoll        bool
 	acceptLimitCancel bool
+
+	// listenRef is the listen socket the worker last created (noteListenSocket),
+	// for Engine.Abandon: its descriptor number and its inode, published
+	// together. Abandon shuts the socket down through a duplicate of the number
+	// that must name the inode (abandon.Shutdown), so a number the worker has
+	// closed and the process has reissued is left alone, and a listener already
+	// closed is simply not found. Written on the worker thread when a listener
+	// is created, read by Abandon. Declared last, cold, so that no field moves;
+	// the pointer takes the place of the inode's 8 bytes, so the struct keeps
+	// its size.
+	listenRef atomic.Pointer[listenRef]
+	// connsClosing is set, under connsMu, at the start of shutdown, before it
+	// closes any connection descriptor and for good: from then on the slots of
+	// w.conns may name numbers that are closed, and the process may have
+	// reissued them (shutdown leaves the slots set, deliberately), so
+	// abandonConns must not look at them. Declared last, cold, so that no
+	// field moves.
+	connsClosing bool
+	// abandoned is set by Engine.Abandon, before it shuts anything down: the
+	// shutdown ran out of time and the Start call returns without this worker.
+	// Read once per iteration of the shutdown drain only (the branch a
+	// cancelled context takes), never on the serving path: the worker then
+	// ends at once (shutdown), and serves nothing more (celeris#1573).
+	// Declared last, cold; it fits in the padding after connsClosing, so the
+	// struct keeps its size.
+	abandoned atomic.Bool
+
+	// prebound is a socket Engine.PrepareResume bound for this worker's next
+	// listener, as fd+1 (0: none): the worker takes it with Swap at its
+	// re-create (createResumeListener), and whoever finds it first closes it
+	// otherwise (closePrebound: the worker's exit, AbortResume, Listen's end,
+	// Abandon). Declared last, cold, so that no other field moves.
+	prebound atomic.Int32
+	// listenFails counts the re-creates of the listener that failed in a row,
+	// and listenRetryAt is when the next may run (worker thread only). A worker
+	// whose re-create failed keeps serving the connections it holds with no
+	// listener and tries again later (listenFailed), where it used to shut down
+	// and close them. A resume (a prepared socket in prebound) retries at once.
+	listenFails   int32
+	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
+	// hasListener is true while the worker holds an open listener (set when it
+	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
+	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
+	// linger (holdListenerOpen). Both declared last, cold, so that no other field
+	// moves.
+	hasListener atomic.Bool
+	gate        *engine.CloseGate
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1492,6 +1545,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 		return
 	}
 	w.listenFD = listenFD
+	w.hasListener.Store(true)
 	w.deferCapable = !w.cfg.DisableDeferAccept
 
 	// celeris#656: from here until ready, a failure must close what this
@@ -1637,6 +1691,20 @@ func (w *Worker) runLoop(ctx context.Context) {
 			if sb := w.shutdownBegun; sb != nil && !sb.Load() {
 				sb.Store(true)
 			}
+			// celeris#1573: after an abandon no handler starts. The worker
+			// was stuck in a handler (or waiting) past the deadline, and
+			// Engine.Abandon has shut its listener and connections down; a
+			// connection whose accept the kernel completed meanwhile (at the
+			// base tier, with no DEFER_TASKRUN, it does while the worker is
+			// in a handler) is in no table Abandon walked, and the drain
+			// below would accept, read and serve it. So the drain is not
+			// run: shutdown cancels the armed accept and reaps the CQ ring,
+			// closing every descriptor an accept completion carries
+			// (endOwedOpsAtShutdown), arms no accept, and starts no handler.
+			if w.abandoned.Load() {
+				w.shutdown()
+				return
+			}
 			// celeris#595: a response produced by a handler that was
 			// still running when the context was cancelled has only been
 			// PREPARED at this point — flushSend sets cs.sending when it
@@ -1731,9 +1799,44 @@ func (w *Worker) runLoop(ctx context.Context) {
 				// pass marks such a request (gateRead) and h1RequestInProgress waits
 				// for it.
 				done, held := w.sendDrainDone(now)
+				// Then the shutdown's linger stage (celeris#1695): the conns that
+				// still owe output linger, served by this loop, until none is
+				// left or the drain's end below.
 				if done {
-					w.shutdown()
-					return
+					if w.lingerAtShutdown() {
+						w.shutdown()
+						return
+					}
+					// Lingering conns remain (celeris#1695): the worker goes on
+					// only to serve their recvs and bounds. It is done for every
+					// other conn, as it was when it shut down here: no request
+					// read from now on is answered (the snapshot of the drain's
+					// first pass is the only one, celeris#1229: refuseRecv drops
+					// a new head and arms no recv), and nothing is accepted.
+					//
+					// The listener closes first, with refuseRecv still down: what
+					// stopAccepting accepts (the queue it drains, the accept
+					// completions it handles) is answered, as in the held branch
+					// below, not read and dropped by the refusal. The conns it
+					// leaves with a request in the kernel are marked to be read on
+					// (gateRead) before the refusal goes up (celeris#1589).
+					//
+					// Without an Engine.Shutdown (a cancelled Listen context) there
+					// is no drain of the accept queue and no snapshot: the refusal is
+					// raised first, as before, and cancelAccept closes an accept
+					// completion it finds, unregistered (celeris#1589), as the
+					// shutdown did before the linger stage: the client is reset, a
+					// connection never accepted, and nothing waits for it.
+					open := w.listenFD >= 0
+					if !w.gracefulShutdown() {
+						w.refuseRecv = true
+					}
+					w.stopAccepting(ctx)
+					if open {
+						w.readOnWhatTheDrainTook()
+					}
+					w.refuseRecv = true
+					w.stopDetachedProducers() // as the shutdown it stands in for ended them
 				}
 				if held {
 					// The worker waits for requests that were already in the
@@ -1746,7 +1849,11 @@ func (w *Worker) runLoop(ctx context.Context) {
 					w.stopAccepting(ctx)
 				}
 				if end, bounded := w.drainEnd(w.shutdownDrainStart, shutdownSendDrainNanos); bounded && now > end {
-					w.noteSendDrainGaveUp(now - w.shutdownDrainStart)
+					if !done {
+						// Not the linger stage (celeris#1695): every send had
+						// finished when it began.
+						w.noteSendDrainGaveUp(now - w.shutdownDrainStart)
+					}
 					w.shutdown()
 					return
 				}
@@ -1784,22 +1891,29 @@ func (w *Worker) runLoop(ctx context.Context) {
 
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
-		if w.listenFD < 0 && !paused && ctx.Err() == nil {
-			fd, err := createListenSocket(w.cfg.Addr, !w.cfg.DisableDeferAccept)
+		if w.listenFD < 0 && !paused && ctx.Err() == nil && w.listenRetryDue() {
+			fd, err := w.createResumeListener()
 			w.deferCapable = !w.cfg.DisableDeferAccept
 			if err != nil {
-				// This worker is about to stop accepting for good, so
-				// the bump is not a rate: it is the one record that
-				// the engine lost a listener (celeris#645).
-				w.errs.ListenerRecreate.Add(1)
-				w.logger.Error("re-create listen socket", "worker", w.id, "err", err)
-				w.shutdown()
-				return
-			}
-			w.listenFD = fd
-			w.prepareAccept()
-			if _, err := w.ring.Submit(); err != nil {
-				w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
+				if errors.Is(err, errAbandonedStart) {
+					// The engine is given up: nothing will listen again.
+					w.errs.ListenerRecreate.Add(1)
+					w.logger.Error("re-create listen socket", "worker", w.id, "err", err)
+					w.shutdown()
+					return
+				}
+				// The worker keeps the connections it holds and serves them
+				// with no listener, and tries again later (listenFailed).
+				w.listenFailed("re-create listen socket", err)
+			} else {
+				w.listenFD = fd
+				w.hasListener.Store(true)
+				w.listenFails = 0
+				w.listenRetryAt = 0
+				w.prepareAccept()
+				if _, err := w.ring.Submit(); err != nil {
+					w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
+				}
 			}
 		}
 
@@ -2314,7 +2428,7 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 	// A stale recv that read bytes threw away bytes some client sent
 	// (for a handed-off conn, a request that client is still waiting
 	// on; see handoffLossStats for what each class means). Count it by
-	// its identity's class BEFORE noteStaleTerminalOp can retire that
+	// its identity's class BEFORE retireStaleTerminalOp can retire that
 	// identity (celeris#657).
 	if op == udRecv && c.Res > 0 {
 		w.noteStaleRecvData(ud)
@@ -2327,7 +2441,17 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 	if terminalOp {
 		// A notification ends an op that named no descriptor any more
 		// (celeris#798); every other terminal CQE ends one that did.
-		w.noteStaleTerminalOp(ud, !cqeIsNotif(c.Flags))
+		// Three steps, in this order: the CQE comes off the identity's
+		// counts, the holds past the backstop are settled (the one call here
+		// that is not inlined, made only while some hold exists), and the
+		// identity is retired once it owes nothing.
+		if e := w.noteStaleTerminalOp(ud, !cqeIsNotif(c.Flags)); e != nil {
+			key := connOpKey(ud)
+			if len(w.zcHolds) > 0 {
+				w.settleZCHolds(key, e)
+			}
+			w.retireStaleTerminalOp(key, e)
+		}
 	} else if op == udSend {
 		// F_MORE on a send is a SEND_ZC's first CQE: the send is done, so it
 		// names the descriptor no more, and its notification is still owed.
@@ -2342,9 +2466,14 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 
 // noteStaleTerminalOp attributes a terminal recv/send CQE that arrived
 // after its conn closed to the closed connState(s) registered under the
-// CQE's (fd, generation) identity, releasing them for drainPendingRelease
-// once the kernel owes them nothing. No-op when the identity is unknown
-// (conn closed with zero in-flight ops, or already backstop-released).
+// CQE's (fd, generation) identity: it takes the CQE off the entry's counts and
+// returns the entry. No-op, returning nil, when the identity is unknown (conn
+// closed with zero in-flight ops, or already backstop-released). It is the
+// first of the three steps staleConnCQE takes for the CQE, in this order: this
+// one, settleZCHolds while some hold exists, and retireStaleTerminalOp, which
+// releases the connState(s) for drainPendingRelease once the kernel owes them
+// nothing. The first and the last are inlined into staleConnCQE, which a call
+// to settleZCHolds inside either would prevent (celeris#884).
 // namedFD says whether the op still named the descriptor until this CQE
 // (closedOpsEntry.fdOps): false only for a SEND_ZC notification.
 //
@@ -2359,14 +2488,14 @@ func (w *Worker) staleConnCQE(c *completionEntry, fd int, ud uint64) bool {
 // connection's bytes. Whatever the CQE changed, the send buffers held for the
 // identity past the backstop are then settled (settleZCHolds): the lookup
 // that costs is paid only while some hold exists.
-func (w *Worker) noteStaleTerminalOp(ud uint64, namedFD bool) {
+func (w *Worker) noteStaleTerminalOp(ud uint64, namedFD bool) *closedOpsEntry {
 	if len(w.closedOps) == 0 {
-		return
+		return nil
 	}
 	key := connOpKey(ud)
 	e := w.closedOps[key]
 	if e == nil {
-		return
+		return nil
 	}
 	e.inflight--
 	if namedFD && e.fdOps > 0 {
@@ -2375,9 +2504,14 @@ func (w *Worker) noteStaleTerminalOp(ud uint64, namedFD bool) {
 	if ud&udMask == udSend && e.zcOwed > 0 && (!namedFD || len(e.conns) == 1) {
 		e.zcOwed--
 	}
-	if len(w.zcHolds) > 0 {
-		w.settleZCHolds(key, e)
-	}
+	return e
+}
+
+// retireStaleTerminalOp is the last step of the operation noteStaleTerminalOp
+// begins: once the identity's entry e owes nothing, the connState(s) it holds
+// are released for drainPendingRelease and the entry is deleted. Worker
+// thread only.
+func (w *Worker) retireStaleTerminalOp(key uint64, e *closedOpsEntry) {
 	if e.inflight > 0 {
 		return
 	}
@@ -2958,7 +3092,8 @@ func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixed
 //   - LINGERING → CLOSED at the deadline: closeListenerAfterDrain.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
 //     the same descriptor, which is never closed and whose accept was never
-//     cancelled.
+//     cancelled, and the member weighs again in the group's model
+//     (capweight.Resume; capweight.Pause marked it at the LINGERING step).
 //
 // The worker sees the pause at its next ring wakeup, which on a plain
 // HTTP/1 worker with nothing in flight can be its adaptive timeout (up to
@@ -2968,6 +3103,9 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 	switch {
 	case !paused:
 		deferlinger.Leave(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id)
+		// The pause is withdrawn before its deadline: the member weighs again in
+		// the group's model, the same step as the option goes back.
+		capweight.Resume(w.listenFD)
 		w.lingerUntil = 0
 	case w.lingerUntil == 0:
 		if !w.pause.Observed() {
@@ -2975,6 +3113,10 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 		}
 		if w.lingerUntil = deferlinger.Enter(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id); w.lingerUntil == 0 {
 			w.closeListenerAfterDrain(ctx)
+		} else {
+			// The listener lingers: new connections go to the members that stay
+			// (internal/capweight), until it closes or a resume ends the pause.
+			capweight.Pause(w.listenFD)
 		}
 	case w.lingerUntil.Passed():
 		w.closeListenerAfterDrain(ctx)
@@ -2992,6 +3134,11 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 // the iteration's own store sets right after -- before it wakes a
 // PauseAccept waiting for it.
 func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
+	// An adaptive switch's outgoing engine keeps its listener open while the
+	// incoming engine has none (CloseGate): the port stays served.
+	if w.holdListenerOpen(ctx) {
+		return
+	}
 	// Clear w.listenFD BEFORE handling the cancel's completions.
 	// handleAccept re-arms accept whenever listenFD >= 0 and a completion
 	// arrives without F_MORE, which is exactly what the cancelled accept
@@ -3003,6 +3150,7 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	// worker does not own.
 	lfd := w.listenFD
 	w.listenFD = -1
+	w.hasListener.Store(false)
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
 	// The completions above only cover handshakes an accept had already
@@ -3011,6 +3159,11 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	// accept it now instead and serve it like any other connection
 	// (celeris#662).
 	w.acceptQueuedOnPause(ctx, lfd)
+	// The accept is cancelled and its last CQE handled (or given up on), the
+	// queue served: the group's model records the leave, which unhashes the
+	// socket whatever reference a given-up accept still holds
+	// (internal/capweight).
+	capweight.Leave(lfd)
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
@@ -3091,7 +3244,26 @@ func (w *Worker) cancelAccept(ctx context.Context, lfd int) {
 					}
 				}
 			default:
-				w.processCQE(ctx, c, now)
+				// A worker Engine.Abandon has marked starts nothing from here
+				// (celeris#1573): an accept completion is closed, not
+				// registered, and a recv completion is retired, not
+				// dispatched. This loop and the drain's accept pass
+				// (drainQueueAtShutdown) are the only places that read the
+				// mark between the cancel's ring enters; neither is on the
+				// serving path.
+				if ud&udMask == udAccept && c.Res >= 0 && decodeGen(ud) == 0 && !w.fixedFiles &&
+					w.draining && w.refuseRecv && !w.gracefulShutdown() {
+					// The shutdown's linger stage of a cancelled Listen context
+					// (no Engine.Shutdown), which raised the refusal first
+					// (runLoop): nothing it accepts is read, so the descriptor
+					// is closed without registering the connection, as
+					// endOwedOpsAtShutdown does for an accept completion it
+					// finds. Registered, its first request would be read and
+					// dropped and the conn closed with a FIN (celeris#1589).
+					closeFD(int(c.Res))
+				} else {
+					w.processCQEUnlessMarked(ctx, c, now)
+				}
 				// The terminal CQE of an accept of THIS descriptor number ends
 				// the wait (celeris#896). Known limit (celeris#884 item 63,
 				// decided 2026-10-12 as a comment, not a fix): a terminal CQE
@@ -3141,6 +3313,7 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	}
 	lfd := w.listenFD
 	w.listenFD = -1 // before the cancel's completions: handleAccept re-arms on a listenFD >= 0
+	w.hasListener.Store(false)
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
 	graceful := w.gracefulShutdown()
@@ -3148,6 +3321,7 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	if graceful {
 		queued, accepted, left = w.drainQueueAtShutdown(ctx, lfd)
 	}
+	capweight.Leave(lfd) // the group's model records the leave (internal/capweight)
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
@@ -3193,9 +3367,11 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 	keptZC = w.retainZCSendBufsAfterExit()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		_ = unix.Shutdown(w.listenFD, unix.SHUT_RD)
 	}
 	if w.closingFD > 0 {
+		capweight.Leave(int(w.closingFD) - 1)
 		_ = unix.Shutdown(int(w.closingFD)-1, unix.SHUT_RD)
 	}
 	if w.ring != nil {
@@ -3205,6 +3381,7 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 	if w.listenFD >= 0 {
 		closeFD(w.listenFD)
 		w.listenFD = -1
+		w.hasListener.Store(false)
 	}
 	if w.closingFD > 0 {
 		// The Goexit came from a handler the pause's close or stopAccepting
@@ -3264,6 +3441,9 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 	now := mono.Now()
 	for range len(w.conns) {
+		if w.abandoned.Load() {
+			return // Abandon has shut the listener down: what is queued is reset
+		}
 		// At the connection limit nothing is taken: what is queued is reset by
 		// the close, as the drain of a pause does not go past Config.MaxConns.
 		if w.limiter != nil && !w.limiter.TryAcquire() {
@@ -3289,9 +3469,37 @@ func (w *Worker) acceptQueuedOnPause(ctx context.Context, listenFD int) {
 			w.errs.AcceptFailed(errno)
 			return
 		}
+		if h := acceptPauseSeam.Load(); h != nil {
+			(*h)()
+		}
+		// celeris#1573, as the shutdown drain's accept pass
+		// (drainQueueAtShutdown): an Engine.Abandon that has run walked the conn
+		// table and shut the listener down, and what this pass registers after
+		// that is in no table it read. Read the mark before the registration (no
+		// OnConnect call, no table entry) and again after it, which is the read
+		// that decides; a marked pass closes what it took and ends. This pass runs
+		// once per pause close, never per request.
+		if w.abandoned.Load() {
+			closeFD(newFD)
+			if w.limiter != nil {
+				w.releaseConn()
+			}
+			return
+		}
+		n0 := len(w.liveConns)
 		w.onAcceptedFD(ctx, newFD, now, false)
+		if w.abandoned.Load() {
+			w.closeConnsFrom(n0)
+			return
+		}
 	}
 }
+
+// acceptPauseSeam is called by acceptQueuedOnPause after each accept4 and
+// before the connection is registered (celeris#1573): a test that blocks in it
+// makes an Abandon run between the two. One atomic load per connection of a
+// pause close's pass; nil outside tests.
+var acceptPauseSeam atomic.Pointer[func()]
 
 // acceptRetry reports whether a synchronous accept4 failure is a transient
 // one to retry in place (ECONNABORTED, counted in AcceptCancelled; EINTR, not
@@ -3568,6 +3776,9 @@ func (w *Worker) initProtocol(cs *connState) {
 		// close-after, as the conns the gate has met are (celeris#1104).
 		cs.h1State.CloseAfter = w.refuseRecv
 		cs.h1State.Shutdown = w.shutdownBegun
+		// Fixed-file mode: a handler's Connection: close keeps the conn open
+		// (celeris#1695; the delivery-measured linger it needs is celeris#1699).
+		cs.h1State.HandlerCloseStays = cs.fixedFile
 		cs.h1State.RemoteAddr = cs.remoteAddr
 		cs.h1State.MaxRequestBodySize = w.cfg.MaxRequestBodySize
 		cs.h1State.OnExpectContinue = w.cfg.OnExpectContinue
@@ -3616,9 +3827,9 @@ func (w *Worker) initProtocol(cs *connState) {
 		// not served, and the conn is closed once they have gone out.
 		cs.h1State.WriteBacklogged = cs.overBacklogH1
 		// The streaming write-error query (celeris#884 item 45, #885 item
-		// 30): a StreamWriter's Write, Flush and Close ask it after the
-		// write hook, which has no error return. Detach swaps in one that
-		// takes detachMu.
+		// 30): a StreamWriter's Write and Close ask it after the write
+		// hook, which has no error return (Flush asks it only after Detach).
+		// Detach swaps in one that takes detachMu.
 		cs.h1State.SetWriteErrQuery(cs)
 		// No zero-copy body writer (SetWriteBodyFn): the H1 response
 		// adapter copies every body into writeBuf. A body left in place for
@@ -3639,6 +3850,15 @@ func (w *Worker) initProtocol(cs *connState) {
 			// below): the hook runs on a conn that goes on after the panic unless it
 			// is on the promoted async path.
 			h1 := cs.h1State
+			// A StreamWriter call that a goroutine already has in flight runs the
+			// pre-Detach write hook and query, which read this conn's state (detachMu,
+			// the pending bytes) with no lock: hold new calls off and wait for that one
+			// before anything below changes, and let the calls go on, on the detached
+			// side, only when this hook is done, or on the old side again if it panicked
+			// and was rolled back (#1577). Registered first, so it runs last.
+			cs.h1State.HoldStream()
+			streamSwitched := false
+			defer func() { cs.h1State.ReleaseStream(streamSwitched) }()
 			prevWrite, prevMu, prevPending := cs.writeFn, cs.detachMu, cs.asyncDetachPending
 			var prevRaw func([]byte)
 			var prevPause, prevResume func()
@@ -3668,14 +3888,15 @@ func (w *Worker) initProtocol(cs *connState) {
 				// promoted path closes the conn instead (the deferred hook below).
 				// Assignments only, under no lock: this goroutine owns the conn's
 				// state here, as it did when the hook installed it (#889 item 34).
+				// The adapter's part is under the stream hold taken above.
 				defer func() {
 					if finished {
 						return
 					}
 					cs.writeFn = prevWrite
 					if h1 != nil {
-						h1.UpdateWriteFn(prevWrite)
-						h1.SetWriteErrQuery(cs)
+						h1.SwitchStreamHooks(prevWrite, cs)
+						streamSwitched = false
 						h1.RawWriteFn, h1.PauseRecv, h1.ResumeRecv = prevRaw, prevPause, prevResume
 					}
 					cs.detachMu = prevMu
@@ -3898,8 +4119,11 @@ func (w *Worker) initProtocol(cs *connState) {
 			cs.writeFn = guarded
 			// Also update the response adapter so StreamWriter writes
 			// go through the guarded path (not the stale pre-Detach writeFn).
-			cs.h1State.UpdateWriteFn(guarded)
-			cs.h1State.SetWriteErrQuery(&detachedStreamErr{cs: cs, mu: mu})
+			// The hook and the query together, under the stream hold: a call that
+			// found the new hook with the old query would read the engine's state
+			// with no lock (#1577).
+			cs.h1State.SwitchStreamHooks(guarded, &detachedStreamErr{cs: cs, mu: mu})
+			streamSwitched = true
 			if unlockDetachMu {
 				if f := detachPreFlagHook.Load(); f != nil {
 					(*f)() // test seam, celeris#844 item 2 (before the flag)
@@ -4098,9 +4322,10 @@ func (w *Worker) switchToH2Local(cs *connState) error {
 	return processErr
 }
 
-// closeOnRecvEnd is handleRecv's peer-FIN and recv-error tail: tell a
-// detached middleware (OnError), then close. OnError runs under detachMu:
-// cs.h1State is read under it because the async dispatch goroutine's
+// closeOnRecvEnd is handleRecv's peer-FIN and recv-error tail: tell the
+// registered OnError, then close. A conn with a detachMu runs it under that
+// lock, and one without runs it inline here, as epoll does (celeris#886 item 9).
+// cs.h1State is read under the lock because the async dispatch goroutine's
 // switchToH2Local nils cs.h1State under the same lock, so reading it before
 // acquiring detachMu is a TOCTOU that the race detector flags (#256
 // regression class).
@@ -4144,6 +4369,11 @@ func (w *Worker) closeOnRecvEnd(fd int, cs *connState, err error) {
 			cs.h1State.OnError(err)
 		}
 		mu.Unlock()
+	} else if cs.h1State != nil && cs.h1State.OnError != nil {
+		// No detachMu: no other goroutine touches this conn, and the worker is
+		// the thread that runs the handler, so the callback runs here, as
+		// epoll's closeOnReadEnd does (celeris#886 item 9).
+		cs.h1State.OnError(err)
 	}
 	w.closeConn(fd)
 }
@@ -4166,6 +4396,12 @@ func (w *Worker) handleRecv(c *completionEntry, fd int, now int64) {
 		cs.lastRecvCQE = now
 	}
 	if cs == nil || cs.closing {
+		if cs != nil && cs.linger >= lingerActive {
+			// A lingering close (celeris#1695): its recv is read and
+			// discarded, and its FIN ends the linger.
+			w.lingerRecv(c, fd, cs)
+			return
+		}
 		// If multishot recv with provided buffers, batch-return the buffer
 		// even for unknown/closing connections to prevent buffer leak (P0).
 		if cqeHasBuffer(c.Flags) && w.bufRing != nil {
@@ -5346,6 +5582,12 @@ func (w *Worker) closeConn(fd int) {
 	if cs == nil {
 		return
 	}
+	if cs.linger >= lingerActive {
+		// The second close of a lingering conn is its real one (celeris#1695):
+		// its protocol state was torn down when the linger began.
+		w.endLinger(fd, cs)
+		return
+	}
 	// A send completion held for the dispatch goroutine (celeris#750) is
 	// applied first: the close below defers itself behind cs.sending, and
 	// the completion that would end that wait has already arrived. If the
@@ -5663,7 +5905,32 @@ func (w *Worker) getCancelSQE() unsafe.Pointer {
 // attributed back to cs (noteStaleTerminalOp) and unblock its release.
 // Must be called by every close path that queues cs for deferred release,
 // after the last arm/cancel decision for cs has been made.
+//
+// It is small enough to be inlined into its callers: the registration itself
+// is registerClosedInflight, and a conn with nothing owed registers nothing.
+// The close paths that are hot (finishClose, finishCloseDetached) go further
+// and register a conn with no SEND_ZC and no held send completion inline,
+// with noteClosedInflightIdle (celeris#884 box 2).
 func (w *Worker) noteClosedInflight(cs *connState) {
+	if cs.kernelInflight <= 0 {
+		return
+	}
+	w.registerClosedInflight(cs)
+}
+
+// closedInflightIdle reports whether cs has no SEND_ZC armed or pending
+// (sendIsZC, zcNotifPending) and no send completion held for its dispatch
+// goroutine (celeris#750): then noteClosedInflightIdle registers it exactly as
+// noteClosedInflight does.
+func closedInflightIdle(cs *connState) bool {
+	return !cs.sendIsZC && !cs.zcNotifPending && len(cs.heldSends) == 0
+}
+
+// noteClosedInflightIdle is noteClosedInflight for a conn that
+// closedInflightIdle accepts, with no call in it, so that it is inlined where
+// it is used. For such a conn fdOps(cs) is the count of kernel ops and
+// zcSendOwed(cs) is false, which is all that differs from the body below.
+func (w *Worker) noteClosedInflightIdle(cs *connState) {
 	if cs.kernelInflight <= 0 {
 		return
 	}
@@ -5677,11 +5944,50 @@ func (w *Worker) noteClosedInflight(cs *connState) {
 		w.closedOps[key] = e
 	}
 	e.inflight += cs.kernelInflight
-	e.fdOps += int16(fdOps(cs))
+	e.fdOps += int16(cs.kernelInflight)
+	e.conns = append(e.conns, cs)
+}
+
+// registerClosedInflight is the registration of noteClosedInflight, for a conn
+// with kernel ops owed (cs.kernelInflight > 0, which its one caller has
+// tested).
+func (w *Worker) registerClosedInflight(cs *connState) {
+	if w.closedOps == nil {
+		w.closedOps = make(map[uint64]*closedOpsEntry)
+	}
+	key := encodeConnOpKey(cs.fd, cs.generation)
+	e := w.closedOps[key]
+	if e == nil {
+		e = &closedOpsEntry{}
+		w.closedOps[key] = e
+	}
+	e.inflight += cs.kernelInflight
+	if len(cs.heldSends) != 0 {
+		noteClosedInflightHeld(cs, e)
+	} else {
+		// fdOps(cs) with no send completion held: the count of kernel ops,
+		// less a SEND_ZC whose first CQE has come and whose notification,
+		// naming no descriptor, is still owed.
+		e.fdOps += int16(cs.kernelInflight)
+		if cs.zcNotifPending {
+			e.fdOps--
+		}
+	}
 	if zcSendOwed(cs) {
 		e.zcOwed++
 	}
 	e.conns = append(e.conns, cs)
+}
+
+// noteClosedInflightHeld adds to e, cs's entry in closedOps, the ops that
+// still name the descriptor (celeris#798) of a conn with a send completion
+// held for its dispatch goroutine (celeris#750), which fdOps counts with a
+// walk of them. Kept apart so that the conns with none, which are nearly all,
+// pay a test and not the walk (celeris#884 box 2). Worker thread only.
+//
+//go:noinline
+func noteClosedInflightHeld(cs *connState, e *closedOpsEntry) {
+	e.fdOps += int16(fdOps(cs))
 }
 
 // dropClosedOps removes cs's identity from Worker.closedOps when the
@@ -5892,6 +6198,11 @@ func (w *Worker) drainPendingRelease() {
 
 func (w *Worker) finishClose(fd int) {
 	cs := w.conns[fd]
+	// A close the server decided after a response lingers (celeris#1695):
+	// the conn stays whole, and counted, until endLinger.
+	if cs != nil && cs.linger == lingerOwed && w.beginLinger(fd, cs) {
+		return
+	}
 	// Unlink from the dirty list before the connState leaves w.conns
 	// (celeris#527). Nothing downstream can do it: the dirty loop's only
 	// removeDirty sits inside "if !cs.sending", so a conn torn down with a
@@ -5953,7 +6264,11 @@ func (w *Worker) finishClose(fd int) {
 			}
 		}
 		cs.cancelMissed = w.cancelConnOps(fd, cs)
-		w.noteClosedInflight(cs)
+		if closedInflightIdle(cs) {
+			w.noteClosedInflightIdle(cs)
+		} else {
+			w.noteClosedInflight(cs)
+		}
 		w.queuePendingReleaseFD(cs, false, keptFD(fd, owed))
 		if recvtheft.Enabled && recvtheft.SubmitBeforeClose() {
 			_, _ = w.ring.Submit()
@@ -6044,6 +6359,11 @@ func (w *Worker) finishCloseAny(fd int, cs *connState) {
 // WITHOUT returning the connState to the pool. Used when a detached goroutine
 // still holds closure references to the connState.
 func (w *Worker) finishCloseDetached(fd int, cs *connState) {
+	// An async-mode HTTP/1 conn (detachMu set, not truly detached) whose
+	// server ended it after a response lingers too (celeris#1695).
+	if cs.linger == lingerOwed && w.beginLinger(fd, cs) {
+		return
+	}
 	// Unlink from the dirty list first (celeris#527). Detached entries skip
 	// releaseConnState entirely, so one torn down with cs.sending true is
 	// otherwise immortal: nothing ever clears sending (the cancelled SEND's
@@ -6093,7 +6413,11 @@ func (w *Worker) finishCloseDetached(fd int, cs *connState) {
 		}
 	}
 	cs.cancelMissed = w.cancelConnOps(fd, cs)
-	w.noteClosedInflight(cs)
+	if closedInflightIdle(cs) {
+		w.noteClosedInflightIdle(cs)
+	} else {
+		w.noteClosedInflight(cs)
+	}
 	w.queuePendingReleaseFD(cs, true, keptFD(fd, owed))
 	if recvtheft.Enabled && recvtheft.SubmitBeforeClose() {
 		_, _ = w.ring.Submit()
@@ -7215,6 +7539,7 @@ func (w *Worker) drainDetachQueue() {
 		// where the conn-table teardown has to happen (dispatch
 		// goroutine can't touch w.conns or the dirty list safely).
 		if cs.asyncClosed.Load() {
+			w.noteServerClose(cs)
 			w.closeConn(cs.fd)
 			continue
 		}
@@ -8319,6 +8644,10 @@ func (w *Worker) checkTimeouts() {
 			w.rescueHold(cs)
 		}
 		if cs.closing {
+			if cs.linger >= lingerActive {
+				w.sweepLinger(fd, cs, now) // a lingering close's own look (celeris#1695)
+				continue
+			}
 			// The peer's acknowledged bytes are progress as much as a SEND
 			// completion that sent some (celeris#884 item 52). Read before
 			// the bound is tested: growth restamps the clock.
@@ -8377,6 +8706,9 @@ func (w *Worker) checkTimeouts() {
 					}
 				}
 				w.removeDirty(cs)
+				// A peer that took nothing of its response for the bound is not
+				// lingered on (celeris#1695): the drain is over, not delivered.
+				cs.linger = lingerNone
 				w.finishCloseAny(fd, cs)
 			}
 			continue
@@ -8857,6 +9189,22 @@ func (w *Worker) stopProducersPaced(now int64) bool {
 }
 
 func (w *Worker) shutdown() {
+	// The thread's listeners are not this worker's to record any more once it
+	// has ended (see listenSinks).
+	defer w.unregisterListenSink()
+	// Before any descriptor is closed below: after this, Engine.Abandon leaves
+	// the conn table alone (abandonConns).
+	w.markConnsClosing()
+	if h := shutdownEntrySeam.Load(); h != nil {
+		(*h)(w)
+	}
+	// celeris#1573: an Abandon that has run before this point could not walk
+	// the table (connsClosing is up), and the steps below can wait on user code
+	// (the driver onClose callbacks, a handler's detachMu): shut the connections
+	// down now, once, when the mark is up. Shutdown path, once per worker.
+	if w.abandoned.Load() {
+		w.shutLiveConns(len(w.liveConns) - 1)
+	}
 	// First: close every adoption still queued, and refuse every AdoptConn
 	// from here on. Everything below walks the conn table only, which a
 	// queued adoption is not in yet — and closeAdoptQueue must run before
@@ -8874,6 +9222,17 @@ func (w *Worker) shutdown() {
 	// ring/listen fd. Otherwise driver callbacks are silently dropped. Then
 	// wait for the driver closes handed off the worker before the shutdown,
 	// and fire their onClose (celeris#735): the loop that would have is gone.
+	//
+	// The step the abandon does not reach (celeris#1573): shutdown has raised
+	// connsClosing, which switches Engine.Abandon's walk off, and the watcher that
+	// shuts the table down for a worker waiting on a stuck async handler starts
+	// only at the close loop below. A worker blocked in an onClose callback here
+	// therefore keeps its connections open until the callback returns. Accepted:
+	// the callbacks of the in-tree drivers (postgres, redis, memcached and the
+	// shared async bridge) hold only short locks and wait on no lock or channel
+	// that a stuck handler can hold (read from the code, not run), and
+	// internal/engine/provider.go says that a callback must not block on
+	// application code.
 	w.shutdownDrivers()
 	w.waitDriverCloses()
 	// Reverse-by-index for the same reason as checkTimeouts (v1.5.0 review
@@ -8894,7 +9253,7 @@ func (w *Worker) shutdown() {
 				cs.asyncCond.Broadcast()
 				cs.asyncInMu.Unlock()
 			}
-			cs.detachMu.Lock()
+			w.lockDetachAtShutdown(cs, i)
 			endDetachedWrites(cs)
 			cs.detachMu.Unlock()
 		}
@@ -8904,7 +9263,7 @@ func (w *Worker) shutdown() {
 			// down h1State so ProcessH1 in runAsyncHandler isn't still
 			// reading the fields CloseH1 writes.
 			if detached {
-				cs.detachMu.Lock()
+				w.lockDetachAtShutdown(cs, i)
 				// Re-read Detached under the lock (mirrors epoll e100873): skip
 				// CloseH1 if the conn detached while we waited, else we recycle
 				// a Context/stream the middleware goroutine still uses.
@@ -8923,6 +9282,11 @@ func (w *Worker) shutdown() {
 		// resolve the number once it is free (celeris#685).
 		if !cs.fixedFile {
 			closeFD(fd)
+		}
+		if cs.linger == lingerActive && w.cfg.OnDisconnect != nil {
+			// Closed by the server before the shutdown and lingering since
+			// (celeris#1695): its close would have told OnDisconnect.
+			w.cfg.OnDisconnect(cs.remoteAddr)
 		}
 		if w.limiter != nil {
 			// The slot of Config.MaxConns. At the end of the engine this is
@@ -8951,8 +9315,10 @@ func (w *Worker) shutdown() {
 	// retracts it — the sweep does not run after shutdown.
 	w.sweepRetract()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1 // a Goexit in a later step must not close the number twice (leaveGroupAfterExit)
+		w.hasListener.Store(false)
 	}
 	// The worker has left the SO_REUSEPORT group for good. PauseAccept waits
 	// for this flag, and a worker that exits in the middle of a pause linger
@@ -9049,6 +9415,7 @@ func (w *Worker) flushBatches() {
 // Submit calls retryPending): closing the ring first drops any reference an
 // accept that did get through would hold on the socket's file.
 func (w *Worker) releaseFailedInit() {
+	w.unregisterListenSink() // the worker thread: see listenSinks
 	if w.bufRing != nil && w.ring != nil {
 		w.bufRing.Close(w.ring)
 	}
@@ -9066,8 +9433,10 @@ func (w *Worker) releaseFailedInit() {
 	// unchanged.
 	w.wakeFD.Close()
 	if w.listenFD >= 0 {
+		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1
+		w.hasListener.Store(false)
 		// Keep the invariant the running loop maintains (celeris#656): the
 		// socket is out of the SO_REUSEPORT group, so the flag PauseAccept
 		// polls must say so. Nothing reads it for a worker that failed init —
@@ -9077,12 +9446,38 @@ func (w *Worker) releaseFailedInit() {
 	}
 }
 
+// listenedHook is called by createListenSocket each time a listen socket of
+// this engine starts listening: a test measures the moment between the close of
+// a listener handed to StartWithListener and the first one (celeris#1654).
+// nil outside tests. Atomic: an engine of an earlier test may still be
+// re-creating a listen socket while a test sets it.
+var listenedHook atomic.Pointer[func()]
+
 // createListenSocket binds and listens on addr. deferAccept asks for
 // TCP_DEFER_ACCEPT (resource.Config.DisableDeferAccept turns it off). A
 // pause clears the option on this socket and lingers before it closes it
 // (stepAcceptPause), so the option costs a pause time, not connections
 // (celeris#662).
 func createListenSocket(addr string, deferAccept bool) (int, error) {
+	fd, err := bindListenSocket(addr, deferAccept)
+	if err != nil {
+		return -1, err
+	}
+	if err := startListening(fd, addr); err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// bindListenSocket is the first half of createListenSocket: the socket, its
+// options and the bind, and no listen(2). A bound socket that does not listen
+// is in the port's bind table only, not in the SO_REUSEPORT group: it takes no
+// connection and queues nothing, so closing it costs no client a reset. It is
+// what Engine.PrepareResume makes on the switching goroutine, before an
+// adaptive switch commits: every failure that is likely (no descriptor left, a
+// bind refused) is then known before the incoming engine is resumed. The
+// caller owns fd.
+func bindListenSocket(addr string, deferAccept bool) (int, error) {
 	sa, err := parseAddr(addr)
 	if err != nil {
 		return -1, err
@@ -9122,13 +9517,38 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		closeFD(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	if err := unix.Listen(fd, 4096); err != nil {
-		diag := bindiag.Format(fd, sa)
+	return fd, nil
+}
+
+// startListening is the second half of createListenSocket: listen(2) on the
+// bound fd, through the model of the address's group when the address is
+// weighted by CPU capacity (internal/capweight): the join is recorded and the
+// program attached again. It must run on the worker's own pinned thread: the
+// model records the calling thread's CPU (capweight.join) and noteListenSocket
+// finds the worker by the calling thread. On an error it closes fd.
+func startListening(fd int, addr string) error {
+	if err := capweight.Listen(fd, 4096, addr); err != nil {
+		diag := ""
+		if sa, perr := parseAddr(addr); perr == nil {
+			diag = bindiag.Format(fd, sa)
+		}
 		closeFD(fd)
-		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
+		return fmt.Errorf("listen: %w [%s]", err, diag)
+	}
+	if h := listenedHook.Load(); h != nil {
+		(*h)()
 	}
 
-	return fd, nil
+	// celeris#1573: the listener is published to Engine.Abandon, and only then is
+	// the worker's mark read (noteListenSocket): an Abandon that ran before the
+	// socket existed could not reach it, so the socket is closed and the start
+	// fails with errAbandonedStart (Listen returns nil for it). This is not in
+	// runLoop, whose code the abandon leaves as it was.
+	if noteListenSocket(fd) {
+		closeFD(fd)
+		return errAbandonedStart
+	}
+	return nil
 }
 
 // listenAddrOf is boundAddr behind a var so a test can make every worker

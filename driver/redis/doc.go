@@ -107,7 +107,12 @@
 // An error from a write does not prove that the write was not applied: a
 // connection that closes right after the server answered can be reported as a
 // failure (celeris#1460); do not blindly retry Incr, Decr or other
-// non-idempotent commands on a connection error.
+// non-idempotent commands on a connection error. [ClusterClient] follows the
+// same rule when a primary is lost: it runs a write again on the new primary
+// only when the error proves the write was never sent. Reads follow the same
+// rule, except that with ReadOnly or RouteByLatency a read that fails on a node
+// that is no longer a primary is run once on the slot's primary (see
+// [ClusterClient]).
 //
 // # Documentation
 //

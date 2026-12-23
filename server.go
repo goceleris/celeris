@@ -116,7 +116,11 @@ type Server struct {
 	// io_uring the drain runs in Listen, which returns only after its
 	// workers have closed their connections and joined async dispatch, so
 	// every handler they run has returned; see Shutdown for what that does
-	// not cover. On std, Listen returns when Serve does, as soon as
+	// not cover. When the shutdown's ctx is done first, Listen has not
+	// returned, a handler is still running, and nothing waits for it:
+	// abandoned is closed (abandonListen) and the Start* call returns while
+	// Listen finishes in its own goroutine, and closes listenDone, when the
+	// handler returns. On std, Listen returns when Serve does, as soon as
 	// Engine.Shutdown has closed the listener, at the start of its drain;
 	// Shutdown waits here only after its own Engine.Shutdown call, which is
 	// that drain, has returned. On adaptive, Engine.Shutdown waits for the
@@ -141,6 +145,14 @@ type Server struct {
 	// routesRegistered is set the first time handle() runs. Use() panics if
 	// it sees this true (see Use godoc for rationale).
 	routesRegistered bool
+
+	// abandoned is closed, once (abandonOnce), by a shutdown whose ctx ended
+	// before Listen had returned: the Start* call that is waiting for Listen
+	// stops waiting and returns, once the hooks have run (see listen).
+	// publishEngine makes it together with listenDone. Declared last, cold, so
+	// that no field the request path reads moves.
+	abandoned   chan struct{}
+	abandonOnce sync.Once
 }
 
 // New creates a Server with the given configuration.
@@ -193,10 +205,11 @@ func (s *Server) loadEngine() engine.Engine {
 // ones, and a middleware that serves its own paths, such as swagger, pprof,
 // debug, healthcheck, the metrics endpoint or static, answers them with no
 // route registered for them. Group and route middleware do not run for an
-// unmatched request. Under [Config.AsyncHandlers] an unmatched request is
-// dispatched like a route inheriting that default, one decision for all
-// unmatched requests ([Config.AsyncHandlers] says when a blocking one still
-// runs inline). A middleware that serves its own paths answers them
+// unmatched request. Under [Config.AsyncHandlers], and on a server with an
+// [Route.Async] route, an unmatched request runs inline until a run of its
+// chain blocks, then async, one decision for all unmatched requests
+// ([Config.AsyncHandlers] says when a blocking one still runs inline). A
+// middleware that serves its own paths answers them
 // for every client its AuthFunc admits: pprof's and debug's default admits a
 // loopback peer, which behind a reverse proxy on the same host is every
 // client, and the metrics endpoint has no AuthFunc by default.
@@ -509,10 +522,32 @@ func (s *Server) Start() error {
 // wait on each other.
 func (s *Server) listen(parent context.Context, eng engine.Engine) error {
 	defer s.waitDirectShutdown()
-	defer close(s.listenDone)
 	ctx, cancel := s.listenContext(parent)
 	defer cancel()
-	return eng.Listen(ctx)
+	listenDone, abandoned := s.listenDone, s.abandoned
+	result := make(chan error, 1)
+	go func() {
+		err := eng.Listen(ctx)
+		cancel()
+		close(listenDone)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-abandoned:
+		// The shutdown that stopped the server gave up waiting for Listen at
+		// its deadline (abandonListen): a handler was still running, and no
+		// handler can be stopped. Listen returns when it ends, in the
+		// goroutine above, which nothing waits for. A Listen that returned
+		// at the same instant keeps its result.
+		select {
+		case err := <-result:
+			return err
+		default:
+			return nil
+		}
+	}
 }
 
 // waitDirectShutdown waits for the first direct Shutdown call to return, if
@@ -531,6 +566,7 @@ func (s *Server) waitDirectShutdown() {
 // listenDone channel its Listen will close.
 func (s *Server) publishEngine(eng engine.Engine) {
 	s.listenDone = make(chan struct{})
+	s.abandoned = make(chan struct{})
 	s.engineRef.Store(&eng)
 }
 
@@ -612,12 +648,17 @@ func (s *Server) cancelListen() {
 // the group instead.
 //
 // On every engine Shutdown waits for that drain, bounded by ctx: it runs the
-// hooks, and returns, only once the Listen call of the Start* entry point has
-// returned. If ctx is done first, the hooks still run, with ctx, and Shutdown
-// returns ctx's error (on epoll, io_uring and adaptive a drain that ctx's
-// deadline ends can finish at that same instant, and Shutdown then returns nil:
-// nil at the deadline does not mean nothing was cut, celeris#1225). Because it
-// waits for the requests in flight, a handler
+// hooks, and returns, once the Listen call of the Start* entry point has
+// returned, or when ctx is done, whichever comes first. If ctx is done first
+// (its deadline passed, or it was cancelled), the hooks still run, with ctx,
+// which is done, and Shutdown returns ctx's error (on epoll, io_uring and
+// adaptive a drain that ctx's deadline ends can finish at that same instant,
+// and Shutdown then returns nil: nil at the deadline does not mean nothing was
+// cut, celeris#1225). A handler that is still running keeps running: no engine
+// can stop one. The Start* call that the server was started with returns after
+// the hooks; see [Config.ShutdownTimeout] for what the engines guarantee from
+// then on, which they do once per server, however many times Shutdown is called.
+// Because it waits for the requests in flight, a handler
 // that calls Shutdown and waits for it waits for itself until ctx is done:
 // call it from another goroutine (celeris#703). The Start* call that the
 // server was started with returns only after Shutdown has returned.
@@ -851,8 +892,14 @@ func (s *Server) shutdown(ctx context.Context) error {
 	// for Listen, never for the Start call. The Start call waits for the
 	// watcher, and for a direct Shutdown, only after Listen has returned and
 	// listenDone is closed (see listen).
-	if werr := s.waitListen(ctx); err == nil {
-		err = werr
+	if werr := s.waitListen(ctx); werr != nil {
+		// ctx ended with Listen still running: stop waiting for it, release
+		// what can be released without a handler's help, and let the Start*
+		// call return once the hooks below have run.
+		s.abandonListen(eng)
+		if err == nil {
+			err = werr
+		}
 	}
 	s.closeCPUMonitor()
 	s.gc.restore()
@@ -863,6 +910,31 @@ func (s *Server) shutdown(ctx context.Context) error {
 		}()
 	}
 	return err
+}
+
+// abandonListen is what a shutdown does when its ctx is done and Listen has
+// not returned: the engine releases its listeners and connections without
+// waiting for the handlers still running (engine.Abandoner), then the Start*
+// call is let go, which waits for the hooks as it does after any shutdown. Safe
+// to call more than once: the engine is asked once (abandonOnce).
+func (s *Server) abandonListen(eng engine.Engine) {
+	select {
+	case <-s.listenDone:
+		return // Listen returned while ctx ended: nothing is left running
+	default:
+	}
+	if s.abandoned == nil {
+		return
+	}
+	// Once per server, the engine's part included: a second direct Shutdown
+	// finds nothing more to release, and an engine must not be asked again after
+	// its descriptors have been closed and reissued.
+	s.abandonOnce.Do(func() {
+		if a, ok := eng.(engine.Abandoner); ok {
+			a.Abandon()
+		}
+		close(s.abandoned)
+	})
 }
 
 // waitListen waits for listenDone, bounded by ctx, and returns ctx's error if
@@ -1327,10 +1399,25 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 // This enables zero-downtime restarts via socket inheritance (e.g., passing
 // the listener FD to a child process via environment variable).
 //
+// Which listeners: the std engine serves any [net.Listener], wrappers
+// included, so a listener from [crypto/tls.NewListener] gives HTTPS. The
+// epoll, io_uring and adaptive engines (adaptive is the default on Linux)
+// serve the raw TCP socket only, and accept only a *[net.TCPListener], the
+// type [net.Listen] and [net.FileListener] return for TCP: they take its
+// address and never call its Accept. Any other type (a TLS listener, a
+// connection limit or PROXY protocol wrapper, a type that embeds
+// *net.TCPListener, a unix socket) is refused before the server starts, with
+// an error that names the type, and the listener is closed. Socket options set
+// on a *net.TCPListener are not carried over to the engine's own sockets.
+//
 // Listener ownership: on the std engine, the supplied listener is used
 // directly. On the native engines (epoll, io_uring), the address is
 // extracted from ln and the listener is closed so the engine workers can
 // rebind their own SO_REUSEPORT sockets bound to the same (host, port).
+// On epoll, io_uring and adaptive the given listener is closed and the engine
+// binds its own sockets, so for a moment the port is unbound and another
+// socket can take it; [Config.Addr] avoids this, since the engine then holds
+// its own port with no such moment.
 // In both cases, the caller must not Accept on or close the supplied
 // listener after calling this function. If the server fails to start before
 // its engine runs (a configuration error or an engine that cannot be
@@ -1340,9 +1427,8 @@ func (s *Server) doPrepare(configureFn func(cfg *resource.Config)) (engine.Engin
 //
 // On the adaptive engine (the default on Linux) the listener goes to whichever
 // sub-engine starts, and a later switch binds the second sub-engine to that
-// same address; ln must therefore be a TCP listener, and the server keeps
-// serving on ln's port across the switch. [Config.Addr] is ignored in favour
-// of ln's address.
+// same address, so the server keeps serving on ln's port across the switch.
+// [Config.Addr] is ignored in favour of ln's address.
 //
 // On the native engines the address is checked after ln is closed, as for
 // [Server.Start]: when another socket still listens on it, the start fails
@@ -1372,7 +1458,10 @@ func (s *Server) StartWithListener(ln net.Listener) error {
 // down gracefully using [Config.ShutdownTimeout], and this call returns once
 // that shutdown, including the [Server.OnShutdown] hooks, has finished; so it
 // does when a direct [Server.Shutdown] stops it. A hook must therefore not
-// wait for this call to return; see [Server.OnShutdown].
+// wait for this call to return; see [Server.OnShutdown]. As with
+// [Server.StartWithContext], it returns at the shutdown's deadline, plus the
+// time the hooks take, on every engine, whether or not a handler is still
+// running.
 func (s *Server) StartWithListenerAndContext(ctx context.Context, ln net.Listener) error {
 	eng, err := s.prepareWithListener(ln)
 	if err != nil {
@@ -1407,13 +1496,17 @@ func (s *Server) listenUntilCancelled(ctx context.Context, eng engine.Engine) er
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 30 * time.Second
 	}
-	listenDone := s.listenDone
+	listenDone, abandoned := s.listenDone, s.abandoned
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 		case <-listenDone:
+		case <-abandoned:
+			// A direct Shutdown gave up waiting for Listen at its deadline
+			// (the Start call returns, and waits for this goroutine): ctx is
+			// live, or the cancel that came later finds the shutdown claimed.
 		}
 		// Shut down if the caller cancelled, whichever case woke us, unless
 		// the caller has already called Server.Shutdown: running it a second
@@ -1494,6 +1587,11 @@ func InheritListener(envVar string) (net.Listener, error) {
 // shutdown, including the [Server.OnShutdown] hooks, has finished; so it does
 // when a direct [Server.Shutdown] stops it. A hook must therefore not wait for
 // StartWithContext to return; see [Server.OnShutdown].
+//
+// On every engine it returns at the deadline of that shutdown, plus the time
+// the hooks take, with a handler still running or not: a handler is not stopped, but the
+// listener is released and the connections are shut down; see
+// [Config.ShutdownTimeout] for what a handler that outlives it can still touch.
 //
 // Returns ErrAlreadyStarted if called more than once. May also return
 // configuration validation errors or engine initialization errors.

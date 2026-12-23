@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,6 +90,11 @@ func TestAdaptiveRegisterConnRacesAcceptAndClose959(t *testing.T) {
 	}
 	e, err := adaptive.New(cfg, noopHandler959{}, nil)
 	if err != nil {
+		// A config validation error is a Config this test got wrong, not an
+		// adaptive engine this host cannot build (celeris#656).
+		if strings.Contains(err.Error(), "config validation: ") {
+			t.Fatalf("adaptive.New: %v", err)
+		}
 		t.Skipf("adaptive.New unsupported here: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

@@ -5,6 +5,7 @@ package celeris
 import (
 	"net"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -109,7 +110,8 @@ func TestInheritedListenerSharesTheAddress1589(t *testing.T) {
 
 			// A listening socket on another port inside a wrapper whose Addr()
 			// names the old server's address: not what InheritListener returns,
-			// so never in the record, and refused like any other listener.
+			// so never in the record. The native engines refuse the wrapper by
+			// its type, before they look at the address (celeris#1682).
 			t.Run("another-address-is-refused", func(t *testing.T) {
 				addr, _ := oldPair1589(t, e)
 				other, err := net.Listen("tcp", "127.0.0.1:0")
@@ -127,7 +129,9 @@ func TestInheritedListenerSharesTheAddress1589(t *testing.T) {
 				if rb != nil {
 					rb.stop(t)
 				}
-				checkRefused1589(t, e, addr, err)
+				if err == nil || !strings.Contains(err.Error(), "listener of type *celeris.addrLie1589") {
+					t.Fatalf("%v started on a wrapper, or refused it for another reason: %v", e, err)
+				}
 			})
 		})
 	}

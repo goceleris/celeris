@@ -34,7 +34,10 @@ type waitBound893 struct {
 	returned time.Time
 	err      error
 	ctxErr   error // the stream's context (what c.Context() returns), read as its write returns
-	done     chan struct{}
+	// abortMarked is stream.AbortReset as the write returns (celeris#1759): whether
+	// the stream's cancellation is the abort's own reset.
+	abortMarked bool
+	done        chan struct{}
 }
 
 func newWaitBound893(t *testing.T, route string, writeTimeout time.Duration) *waitBound893 {
@@ -54,6 +57,7 @@ func newWaitBound893(t *testing.T, route string, writeTimeout time.Duration) *wa
 		// HandleStream's ctx is context.Background() on HTTP/2; the
 		// stream's context is the one cancelled with it (celeris#836).
 		w.returned, w.err, w.ctxErr = time.Now(), err, s.Context().Err()
+		w.abortMarked = s.AbortReset(s.Gen())
 		w.mu.Unlock()
 		return err
 	}

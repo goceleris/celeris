@@ -3,14 +3,13 @@
 package busypolltest
 
 import (
-	"context"
-	"net"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	celeris "github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/nativetest"
 )
 
 // NewServer returns a celeris server on the epoll engine whose
@@ -20,45 +19,27 @@ func NewServer(busyPoll time.Duration) *celeris.Server {
 	return celeris.New(celeris.Config{Addr: "127.0.0.1:0", Engine: celeris.Epoll, SocketBusyPoll: busyPoll})
 }
 
-// StartServer runs a celeris server on the epoll engine, on a loopback
-// listener and with no routes, whose Config.SocketBusyPoll is busyPoll, and
+// StartServer runs a celeris server on the epoll engine, on a loopback port
+// it binds itself and with no routes, whose Config.SocketBusyPoll is busyPoll, and
 // returns it once it is listening. Its event loop is the one a driver opened
 // WithEngine(srv) registers its descriptors on. The server is shut down when
 // the test ends. A host that cannot run the epoll engine skips the test.
 func StartServer(t testing.TB, busyPoll time.Duration) *celeris.Server {
 	t.Helper()
-	srv := NewServer(busyPoll)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- srv.StartWithListener(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
+	// The engine binds NewServer's 127.0.0.1:0 and holds the port itself, so
+	// no other server can take it before the loop binds (nativetest.StartAddr,
+	// celeris#1653). Any other Start error means the epoll engine cannot run
+	// on this host and skips the test; an address refusal is never read as
+	// that (it fails the test after the helper's retries).
+	// A server that does not bind fails the test, as it did (the
+	// helper never asks Skip or Absent about that).
+	r := nativetest.StartAddr(t, func(string) *celeris.Server { return NewServer(busyPoll) }, nativetest.Options[*celeris.Server]{
+		Skip: func(error) bool { return true },
 	})
-	deadline := time.Now().Add(10 * time.Second)
-	for srv.Addr() == nil && time.Now().Before(deadline) {
-		select {
-		case err := <-done:
-			t.Skipf("the epoll engine cannot run on this host: %v", err)
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
-	if srv.Addr() == nil {
-		t.Fatal("the server never bound within 10 s")
-	}
-	if srv.EventLoopProvider() == nil {
+	if r.Server.EventLoopProvider() == nil {
 		t.Skip("the epoll server has no EventLoopProvider")
 	}
-	return srv
+	return r.Server
 }
 
 // BusyPoll is SO_BUSY_POLL, in microseconds, of fd.

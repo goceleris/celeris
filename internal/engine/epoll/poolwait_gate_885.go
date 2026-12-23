@@ -182,7 +182,9 @@ func (l *Loop) closeIdleH1(first bool, now int64) int {
 	closed := 0
 	for i := len(l.liveConns) - 1; i >= 0; i-- {
 		cs := l.liveConns[i]
-		if cs.hijacked.Load() {
+		if cs.hijacked.Load() || cs.linger == lingerActive {
+			// A lingering conn (celeris#1695) ends by its own bounds, or in
+			// the shutdown's linger stage.
 			continue
 		}
 		// A conn a dispatch goroutine owns (asyncPromoted: every conn that ever served
@@ -433,6 +435,15 @@ func promotedGateState(cs *connState) (ended, idle bool) {
 // sendDrainWait gives, and runs the same gate meanwhile (poolWaitGate). Loop
 // thread.
 func (l *Loop) poolWaitSettled() bool {
+	// A loop that has seen Engine.Abandon's mark (stopAccepting just swept its
+	// table, celeris#1573) serves nothing more: it goes straight to shutdown,
+	// without the wait for HTTP/2 handlers or for an HTTP/1 request in progress
+	// and without the gate, whose first pass reads the request the kernel holds
+	// for a conn (holdUnreadAtGate) and so starts its handler. No epoll_wait, no
+	// read and no new handler follow the sweep. Cancelled-context branch only.
+	if l.abandonSwept {
+		return true
+	}
 	if !l.h2PoolSettled() {
 		return false
 	}

@@ -43,7 +43,7 @@ import (
 //   - Off the release walk. A held array waits in Worker.zcHolds, keyed by
 //     its closed identity, not in pendingRelease, which the loop walks every
 //     pass. Only a CQE of that identity reaches it (settleZCHolds, from
-//     noteStaleTerminalOp), so a hold costs O(1) when it starts, at each of
+//     staleConnCQE), so a hold costs O(1) when it starts, at each of
 //     its identity's CQEs and when it ends, and nothing per loop pass.
 //   - The array alone. The kernel reads nothing of the connState but the
 //     send buffer's array, so once the SEND_ZC is all the identity owes, the

@@ -19,5 +19,6 @@ var stays = map[site]entry{
 	{"internal/protocol/h2/stream/processor.go", "Processor.handleRSTStream", ".Unix"}: {1, "one-second RST_STREAM flood window: equality of the wall second, stamped and compared in this function"},
 	{"middleware/websocket/conn.go", "Conn.GracefulClose", ".UnixNano"}:                {1, "the public Context.SetWSIdleDeadline contract (wall Unix nanoseconds); the engine converts it with mono.FromWall"},
 	{"middleware/websocket/conn.go", "Conn.ReadMessageReuse", ".UnixNano"}:             {1, "the public Context.SetWSIdleDeadline contract (wall Unix nanoseconds); the engine converts it with mono.FromWall"},
+	{"stdlib.go", "var pastWriteDeadline", "time.Unix"}:                                {1, "a write deadline in the past that cuts a write parked in net/http when ServeHTTP returns (as the std engine's pastDeadline does); not a stamp"},
 	{"router.go", "var nowNano", ".UnixNano"}:                                          {1, "the adaptive promotion TTL: stamped and compared in router.go, with its own test hook"},
 }

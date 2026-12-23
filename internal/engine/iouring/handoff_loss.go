@@ -323,7 +323,7 @@ func (s *handoffLossStats) noteReapUnsupported() {
 
 // noteStaleRecvData counts one stale recv CQE that carried data, under the
 // class of its (fd, generation) identity. Must run BEFORE
-// noteStaleTerminalOp, which deletes the closedOps entry once the kernel
+// retireStaleTerminalOp, which deletes the closedOps entry once the kernel
 // owes it nothing — after that, every identity would read as unattributed.
 // Worker thread only (closedOps is worker-owned).
 func (w *Worker) noteStaleRecvData(ud uint64) {
@@ -346,7 +346,7 @@ func (w *Worker) noteStaleRecvData(ud uint64) {
 // with data read: its identity, its result and the first bytes of the closed
 // conn's cs.buf, where every single-shot recv except the direct-body one
 // lands (celeris#715). Validation builds only (the caller is guarded by
-// recvtheft.Enabled). Must run before noteStaleTerminalOp retires the
+// recvtheft.Enabled). Must run before retireStaleTerminalOp retires the
 // closedOps entry. Worker thread only.
 func (w *Worker) noteStaleRecvExemplar(c *completionEntry, fd int, ud uint64) {
 	var head []byte
