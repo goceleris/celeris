@@ -1065,6 +1065,27 @@ type Worker struct {
 	// Declared last, cold; it fits in the padding after connsClosing, so the
 	// struct keeps its size.
 	abandoned atomic.Bool
+
+	// prebound is a socket Engine.PrepareResume bound for this worker's next
+	// listener, as fd+1 (0: none): the worker takes it with Swap at its
+	// re-create (createResumeListener), and whoever finds it first closes it
+	// otherwise (closePrebound: the worker's exit, AbortResume, Listen's end,
+	// Abandon). Declared last, cold, so that no other field moves.
+	prebound atomic.Int32
+	// listenFails counts the re-creates of the listener that failed in a row,
+	// and listenRetryAt is when the next may run (worker thread only). A worker
+	// whose re-create failed keeps serving the connections it holds with no
+	// listener and tries again later (listenFailed), where it used to shut down
+	// and close them. A resume (a prepared socket in prebound) retries at once.
+	listenFails   int32
+	listenRetryAt int64 // retryNow() value after which the next may run; 0: none
+	// hasListener is true while the worker holds an open listener (set when it
+	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
+	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
+	// linger (holdListenerOpen). Both declared last, cold, so that no other field
+	// moves.
+	hasListener atomic.Bool
+	gate        *engine.CloseGate
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -1524,6 +1545,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 		return
 	}
 	w.listenFD = listenFD
+	w.hasListener.Store(true)
 	w.deferCapable = !w.cfg.DisableDeferAccept
 
 	// celeris#656: from here until ready, a failure must close what this
@@ -1869,22 +1891,29 @@ func (w *Worker) runLoop(ctx context.Context) {
 
 		// SUSPENDED → ACTIVE: re-create listen socket after ResumeAccept;
 		// never once shutdown has begun (stopAccepting).
-		if w.listenFD < 0 && !paused && ctx.Err() == nil {
-			fd, err := createListenSocket(w.cfg.Addr, !w.cfg.DisableDeferAccept)
+		if w.listenFD < 0 && !paused && ctx.Err() == nil && w.listenRetryDue() {
+			fd, err := w.createResumeListener()
 			w.deferCapable = !w.cfg.DisableDeferAccept
 			if err != nil {
-				// This worker is about to stop accepting for good, so
-				// the bump is not a rate: it is the one record that
-				// the engine lost a listener (celeris#645).
-				w.errs.ListenerRecreate.Add(1)
-				w.logger.Error("re-create listen socket", "worker", w.id, "err", err)
-				w.shutdown()
-				return
-			}
-			w.listenFD = fd
-			w.prepareAccept()
-			if _, err := w.ring.Submit(); err != nil {
-				w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
+				if errors.Is(err, errAbandonedStart) {
+					// The engine is given up: nothing will listen again.
+					w.errs.ListenerRecreate.Add(1)
+					w.logger.Error("re-create listen socket", "worker", w.id, "err", err)
+					w.shutdown()
+					return
+				}
+				// The worker keeps the connections it holds and serves them
+				// with no listener, and tries again later (listenFailed).
+				w.listenFailed("re-create listen socket", err)
+			} else {
+				w.listenFD = fd
+				w.hasListener.Store(true)
+				w.listenFails = 0
+				w.listenRetryAt = 0
+				w.prepareAccept()
+				if _, err := w.ring.Submit(); err != nil {
+					w.logger.Error("submit after listen re-create", "worker", w.id, "err", err)
+				}
 			}
 		}
 
@@ -3063,7 +3092,8 @@ func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixed
 //   - LINGERING → CLOSED at the deadline: closeListenerAfterDrain.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
 //     the same descriptor, which is never closed and whose accept was never
-//     cancelled.
+//     cancelled, and the member weighs again in the group's model
+//     (capweight.Resume; capweight.Pause marked it at the LINGERING step).
 //
 // The worker sees the pause at its next ring wakeup, which on a plain
 // HTTP/1 worker with nothing in flight can be its adaptive timeout (up to
@@ -3073,6 +3103,9 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 	switch {
 	case !paused:
 		deferlinger.Leave(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id)
+		// The pause is withdrawn before its deadline: the member weighs again in
+		// the group's model, the same step as the option goes back.
+		capweight.Resume(w.listenFD)
 		w.lingerUntil = 0
 	case w.lingerUntil == 0:
 		if !w.pause.Observed() {
@@ -3080,6 +3113,10 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 		}
 		if w.lingerUntil = deferlinger.Enter(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id); w.lingerUntil == 0 {
 			w.closeListenerAfterDrain(ctx)
+		} else {
+			// The listener lingers: new connections go to the members that stay
+			// (internal/capweight), until it closes or a resume ends the pause.
+			capweight.Pause(w.listenFD)
 		}
 	case w.lingerUntil.Passed():
 		w.closeListenerAfterDrain(ctx)
@@ -3097,6 +3134,11 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 // the iteration's own store sets right after -- before it wakes a
 // PauseAccept waiting for it.
 func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
+	// An adaptive switch's outgoing engine keeps its listener open while the
+	// incoming engine has none (CloseGate): the port stays served.
+	if w.holdListenerOpen(ctx) {
+		return
+	}
 	// Clear w.listenFD BEFORE handling the cancel's completions.
 	// handleAccept re-arms accept whenever listenFD >= 0 and a completion
 	// arrives without F_MORE, which is exactly what the cancelled accept
@@ -3108,6 +3150,7 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	// worker does not own.
 	lfd := w.listenFD
 	w.listenFD = -1
+	w.hasListener.Store(false)
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
 	// The completions above only cover handshakes an accept had already
@@ -3270,6 +3313,7 @@ func (w *Worker) stopAccepting(ctx context.Context) {
 	}
 	lfd := w.listenFD
 	w.listenFD = -1 // before the cancel's completions: handleAccept re-arms on a listenFD >= 0
+	w.hasListener.Store(false)
 	w.closingFD = int32(lfd) + 1
 	w.cancelAccept(ctx, lfd)
 	graceful := w.gracefulShutdown()
@@ -3337,6 +3381,7 @@ func (w *Worker) leaveGroupAfterExit() (keptZC int) {
 	if w.listenFD >= 0 {
 		closeFD(w.listenFD)
 		w.listenFD = -1
+		w.hasListener.Store(false)
 	}
 	if w.closingFD > 0 {
 		// The Goexit came from a handler the pause's close or stopAccepting
@@ -9273,6 +9318,7 @@ func (w *Worker) shutdown() {
 		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1 // a Goexit in a later step must not close the number twice (leaveGroupAfterExit)
+		w.hasListener.Store(false)
 	}
 	// The worker has left the SO_REUSEPORT group for good. PauseAccept waits
 	// for this flag, and a worker that exits in the middle of a pause linger
@@ -9390,6 +9436,7 @@ func (w *Worker) releaseFailedInit() {
 		capweight.Leave(w.listenFD) // the group's model records the leave (internal/capweight)
 		closeFD(w.listenFD)
 		w.listenFD = -1
+		w.hasListener.Store(false)
 		// Keep the invariant the running loop maintains (celeris#656): the
 		// socket is out of the SO_REUSEPORT group, so the flag PauseAccept
 		// polls must say so. Nothing reads it for a worker that failed init —
@@ -9412,6 +9459,25 @@ var listenedHook atomic.Pointer[func()]
 // (stepAcceptPause), so the option costs a pause time, not connections
 // (celeris#662).
 func createListenSocket(addr string, deferAccept bool) (int, error) {
+	fd, err := bindListenSocket(addr, deferAccept)
+	if err != nil {
+		return -1, err
+	}
+	if err := startListening(fd, addr); err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+// bindListenSocket is the first half of createListenSocket: the socket, its
+// options and the bind, and no listen(2). A bound socket that does not listen
+// is in the port's bind table only, not in the SO_REUSEPORT group: it takes no
+// connection and queues nothing, so closing it costs no client a reset. It is
+// what Engine.PrepareResume makes on the switching goroutine, before an
+// adaptive switch commits: every failure that is likely (no descriptor left, a
+// bind refused) is then known before the incoming engine is resumed. The
+// caller owns fd.
+func bindListenSocket(addr string, deferAccept bool) (int, error) {
 	sa, err := parseAddr(addr)
 	if err != nil {
 		return -1, err
@@ -9451,13 +9517,23 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 		closeFD(fd)
 		return -1, fmt.Errorf("bind: %w [%s]", err, diag)
 	}
-	// listen(2) through the model of the address's group, when the address is
-	// weighted by CPU capacity (internal/capweight): the join is recorded and
-	// the program attached again.
+	return fd, nil
+}
+
+// startListening is the second half of createListenSocket: listen(2) on the
+// bound fd, through the model of the address's group when the address is
+// weighted by CPU capacity (internal/capweight): the join is recorded and the
+// program attached again. It must run on the worker's own pinned thread: the
+// model records the calling thread's CPU (capweight.join) and noteListenSocket
+// finds the worker by the calling thread. On an error it closes fd.
+func startListening(fd int, addr string) error {
 	if err := capweight.Listen(fd, 4096, addr); err != nil {
-		diag := bindiag.Format(fd, sa)
+		diag := ""
+		if sa, perr := parseAddr(addr); perr == nil {
+			diag = bindiag.Format(fd, sa)
+		}
 		closeFD(fd)
-		return -1, fmt.Errorf("listen: %w [%s]", err, diag)
+		return fmt.Errorf("listen: %w [%s]", err, diag)
 	}
 	if h := listenedHook.Load(); h != nil {
 		(*h)()
@@ -9470,9 +9546,9 @@ func createListenSocket(addr string, deferAccept bool) (int, error) {
 	// runLoop, whose code the abandon leaves as it was.
 	if noteListenSocket(fd) {
 		closeFD(fd)
-		return -1, errAbandonedStart
+		return errAbandonedStart
 	}
-	return fd, nil
+	return nil
 }
 
 // listenAddrOf is boundAddr behind a var so a test can make every worker

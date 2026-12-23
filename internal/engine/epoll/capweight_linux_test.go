@@ -156,18 +156,23 @@ func TestCapWeightEpollFollowsEveryChange(t *testing.T) {
 
 // TestCapWeightEpollOff: no program is attached on a host whose CPUs are
 // alike, with DisableCapacityWeighting, with ReusePort (the group may hold
-// other processes' listeners) and with a Workers the user set: the address is
-// not registered and the kernel's detach answers ENOENT on a loop's listener.
+// other processes' listeners) and with a Workers the user set: the kernel's
+// detach answers ENOENT on a loop's listener. With DisableCapacityWeighting and
+// ReusePort the address is not registered at all; on the host whose CPUs are
+// alike and with a Workers set it is modelled for its pauses only (fix A of
+// item 98), and a server that never pauses has NO PROGRAM ATTACHED: the model,
+// the package's counter and the kernel all say so.
 func TestCapWeightEpollOff(t *testing.T) {
 	cases := []struct {
-		name  string
-		cfg   resource.Config
-		alike bool
+		name       string
+		cfg        resource.Config
+		alike      bool
+		pauseModel bool // modelled for its pauses, no program
 	}{
-		{name: "alike CPUs", alike: true},
+		{name: "alike CPUs", alike: true, pauseModel: true},
 		{name: "DisableCapacityWeighting", cfg: resource.Config{DisableCapacityWeighting: true}},
 		{name: "ReusePort", cfg: resource.Config{ReusePort: true}},
-		{name: "Workers set", cfg: resource.Config{Resources: resource.Resources{Workers: 2}}},
+		{name: "Workers set", cfg: resource.Config{Resources: resource.Resources{Workers: 2}}, pauseModel: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -177,8 +182,12 @@ func TestCapWeightEpollOff(t *testing.T) {
 				capweighttest.Capacities(t)
 			}
 			e, key, dial, logs, _ := startCapWeight(t, c.cfg)
-			if _, _, ok := capweight.Snapshot(key); ok {
-				t.Fatalf("%s: the address is registered", c.name)
+			gi, registered := capweight.Info(key)
+			if registered != c.pauseModel {
+				t.Fatalf("%s: the address is registered %v, want %v", c.name, registered, c.pauseModel)
+			}
+			if registered && (!gi.PauseOnly || gi.Program != capweight.ProgramNone || capweight.Totals().Programs != 0) {
+				t.Errorf("%s: group %+v, totals %+v: a server that never pauses has a program attached", c.name, gi, capweight.Totals())
 			}
 			if _, err := capweighttest.Get(dial, "/"); err != nil {
 				t.Fatalf("request: %v", err)

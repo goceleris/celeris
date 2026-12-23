@@ -192,6 +192,9 @@ func TestCapWeightIOUringFollowsEveryChange(t *testing.T) {
 
 // TestCapWeightIOUringOff: no program on a host whose CPUs are alike, with
 // DisableCapacityWeighting, with ReusePort and with a Workers the user set.
+// DisableCapacityWeighting and ReusePort leave the address unregistered; the
+// other two are modelled for their pauses only (fix A of item 98), with NO
+// PROGRAM ATTACHED while nothing is paused.
 func TestCapWeightIOUringOff(t *testing.T) {
 	// At the top level: a skip of a subtest is not matched by the CI step's
 	// allow-list, which names top-level tests.
@@ -202,11 +205,13 @@ func TestCapWeightIOUringOff(t *testing.T) {
 		alike bool
 		// explicit: the workers started are the Workers set.
 		explicit bool
+		// pauseModel: modelled for its pauses, no program.
+		pauseModel bool
 	}{
-		{name: "alike CPUs", alike: true},
+		{name: "alike CPUs", alike: true, pauseModel: true},
 		{name: "DisableCapacityWeighting", cfg: resource.Config{DisableCapacityWeighting: true}},
 		{name: "ReusePort", cfg: resource.Config{ReusePort: true}},
-		{name: "Workers set", cfg: resource.Config{Resources: resource.Resources{Workers: 2}}, explicit: true},
+		{name: "Workers set", cfg: resource.Config{Resources: resource.Resources{Workers: 2}}, explicit: true, pauseModel: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -222,8 +227,12 @@ func TestCapWeightIOUringOff(t *testing.T) {
 				want = capweighttest.Loops(loopCPUs)
 			}
 			e, key, dial, logs, _ := startCapWeight(t, c.cfg, want)
-			if _, _, ok := capweight.Snapshot(key); ok {
-				t.Fatalf("%s: the address is registered", c.name)
+			gi, registered := capweight.Info(key)
+			if registered != c.pauseModel {
+				t.Fatalf("%s: the address is registered %v, want %v", c.name, registered, c.pauseModel)
+			}
+			if registered && (!gi.PauseOnly || gi.Program != capweight.ProgramNone || capweight.Totals().Programs != 0) {
+				t.Errorf("%s: group %+v, totals %+v: a server that never pauses has a program attached", c.name, gi, capweight.Totals())
 			}
 			if _, err := capweighttest.Get(dial, "/"); err != nil {
 				t.Fatalf("request: %v", err)

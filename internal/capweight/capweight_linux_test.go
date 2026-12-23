@@ -534,10 +534,15 @@ func TestCapWeightRegisterDecides(t *testing.T) {
 		level   string
 	}{
 		{"off", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityDiffer, Capacities: differ}, false, false, ""},
-		{"not asked", platform.CPUPlan{CPUs: []int{0, 1}}, true, false, ""},
-		{"alike", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityAlike}, true, false, ""},
-		{"absent", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityAbsent}, true, false, "DEBUG"},
-		{"partial", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityPartial}, true, false, "INFO"},
+		// No capacity difference: modelled for its pauses only (the pause-only
+		// regime), with the lines it logged before.
+		{"not asked", platform.CPUPlan{CPUs: []int{0, 1}}, true, true, ""},
+		{"not asked, ReusePort or DisableCapacityWeighting", platform.CPUPlan{CPUs: []int{0, 1}}, false, false, ""},
+		{"alike", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityAlike}, true, true, ""},
+		{"absent", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityAbsent}, true, true, "DEBUG"},
+		{"partial", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityPartial}, true, true, "INFO"},
+		{"not asked, one loop", platform.CPUPlan{CPUs: []int{0}}, true, false, ""},
+		{"not asked, more than 2048 loops", platform.CPUPlan{CPUs: make([]int, MaxMembers+1)}, true, false, ""},
 		{"one loop", platform.CPUPlan{CPUs: []int{0}, Capacity: platform.CapacityDiffer, Capacities: differ}, true, false, ""},
 		{"more than 2048 loops", platform.CPUPlan{CPUs: make([]int, MaxMembers+1), Capacity: platform.CapacityDiffer, Capacities: differ}, true, false, "WARN"},
 		{"differ", platform.CPUPlan{CPUs: []int{0, 1}, Capacity: platform.CapacityDiffer, Capacities: differ}, true, true, ""},
