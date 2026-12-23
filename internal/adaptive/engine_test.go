@@ -358,15 +358,25 @@ func TestOscillationLock(t *testing.T) {
 		now = now.Add(10 * time.Second)
 	}
 
-	// Fourth switch should be locked (3 switches within 5 minutes).
-	switch e.ActiveEngine().Type() {
-	case engine.Epoll:
-		sampler.Set(engine.Epoll, TelemetrySnapshot{ConnsPerWorker: 50})
-	case engine.IOUring:
-		sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 40, ErrorRate: 0.5})
+	// The fourth switch is locked (3 switches within 5 minutes): io_uring is
+	// active, and the load-driven switch back to epoll is refused however many
+	// ticks the load stays low.
+	if e.ActiveEngine().Type() != engine.IOUring {
+		t.Fatalf("setup: active %v, want io_uring after up, revert, up", e.ActiveEngine().Type())
 	}
-	if e.ctrl.evaluate(now, false) {
-		t.Error("expected oscillation lock to prevent switch")
+	if !e.ctrl.state.locked {
+		t.Fatal("expected locked state")
+	}
+	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 0})
+	for range 5 {
+		if e.ctrl.evaluate(now, false) {
+			t.Fatal("expected oscillation lock to prevent the load-driven switch back")
+		}
+	}
+	// The error-rate revert goes through the lock.
+	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 40, ErrorRate: 0.5})
+	if !e.ctrl.evaluate(now, false) {
+		t.Error("expected the error-rate revert to go through the oscillation lock")
 	}
 	if !e.ctrl.state.locked {
 		t.Error("expected locked state")
