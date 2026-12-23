@@ -640,8 +640,8 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 	// A detached request's Context is its taker's: the done func Detach
 	// returned reads c.statusCode on the taker's goroutine for the metrics
 	// snapshot, so a write here would race that read, and the status recorded
-	// would be whichever ran first (celeris#1774). The taker's snapshot, the
-	// status the client was sent, is what the collector records.
+	// would be whichever ran first (celeris#1774). The taker's snapshot is what
+	// the collector records: the status the taker set, or 200 if it set none.
 	if !c.detached {
 		c.statusCode = 500
 	}
