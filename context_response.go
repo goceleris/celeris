@@ -1873,6 +1873,9 @@ func (c *Context) Hijack() (net.Conn, error) {
 //  3. Detach() — engine takes ownership of the connection
 //  4. WSRawWriteFn() — returns the raw write fn (Hijack-like; nil before Detach)
 //  5. WSReadPauser() — returns engine pause/resume callbacks (after Detach)
+//
+// A handler that calls UpgradeWebSocket must call Detach before it returns.
+// Without Detach, the delivery function never receives data.
 func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 	if keptContextCheck {
 		c.panicIfKept("UpgradeWebSocket")
@@ -1895,6 +1898,12 @@ func (c *Context) UpgradeWebSocket(delivery func(data []byte)) bool {
 		}
 	}
 	c.stream.OnWSUpgrade(delivery)
+	// Once per request: releaseUpgrade clears the WebSocket hooks if the request
+	// ends without Detach (celeris#1775).
+	if !c.upgraded {
+		c.upgraded = true
+		c.OnRelease(c.releaseUpgrade)
+	}
 	return true
 }
 
@@ -1996,7 +2005,8 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // Call it on the handler's own goroutine and before [Context.Detach], as the
 // middleware do. A call from another goroutine, or after Detach, can race with
 // the engine's reads of the handler, and an error that arrives before the
-// handler is installed is not reported.
+// handler is installed is not reported. The error handler is removed when a
+// request that called UpgradeWebSocket ends without Detach.
 func (c *Context) SetWSErrorHandler(fn func(error)) {
 	if keptContextCheck {
 		c.panicIfKept("SetWSErrorHandler")

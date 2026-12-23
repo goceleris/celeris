@@ -318,7 +318,9 @@ type H1State struct {
 	// half-close of a detached conn that is not a WebSocket, without closing, so
 	// a later read error can call it again; io_uring can call it twice when a
 	// send fails after a receive end. It stays set for the life of the
-	// conn, across requests. Called under cs.detachMu when the conn has one, on
+	// conn, across requests. The one exception is an upgraded request that ends
+	// without Detach: it clears the handler, even one an earlier request set.
+	// Called under cs.detachMu when the conn has one, on
 	// the engine's thread or, for a refused or failed guarded write, on the
 	// goroutine that wrote: it must not block. A conn with no detachMu (sync
 	// mode, no Detach) gets it too, called inline on the engine's thread: epoll
@@ -1728,7 +1730,11 @@ func populateCachedStream(state *H1State, req *h1.Request, body []byte) *stream.
 			// the WS upgrade installs, so publishing WSReady here makes every
 			// prior wiring write (RawWriteFn, pause/resume, idle-deadline, and
 			// this OnDetachClose) visible to a closeConn that observes WSReady.
-			state.WSReady.Store(true)
+			// A nil closeFn is the clear of an upgraded request that ended without
+			// Detach (Context.releaseUpgrade, celeris#1775): WSReady goes down
+			// with the function, so that closeConn does not take the conn for a
+			// wired one. No middleware passes nil.
+			state.WSReady.Store(closeFn != nil)
 		}
 		s.OnWSSetError = func(errFn func(error)) {
 			state.OnError = errFn

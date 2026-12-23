@@ -217,7 +217,10 @@ type Context struct {
 	// them). Together they let an error before the first use still be
 	// answered (celeris#835, reclaimUnusedStreamWriter).
 	streamTakenOnly bool
-	streamUsed      atomic.Bool
+	// upgraded is set by UpgradeWebSocket. It is read when the request ends, to
+	// clear the WebSocket hooks of a request that did not call Detach.
+	upgraded   bool
+	streamUsed atomic.Bool
 
 	detached bool
 	// detachGen is the stream's use token (Stream.Gen) when Detach ran, while
@@ -981,6 +984,32 @@ func (c *Context) resetExtended() {
 	c.beforeSend.Store(nil)
 	c.beforeSendChain = nil
 	c.extended = false
+}
+
+// releaseUpgrade is the OnRelease function that UpgradeWebSocket registers. When
+// the request did not call Detach, it clears the WebSocket hooks through the
+// stream's setters (celeris#1775): the error handler, the idle deadline, the
+// detach-close function and the delivery callback. A detached (live) WebSocket
+// and a hijacked connection are not touched.
+func (c *Context) releaseUpgrade() {
+	// First, so that a hook that panics does not leave it set.
+	c.upgraded = false
+	if c.detached || c.hijacked {
+		return
+	}
+	s := c.stream
+	if s.OnWSSetError != nil {
+		s.OnWSSetError(nil)
+	}
+	if s.OnWSSetIdleDeadline != nil {
+		s.OnWSSetIdleDeadline(0)
+	}
+	if s.OnWSDetachClose != nil {
+		s.OnWSDetachClose(nil)
+	}
+	if s.OnWSUpgrade != nil {
+		s.OnWSUpgrade(nil)
+	}
 }
 
 // beforeSendChain runs the functions registered on a Context in registration
