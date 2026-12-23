@@ -423,8 +423,8 @@ func TestSecondUpgradeAfterStaleOneDelivers1775(t *testing.T) {
 func TestHijackAfterUpgradeNeverDelivers1775(t *testing.T) {
 	r := newRig1775(t)
 	cli, srvSide := net.Pipe()
-	defer cli.Close()
-	defer srvSide.Close()
+	defer func() { _ = cli.Close() }()
+	defer func() { _ = srvSide.Close() }()
 	r.state.HijackFn = func() (net.Conn, error) { return srvSide, nil }
 	r.srv.GET("/ws", func(c *Context) error {
 		if !r.install(c) {
