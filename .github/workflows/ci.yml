@@ -417,14 +417,7 @@ jobs:
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          #   * the io_uring and adaptive cells of the h2c Close tests of middleware/sse
-          #     (celeris#1759, TestH2C...1759/io_uring and /adaptive): they exist only where the
-          #     probe finds io_uring at tier high with provided buffers; a runner without them
-          #     (the hosted runner has multishot_recv=false, provided_buffers=false) skips each
-          #     with its tier and kernel, and the cells run for real on the bare-metal cluster
-          #     (a dispatch of middleware/sse/internal/h2cclose1759test and middleware/sse with -race,
-          #     read by hand before the merge).
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestH2C[A-Za-z]+1759/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -559,7 +552,7 @@ jobs:
           allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestCapWeightIOUringPausedWorkersWeighZeroAndResumeBeforeTheDeadline|TestCapWeightIOUringCancelDuringTheLingerLeavesNothing98|TestCapWeightIOUringShutdownDuringTheLingerLeavesNothing98|TestCapWeightIOUringWorkerExitWhileWeightZero98|TestCapWeightIOUringLingerDeadlineClosesAndTheResumeRecreates98|TestCapWeightIOUringFailedRecreateLeavesNoMemberAndRecovers98|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
-          # other step enforces them (they are not in the fourteen above):
+          # other step enforces them (they are not in the nineteen above):
           #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
           #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
           #     rings fit at that soft limit. All five jobs observed on the runner kernel
@@ -585,7 +578,7 @@ jobs:
           echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
           if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
             grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
-            echo "expected no SKIP line other than the fourteen that other steps enforce and the two host-dependent ones named above (listed above if any),"
+            echo "expected no SKIP line other than the nineteen that other steps enforce and the two host-dependent ones named above (listed above if any),"
             echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
             echo "removed or failed?"
             exit 1
@@ -1689,7 +1682,7 @@ jobs:
             # celeris#1598: not an allocation guard. The kept-Context wire test is
             # built without -race only (context_gap_1598_linux_norace_test.go says
             # why), so it runs here, where a skip fails the step.
-            '. TestKeptContextGapCallLeavesTheNextRequestExact1598'
+            '. TestKeptContextGapCallLeavesTheNextRequestExact1598|TestGapLingerWaitsForRelease1598'
           )
           # Discovery: the list above is fixed, so a new `//go:build !race` test file in a
           # package that is not listed, or a Test function in a listed package's
@@ -1743,9 +1736,9 @@ jobs:
           done
           skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/allocguard.log)
           faillines=$(grep -cE '^[[:space:]]*--- FAIL' /tmp/allocguard.log || true)
-          echo "alloc guards: top-level PASS $total (want 19), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
-          if [ "$total" -ne 19 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
-            echo "expected the 19 tests of 12 packages to run and PASS with no SKIP or FAIL line --"
+          echo "alloc guards: top-level PASS $total (want 20), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
+          if [ "$total" -ne 20 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            echo "expected the 20 tests of 12 packages to run and PASS with no SKIP or FAIL line --"
             echo "was one renamed or removed, did one skip (alloc counts are skipped under -race, coverage and -short), or did one fail?"
             exit 1
           fi

@@ -1172,6 +1172,13 @@ func (s *Stream) CompareAndSwapWindowSize(old, val int32) bool {
 	return s.windowSize.CompareAndSwap(old, val)
 }
 
+// Streamed reports whether s's response is a StreamWriter's: its HEADERS went
+// out through WriteHeader without END_STREAM (NoteStreamHeader). A response
+// written whole (WriteResponse) is not, and has nothing for a Close to end.
+func (s *Stream) Streamed() bool {
+	return s.flags.Load()&flagStreamed != 0
+}
+
 // GetHeadersSent reports whether headers have been sent.
 func (s *Stream) GetHeadersSent() bool {
 	return s.headersSent.Load()

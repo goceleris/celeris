@@ -357,11 +357,34 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 	// (the std engine's net/http answers by itself, HTTP/2's processor answers a
 	// stream that sent no headers). A detached or hijacked request answers for
 	// itself (hijack marks the response written).
-	if !c.detached && s.ResponseWriter != nil && (!c.written || c.reclaimUnusedStreamWriter()) {
-		if _, ok := s.ResponseWriter.(interface{ NeedsEmptyAnswer() }); ok {
-			c.statusCode = 200
-			_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, s.Method == "HEAD"), nil)
-			c.written = true
+	if !c.detached && s.ResponseWriter != nil {
+		// One test per branch a request takes: a response written whole (c.written
+		// set, no writer taken: nearly every request) tests !c.written (as before)
+		// and streamTakenOnly, the load reclaimUnusedStreamWriter made first and
+		// still makes only for a request that took a writer; nothing else is read
+		// for it (celeris#1766).
+		answer := !c.written
+		if !answer && c.streamTakenOnly {
+			if c.reclaimUnusedStreamWriter() {
+				answer = true
+			} else if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
+				// A writer was taken on an unwritten response and used only in ways
+				// that put nothing on the wire (a Flush: streamUsed is set, so the
+				// reclaim above does not take it): the native HTTP/1 writer's own
+				// state says whether the response began, and a response that did
+				// not is answered like one the handler never touched. A begun
+				// response is ended as before; a Close already answered (it holds a
+				// refusal). (Three loads and no call for a response that began and
+				// wrote bytes, the common streamed request.)
+				c.answerUnbegunWriter(sw)
+			}
+		}
+		if answer {
+			if _, ok := s.ResponseWriter.(interface{ NeedsEmptyAnswer() }); ok {
+				c.statusCode = 200
+				_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, s.Method == "HEAD"), nil)
+				c.written = true
+			}
 		}
 	}
 	return nil
