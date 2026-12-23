@@ -1513,8 +1513,16 @@ func (a *h1ResponseAdapter) askWriteErr(n int) error {
 	return nil
 }
 
-// The stream gate: what makes "take the StreamWriter, start a goroutine that
-// writes, then Detach" safe on the native HTTP/1 engines.
+// The stream gate: what lets a call on the StreamWriter that is inside WriteHeader,
+// Write or Close while Context.Detach swaps the adapter finish on one side or the
+// other, never both. The supported order on the native HTTP/1 engines is the one
+// the StreamWriter godoc gives: call Detach BEFORE starting a goroutine that uses
+// the StreamWriter. The order "take the writer, start a goroutine, then Detach" is
+// the std engine's (Detach waits for the goroutine there); on the native engines
+// it is not supported, and the gate only keeps it from corrupting the connection's
+// buffer (the #1577 rigs and TestDetachAfterTakingTheWriterWhileAWriteIsParked run
+// it on purpose). Nothing built on the gate (the answer to a Close, the done answer)
+// is promised for it.
 //
 // Context.Detach swaps four things on the adapter (switchStream): the write hook,
 // the write-error query, the chunk scratch and the flag that shrinks it. A
@@ -1953,6 +1961,15 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedClose()
 	}
+	// A Close with no WriteHeader before it has no last chunk to send: the
+	// answer to it is the empty 200 that StreamWriter.Close writes first, through
+	// AnswerEmptyOnClose, when this response is the handler's to answer, and a
+	// response that another path wrote whole has nothing to end. Not a bare last
+	// chunk, which a client reads as the start of the next response
+	// (celeris#1766).
+	if !a.streamBegun && a.streamWritten == 0 {
+		return a.werr
+	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
 	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
@@ -1970,6 +1987,9 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 		return err
 	}
 	a.write(last)
+	if !a.streamBegun {
+		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
+	}
 	return a.askWriteErr(0)
 }
 
@@ -1979,6 +1999,15 @@ func (a *h1ResponseAdapter) countedClose() error {
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
+	// A Close with no WriteHeader before it has no last chunk to send: the
+	// answer to it is the empty 200 that StreamWriter.Close writes first, through
+	// AnswerEmptyOnClose, when this response is the handler's to answer, and a
+	// response that another path wrote whole has nothing to end. Not a bare last
+	// chunk, which a client reads as the start of the next response
+	// (celeris#1766).
+	if !a.streamBegun && a.streamWritten == 0 {
+		return a.werr
+	}
 	// A response with no body (HEAD, 1xx, 204, 304) has no last chunk (see
 	// Write), and one that is already ended is not ended twice.
 	if a.headResponse() || (a.streamBegun && !a.streamOpen) {
@@ -1996,7 +2025,99 @@ func (a *h1ResponseAdapter) countedClose() error {
 		return err
 	}
 	a.write(last)
+	if !a.streamBegun {
+		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
+	}
 	return a.askWriteErr(0)
+}
+
+// ResponseTaken implements stream.EmptyAnswerCloser: the first StreamWriter of a
+// request was taken, so the body count of the connection's earlier response (a
+// begun one, or a bare chunk that was never closed) is not this request's: the
+// count is what AnswerPending reads as "a byte was staged" (celeris#1766). One
+// plain store, once per streamed request, off the Write path and off every
+// request that takes no writer.
+func (a *h1ResponseAdapter) ResponseTaken() { a.streamWritten = 0 }
+
+// AnswerPending implements stream.EmptyAnswerCloser: whether the response has not
+// begun (no WriteHeader and no answer), and whether the writer is on the
+// detached side of its connection (the stream gate has swapped: a detached
+// connection serves one response). The writer's own state, plain reads, nothing
+// built: it is what every Close of a native HTTP/1 StreamWriter asks first, and a
+// response that began (an SSE stream, a chunked body) ends the question there.
+func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
+	// Not begun, and no byte of the response staged: a Write with no WriteHeader
+	// stages a bare chunk and leaves streamBegun false, and an answer behind it
+	// would be a second head in the middle of a body (main's wire: the chunk alone,
+	// and the last chunk if the writer is closed). streamWritten is the body bytes
+	// the chunk path already counts; it is reset by every WriteHeader and by
+	// ResponseTaken, at a request's first take of a writer, so it is not another
+	// request's.
+	return !a.streamBegun && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
+}
+
+// AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
+// answer to a Close made before any WriteHeader, to the done of a detached
+// request that never began its response, and to the return of a handler that
+// took a writer and sent nothing. The caller (StreamWriter.Close)
+// builds it as handler.go's handler-return path does, for a handler that sent
+// nothing (status 200 and emptyAnswerHeaders: the handler's own headers, and a
+// content-length of 0, or the declared one for a HEAD), and this writes it through
+// WriteResponse, whole, and marks the response ended: begun, with no body and no
+// last chunk to send, so the handler's return writes nothing more and a later
+// Write, Flush or Close finds the response ended. A response that has begun
+// (WriteHeader was called) is left to Close. The 64 MiB limit is asked for like any
+// other write: an answer that would take the unsent bytes past it is not staged,
+// the error is returned, and the response is still marked ended (a second Close
+// returns nil and stages nothing). closeConn (a detached connection, which serves
+// one response) clears keepAlive first, so that the head carries Connection: close
+// (closing(), as for any response of a closing connection). Cold.
+func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, headers [][2]string, closeConn bool) (bool, error) {
+	if a.gate.Load()&gateSwapped == 0 {
+		// The pre-Detach side counts itself like countedClose does.
+		if a.enterStream() {
+			defer a.leaveStream()
+		}
+	}
+	if a.streamBegun || a.streamWritten != 0 {
+		return false, nil
+	}
+	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
+	a.streamInterim, a.streamBroken = false, false
+	a.streamDeclared, a.streamWritten = 0, 0
+	if a.werr != nil {
+		return true, a.werr
+	}
+	// The head is asked for before it is staged, like any write: its size is bounded
+	// by the fixed part of an empty answer plus every header it carries (the
+	// handler's own headers are in it: a 300-byte one counts).
+	if err := a.askWriteErr(emptyAnswerBound(headers)); err != nil {
+		return true, err
+	}
+	if closeConn || a.gate.Load()&gateSwapped != 0 {
+		// A detached connection serves one response: its answer says so.
+		a.keepAlive = false
+	}
+	_ = a.WriteResponse(nil, status, headers, nil)
+	return true, a.askWriteErr(0)
+}
+
+// emptyAnswerFixed is the fixed part of an empty answer's head, with room to
+// spare: status line, date, content-length, connection: close, the blank line.
+const emptyAnswerFixed = 128
+
+// emptyAnswerBound is an upper bound of the answer's size for askWriteErr: the
+// fixed part and, for every header the answer carries, its name, its value and
+// the ": " and CRLF around them. An upper bound, not the exact length (the head
+// is built by WriteResponse, which writes it whole): the query may refuse within
+// a header's size of the limit, never past it (celeris#884: a Close never stages
+// bytes it reports refused).
+func emptyAnswerBound(headers [][2]string) int {
+	n := emptyAnswerFixed
+	for _, h := range headers {
+		n += len(h[0]) + len(h[1]) + 4
+	}
+	return n
 }
 
 // NeedsEmptyAnswer marks this writer as the native HTTP/1 engines': they send
@@ -2200,6 +2321,9 @@ func (a *h2ResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 	if m := a.manager; m != nil {
 		return m.EndOutbound(s, gen, a.sendData)
 	}
+	if !s.Streamed() { // no HEADERS yet, or a whole response: nothing to end (celeris#1766)
+		return nil
+	}
 	a.sendData(s.ID, true, nil)
 	return nil
 }
@@ -2235,6 +2359,7 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
+var _ stream.EmptyAnswerCloser = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2InlineResponseAdapter)(nil)

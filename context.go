@@ -198,6 +198,18 @@ type Context struct {
 	bufferDepth  int
 	buffered     bool
 	bytesWritten int
+	// streamWriter is the latest StreamWriter taken on this request (its prev
+	// chain holds the earlier ones). A plain field, as it always was: the take
+	// and the release write it, and StreamWriter.Close reads it (to refuse the
+	// request's other writers, celeris#1766) from whichever goroutine closes. In
+	// the supported orders those accesses are ordered: the take happens before the
+	// goroutine that uses the writer starts (Detach before the goroutine; or the
+	// goroutine started after the take), that goroutine's Close happens before its
+	// done and before the release (the waiter reads detachDone), and the release
+	// happens after. A take or a Close that runs concurrently with another take or
+	// Close of the same request is the documented misuse (calls on the writers of
+	// one request count as one for the concurrency rule), and -race reports it
+	// (celeris#1575, #1618).
 	streamWriter *StreamWriter
 	// streamTakenOnly: StreamWriter was taken while nothing was written, so
 	// the response is marked written by the take alone. streamUsed: a

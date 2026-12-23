@@ -113,6 +113,10 @@ func TestKeptContextGapCallLeavesTheNextRequestExact1598(t *testing.T) {
 					if rd.spawn {
 						go func(c *celeris.Context) {
 							<-rd.fire
+							// The gap starts when the Context reads as released: on std the response is
+							// flushed inside Blob, so the client can fire while the handler is still
+							// returning, a window the godoc leaves uncovered (celeris#1575).
+							kw1598WaitReleased(c)
 							out := map[string]error{}
 							func() {
 								defer func() {

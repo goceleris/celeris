@@ -2235,6 +2235,20 @@ func (c *Context) Detach() (done func()) {
 	c.detachDone = ch
 	c.detached = true
 	return func() {
+		// A detached native HTTP/1 request that never began its response is
+		// answered here (answerOnDone), before the snapshot, so that it records
+		// the 200 (in the snapshot: not in the Context's field, which the
+		// handler goroutine's middleware read).
+		// The cheap tests first: a detached request that took no writer (the
+		// WebSocket upgrade) pays one load and a branch, and one whose writer wrote
+		// bytes (an SSE stream) has begun and pays three. answerOnDone keeps the
+		// guards that make a second done, or one after the release, write nothing.
+		answered := false
+		if c.streamTakenOnly {
+			if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
+				answered = c.answerOnDone(ch)
+			}
+		}
 		// Snapshot status + elapsed BEFORE close so the metrics goroutine
 		// can read these without racing late writes from a handler that
 		// touches Context fields after calling done() (contract violation
@@ -2253,8 +2267,12 @@ func (c *Context) Detach() (done func()) {
 		} else {
 			elapsed = time.Duration(mono.Now() - c.startTimeNs)
 		}
+		status := c.statusCode
+		if answered {
+			status = 200
+		}
 		c.detachSnap = &detachSnapshot{
-			status:  c.statusCode,
+			status:  status,
 			elapsed: elapsed,
 		}
 		close(ch)
@@ -2385,7 +2403,16 @@ func appendClone(buf *[]byte, s string) string {
 // for use from a detached goroutine. Its other methods are not: calls on one
 // StreamWriter must not be concurrent (the HTTP/1 writer keeps the first error
 // of a response for the calls after it), so a handler that shares one between
-// goroutines serialises them.
+// goroutines serialises them. The StreamWriters taken on one request count as
+// one for this rule, and so do taking one and calling done.
+//
+// After a Close that returned nil the response is over, on every engine and
+// protocol. A Close before any WriteHeader ends the response with the empty 200
+// that a handler which sends nothing gets. While the request lasts, Write, Flush
+// and Close then send nothing and return a nil error, and
+// [StreamWriter.BytesWritten] still counts what Write was given. WriteHeader
+// sends nothing and returns [ErrStreamEnded]. A StreamWriter taken on the same
+// request after that Close behaves the same way.
 //
 // A StreamWriter call made after its request has ended (its handler returned
 // without [Context.Detach]) returns an error and sends nothing, on every engine.
@@ -2403,6 +2430,14 @@ type StreamWriter struct {
 	// a goroutine that kept the writer reads it while the release stores it.
 	// First in the struct: the test each call makes first loads it with no
 	// offset to add (one instruction on arm64).
+	//
+	// A Close that returned nil stores errClosed in it, for this writer and for
+	// the other writers of the request (Context.closeWriters, celeris#1766): a
+	// refusal of its own that Write, Flush, Close and WriteHeader answer as the
+	// documented behaviour after Close (nil, nil, nil, ErrStreamEnded), that
+	// Unsent, abortWrite, abortedByUs and WaitDrain do NOT take for a refusal,
+	// and that the request's end replaces with errStreamEnded
+	// (endStreamWriters).
 	refused  atomic.Pointer[error]
 	streamer stream.Streamer
 	stream   *stream.Stream
@@ -2479,10 +2514,11 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 
 // Write sends a chunk of the response body. May be called multiple times. On
 // HTTP/1.1 an empty data sends nothing (a zero-length chunk would end the
-// response). On epoll, io_uring and Adaptive a Write after Close, or after the
-// headers of a response that has no body (HEAD, 1xx, 204, 304), sends nothing
-// and returns a nil error ([StreamWriter.BytesWritten] counts it; the std
-// engine leaves what net/http does with it). One Write of more than 1 GiB is sent
+// response). On epoll, io_uring and Adaptive a Write after the headers of a
+// response that has no body (HEAD, 1xx, 204, 304) sends nothing and returns a
+// nil error ([StreamWriter.BytesWritten] counts it). The std engine leaves that
+// case to net/http. A Write after Close is described in [StreamWriter]. One
+// Write of more than 1 GiB is sent
 // as several chunks, so an error part-way leaves the first of them sent.
 //
 // On HTTP/2 the chunk is held to the peer's flow-control windows
@@ -2506,7 +2542,7 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 // returns.
 func (sw *StreamWriter) Write(data []byte) (int, error) {
 	if r := sw.refused.Load(); r != nil {
-		return 0, *r
+		return sw.writeRefused(r, data)
 	}
 	if err := sw.markUsed(); err != nil {
 		return 0, err
@@ -2522,6 +2558,21 @@ func (sw *StreamWriter) Write(data []byte) (int, error) {
 	}
 	sw.bytesWritten.Add(int64(len(data)))
 	return len(data), nil
+}
+
+// writeRefused is the refusal arm of Write, out of line so that the open path of
+// Write has the shape it has on main (the nil test falls through).
+//
+//go:noinline
+func (sw *StreamWriter) writeRefused(r *error, data []byte) (int, error) {
+	if r == errClosed {
+		// After a Close that returned nil: sent nowhere, counted, as the
+		// native HTTP/1 writer always did (an io.Writer must not answer
+		// (0, nil) for a non-empty slice).
+		sw.bytesWritten.Add(int64(len(data)))
+		return len(data), nil
+	}
+	return 0, *r
 }
 
 // BytesWritten returns the total bytes written through this StreamWriter.
@@ -2546,8 +2597,9 @@ func (sw *StreamWriter) BytesWritten() int64 {
 // response still queued from earlier on the same connection, and under
 // io_uring a SEND_ZC's buffer until the kernel has released it.
 func (sw *StreamWriter) Unsent() int {
-	// One load: the value is only tested, never used again.
-	if sw.refused.Load() != nil {
+	// One load: the value is only tested, never used again. A closed writer
+	// (errClosed) is not refused: the engine answers for its stream.
+	if r := sw.refused.Load(); r != nil && r != errClosed {
 		return 0
 	}
 	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
@@ -2568,7 +2620,7 @@ func (sw *StreamWriter) Unsent() int {
 // never reaches the stream's next use. The type assertion is made at the call,
 // as Unsent's is: the struct, at 80 bytes, gains nothing.
 func (sw *StreamWriter) abortWrite() {
-	if sw.refused.Load() != nil {
+	if r := sw.refused.Load(); r != nil && r != errClosed {
 		return
 	}
 	if a, ok := sw.streamer.(stream.WriteAborter); ok {
@@ -2583,7 +2635,7 @@ func (sw *StreamWriter) abortWrite() {
 // not public, and not on the write path. A writer whose request has ended, or
 // without the information, reports false.
 func (sw *StreamWriter) abortedByUs() bool {
-	if sw.refused.Load() != nil {
+	if r := sw.refused.Load(); r != nil && r != errClosed {
 		return false
 	}
 	if a, ok := sw.streamer.(stream.AbortResetReporter); ok {
@@ -2677,8 +2729,9 @@ func (sw *StreamWriter) abortedByUs() bool {
 // one StreamWriter must not be concurrent, as for its other methods.
 func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 	// One load, and the error returned is the one that load saw: a second
-	// load could see another refusal stored in between.
-	if r := sw.refused.Load(); r != nil {
+	// load could see another refusal stored in between. A closed writer
+	// (errClosed) is not refused: the engine answers for its stream.
+	if r := sw.refused.Load(); r != nil && r != errClosed {
 		return *r
 	}
 	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
@@ -2728,7 +2781,7 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 // on HTTP/2 either.
 func (sw *StreamWriter) Flush() error {
 	if r := sw.refused.Load(); r != nil {
-		return *r
+		return refusedAnswer(r)
 	}
 	if err := sw.markUsed(); err != nil {
 		return err
@@ -2740,15 +2793,213 @@ func (sw *StreamWriter) Flush() error {
 // the owning Context so that [Context.BytesWritten] reflects the total.
 func (sw *StreamWriter) Close() error {
 	if r := sw.refused.Load(); r != nil {
-		return *r
+		return refusedAnswer(r)
 	}
 	if err := sw.markUsed(); err != nil {
 		return err
 	}
+	var err error
 	if sw.use != nil {
-		return sw.use.CloseUse(sw.stream, sw.gen)
+		err = sw.use.CloseUse(sw.stream, sw.gen)
+	} else {
+		// A writer that has written bytes has begun its response (the common Close:
+		// an SSE stream, a chunked body): one load and no question to the adapter.
+		// Only a writer with nothing written asks whether the response is still to
+		// be answered (celeris#1766).
+		done := false
+		if sw.bytesWritten.Load() == 0 {
+			done, err = sw.ctx.answerEmpty(sw, false)
+		}
+		if !done {
+			err = sw.streamer.Close(sw.stream)
+		}
 	}
-	return sw.streamer.Close(sw.stream)
+	if err == nil {
+		// Only a Close that succeeded ends the response for the calls after it.
+		if c := sw.ctx; c.streamWriter == sw && sw.prev == nil {
+			// The request's only writer (nearly every streamed response): refused
+			// was nil at the top of this Close, so one CAS, no call, no second load.
+			sw.refused.CompareAndSwap(nil, errClosed)
+		} else {
+			c.closeWriters(sw)
+		}
+	}
+	return err
+}
+
+// refusedAnswer is what Flush and Close answer for a refusal: nil for a closed
+// writer (errClosed), the refusal itself for any other. Out of line (cold).
+//
+//go:noinline
+func refusedAnswer(r *error) error {
+	if r == errClosed {
+		return nil
+	}
+	return *r
+}
+
+// closeWriters is what a Close that returned nil does (celeris#1766): sw, and
+// every other writer of the request, answer from now on as a closed writer.
+// The others are found by walking the chain from the Context's head, and only
+// if sw is in it: a late Close, from a goroutine that kept the writer, after
+// the Context was released and reused, finds the next request's chain without
+// sw and refuses none of it (sw itself holds errStreamEnded by then, and
+// returned before reaching here; the walk is the second line). Each store is a
+// CompareAndSwap from nil: a refusal already there (a before-send function's, or
+// the request's end) stays. Cold: once per streamed response, off the Write
+// path; calls on the writers of one request are not concurrent (see
+// [StreamWriter]).
+//
+// The head is read plainly (Context.streamWriter is a plain field, as on main), by
+// whichever goroutine closes. In the supported orders that read is ordered after
+// the take (Detach, or the take itself, happens before the goroutine that uses the
+// writer starts), and before the release (this Close happens before done, and the
+// waiter reads detachDone before it releases the Context); a Close concurrent with
+// another take or Close of the same request is the documented misuse, which -race
+// reports (celeris#1575).
+//
+//go:noinline
+func (c *Context) closeWriters(sw *StreamWriter) {
+	// A load first: the locked store only for a writer that holds nothing yet.
+	if sw.refused.Load() == nil {
+		sw.refused.CompareAndSwap(nil, errClosed)
+	}
+	head := c.streamWriter
+	if head == sw && sw.prev == nil {
+		// The request's only writer (nearly every streamed response): sw is the
+		// chain, nothing to walk and nothing else to refuse.
+		return
+	}
+	c.closeWritersWalk(sw, head)
+}
+
+// closeWritersWalk is the walk of closeWriters for a chain of more than one
+// writer: if sw is in the chain that starts at head, every writer of it is
+// refused (each store a load first, then a CompareAndSwap from nil). For a chain
+// of the one writer sw it does what closeWriters' fast path does (the tests call
+// it on such a chain and compare).
+func (c *Context) closeWritersWalk(sw, head *StreamWriter) {
+	for w := head; w != nil; w = w.prev {
+		if w != sw {
+			continue
+		}
+		for o := head; o != nil; o = o.prev {
+			if o.refused.Load() == nil {
+				o.refused.CompareAndSwap(nil, errClosed)
+			}
+		}
+		return
+	}
+}
+
+// answerEmpty is the native HTTP/1 answer to a response that never began, asked
+// by a Close before any WriteHeader, by the done of a detached request, and by
+// the handler's return for a writer that sent nothing (celeris#1766): the answer
+// the handler-return path gives a handler that sent nothing (HandleStream: status
+// 200 and emptyAnswerHeaders, so the headers middleware set, and for a HEAD the
+// size the handler declared), written by the writer's AnswerEmptyOnClose. It does
+// nothing, and the caller goes on the ordinary way, when:
+//
+//   - the writer is not the native HTTP/1 one (HTTP/2's processor and net/http
+//     answer at the handler's return; they have no EmptyAnswerCloser);
+//   - the response was written before the writer was taken (c.String and the
+//     like: streamTakenOnly is set at the take only when nothing was written yet),
+//     whose own bytes are the whole response and which a Close has nothing to end;
+//   - the response has begun (the adapter's AnswerPending says not).
+//
+// The order of the work is the cost: the interface assertion, a plain load of
+// streamTakenOnly, then the writer's own cheap AnswerPending; only a response
+// that has not begun goes on to read the Context's headers (c.respHeaders, c.method)
+// and build the answer. So the common Close (an SSE or chunked response that
+// began) costs one type assertion, one load and one call that reads two fields,
+// and touches no field of the Context a goroutine could race with (c.detached,
+// c.respHeaders). force is true for the done path, whose connection is closing by
+// definition; a writer on the detached side of its connection says so itself, so
+// the Close path never reads c.detached.
+//
+// The status is recorded (c.statusCode = 200, for the logger and the metrics) only
+// on the handler's own goroutine: a detached request's goroutine does not write
+// Context fields the handler goroutine's middleware reads after Next (the done
+// path records the 200 in the done snapshot instead; a detached Close records
+// nothing, and the field's default is 200). c.written is already true here (the
+// take marks it). Cold.
+//
+//go:noinline
+func (c *Context) answerEmpty(sw *StreamWriter, force bool) (bool, error) {
+	ea, ok := sw.streamer.(stream.EmptyAnswerCloser)
+	if !ok || !c.streamTakenOnly || c.stream == nil {
+		return false, nil
+	}
+	pending, detached := ea.AnswerPending()
+	if !pending {
+		return false, nil
+	}
+	done, err := ea.AnswerEmptyOnClose(c.stream, 200, emptyAnswerHeaders(c, c.method == "HEAD"), force || detached)
+	if done && !force && !detached {
+		c.statusCode = 200
+	}
+	return done, err
+}
+
+// answerOnDone is the done function's part (celeris#1766): a detached native
+// HTTP/1 request whose StreamWriter was taken and never began a response is
+// answered once, with the empty 200 and Connection: close, because nothing else
+// answers it (the handler's return does not, for a detached Context) and its
+// client would wait for ever. It reports whether it answered, for the done
+// snapshot to record the 200. Only for a request that took a StreamWriter
+// (streamTakenOnly): a detached handler that wrote its own bytes without a writer
+// (the WebSocket upgrade) has answered for itself. ch is the channel this done
+// closes: a second done (a misuse that panics at the close) finds it closed and
+// does nothing, and one that comes after the Context was released, and maybe
+// taken by another request, finds another detachDone or a released stream, and
+// does nothing: the answer is never written into a connection that is not this
+// request's.
+//
+//go:noinline
+func (c *Context) answerOnDone(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return false
+	default:
+	}
+	if c.detachDone != ch || c.released() || !c.streamTakenOnly || c.hijacked {
+		return false
+	}
+	sw := c.streamWriter
+	if sw == nil || sw.refused.Load() != nil {
+		return false
+	}
+	done, _ := c.answerEmpty(sw, true)
+	return done
+}
+
+// answerUnbegunWriter is the handler's return for a native HTTP/1 request whose
+// StreamWriter was taken and used only in ways that put nothing on the wire (a
+// Flush): the response has not begun, so it is answered with the empty 200 like a
+// handler that sent nothing, as the writer's own state says (celeris#1766). A
+// response that began is ended as before, one written whole before the take is
+// not answered twice, and a Close that answered or a writer a before-send
+// function refused holds a refusal and is skipped. Cold; HandleStream calls it
+// only for a Context whose writer was taken on an unwritten response.
+//
+//go:noinline
+func (c *Context) answerUnbegunWriter(sw *StreamWriter) {
+	if c.hijacked || sw.refused.Load() != nil {
+		return
+	}
+	_, _ = c.answerEmpty(sw, false)
+}
+
+// chainClosed reports whether a writer in the chain that ends at sw holds
+// errClosed: a Close that returned nil on any writer of the request ends it for
+// the writers taken afterwards.
+func chainClosed(sw *StreamWriter) bool {
+	for ; sw != nil; sw = sw.prev {
+		if sw.refused.Load() == errClosed {
+			return true
+		}
+	}
+	return false
 }
 
 // StreamWriter returns a [StreamWriter] for incremental response writing.
@@ -2811,6 +3062,9 @@ func (sw *StreamWriter) Close() error {
 // net/http ends the response). An explicit Close ends the response whatever was
 // written. A Context that was detached before the handler returned is the
 // goroutine's to end: nothing is sent at the handler's return.
+// On epoll, io_uring and Adaptive over HTTP/1.1, done answers a detached request
+// whose StreamWriter has sent nothing with an empty 200 and Connection: close. A
+// response that was refused, hijacked or already written is left as it is.
 func (c *Context) StreamWriter() *StreamWriter {
 	if keptContextCheck {
 		c.panicIfKept("StreamWriter")
@@ -2824,8 +3078,13 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// A writer whose first use was refused (ctxkit.BeforeSend) is still the
 	// response's writer, and stays refused: asking again hands it back, so
 	// a second writer cannot send what the first was refused.
-	if sw := c.streamWriter; sw != nil && sw.refused.Load() != nil {
-		return sw
+	// (A writer that a Close ended, errClosed, is not handed back: the take gets
+	// a writer of its own, born closed, below, celeris#1766.)
+	head := c.streamWriter
+	if head != nil {
+		if r := head.refused.Load(); r != nil && r != errClosed {
+			return head
+		}
 	}
 	if c.released() {
 		// A Context used after it was released (done() was called, or a
@@ -2850,6 +3109,12 @@ func (c *Context) StreamWriter() *StreamWriter {
 		// against the release's reset, so it cannot see the next use's.
 		var live bool
 		if rw, live = c.stream.UseResponseWriter(c.detachGen); !live {
+			if head != nil && chainClosed(head) {
+				// The request's writers are closed and its use has ended: the take
+				// answers as they do until the request ends (done), then as an ended
+				// request's (celeris#1766). Linked, so that the end reaches it.
+				return closedStreamWriter(c, head)
+			}
 			return endedStreamWriter(c)
 		}
 		gen = c.detachGen
@@ -2858,6 +3123,20 @@ func (c *Context) StreamWriter() *StreamWriter {
 	if !ok {
 		return nil
 	}
+	if head == nil {
+		// The request's first writer: the native HTTP/1 writer forgets the body
+		// count of the response it served before (celeris#1766). Not for a second
+		// take: a bare chunk staged by the first writer stays counted.
+		if ea, ok := s.(stream.EmptyAnswerCloser); ok {
+			ea.ResponseTaken()
+		}
+	}
+	// A response that was written whole before this take (c.String, c.JSON, the
+	// WriteResponse path) is over: the writer is born closed, as one taken after a
+	// Close is (celeris#1766). Read before the take marks the response written;
+	// a second take on a request whose first take found nothing written has
+	// streamTakenOnly set and is not this.
+	wholeBefore := c.written && !c.streamTakenOnly && !c.hijacked
 	if !c.written {
 		// Nothing was written before the writer was taken: an error before
 		// its first use is still answered (reclaimUnusedStreamWriter).
@@ -2869,10 +3148,29 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// as its own (BytesWritten).
 	c.extended = true
 	c.written = true
-	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c, prev: c.streamWriter}
+	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c, prev: head}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
 	}
+	// Born closed: an earlier writer of this request was closed (a Close that
+	// returned nil), the head or one below it (celeris#1766). Stored before the
+	// writer is published; the writer is linked as the new head, so the request's
+	// end reaches it.
+	if wholeBefore || (head != nil && chainClosed(head)) {
+		sw.refused.Store(errClosed)
+	}
+	c.streamWriter = sw
+	return sw
+}
+
+// closedStreamWriter is a writer with no engine, born closed (errClosed), linked
+// as the Context's head: what a take gets when the request's writers are closed
+// and the stream's use has ended (a detached Context between the handler's return
+// and done). Its Write, Flush and Close answer nil, its WriteHeader
+// ErrStreamEnded; the request's end turns it into an ended writer like the rest.
+func closedStreamWriter(c *Context, head *StreamWriter) *StreamWriter {
+	sw := &StreamWriter{ctx: c, prev: head}
+	sw.refused.Store(errClosed)
 	c.streamWriter = sw
 	return sw
 }
@@ -2880,6 +3178,16 @@ func (c *Context) StreamWriter() *StreamWriter {
 // errStreamEnded is the error a writer of an ended request returns. A pointer
 // to the package's variable, so storing it allocates nothing.
 var errStreamEnded = &stream.ErrStreamEnded
+
+// closedEnded is a copy of stream.ErrStreamEnded and errClosed a pointer to it:
+// the refusal a Close that returned nil stores in the writers of its request
+// (celeris#1766). It is a pointer of its own, so that the callers that treat a
+// refusal as an ended request (abortedByUs, Unsent, WaitDrain, abortWrite) and
+// the ones that answer for a closed writer (Write, Flush, Close) tell the two
+// apart by comparing the pointer. WriteHeader returns *r, which is
+// ErrStreamEnded either way.
+var closedEnded = stream.ErrStreamEnded
+var errClosed = &closedEnded
 
 // endedStreamWriter returns a writer whose every call returns
 // stream.ErrStreamEnded and sends nothing.
@@ -2897,7 +3205,23 @@ func endedStreamWriter(c *Context) *StreamWriter {
 // response. A writer a before-send function refused keeps its own error.
 func (c *Context) endStreamWriters() {
 	for sw := c.streamWriter; sw != nil; sw = sw.prev {
-		sw.refused.CompareAndSwap(nil, errStreamEnded)
+		// One load, then one CAS from the value that was read: a writer never
+		// closed (nil) or closed (errClosed) costs a single locked operation,
+		// as main's CAS did. A closed writer (errClosed) answers nil while the
+		// request lasts; once it has ended every call returns ErrStreamEnded,
+		// closed or not (the coordinator's ruling, celeris#1766). Only those
+		// two values are replaced: a before-send refusal keeps its own error.
+		// A failed CAS means another goroutine changed the value (a Close
+		// racing the end of the request): read it again.
+		for {
+			r := sw.refused.Load()
+			if r != nil && r != errClosed {
+				break
+			}
+			if sw.refused.CompareAndSwap(r, errStreamEnded) {
+				break
+			}
+		}
 	}
 }
 
