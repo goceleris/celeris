@@ -2,16 +2,12 @@
 
 package adaptive
 
-// lockPad98 is padding: it does nothing and is never called. The oscillation
-// lock change grows (*controller).evaluate, and every function linked after
-// package adaptive would then start at another address modulo 64, which is how
-// the cost gate compares the request path. With this function the text of the
-// package grows by a multiple of 64 bytes on linux/arm64 (functions start 16
-// bytes apart) and on linux/amd64 (32 bytes apart): evaluate +64 and this
-// function 64 bytes on arm64, evaluate +32 and this function 96 bytes on amd64
-// (function sizes padded to the start alignment). The body is six stores, sized
-// by measurement; if evaluate or this function changes, measure the symbols
-// with `go tool nm -n -size` of a built server and size it again.
+// lockPad98 is never called. It keeps the code after it at the addresses the
+// v1.6.0 cost runs measured.
+//
+// Its body is six stores, sized by measurement: when (*controller).evaluate or
+// this function changes, measure the symbols with `go tool nm -n -size` of a
+// built server and size it again.
 //
 //go:noinline
 func lockPad98() {

@@ -15,8 +15,9 @@ import (
 // server that a high load had earned io_uring for on the slower engine for the
 // rest of the lock (celeris#98, the cy cycling cells of the cost gate). evaluate
 // now lets the UP switch through a lock held on epoll, after the cooldown and
-// the sustain count, and still refuses every switch while io_uring is active,
-// and every switch after an error-rate revert. These tests drive the controller
+// the sustain count, still refuses the load-driven switch back while io_uring is
+// active, lets the error-rate revert through, and refuses the up after an
+// error-rate revert. These tests drive the controller
 // alone on a fake clock, one evaluate per second as the engine's tick does, with
 // the production cooldown (30 s), sustainTicks (2) and thresholds.
 
@@ -208,27 +209,81 @@ func TestLockOnIOUringLowLoadNoDownUntilExpiry98(t *testing.T) {
 	}
 }
 
-// TestLockOnIOUringErrorsNoRevert98: a lock held on io_uring refuses the
-// error-rate safety revert too (as before this change), and the revert fires
-// as soon as the lock has expired.
-func TestLockOnIOUringErrorsNoRevert98(t *testing.T) {
+// TestLockOnIOUringErrorsRevertGoesThrough98: a lock held on io_uring does not
+// hold the error-rate safety revert: it fires on its normal schedule, the first
+// tick after the 30 s cooldown, not when the lock ends. The load-driven switch
+// back stays refused (TestLockOnIOUringLowLoadNoDownUntilExpiry98).
+func TestLockOnIOUringErrorsRevertGoesThrough98(t *testing.T) {
 	c, s := newLockCtrl(engine.Epoll)
 	last := lockWith(c, lockT0, 3, time.Second)
+	if !c.state.locked || c.activeEngine().Type() != engine.IOUring {
+		t.Fatalf("setup: locked=%v active=%v, want locked on io_uring", c.state.locked, c.activeEngine().Type())
+	}
 	lockEnd := c.state.lockUntil
 	setLoad(s, 40, 0.5) // well over errorRevertRate
-	for now := last.Add(10 * time.Second); now.Before(lockEnd); now = now.Add(10 * time.Second) {
-		if c.evaluate(now, false) {
-			t.Fatalf("error revert recommended %v into a lock held on io_uring", now.Sub(last))
-		}
-		if c.state.faultSwitch {
-			t.Fatal("faultSwitch set by a refused revert")
-		}
+	sw, ok := tickUntil(c, last, lockEnd.Add(-time.Second))
+	if !ok {
+		t.Fatal("no error revert inside a lock held on io_uring")
 	}
-	if !c.evaluate(lockEnd, false) {
-		t.Fatal("no error revert once the lock expired")
+	if want := last.Add(c.cooldown); !sw.Equal(want) {
+		t.Fatalf("error revert %v after the last switch, want %v (the cooldown, not the end of the lock)", sw.Sub(last), c.cooldown)
 	}
 	if !c.state.faultSwitch {
 		t.Fatal("the revert is a fault switch")
+	}
+	if !c.state.lastRecommendedFault {
+		t.Fatal("the revert must be marked, so that the up back onto the erring engine is refused")
+	}
+}
+
+// TestUpInsideLockThenErrorsRevertOnSchedule98: an up taken inside a lock held on
+// epoll re-arms the lock with io_uring active (recordSwitch is unchanged). If
+// io_uring then errors, the revert still fires on its normal schedule, 30 s after
+// the up, not when the re-armed lock ends 5 minutes after it; and the lock the
+// revert then sets refuses the up back for its whole duration.
+func TestUpInsideLockThenErrorsRevertOnSchedule98(t *testing.T) {
+	c, s := newLockCtrl(engine.IOUring) // io_uring, epoll, io_uring -> epoll
+	last := lockWith(c, lockT0, 3, time.Second)
+	if !c.state.locked || c.activeEngine().Type() != engine.Epoll {
+		t.Fatalf("setup: locked=%v active=%v, want locked on epoll", c.state.locked, c.activeEngine().Type())
+	}
+	firstEnd := c.state.lockUntil
+
+	setLoad(s, 32, 0)
+	up, ok := tickUntil(c, last, firstEnd.Add(-time.Second))
+	if !ok {
+		t.Fatal("no UP inside the lock under a high load")
+	}
+	c.recordSwitch(up)
+	if c.activeEngine().Type() != engine.IOUring || !c.state.locked {
+		t.Fatalf("after the UP: active=%v locked=%v, want io_uring and locked", c.activeEngine().Type(), c.state.locked)
+	}
+	rearmed := c.state.lockUntil
+	if want := up.Add(5 * time.Minute); !rearmed.Equal(want) {
+		t.Fatalf("lockUntil %v, want UP + 5 min = %v", rearmed, want)
+	}
+
+	// io_uring starts erroring right after the UP: nothing inside the cooldown, then the revert.
+	setLoad(s, 32, 0.5)
+	rev, ok := tickUntil(c, up, rearmed.Add(-time.Second))
+	if !ok {
+		t.Fatalf("no error revert in the %v of the re-armed lock", rearmed.Sub(up))
+	}
+	if want := up.Add(c.cooldown); !rev.Equal(want) {
+		t.Fatalf("error revert %v after the UP, want %v (the cooldown); the re-armed lock ends %v after it", rev.Sub(up), c.cooldown, rearmed.Sub(up))
+	}
+	if !c.state.faultSwitch || !c.state.lastRecommendedFault {
+		t.Fatalf("the revert must be a marked fault switch: faultSwitch=%v lastRecommendedFault=%v", c.state.faultSwitch, c.state.lastRecommendedFault)
+	}
+	c.recordSwitch(rev)
+	if c.activeEngine().Type() != engine.Epoll || !c.state.locked {
+		t.Fatalf("after the revert: active=%v locked=%v, want epoll and locked", c.activeEngine().Type(), c.state.locked)
+	}
+
+	// The lock the revert set holds epoll to its end: a high load with no errors takes no up.
+	setLoad(s, 50, 0)
+	if sw, ok := tickUntil(c, rev, c.state.lockUntil.Add(-time.Second)); ok {
+		t.Fatalf("up recommended %v after the error revert, inside its lock", sw.Sub(rev))
 	}
 }
 

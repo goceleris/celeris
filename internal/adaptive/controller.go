@@ -37,10 +37,9 @@ import (
 //     interval with fewer than minRevertFaults faults reads rate 0, so one
 //     stray accept error does not revert an engine (celeris#886 item 29).
 //
-// The oscillation lock (3 switches in 5 min) refuses down switches for at
-// least 5 min, and up switches too when an error-rate revert set it. Except
-// after an error-rate revert, it does not hold epoll against a load that would
-// switch up outside the lock.
+// The oscillation lock (3 switches in 5 min) refuses load-driven down switches
+// for at least 5 min, and up switches too when an error-rate revert set it. An
+// error-rate revert always goes through.
 //
 // The unit of every threshold below is connections per loop THE ACTIVE
 // SUB-ENGINE STARTED (EngineMetrics.Workers, telemetry.go), not per requested
@@ -213,19 +212,22 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		return false
 	}
 
+	inLock := false // locked with io_uring active: only the error-rate revert may go on
 	if c.state.locked {
 		if now.Before(c.state.lockUntil) {
-			// Locked. On io_uring nothing is recommended: neither the load-driven
-			// switch back nor the error-rate revert, and this returns before
-			// Sample, as it always has. On epoll the only switch evaluate can
-			// recommend is the UP switch, and that one goes on through the
-			// cooldown and evaluateUp below, with the sustain count: the lock
-			// bounds the switches (an up taken here is recorded and re-arms the
-			// lock, so io_uring is then held for lockUntil) and a load that stays
-			// high does not wait out the lock on the slower engine. The one
-			// exception is a lock that follows an error-rate revert: epoll stays
-			// held, as before.
-			if c.activeEngine().Type() == engine.IOUring || c.state.lastRecommendedFault {
+			// Locked. On io_uring the load-driven switch back is refused, below,
+			// after the error-rate revert, which always goes through. On epoll the
+			// only switch evaluate can recommend is the UP switch, and that one
+			// goes on through the cooldown and evaluateUp below, with the sustain
+			// count: a load that stays high does not wait out the lock on the
+			// slower engine. An up taken inside the lock is recorded like any
+			// switch, so it re-arms the lock when it is the third switch within
+			// 5 min. The one exception is a lock that follows an error-rate
+			// revert: epoll stays held, with no up switch back onto the engine
+			// that just erred.
+			if c.activeEngine().Type() == engine.IOUring {
+				inLock = true
+			} else if c.state.lastRecommendedFault {
 				return false
 			}
 		} else {
@@ -281,6 +283,10 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.lastRecommendedFault = true
 			c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
 			return true
+		}
+		if inLock {
+			// The oscillation lock refuses the load-driven switch back.
+			return false
 		}
 	}
 
