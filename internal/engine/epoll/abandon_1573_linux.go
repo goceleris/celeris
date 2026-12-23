@@ -177,9 +177,10 @@ func (l *Loop) abandonedUp() bool {
 //go:noinline
 func (l *Loop) recreateListenSocket() (int, error) {
 	if l.abandonedUp() {
+		l.closePrebound() // a socket PrepareResume left: nothing will listen on it
 		return -1, errAbandonedStart1573
 	}
-	fd, err := createListenSocket(l.cfg.Addr, !l.cfg.DisableDeferAccept)
+	fd, err := l.createResumeListener()
 	if err != nil {
 		return fd, err
 	}

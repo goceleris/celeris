@@ -168,7 +168,13 @@ type Engine struct {
 	// read on the start and shutdown paths only. Declared last, cold, so that no
 	// other field moves.
 	abandonCalled atomic.Bool
-	starting      atomic.Pointer[[]*Worker]
+
+	// closeGate holds the listeners of a paused engine open at the end of the
+	// linger while the engine a switch made active has none (the adaptive
+	// engine sets it at the switch's pause; engine.CloseGate). The workers
+	// reach it through Worker.gate.
+	closeGate engine.CloseGate
+	starting  atomic.Pointer[[]*Worker]
 }
 
 // abandonedHold is the mark Abandon leaves in portHold. It is never a socket
@@ -663,6 +669,10 @@ func (e *Engine) Listen(ctx context.Context) error {
 	// A start that fails drops the failures its workers recorded; the engine
 	// that serves takes them below.
 	defer func() { _ = takePinFailures(workers) }()
+	// Every worker has ended when Listen returns: a socket PrepareResume left
+	// for one that never took it is closed here (and by Abandon, which does not
+	// wait for a worker).
+	defer closeAllPrebound(workers)
 
 	// Wait for all workers to finish ring initialization (done inside run()
 	// after LockOSThread, required by SINGLE_ISSUER).
@@ -792,6 +802,7 @@ func (e *Engine) createWorkers(tier TierStrategy, cpus []int,
 		w.asyncCancelFlags = e.asyncCancelFlags
 		w.multishotRecv = e.multishotRecv
 		w.pause = &e.pause // celeris#662 pause linger
+		w.gate = &e.closeGate
 		w.drainBudget = &e.drainBudget
 		w.shutdownBegun = &e.shutdownBegun
 		w.loopSlot = e.loopWatch.Slot()
@@ -876,6 +887,9 @@ func (e *Engine) Abandon() {
 	if s := e.starting.Load(); s != nil {
 		workers = *s // every worker Listen created, a superset of e.workers
 	}
+	// A socket PrepareResume left is nobody's listener and no Abandon step below
+	// reaches it; it would hold the port's bind.
+	closeAllPrebound(workers)
 	// First: a worker that reaches its shutdown drain from here on ends at
 	// once and serves nothing more (Worker.abandoned, celeris#1573).
 	for _, w := range workers {
@@ -1048,6 +1062,17 @@ func (e *Engine) Metrics() engine.EngineMetrics {
 func (e *Engine) Type() engine.EngineType {
 	return engine.IOUring
 }
+
+// AsyncCancelFlags reports whether the async-cancel probe found the kernel
+// accepting the IORING_ASYNC_CANCEL flags when this engine was built. The
+// answer is read once, in New, and never changes, so this is safe from any
+// goroutine. A kernel that rejects the flags never gets an io_uring engine
+// (New refuses it), so false here means the probe got no answer, or one it
+// does not recognise, on a kernel from 5.19: the hand-off's reap is off for
+// this engine and a connection it holds cannot be handed back to epoll
+// (celeris#657, #681). The adaptive engine reads this to hold the switch back
+// to epoll (item 98).
+func (e *Engine) AsyncCancelFlags() bool { return e.asyncCancelFlags }
 
 // BeginPauseAccept starts pausing accept and returns without waiting
 // (celeris#662). Each worker then, on its own thread, clears

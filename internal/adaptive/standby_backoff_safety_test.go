@@ -12,9 +12,9 @@ import (
 // celeris#656, the backoff's boundary. A failed lazy standby build holds off
 // the LOAD-driven switches, and nothing else. The io_uring error-rate safety
 // revert is the one path this package documents as always active, and on the
-// io_uring-start production path -- New() leaves connSwitchEnabled and
-// loadDownRevert false there -- it is the ONLY switch evaluate can ever
-// recommend. A backoff over it would leave an erroring io_uring serving for as
+// io_uring-start production path -- New() leaves connSwitchEnabled false there,
+// which gates both load-driven switches -- it is the ONLY switch evaluate can
+// ever recommend. A backoff over it would leave an erroring io_uring serving for as
 // long as standbyBuildBackoffMax, and the backoff grows on the very failures
 // an error storm provokes. The sampler must also keep being called on every
 // tick: liveSampler is delta-based against the previous sample, so a tick that
@@ -40,13 +40,13 @@ func (c *countingSampler) Sample(e engine.Engine) TelemetrySnapshot {
 
 // newIOUringActiveController is the io_uring-start production shape: io_uring
 // is the active engine, epoll is the lazy standby, and both load-driven
-// directions are off, as New() configures that path.
+// directions are off, as New() configures that path: connSwitchEnabled false
+// is what gates them, loadDownRevert is on there as everywhere.
 func newIOUringActiveController(t *testing.T, sampler TelemetrySampler) *controller {
 	t.Helper()
 	ctrl := newController(newMockEngine(engine.Epoll), newMockEngine(engine.IOUring), sampler, testLogger())
 	ctrl.state.activeIsPrimary = false
 	ctrl.connSwitchEnabled = false
-	ctrl.loadDownRevert = false
 	return ctrl
 }
 

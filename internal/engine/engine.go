@@ -83,6 +83,22 @@ type AcceptController interface {
 	ResumeAccept() error
 }
 
+// ResumePreparer is implemented by an engine that can make, before a resume,
+// the part of its listeners' re-create that can fail for a reason outside the
+// process (a descriptor limit, a refused bind), so that the caller learns of
+// such a failure before it commits to the engine. The adaptive engine calls
+// PrepareResume before ResumeAccept and before it makes the engine the active
+// one; an engine that does not implement it is resumed as before.
+type ResumePreparer interface {
+	// PrepareResume binds, for each loop that may need one, the socket of its
+	// next listener. It does not listen: nothing is accepted and no connection
+	// is queued on the sockets it makes. On an error it leaves nothing behind
+	// and the engine is as it was.
+	PrepareResume() error
+	// AbortResume closes the sockets PrepareResume made that no loop has taken.
+	AbortResume()
+}
+
 // SwitchFreezer is implemented by the adaptive engine to allow external code
 // (e.g., benchmarks) to temporarily prevent engine switches.
 type SwitchFreezer interface {

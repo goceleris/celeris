@@ -198,6 +198,18 @@ type Context struct {
 	bufferDepth  int
 	buffered     bool
 	bytesWritten int
+	// streamWriter is the latest StreamWriter taken on this request (its prev
+	// chain holds the earlier ones). A plain field, as it always was: the take
+	// and the release write it, and StreamWriter.Close reads it (to refuse the
+	// request's other writers, celeris#1766) from whichever goroutine closes. In
+	// the supported orders those accesses are ordered: the take happens before the
+	// goroutine that uses the writer starts (Detach before the goroutine; or the
+	// goroutine started after the take), that goroutine's Close happens before its
+	// done and before the release (the waiter reads detachDone), and the release
+	// happens after. A take or a Close that runs concurrently with another take or
+	// Close of the same request is the documented misuse (calls on the writers of
+	// one request count as one for the concurrency rule), and -race reports it
+	// (celeris#1575, #1618).
 	streamWriter *StreamWriter
 	// streamTakenOnly: StreamWriter was taken while nothing was written, so
 	// the response is marked written by the take alone. streamUsed: a
@@ -205,7 +217,10 @@ type Context struct {
 	// them). Together they let an error before the first use still be
 	// answered (celeris#835, reclaimUnusedStreamWriter).
 	streamTakenOnly bool
-	streamUsed      atomic.Bool
+	// upgraded is set by UpgradeWebSocket, so that it registers releaseUpgrade
+	// once per request. releaseUpgrade clears it.
+	upgraded   bool
+	streamUsed atomic.Bool
 
 	detached bool
 	// detachGen is the stream's use token (Stream.Gen) when Detach ran, while
@@ -969,6 +984,32 @@ func (c *Context) resetExtended() {
 	c.beforeSend.Store(nil)
 	c.beforeSendChain = nil
 	c.extended = false
+}
+
+// releaseUpgrade is the OnRelease function that UpgradeWebSocket registers. When
+// the request did not call Detach, it clears the WebSocket hooks through the
+// stream's setters (celeris#1775): the error handler, the idle deadline, the
+// detach-close function and the delivery callback. A detached (live) WebSocket
+// and a hijacked connection are not touched.
+func (c *Context) releaseUpgrade() {
+	// First, so that a hook that panics does not leave it set.
+	c.upgraded = false
+	if c.detached || c.hijacked {
+		return
+	}
+	s := c.stream
+	if s.OnWSSetError != nil {
+		s.OnWSSetError(nil)
+	}
+	if s.OnWSSetIdleDeadline != nil {
+		s.OnWSSetIdleDeadline(0)
+	}
+	if s.OnWSDetachClose != nil {
+		s.OnWSDetachClose(nil)
+	}
+	if s.OnWSUpgrade != nil {
+		s.OnWSUpgrade(nil)
+	}
 }
 
 // beforeSendChain runs the functions registered on a Context in registration
