@@ -2542,14 +2542,7 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 // returns.
 func (sw *StreamWriter) Write(data []byte) (int, error) {
 	if r := sw.refused.Load(); r != nil {
-		if r == errClosed {
-			// After a Close that returned nil: sent nowhere, counted, as the
-			// native HTTP/1 writer always did (an io.Writer must not answer
-			// (0, nil) for a non-empty slice).
-			sw.bytesWritten.Add(int64(len(data)))
-			return len(data), nil
-		}
-		return 0, *r
+		return sw.writeRefused(r, data)
 	}
 	if err := sw.markUsed(); err != nil {
 		return 0, err
@@ -2565,6 +2558,21 @@ func (sw *StreamWriter) Write(data []byte) (int, error) {
 	}
 	sw.bytesWritten.Add(int64(len(data)))
 	return len(data), nil
+}
+
+// writeRefused is the refusal arm of Write, out of line so that the open path of
+// Write has the shape it has on main (the nil test falls through).
+//
+//go:noinline
+func (sw *StreamWriter) writeRefused(r *error, data []byte) (int, error) {
+	if r == errClosed {
+		// After a Close that returned nil: sent nowhere, counted, as the
+		// native HTTP/1 writer always did (an io.Writer must not answer
+		// (0, nil) for a non-empty slice).
+		sw.bytesWritten.Add(int64(len(data)))
+		return len(data), nil
+	}
+	return 0, *r
 }
 
 // BytesWritten returns the total bytes written through this StreamWriter.
@@ -2773,10 +2781,7 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 // on HTTP/2 either.
 func (sw *StreamWriter) Flush() error {
 	if r := sw.refused.Load(); r != nil {
-		if r == errClosed {
-			return nil
-		}
-		return *r
+		return refusedAnswer(r)
 	}
 	if err := sw.markUsed(); err != nil {
 		return err
@@ -2788,10 +2793,7 @@ func (sw *StreamWriter) Flush() error {
 // the owning Context so that [Context.BytesWritten] reflects the total.
 func (sw *StreamWriter) Close() error {
 	if r := sw.refused.Load(); r != nil {
-		if r == errClosed {
-			return nil
-		}
-		return *r
+		return refusedAnswer(r)
 	}
 	if err := sw.markUsed(); err != nil {
 		return err
@@ -2814,9 +2816,26 @@ func (sw *StreamWriter) Close() error {
 	}
 	if err == nil {
 		// Only a Close that succeeded ends the response for the calls after it.
-		sw.ctx.closeWriters(sw)
+		if c := sw.ctx; c.streamWriter == sw && sw.prev == nil {
+			// The request's only writer (nearly every streamed response): refused
+			// was nil at the top of this Close, so one CAS, no call, no second load.
+			sw.refused.CompareAndSwap(nil, errClosed)
+		} else {
+			c.closeWriters(sw)
+		}
 	}
 	return err
+}
+
+// refusedAnswer is what Flush and Close answer for a refusal: nil for a closed
+// writer (errClosed), the refusal itself for any other. Out of line (cold).
+//
+//go:noinline
+func refusedAnswer(r *error) error {
+	if r == errClosed {
+		return nil
+	}
+	return *r
 }
 
 // closeWriters is what a Close that returned nil does (celeris#1766): sw, and
