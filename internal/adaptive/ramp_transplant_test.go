@@ -24,9 +24,10 @@ import (
 )
 
 // newRampAdaptive builds an adaptive engine wired for a CONTROLLER-DRIVEN ramp:
-// loadDownRevert ON (so io_uring→epoll revert fires on load-down, the path the
-// reverse transplant exists for), a short eval interval + no cooldown so the
-// controller reacts within the test, and no oscillation lock interference.
+// the production load-down revert (on in New(), so io_uring→epoll fires on
+// load-down, the path the reverse transplant exists for), a short eval interval
+// + no cooldown so the controller reacts within the test, and no oscillation
+// lock interference.
 func newRampAdaptive(t *testing.T, h stream.Handler, cfg resource.Config) (*Engine, string, func()) {
 	t.Helper()
 	if !probe.Probe().IOUringTier.Available() {
@@ -37,13 +38,14 @@ func newRampAdaptive(t *testing.T, h stream.Handler, cfg resource.Config) (*Engi
 	if err != nil {
 		skipOrFailUpswitch662(t, "adaptive.New unsupported here: %v", err)
 	}
-	// Make the controller react fast + drive BOTH directions. loadDownRevert is
-	// forced ON (production=false) so the reverse path fires; connSwitchEnabled is
-	// LEFT AT ITS PRODUCTION VALUE so h2c (which sets it false) genuinely never
-	// switches — exactly what we want to verify for the h2c protocol.
+	// Make the controller react fast + drive BOTH directions. loadDownRevert and
+	// connSwitchEnabled are LEFT AT THEIR PRODUCTION VALUES (loadDownRevert is
+	// on, so the reverse path fires; connSwitchEnabled is false for h2c, which
+	// genuinely never switches, exactly what we want to verify for the h2c
+	// protocol). A test that sets either one is not running the production
+	// policy.
 	e.ctrl.evalInterval = 40 * time.Millisecond
 	e.ctrl.cooldown = 0
-	e.ctrl.loadDownRevert = true
 	if afterNew886 != nil {
 		afterNew886(e)
 	}
@@ -637,14 +639,17 @@ func rampScenario(t *testing.T, h stream.Handler, cfg resource.Config, client fu
 	errs, oks := p.errc.Load(), p.ok.Load()
 	rate := float64(errs) / float64(max(oks, 1))
 	t.Logf("[async=%v] ramp complete: ok=%d err=%d (%.4f%%)", async, oks, errs, rate*100)
-	// BOTH sync and async carry a tiny inherent loss at scale during the io_uring
-	// multishot recv-cancel window (a pre-consumed request can be stranded when the
-	// recv is cancelled mid-transplant). Observed: sync ~0.0002%, async ~0.0007%,
-	// concentrated at the first large promote. Hold it to a tight budget so gross
-	// failure (a real regression) still fails the test, but the known residual does
-	// not. Eliminating it entirely needs the lossless two-phase + epoll async
-	// re-injection that regressed (see git history); not worth it for a gated path.
-	budget := 0.0005 // 0.05% ceiling, ~70× the observed residual
+	// The budget is ZERO: errs counts every client error of the whole ramp (a
+	// failed dial, a failed write, a failed or timed-out read of a response), on
+	// every connection and in both directions, so one error fails the test. The
+	// transplant used to be allowed a tiny loss (0.0002% sync, 0.0007% async, at
+	// the first large promote, from the multishot recv-cancel window); RUN2 of
+	// item 98 measured 0 of 128,000 requests per host at keep-alive, and the
+	// merge condition is that no request on an accepted connection is failed by
+	// a switch in either direction. Note that a dial that a hand-over resets
+	// (the SOFT class of the same item) also counts here, because the pool
+	// ramps in steps of 256 dials while the controller switches.
+	const budget = 0.0
 	if rate > budget {
 		t.Errorf("[async=%v] ramp error rate %.4f%% exceeds %.2f%% budget (%d/%d)", async, rate*100, budget*100, errs, oks)
 	}

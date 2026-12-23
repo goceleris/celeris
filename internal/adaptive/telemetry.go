@@ -140,6 +140,12 @@ func (s *liveSampler) now() time.Time {
 // rates. send_peer_gone stays in ErrorCount and in its own bucket: Metrics()
 // and the published series still show it.
 //
+// It leaves out ErrorListenerRecreate too: a listener that failed to re-create
+// at a resume is the failure of a switch, not of the engine that serves, and a
+// resume of the engine the revert goes to must not be able to call for a second
+// switch. It is counted on its own (Engine.ResumeAborts for an aborted switch,
+// ErrorListenerRecreate for each failed listener) and stays in ErrorCount.
+//
 // Everything else in ErrorCount stays in the rate, an accept that failed with
 // ECONNABORTED (a peer that reset between SYN and accept) among it: both
 // engines count it in AcceptCancelled since celeris#886 (epoll retries it in
@@ -149,7 +155,7 @@ func (s *liveSampler) now() time.Time {
 //
 // What the part is divided by is faultRate's business (celeris#886 item 9).
 func revertErrors(m engine.EngineMetrics) uint64 {
-	return satSub(m.ErrorCount, m.ErrorSendPeerGone)
+	return satSub(satSub(m.ErrorCount, m.ErrorSendPeerGone), m.ErrorListenerRecreate)
 }
 
 // satSub is a-b, or 0 when b > a. The counters it is used on only grow, so

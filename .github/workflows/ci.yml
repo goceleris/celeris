@@ -162,33 +162,33 @@ jobs:
         run: .github/scripts/tool-pins-check-test.sh
 
       - name: Lint root module
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.14
       - name: Lint middleware/compress
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.14
           working-directory: middleware/compress
       - name: Lint middleware/metrics
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.14
           working-directory: middleware/metrics
       - name: Lint middleware/otel
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.14
           working-directory: middleware/otel
       - name: Lint middleware/protobuf
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.14
           working-directory: middleware/protobuf
       # The tools module holds apidump's source (the api/ check above);
       # golangci-lint finds the root .golangci.yml from there.
       - name: Lint .github/tools
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.14
           working-directory: .github/tools
@@ -407,19 +407,17 @@ jobs:
           #     their inline cells need three io_uring workers and the runner's 8 MiB
           #     funds one; the step "celeris#1573 late writes with io_uring's workers"
           #     below runs them with memlock raised and forbids the skip.
+          #   * TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener
+          #     (internal/capweight): it copies SYNs through a raw socket and skips
+          #     ("PREMISE: no raw socket (CAP_NET_RAW)") where the user has no CAP_NET_RAW,
+          #     which is this runner's user; the step "capacity weighting, every engine"
+          #     below runs it as root, counts it and forbids the skip.
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          #   * the io_uring and adaptive cells of the h2c Close tests of middleware/sse
-          #     (celeris#1759, TestH2C...1759/io_uring and /adaptive): they exist only where the
-          #     probe finds io_uring at tier high with provided buffers; a runner without them
-          #     (the hosted runner has multishot_recv=false, provided_buffers=false) skips each
-          #     with its tier and kernel, and the cells run for real on the bare-metal cluster
-          #     (a dispatch of middleware/sse/internal/h2cclose1759test and middleware/sse with -race,
-          #     read by hand before the merge).
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestH2C[A-Za-z]+1759/(io_uring|adaptive)'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -548,13 +546,13 @@ jobs:
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
           CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
-          # The two TestCapWeightIOUring tests need one worker per CPU that is not little
+          # The TestCapWeightIOUring tests need one worker per CPU that is not little
           # and skip when the runner's memlock does not fund them; the step "capacity
           # weighting, every engine" runs them with memlock raised and forbids the skip.
-          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
+          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestCapWeightIOUringPausedWorkersWeighZeroAndResumeBeforeTheDeadline|TestCapWeightIOUringCancelDuringTheLingerLeavesNothing98|TestCapWeightIOUringShutdownDuringTheLingerLeavesNothing98|TestCapWeightIOUringWorkerExitWhileWeightZero98|TestCapWeightIOUringLingerDeadlineClosesAndTheResumeRecreates98|TestCapWeightIOUringFailedRecreateLeavesNoMemberAndRecovers98|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
           required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
           # Two tests skip by design on a host that cannot make the condition they test, and no
-          # other step enforces them (they are not in the thirteen above):
+          # other step enforces them (they are not in the nineteen above):
           #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
           #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
           #     rings fit at that soft limit. All five jobs observed on the runner kernel
@@ -580,7 +578,7 @@ jobs:
           echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
           if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
             grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
-            echo "expected no SKIP line other than the thirteen that other steps enforce and the two host-dependent ones named above (listed above if any),"
+            echo "expected no SKIP line other than the nineteen that other steps enforce and the two host-dependent ones named above (listed above if any),"
             echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
             echo "removed or failed?"
             exit 1
@@ -837,7 +835,13 @@ jobs:
       # exit, an adaptive switch both ways) the tests check that the model's index i is
       # the listener the kernel picks (the mapping test) and that connections are
       # shared by weight. The io_uring tests skip in the package step above at the
-      # runner's memlock (its allow-list names them).
+      # runner's memlock (its allow-list names them). One test of internal/capweight,
+      # TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener,
+      # copies SYNs through a raw socket and needs CAP_NET_RAW, which the runner's user
+      # has not (it skips in the root step, whose allow-list names it). It is run here as
+      # root (sudo, as for the memlock), alone, from its own test binary, and its output
+      # is appended to the log the tally reads: it is counted, and a skip of it fails
+      # the step like any other.
       - name: capacity weighting, every engine (memlock raised, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash
@@ -849,8 +853,11 @@ jobs:
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
           pkgs="./internal/capweight/ ./internal/engine/epoll/ ./internal/engine/iouring/ ./internal/adaptive/"
+          steer='^TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener$'
           # shellcheck disable=SC2086  # word-splitting is intentional: one package per arg
-          go test -race -count=1 -timeout=600s -v -run '^TestCapWeight' $pkgs 2>&1 | tee /tmp/capweight.log
+          go test -race -count=1 -timeout=600s -v -run '^TestCapWeight' -skip "$steer" $pkgs 2>&1 | tee /tmp/capweight.log
+          go test -race -c -o /tmp/capweight-steer.test ./internal/capweight/
+          sudo /tmp/capweight-steer.test -test.v -test.count=1 -test.timeout=120s -test.run "$steer" 2>&1 | tee -a /tmp/capweight.log
           # shellcheck disable=SC2086
           want=$(go test -list '^TestCapWeight' $pkgs | grep -cE '^Test')
           passed=$(grep -cE '^--- PASS: TestCapWeight[A-Za-z0-9_]* \(' /tmp/capweight.log || true)
@@ -1675,7 +1682,7 @@ jobs:
             # celeris#1598: not an allocation guard. The kept-Context wire test is
             # built without -race only (context_gap_1598_linux_norace_test.go says
             # why), so it runs here, where a skip fails the step.
-            '. TestKeptContextGapCallLeavesTheNextRequestExact1598'
+            '. TestKeptContextGapCallLeavesTheNextRequestExact1598|TestGapLingerWaitsForRelease1598'
           )
           # Discovery: the list above is fixed, so a new `//go:build !race` test file in a
           # package that is not listed, or a Test function in a listed package's
@@ -1729,9 +1736,9 @@ jobs:
           done
           skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/allocguard.log)
           faillines=$(grep -cE '^[[:space:]]*--- FAIL' /tmp/allocguard.log || true)
-          echo "alloc guards: top-level PASS $total (want 19), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
-          if [ "$total" -ne 19 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
-            echo "expected the 19 tests of 12 packages to run and PASS with no SKIP or FAIL line --"
+          echo "alloc guards: top-level PASS $total (want 20), packages with a wrong tally $bad, SKIP lines $skipped, FAIL lines $faillines, go test runs failed $failed (want 0)"
+          if [ "$total" -ne 20 ] || [ "$bad" -ne 0 ] || [ "$skipped" -ne 0 ] || [ "$faillines" -ne 0 ] || [ "$failed" -ne 0 ]; then
+            echo "expected the 20 tests of 12 packages to run and PASS with no SKIP or FAIL line --"
             echo "was one renamed or removed, did one skip (alloc counts are skipped under -race, coverage and -short), or did one fail?"
             exit 1
           fi

@@ -576,7 +576,8 @@ func (m *Manager) sendOrBufferLocked(s *Stream, data []byte, send OutboundSend) 
 // END_STREAM never reaches the connection ahead of DATA written before it.
 // It is refused, sending and marking nothing, when gen is no longer s's use
 // or the stream was reset (RFC 9113 §5.1: no frame follows a RST_STREAM),
-// as StreamWrite is.
+// as StreamWrite is. On a stream that is not a streamed response (no HEADERS
+// yet, or a response written whole) it sends nothing and marks nothing.
 func (m *Manager) EndOutbound(s *Stream, gen uint64, send OutboundSend) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -585,6 +586,18 @@ func (m *Manager) EndOutbound(s *Stream, gen uint64, send OutboundSend) error {
 	}
 	if s.manager != m {
 		return ErrStreamEnded
+	}
+	// Not a streamed response: nothing is sent and nothing is marked (celeris#1766).
+	// Either no HEADERS went out (WriteHeader was never called: no END_STREAM
+	// before a head, and the processor answers the stream at the handler's return
+	// with the empty 200 it sends for a handler that sent nothing,
+	// Processor.executeHandlerInline and executeHandlerPooled), or the response
+	// was written whole (WriteResponse: its own END_STREAM is out, and a second
+	// one would be a DATA frame after the end). flagStreamed is set with the
+	// headers of a StreamWriter's response (NoteStreamHeader), under the stream's
+	// lock for reading, as the check is under it for writing.
+	if s.flags.Load()&flagStreamed == 0 {
+		return nil
 	}
 	s.flags.Or(flagRespEnded)
 	if s.OutboundBuffer != nil && s.OutboundBuffer.Len() > 0 {

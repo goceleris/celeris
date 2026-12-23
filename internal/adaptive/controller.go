@@ -37,8 +37,9 @@ import (
 //     interval with fewer than minRevertFaults faults reads rate 0, so one
 //     stray accept error does not revert an engine (celeris#886 item 29).
 //
-// The oscillation lock (3 switches in 5 min → 5 min lock) and the post-switch
-// cooldown bound any residual thrash and hold io_uring after the fast snap.
+// The oscillation lock (3 switches in 5 min) refuses load-driven down switches
+// for at least 5 min, and up switches too when an error-rate revert set it. An
+// error-rate revert always goes through.
 //
 // The unit of every threshold below is connections per loop THE ACTIVE
 // SUB-ENGINE STARTED (EngineMetrics.Workers, telemetry.go), not per requested
@@ -52,8 +53,10 @@ import (
 // (io_uring ahead from about 384 connections, "~24 per worker", commit 72d947c4),
 // which cannot tell a per-loop crossover from a total-connections one. Per loop
 // is the reading kept, and TestControllerSwitchPointFollowsTheStartedLoops886
-// pins the switch points. The load-driven down-revert (12) is off in production
-// (loadDownRevert), so only the two up thresholds matter there.
+// pins the switch points. The load-driven switch back (12 per loop) is on in
+// production on the epoll-start path (loadDownRevert and connSwitchEnabled),
+// so on a host of 8 loops it fires under 96 connections and on one of 16 loops
+// under 192, counted over the ACTIVE sub-engine only (see evaluate).
 
 type controllerState struct {
 	activeIsPrimary bool
@@ -86,7 +89,37 @@ type controllerState struct {
 	// io_uring error-rate safety revert, which evaluate decides above them.
 	buildFailures int
 	buildRetryAt  time.Time
+
+	// resumeFailures counts consecutive switches aborted because the incoming
+	// engine could not prepare its listeners (Engine.abortResume), and
+	// resumeRetryAt is when evaluate may recommend a switch again after the last
+	// of them: a fixed resumeBackoff, which holds off the io_uring error-rate
+	// revert too, since the revert is the switch that resumes epoll and the
+	// condition that made it fail has not changed. Like the build backoff it
+	// touches neither lastSwitch nor switchTimes.
+	resumeFailures int
+	resumeRetryAt  time.Time
+
+	// cancelBlockLogged: the Warn that the switch back is held for want of an
+	// async-cancel answer has been written (once per controller).
+	cancelBlockLogged bool
+
+	// lastRecommendedFault says the last switch evaluate RECOMMENDED was the
+	// error-rate safety revert (true) and not a load-driven switch (false). It is
+	// written only by evaluate, where it recommends a switch, and cleared when
+	// the oscillation lock expires; the one reader is the lock check in evaluate:
+	// a lock that follows an error revert holds epoll too (no up switch back onto
+	// the engine that just erred), while a lock that follows a load-driven switch
+	// lets an up switch through. Last field, in the padding after the bool above,
+	// so no other field of the struct moves.
+	lastRecommendedFault bool
 }
+
+// resumeBackoff is how long evaluate recommends no switch after one was aborted
+// because the incoming engine could not prepare its listeners. Fixed, not
+// growing: an engine that is erroring is retried every resumeBackoff at the
+// latest (never every tick, never stopped for good).
+const resumeBackoff = 30 * time.Second
 
 // A failed lazy standby build backs off for standbyBuildBackoffBase, doubling
 // with each consecutive failure up to standbyBuildBackoffMax (celeris#656).
@@ -113,22 +146,28 @@ type controller struct {
 	errorRevertRate   float64 // io_uring fault rate (see revertErrors) above which we revert to epoll
 	sustainTicks      int     // consecutive ticks required for a normal switch
 
-	// connSwitchEnabled gates the conns-per-worker UP switch (epoll→io_uring).
+	// connSwitchEnabled gates the two LOAD-driven switches, the conns-per-worker
+	// UP switch (epoll→io_uring) and, with loadDownRevert, the switch back.
 	// Production sets it true ONLY on the epoll-start path with io_uring viable
 	// and a non-h2c protocol: there, a sustained high-concurrency ramp should
 	// promote NEW connections to io_uring (it wins ≥~24 conns/worker for h1
-	// small payloads). It is false when io_uring is the start engine (nothing
-	// better to switch up to), when io_uring is unviable, or for h2c. The
-	// always-on error-revert below is independent of this flag. The engine sets
-	// it directly from the profile in New().
+	// small payloads), and a sustained fall of the load sends new connections
+	// back to epoll. It is false when io_uring is the start engine (nothing
+	// better to switch up to, and so no switch back to undo), when io_uring is
+	// unviable, or for h2c. The always-on error-revert below is independent of
+	// this flag. The engine sets it directly from the profile in New().
 	connSwitchEnabled bool
 
-	// loadDownRevert gates the LOAD-driven io_uring→epoll revert (evaluateDown).
-	// It is OFF in production: because pinned conns never migrate, reverting on
-	// a load dip strands established io_uring keep-alives and routes new conns
-	// back to epoll mid-ramp — pure harm. The always-on error-revert is
-	// independent of this flag. Defaults true in newController so the
-	// conns-per-worker unit tests exercise evaluateDown; New() sets it false.
+	// loadDownRevert gates the LOAD-driven io_uring→epoll switch back
+	// (evaluateDown). It is ON in production, within connSwitchEnabled's scope.
+	// The switch is accept-only: it moves where NEW connections land, and the
+	// connections the paused engine holds stay on it and keep being served
+	// (HTTP/2, h2c, WebSocket, SSE and other detached connections, and driver
+	// FDs, which freeze the controller instead, see evaluate). The always-on
+	// error-revert is independent of this flag. The switch back is also held
+	// while the active io_uring engine got no async-cancel answer
+	// (asyncCancelBlocksSwitchBack). newController defaults it true and New()
+	// leaves it so.
 	loadDownRevert bool
 
 	logger *slog.Logger
@@ -153,7 +192,7 @@ func newController(primary, secondary engine.Engine, sampler TelemetrySampler, l
 		sustainTicks:      2,
 		// Both default ON so the conns-per-worker unit tests exercise the policy;
 		// the production New() path sets connSwitchEnabled from the kernel/feature
-		// profile and loadDownRevert=false (pinning makes load-revert harmful).
+		// profile and leaves loadDownRevert on.
 		connSwitchEnabled: true,
 		loadDownRevert:    true,
 		logger:            logger,
@@ -173,18 +212,46 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		return false
 	}
 
-	if c.state.locked && now.Before(c.state.lockUntil) {
-		return false
-	}
-	if c.state.locked && !now.Before(c.state.lockUntil) {
-		c.state.locked = false
-		c.logger.Info("oscillation lock expired")
+	inLock := false // locked with io_uring active: only the error-rate revert may go on
+	if c.state.locked {
+		if now.Before(c.state.lockUntil) {
+			// Locked. On io_uring the load-driven switch back is refused, below,
+			// after the error-rate revert, which always goes through. On epoll the
+			// only switch evaluate can recommend is the UP switch, and that one
+			// goes on through the cooldown and evaluateUp below, with the sustain
+			// count: a load that stays high does not wait out the lock on the
+			// slower engine. An up taken inside the lock is recorded like any
+			// switch, so it re-arms the lock when it is the third switch within
+			// 5 min. The one exception is a lock that follows an error-rate
+			// revert: epoll stays held, with no up switch back onto the engine
+			// that just erred.
+			if c.activeEngine().Type() == engine.IOUring {
+				inLock = true
+			} else if c.state.lastRecommendedFault {
+				return false
+			}
+		} else {
+			c.state.locked = false
+			c.state.lastRecommendedFault = false
+			if lockPad98Keep == nil { // never true: only keeps lockPad98 in the binary (lockpad_98_linux.go)
+				lockPad98()
+			}
+			c.logger.Info("oscillation lock expired")
+		}
 	}
 
 	if !c.state.lastSwitch.IsZero() && now.Sub(c.state.lastSwitch) < c.cooldown {
 		return false
 	}
 
+	// The connections counted are the ACTIVE engine's, per loop it started
+	// (ConnsPerWorker). Connections a paused engine still holds (keep-alives that
+	// stayed on it, HTTP/2, h2c, WebSocket, SSE and other detached connections)
+	// are not counted and never hold the switch back: it moves where new
+	// connections land, not the ones that exist. A price is known and
+	// unmeasured: keep-alives still on the standby when the up switch lands are
+	// not in the count either.
+	//
 	// Sample on EVERY tick that gets this far, before any of the celeris#656
 	// backoff below can return: liveSampler is delta-based against the previous
 	// sample (telemetry.go), so a tick that skips it widens the next tick's
@@ -198,17 +265,28 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		// AND of the standby-build backoff below: if io_uring starts erroring on
 		// this deployment, fall back to epoll. It is decided here, above the
 		// backoff, because on the io_uring-start path (New sets connSwitchEnabled
-		// and loadDownRevert false there) it is the ONLY switch evaluate can ever
-		// recommend: a backoff over it would leave an erroring engine serving for
-		// as long as standbyBuildBackoffMax. A revert whose epoll standby build
+		// false there, which gates both load-driven switches) it is the ONLY
+		// switch evaluate can ever recommend: a backoff over it would leave an
+		// erroring engine serving for as long as standbyBuildBackoffMax. A
+		// revert whose epoll standby build
 		// keeps failing therefore keeps retrying — the failed build is bounded
 		// work that leaves nothing behind, and there is no other way back.
 		if snap.ErrorRate > c.errorRevertRate {
+			if now.Before(c.state.resumeRetryAt) {
+				// The last switch was aborted: the incoming engine could not
+				// listen. Held for resumeBackoff, then tried again.
+				return false
+			}
 			c.state.downTicks = 0
 			c.state.upTicks = 0
 			c.state.faultSwitch = true
+			c.state.lastRecommendedFault = true
 			c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
 			return true
+		}
+		if inLock {
+			// The oscillation lock refuses the load-driven switch back.
+			return false
 		}
 	}
 
@@ -216,24 +294,40 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	// build backs off. The load that asked for the build has not changed, so
 	// without this the controller recommends the same failing build on the very
 	// next tick.
-	if now.Before(c.state.buildRetryAt) {
+	if now.Before(c.state.buildRetryAt) || now.Before(c.state.resumeRetryAt) {
 		return false
 	}
 
 	if active.Type() == engine.IOUring {
 		if !c.connSwitchEnabled || !c.loadDownRevert {
-			// Load-driven down-revert is disabled in production: pinned conns
-			// never migrate, so reverting only strands io_uring keep-alives and
-			// routes new conns to epoll mid-ramp. Only the error-revert above moves us.
+			// The load-driven switch back is off where connSwitchEnabled is
+			// (the io_uring-start path, an unviable io_uring, h2c). Only the
+			// error-revert above moves us there.
 			return false
 		}
-		return c.evaluateDown(snap, cpw)
+		if c.asyncCancelBlocksSwitchBack(active) {
+			// The active io_uring engine got no async-cancel answer, so it
+			// cannot hand a connection back to epoll: the switch back is not
+			// recommended. The error-revert above is not held by this.
+			c.state.downTicks = 0
+			c.state.upTicks = 0
+			return false
+		}
+		if c.evaluateDown(snap, cpw) {
+			c.state.lastRecommendedFault = false
+			return true
+		}
+		return false
 	}
 	// epoll active.
 	if !c.connSwitchEnabled {
 		return false
 	}
-	return c.evaluateUp(snap, cpw)
+	if c.evaluateUp(snap, cpw) {
+		c.state.lastRecommendedFault = false
+		return true
+	}
+	return false
 }
 
 // evaluateUp runs while epoll is active and considers a switch UP to io_uring.
@@ -264,17 +358,42 @@ func (c *controller) evaluateUp(snap TelemetrySnapshot, cpw float64) bool {
 	return false
 }
 
-// evaluateDown runs while io_uring is active and considers a revert to epoll.
-func (c *controller) evaluateDown(snap TelemetrySnapshot, cpw float64) bool {
-	// Safety revert: an error storm on io_uring beats any load consideration.
-	if snap.ErrorRate > c.errorRevertRate {
-		c.state.downTicks = 0
-		c.state.upTicks = 0
-		c.state.faultSwitch = true
-		c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
-		return true
-	}
+// asyncCancelAnswerer is what an io_uring sub-engine says about the kernel's
+// answer to the async-cancel probe (iouring.Engine.AsyncCancelFlags). An engine
+// that does not have it (epoll, a unit test's mock) is not held.
+type asyncCancelAnswerer interface{ AsyncCancelFlags() bool }
 
+// switchBackBlockedByNoCancel reports whether eng is an io_uring engine that
+// has no async-cancel answer. Without the flags its hand-off cannot reap an
+// armed recv, so a connection it holds stays on it, and the switch back to
+// epoll would leave idle keep-alives pinned to a paused engine for good. A
+// kernel that rejects the flags never gets an io_uring engine; the case this
+// holds is a 5.19+ kernel whose probe got no answer.
+func switchBackBlockedByNoCancel(eng engine.Engine) bool {
+	if eng == nil || eng.Type() != engine.IOUring {
+		return false
+	}
+	a, ok := eng.(asyncCancelAnswerer)
+	return ok && !a.AsyncCancelFlags()
+}
+
+// asyncCancelBlocksSwitchBack is switchBackBlockedByNoCancel for evaluate, which
+// says so once per controller in the log, not on every tick.
+func (c *controller) asyncCancelBlocksSwitchBack(active engine.Engine) bool {
+	if !switchBackBlockedByNoCancel(active) {
+		return false
+	}
+	if !c.state.cancelBlockLogged {
+		c.state.cancelBlockLogged = true
+		c.logger.Warn("not switching back to epoll: the io_uring engine has no async-cancel answer, so it cannot hand its connections back")
+	}
+	return true
+}
+
+// evaluateDown runs while io_uring is active and considers a revert to epoll
+// for load. The error-rate safety revert is decided in evaluate, above every
+// load check, so it is not repeated here.
+func (c *controller) evaluateDown(snap TelemetrySnapshot, cpw float64) bool {
 	if cpw < c.downThreshold {
 		c.state.downTicks++
 		if c.state.downTicks >= c.sustainTicks {
@@ -369,6 +488,25 @@ func (c *controller) recordStandbyBuildFailure(now time.Time) time.Duration {
 	c.state.upTicks = 0
 	c.state.downTicks = 0
 	return backoff
+}
+
+// recordResumeFailure updates controller state after a switch was aborted
+// because the incoming engine could not prepare its listeners, and returns how
+// long evaluate recommends no switch. Nothing switched, so activeIsPrimary, the
+// cooldown and the oscillation lock do not move. The sustain count restarts, so
+// a sustained ramp must be seen again after the backoff.
+func (c *controller) recordResumeFailure(now time.Time) time.Duration {
+	c.state.resumeFailures++
+	c.state.resumeRetryAt = now.Add(resumeBackoff)
+	c.state.upTicks = 0
+	c.state.downTicks = 0
+	return resumeBackoff
+}
+
+// recordResumeOK clears the count of aborted switches once an incoming engine
+// has prepared its listeners.
+func (c *controller) recordResumeOK() {
+	c.state.resumeFailures = 0
 }
 
 // recordStandbyBuilt clears the build backoff once a lazy standby has started.
