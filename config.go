@@ -1239,16 +1239,20 @@ type Config struct {
 	// connections are not refused across that restart; a request already on
 	// its way on a kept-alive connection when the old process closes it gets
 	// no answer and must be sent again, as with any HTTP/1.1 server
-	// (celeris#1591; see [Server.Shutdown]). On the native engines only the
-	// process that joins needs the option: their listeners always have
-	// SO_REUSEPORT. On the standard engine every process on the address must
-	// set it: its listener has SO_REUSEPORT only with the option. A restart
-	// that hands the socket over through [InheritListener] and
-	// [Server.StartWithListener] (the standard engine's recipe) needs no
-	// ReusePort for its first start. The group is a SO_REUSEPORT group, so it
-	// forms only among listeners of one user that set SO_REUSEPORT; when the
-	// listener on the address does not (net.Listen's, std without the
-	// option) the start fails and the error says the option cannot help.
+	// (celeris#1591; see [Server.Shutdown]). When a listener of the shared
+	// port closes, at a restart or when Adaptive switches engines, the kernel
+	// can reset a connection that still waits on it. On Linux 5.14 or later,
+	// net.ipv4.tcp_migrate_req=1 lets the kernel move it to another listener
+	// instead. On the native engines only the process that joins needs the
+	// option: their listeners always have SO_REUSEPORT. On the standard engine
+	// every process on the address must set it: its listener has SO_REUSEPORT
+	// only with the option. A restart that hands the socket over through
+	// [InheritListener] and [Server.StartWithListener] (the standard engine's
+	// recipe) needs no ReusePort for its first start. The group is a
+	// SO_REUSEPORT group, so it forms only among listeners of one user that
+	// set SO_REUSEPORT; when the listener on the address does not
+	// (net.Listen's, std without the option) the start fails and the error
+	// says the option cannot help.
 	//
 	// The check is made at start: two servers started within milliseconds of
 	// each other in different processes can both pass it (within one process
