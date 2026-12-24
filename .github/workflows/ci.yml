@@ -3067,6 +3067,11 @@ jobs:
   # on every engine, and for the reason it exists: a reset that cut the response,
   # or answered the client's later bytes (a FAIL for another reason, a timeout or
   # a build error, proves nothing).
+  # celeris#1796: the job also runs the TestH2Shutdown*1796 tests (HTTP/2 conns
+  # go through the same linger at shutdown). In the control,
+  # TestH2ShutdownKeepsSendingDelivered1796 must fail on every engine, and
+  # TestH2ShutdownDeliversWhole1796 on epoll and adaptive: on io_uring it loses
+  # bytes without the linger only now and then, so it is not required there.
   linger-close:
     name: Lingering close and its control (./test/server, celeris#1695, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -3088,13 +3093,13 @@ jobs:
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
-          go test -race -count=1 -timeout=900s -v -run '^(TestLinger[A-Za-z]*1695|TestHandlerConnectionCloseEndsHTTP1H1c1695)$' ./test/server/ > linger.log 2>&1 || true
+          go test -race -count=1 -timeout=900s -v -run '^(TestLinger[A-Za-z]*1695|TestHandlerConnectionCloseEndsHTTP1H1c1695|TestH2Shutdown[A-Za-z]*1796)$' ./test/server/ > linger.log 2>&1 || true
           grep -E '^(--- |    --- |ok|FAIL|PASS)' linger.log | head -400 || true
-          tests=$(grep -cE '^--- PASS: Test(Linger[A-Za-z]*|HandlerConnectionCloseEndsHTTP1H1c)1695 ' linger.log || true)
+          tests=$(grep -cE '^--- PASS: Test((Linger[A-Za-z]*|HandlerConnectionCloseEndsHTTP1H1c)1695|H2Shutdown[A-Za-z]*1796) ' linger.log || true)
           failed=$(grep -cE '^[[:space:]]*--- FAIL' linger.log || true)
           skipped=$(grep -cE '^[[:space:]]*--- SKIP' linger.log || true)
-          echo "celeris#1695 wire tests: PASS $tests (want 11), FAIL lines $failed (want 0), SKIP lines $skipped (want 0)"
-          if [ "$tests" -ne 11 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+          echo "celeris#1695 and #1796 wire tests: PASS $tests (want 16), FAIL lines $failed (want 0), SKIP lines $skipped (want 0)"
+          if [ "$tests" -ne 16 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
             grep -E -B12 '^[[:space:]]*--- (FAIL|SKIP)' linger.log | head -300 || true
             exit 1
           fi
@@ -3122,8 +3127,8 @@ jobs:
         run: |
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
-          repros=(TestLingerServerCloseLargeBody1695 TestLingerServerCloseSmallBody1695 TestLingerShutdownMidDownload1695 TestLingerByteBoundWaitsForDelivery1695 TestLingerErrorAnswers1695)
-          run=$(IFS='|'; echo "${repros[*]}")
+          repros=(TestLingerServerCloseLargeBody1695 TestLingerServerCloseSmallBody1695 TestLingerShutdownMidDownload1695 TestLingerByteBoundWaitsForDelivery1695 TestLingerErrorAnswers1695 TestH2ShutdownKeepsSendingDelivered1796)
+          run=$(IFS='|'; echo "${repros[*]}|TestH2ShutdownDeliversWhole1796")
           # No -v: a failing test's messages follow its FAIL line, indented under it.
           if go test -tags celeris_nolinger -count=1 -timeout=600s -run "^(${run})\$" ./test/server/ > control.log 2>&1; then
             echo "the repro tests passed with the linger switched off: they do not see the truncation"
@@ -3141,15 +3146,21 @@ jobs:
           END { print (!seen ? "missing" : (found ? "ok" : "noreason")) }
           AWK
           bad=0
+          cells=()
           for t in "${repros[@]}"; do
             for e in epoll io_uring adaptive; do
-              # A cut only: a body or stream ended by a reset, or short of its
-              # length by an early end (unexpected EOF). A timeout, or a clean
-              # end, is no reason.
-              got=$(awk -v name="$t/$e" -v reason='(body bytes, then|stream ended with) .*(connection reset|broken pipe|unexpected EOF)|answered with a reset' -f check.awk control.log)
-              echo "control: $t/$e: $got"
-              if [ "$got" != ok ]; then bad=1; fi
+              cells+=("$t/$e")
             done
+          done
+          cells+=(TestH2ShutdownDeliversWhole1796/epoll TestH2ShutdownDeliversWhole1796/adaptive)
+          for c in "${cells[@]}"; do
+            # A cut only: a body or stream ended by a reset, or short of its
+            # length by an early end (unexpected EOF; x/net reports a reset
+            # after a GOAWAY as "server sent GOAWAY and closed the
+            # connection"). A timeout, or a clean end, is no reason.
+            got=$(awk -v name="$c" -v reason='(body bytes, then|stream ended with) .*(connection reset|broken pipe|unexpected EOF|GOAWAY and closed the connection)|answered with a reset' -f check.awk control.log)
+            echo "control: $c: $got"
+            if [ "$got" != ok ]; then bad=1; fi
           done
           exit $bad
 
