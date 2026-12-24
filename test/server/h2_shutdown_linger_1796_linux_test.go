@@ -47,10 +47,25 @@ const (
 	h2Window1796 = 16 << 20
 )
 
-var h2Engines1796 = []struct {
+// At the io_uring base tier only io_uring is run: epoll does not use io_uring's
+// tiers, and its cells, with adaptive's, run at the full tier in the unit and
+// linger-close jobs. The base-tier job's test/server half has little time to
+// spare under its per-binary limit.
+var h2Engines1796 = h2EnginesForTier1796()
+
+func h2EnginesForTier1796() []struct {
 	name string
 	eng  celeris.EngineType
-}{{"epoll", celeris.Epoll}, {"io_uring", celeris.IOUring}, {"adaptive", celeris.Adaptive}}
+} {
+	all := []struct {
+		name string
+		eng  celeris.EngineType
+	}{{"epoll", celeris.Epoll}, {"io_uring", celeris.IOUring}, {"adaptive", celeris.Adaptive}}
+	if os.Getenv("CELERIS_MAX_IOURING_TIER") == "base" {
+		return all[1:2]
+	}
+	return all
+}
 
 func h2Pattern1796(n int) []byte {
 	b := make([]byte, n)
