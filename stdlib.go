@@ -34,10 +34,11 @@ const maxToHandlerBodySize = maxBodySize
 // or decode error with 400, [ErrEmptyBody] with 400, anything else with 500,
 // with the response headers the handler set before returning it. There is no
 // Server here, so no custom error handler ([Server.OnError]) runs. A panic
-// is answered 500 if the response has not begun. On a detached Context, or
-// after a Close, the client gets an empty 200 instead. An error or a panic
-// aborts a streamed response that has begun and was not closed. The written
-// bytes are sent, then ToHandler panics with [http.ErrAbortHandler], as
+// before the response has begun is answered 500, and so is an error or a
+// panic after only an interim (1xx) head. On a detached Context, or after a
+// Close, the client gets an empty 200 instead if nothing was sent. An error or
+// a panic aborts a streamed response that has begun and was not closed. The
+// written bytes are sent, then ToHandler panics with [http.ErrAbortHandler], as
 // [net/http/httputil.ReverseProxy] does. A handler above that recovers must
 // panic with that value again, or the client can take the response for
 // complete. Without a net/http server around it, ToHandler aborts nothing.
