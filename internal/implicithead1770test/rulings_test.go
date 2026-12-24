@@ -321,3 +321,40 @@ func TestHeadKeepsTheDeclaredLength1770(t *testing.T) {
 		})
 	}
 }
+
+// TestHeadKeepsTheContextLength1770: a HEAD answer that begins with a Write or
+// a Flush keeps the Content-Length set on the Context, on every engine, over
+// HTTP/1.1 and HTTP/2.
+func TestHeadKeepsTheContextLength1770(t *testing.T) {
+	for _, cell := range cells1770(t) {
+		t.Run(cell.name, func(t *testing.T) {
+			srv := startServer1770(t, cell, func(s *celeris.Server, _ *rec1770) {
+				s.HEAD("/h/:first", func(c *celeris.Context) error {
+					c.SetHeader("content-length", "5")
+					sw := c.StreamWriter()
+					if c.Param("first") == "flush" {
+						return sw.Flush()
+					}
+					_, err := sw.Write([]byte("hello"))
+					return err
+				})
+			})
+			for _, proto := range []string{"h1", "h2"} {
+				for _, first := range []string{"write", "flush"} {
+					t.Run(proto+"/"+first, func(t *testing.T) {
+						client, closeIdle := client1770(proto)
+						defer closeIdle()
+						resp, err := client.Head("http://" + srv.addr + "/h/" + first)
+						if err != nil {
+							t.Fatalf("HEAD: %v", err)
+						}
+						_ = resp.Body.Close()
+						if got := resp.Header.Get("Content-Length"); got != "5" {
+							t.Errorf("Content-Length %q, want 5", got)
+						}
+					})
+				}
+			}
+		})
+	}
+}
