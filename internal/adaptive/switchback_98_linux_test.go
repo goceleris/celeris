@@ -67,6 +67,12 @@ func TestNewTurnsTheSwitchBackOn98(t *testing.T) {
 				t.Error("New left loadDownRevert false: the switch back to epoll is off in production")
 			}
 			t.Logf("start=%v connSwitchEnabled=%v loadDownRevert=%v", e.startType, e.ctrl.connSwitchEnabled, e.ctrl.loadDownRevert)
+			// The load-driven switches belong to a server that starts on epoll and
+			// is not h2c. Where io_uring cannot be built the start falls back to
+			// epoll, and only the line above is recorded for that case.
+			if (tc.proto == engine.H2C || e.startType == engine.IOUring) && e.ctrl.connSwitchEnabled {
+				t.Errorf("start=%v protocol=%v: connSwitchEnabled is true, want false", e.startType, tc.proto)
+			}
 		})
 	}
 }
