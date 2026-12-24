@@ -164,11 +164,7 @@ func TestDoneBesideTheReturn1770(t *testing.T) {
 				}
 				s.GET("/r", h).Async()
 			})
-			protos := []string{"h1"}
-			if cell.engine != celeris.Std {
-				protos = append(protos, "h2")
-			}
-			for _, proto := range protos {
+			for _, proto := range []string{"h1", "h2"} {
 				t.Run(proto, func(t *testing.T) {
 					client, closeIdle := client1770(proto)
 					defer closeIdle()
