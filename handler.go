@@ -588,6 +588,7 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 		go func() {
 			<-c.detachDone
 			c.completeDetached()
+			c.closeDetached()
 			if a.server.collector != nil {
 				// Read the snapshot captured by Detach's done() callback
 				// to avoid racing late writes from a handler that touched

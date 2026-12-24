@@ -1391,8 +1391,17 @@ func statusText(code int) string {
 // h1 streaming support — h1ResponseAdapter implements stream.Streamer.
 
 func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
-	if a.gate.Load()&gateSwapped == 0 {
+	// The first statement is the pre-Detach side's and what differs from it
+	// after Detach; the body below is countedHeader's, unchanged.
+	switch {
+	case a.gate.Load()&gateSwapped == 0:
 		return a.countedHeader(status, headers)
+	default:
+		// A detached request is the last on its connection (celeris#1768):
+		// every final head written after Detach says Connection: close, and
+		// an interim one (1xx, 101 among them) never does, also where the
+		// request asked for the close.
+		a.keepAlive = status < 200
 	}
 	// A final head was already sent (a 1xx may still be followed by the final
 	// head; nothing may follow the final one): a second head would land in the

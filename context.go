@@ -255,6 +255,15 @@ type Context struct {
 	streamUsed    atomic.Bool
 
 	detached bool
+	// detachNative: Detach ran on a native HTTP/1 request (the stream has the
+	// engine's detach hook and the connection was not hijacked), whose
+	// connection the server closes once the request is over (closeDetached,
+	// celeris#1768). rawTaken: WSRawWriteFn handed the raw write function to a
+	// detached request, whose connection is then its own, as an upgraded one is
+	// (ownsConn). Detach assigns both, and they are read only for a detached
+	// request, so the release path does not touch them.
+	detachNative bool
+	rawTaken     bool
 	// interimOnly: a StreamWriter's first use was an interim head, so the final
 	// one is owed (interimHead) and the response is not given back. In the
 	// padding before detachGen. Atomic, as streamUsed.
