@@ -183,10 +183,25 @@ var holdRecheck = 250 * time.Millisecond
 // and serving, as a lingering loop does), counts the extension, logs it once per
 // period, and asks again after holdRecheck. Never once the loop's context is
 // cancelled (a shutdown closes listeners without asking). Loop thread.
+//
+// Once the gate opens, a listener that was held in a hand-over waits
+// deferlinger.HandOverGrace more before it closes (celeris#1794): the incoming
+// engine's join is what steers new connections away from it, so a connection it
+// took just before is still in progress. A pause that is no longer a hand-over
+// waits for nothing.
 func (l *Loop) holdListenerOpen(ctx context.Context) bool {
-	if l.gate == nil || ctx.Err() != nil || l.listenFD < 0 || !l.gate.Hold() {
+	if l.gate == nil || ctx.Err() != nil || l.listenFD < 0 {
 		return false
 	}
+	if !l.gate.Hold() {
+		if l.handOver&deferlinger.HandOverOwed == 0 || !l.pause.IsHandOver() {
+			return false
+		}
+		l.handOver = deferlinger.HandOverWaiting
+		l.lingerUntil = deferlinger.After(deferlinger.HandOverGrace())
+		return true
+	}
+	l.handOver = deferlinger.HandOverOwed
 	l.lingerUntil = deferlinger.After(holdRecheck)
 	if l.gate.Extended() {
 		l.logger.Warn("a paused engine keeps its listeners open: the engine a switch made active has no listener (its loops could not re-create theirs); they close when it has one",

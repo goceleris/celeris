@@ -134,8 +134,21 @@ func switchState98(t *testing.T, x, y *eng98) (fail *atomic.Bool) {
 		t.Fatalf("the incoming engine's listen failures were not counted")
 	}
 	x.e.SetCloseGate(y.e.LacksListener)
-	x.e.BeginPauseAccept()
+	t.Logf("CLOSEGATE98 ENTRY: %s", leaveBySwitch98(x.e))
 	return fail
+}
+
+// leaveBySwitch98 pauses e as the adaptive engine pauses the engine a switch
+// leaves: a hand-over (BeginHandOver, celeris#1794), and says so. An engine
+// without one is paused by BeginPauseAccept: the paired proof of celeris#1794
+// runs this file against main too.
+func leaveBySwitch98(e *Engine) string {
+	if h, ok := any(e).(interface{ BeginHandOver() }); ok {
+		h.BeginHandOver()
+		return "hand-over"
+	}
+	e.BeginPauseAccept()
+	return "pause"
 }
 
 // TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens: x keeps its
