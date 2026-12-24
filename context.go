@@ -176,6 +176,11 @@ type Context struct {
 	// look for and returns. It sits in the padding after the three bools:
 	// Context keeps its size and every field its offset.
 	respMulti bool
+	// endByDone: done was called on a detached request whose response done ends
+	// (completeDetached, native HTTP/1), so a Close from then on does nothing:
+	// only one of the two writes the end. In the same padding, after respMulti.
+	// Atomic: a late Close reads it while the release resets it.
+	endByDone atomic.Bool
 
 	queryCache  url.Values
 	queryCached bool
@@ -263,8 +268,9 @@ type Context struct {
 	// unchanged.
 	poison     keptPoison
 	detachDone chan struct{}
-	// detachSnap is allocated only when Detach() runs and stores the
-	// status + elapsed snapshot captured by done() so the metrics
+	// detachSnap is allocated only when Detach() runs. It holds the copy of
+	// the response headers taken there, which the detached request's heads are
+	// written from, and the status + elapsed snapshot captured by done() so the metrics
 	// goroutine can read final values without racing late writes from
 	// a handler that touches the Context after calling done()
 	// (contract violation but seen in practice with deferred logger
@@ -988,6 +994,12 @@ func (c *Context) resetExtended() {
 	if c.streamWriter != nil {
 		c.endStreamWriters()
 		c.clearStreamWriter()
+		// Set only on a request with a writer. After endStreamWriters: a
+		// Close that no longer finds it set finds its writer refused. A load
+		// first, so only a request that set it stores.
+		if c.endByDone.Load() {
+			c.endByDone.Store(false)
+		}
 	}
 	c.streamTakenOnly = false
 	c.handlerFailed = false
@@ -1099,10 +1111,15 @@ func (c *Context) runBeforeSend() error {
 	return nil
 }
 
-// detachSnapshot captures the response status and request elapsed time
-// at the moment a detached handler signals completion via Detach's
-// returned done(). Allocated lazily so non-detached requests pay no cost.
+// detachSnapshot is what Detach allocates for a request, so non-detached
+// requests pay no cost. headers is a copy of the response headers set before
+// Detach, taken on the handler's goroutine: every head written for the
+// detached request reads it (Context.headHeaders), never the live headers,
+// which the handler's goroutine may go on changing (celeris#1770). status and
+// elapsed are the response status and request elapsed time at the moment the
+// detached handler signals completion via Detach's returned done().
 type detachSnapshot struct {
 	status  int
 	elapsed time.Duration
+	headers [][2]string
 }
