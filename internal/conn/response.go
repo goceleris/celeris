@@ -827,6 +827,7 @@ func (a *h2InlineResponseAdapter) Close(s *stream.Stream) error {
 }
 
 func (a *h2InlineResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status int, headers [][2]string) error {
+	status = wireStatus(status)
 	return a.queue.WriteHeaderUse(s, gen, status, headers)
 }
 
@@ -1336,6 +1337,7 @@ func appendStatusLine(buf []byte, status int) []byte {
 	case 503:
 		return append(buf, statusLine503...)
 	default:
+		status = wireStatus(status)
 		buf = append(buf, "HTTP/1.1 "...)
 		buf = strconv.AppendInt(buf, int64(status), 10)
 		buf = append(buf, ' ')
@@ -1373,8 +1375,17 @@ func statusCodeString(code int) string {
 	case 503:
 		return "503"
 	default:
-		return strconv.Itoa(code)
+		return strconv.Itoa(wireStatus(code))
 	}
+}
+
+// wireStatus keeps the status on the wire three digits: a status outside 100
+// to 999 (a 0, say, from a response that was never written) goes out as 500.
+func wireStatus(status int) int {
+	if status < 100 || status > 999 {
+		return 500
+	}
+	return status
 }
 
 // statusText is the reason phrase of a status line: net/http's
@@ -1412,6 +1423,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		return nil
 	}
 	a.werr = nil
+	status = wireStatus(status)
 	noContent := status < 200 || status == 204 || status == 304
 	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
 		if !noContent && declaredLength(headers) >= 0 {
@@ -1473,6 +1485,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		return nil
 	}
 	a.werr = nil
+	status = wireStatus(status)
 	noContent := status < 200 || status == 204 || status == 304
 	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
 		if !noContent && declaredLength(headers) >= 0 {
@@ -2319,6 +2332,7 @@ func upperWord32(w uint32) bool {
 // nothing and marking nothing on the stream, once gen is no longer the
 // stream's use (celeris#904).
 func (a *h2ResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status int, headers [][2]string) error {
+	status = wireStatus(status)
 	if err := s.UseLock(gen); err != nil {
 		return err
 	}
