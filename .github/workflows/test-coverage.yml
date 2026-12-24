@@ -193,7 +193,7 @@ jobs:
           # .github/root-test-shards.txt took its 58 slowest tests out of the step below (it ran 612 to
           # 632 s of 780 s, 78 to 81 %, in runs 49186237460, 49205475145 and 49276841437). The limit stays at
           # 780 s until three runs on main show the new time (timeout-headroom.sh prints it; about 150 s of test
-          # time was left in it). The step limits still add up to 44 min (600 + 780 + 780 + 4 x 120 s) inside the job's 45.
+          # time was left in it). The step limits add up to 31 min (600 + 780 + 4 x 120 s) inside the job's 45 (celeris#1762).
           root_timeout=600
           # shellcheck disable=SC2086  # word-splitting is intentional -- `go test` wants one package per arg
           go test -race -count=1 -timeout="${root_timeout}s" -covermode=atomic -skip "$skip" \
