@@ -80,6 +80,9 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 		kind := kind
 		t.Run(kind.String(), func(t *testing.T) {
 			rig := newWSORig(t)
+			// celeris#1792 diagnostic (test branch only): the arm is applied
+			// before the server starts.
+			sd := sdPrepare(t)
 			var ecanceled, otherWriteErr, protoErr atomic.Int64
 			// protoErr counts every read error that is not a close, so on its
 			// own it cannot distinguish a frame the engine mis-delivered from
@@ -172,6 +175,11 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 			hostPort := strings.TrimPrefix(addr, "ws://")
 			hostPort = strings.TrimSuffix(hostPort, "/ws")
 			rig.setServer(hostPort)
+			sd.start()
+			// Deferred after the shutdown defer above, so it runs first: the
+			// diagnostic is disarmed before the loops exit.
+			defer sd.finish()
+			sdInjectRig(rig)
 			stopWatch := rig.watch()
 
 			var closedOK, closeTimeout, dialFail, hsFail, clientCloseFail, clientMisaligned, framesSent atomic.Int64

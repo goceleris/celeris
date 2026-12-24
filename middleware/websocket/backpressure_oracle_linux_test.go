@@ -1318,6 +1318,8 @@ func (g *wsoRig) watch() (stop func() []*wsoStall) {
 	w := newWSOWatchState()
 	go func() {
 		defer close(fin)
+		sdWatcherBeat() // celeris#1792 diagnostic (test branch only)
+		defer sdWatcherDone()
 		tick := time.NewTicker(wsoWatchEvery)
 		defer tick.Stop()
 		idleFrom := g.since() // when the watcher last started waiting for a tick
@@ -1330,6 +1332,7 @@ func (g *wsoRig) watch() (stop func() []*wsoStall) {
 				return
 			case <-tick.C:
 			}
+			sdWatcherBeat()
 			g.schedObserve(g.since())
 			// A tick is due at most wsoWatchEvery after the watcher starts
 			// waiting (sooner when a pass overran). Waiting longer than that
