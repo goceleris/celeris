@@ -1,15 +1,10 @@
 package implicithead1770test
 
 import (
-	"context"
-	"crypto/tls"
 	"io"
-	"net"
 	"net/http"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 
 	"github.com/goceleris/celeris"
 )
@@ -22,19 +17,14 @@ import (
 
 // client1770 is a client of its own connection, over HTTP/1.1 or h2c.
 func client1770(proto string) (*http.Client, func()) {
-	var rt http.RoundTripper
-	var closeIdle func()
+	tr := &http.Transport{DisableKeepAlives: proto != "h2"}
 	if proto == "h2" {
-		tr := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, addr)
-		}}
-		rt, closeIdle = tr, tr.CloseIdleConnections
-	} else {
-		tr := &http.Transport{DisableKeepAlives: true}
-		rt, closeIdle = tr, tr.CloseIdleConnections
+		// Only unencrypted HTTP/2, so that the request goes out as h2c.
+		p := new(http.Protocols)
+		p.SetUnencryptedHTTP2(true)
+		tr.Protocols = p
 	}
-	return &http.Client{Transport: rt, Timeout: 5 * time.Second}, closeIdle
+	return &http.Client{Transport: tr, Timeout: 5 * time.Second}, tr.CloseIdleConnections
 }
 
 // getCopy1770 sends GET over HTTP/1.1 or h2c and returns the response header.

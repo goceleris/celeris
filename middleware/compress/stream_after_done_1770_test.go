@@ -2,17 +2,13 @@ package compress
 
 import (
 	"compress/gzip"
-	"context"
-	"crypto/tls"
 	"io"
-	"net"
 	"net/http"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/andybalholm/brotli"
-	"golang.org/x/net/http2"
 
 	"github.com/goceleris/celeris"
 	celerisengine "github.com/goceleris/celeris/internal/engine"
@@ -59,16 +55,14 @@ func TestCompressedStreamClosedAfterDone1770(t *testing.T) {
 				s.GET("/pool/:enc/:first", h).Async()
 				return s
 			}, nativetest.Options[*celeris.Server]{})
-			h2 := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, network, addr)
-			}}
+			h2c := new(http.Protocols)
+			h2c.SetUnencryptedHTTP2(true)
+			h2 := &http.Transport{Protocols: h2c, DisableCompression: true}
 			defer h2.CloseIdleConnections()
 			clients := map[string]*http.Client{
 				"h1": {Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true, DisableKeepAlives: true}},
 				"h2": {Timeout: 5 * time.Second, Transport: h2},
 			}
-			h2.DisableCompression = true
 			for proto, client := range clients {
 				for _, route := range []string{"inline", "pool"} {
 					for _, enc := range []string{"gzip", "br"} {
