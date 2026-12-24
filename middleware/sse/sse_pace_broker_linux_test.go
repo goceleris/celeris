@@ -609,6 +609,10 @@ func TestPaceBrokerKeepsUpUnaffected(t *testing.T) {
 	}
 }
 
+// paceBehindBound is how long the many-subscriber test publishes, at most, to get
+// its clients behind before it fails.
+const paceBehindBound = 60 * time.Second
+
 // paceRegistry holds the Clients of a many-subscriber test, so that a sampler
 // can read their unsent bytes without touching one that was released:
 // a handler leaves the registry (under the write lock) before it returns.
@@ -641,6 +645,20 @@ func (r *paceRegistry) sample() (sum, maxOne, n int) {
 		n++
 	}
 	return
+}
+
+// groupKiB is the sum of the clients' unsent KiB by the group of the subscriber.
+func (r *paceRegistry) groupKiB(groups int) []int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]int, groups)
+	for c, g := range r.clients {
+		out[g] += sse.ClientUnsent(c)
+	}
+	for g := range out {
+		out[g] >>= 10
+	}
+	return out
 }
 
 func paceRSSKiB() int64 {
@@ -742,15 +760,24 @@ func TestPaceBrokerManySlowSubscribers(t *testing.T) {
 				var ms0 runtime.MemStats
 				runtime.ReadMemStats(&ms0)
 				var sumMax, oneMax, rssMax int64
+				var lastSum, lastLive int
 				sampleOnce := func() bool {
-					sum, one, _ := reg.sample()
+					sum, one, live := reg.sample()
+					lastSum, lastLive = sum, live
 					sumMax, oneMax = max(sumMax, int64(sum)), max(oneMax, int64(one))
 					rssMax = max(rssMax, paceRSSKiB())
 					return one <= bound
 				}
+				// behind is the condition of the guard at the end of the test: the
+				// live clients hold on average half the high mark or more.
+				behind := func() bool {
+					return lastLive > 0 && int64(lastSum) >= int64(lastLive)*int64(rw.high)/2
+				}
+				perGroup := rw.subs / len(groups)
 				var slowest time.Duration
 				rounds := 0
-				for i := 1; i <= 4000; i++ {
+				emptiedRound, emptiedKiB := 0, 0 // when Remove and Close had first emptied
+				for i, deadline := 1, time.Now().Add(paceBehindBound); ; i++ {
 					began := time.Now()
 					pe := sse.NewPreparedEvent(sse.Event{ID: strconv.Itoa(i), Data: strings.Repeat("x", rw.event)})
 					for _, g := range groups {
@@ -762,13 +789,40 @@ func TestPaceBrokerManySlowSubscribers(t *testing.T) {
 						t.Fatalf("a client's unsent bytes reached %d after %d events (%d KiB offered to each subscriber), want at most %d: the drain does not wait for the client", oneMax, i, i*rw.event>>10, bound)
 					}
 					time.Sleep(time.Millisecond)
-					// Until every Remove subscriber has been removed and every Close
-					// subscriber closed: the clients saturate the kernel's buffers at
-					// different times, and only then does a queue fill.
-					if groups[off+1].SubscriberCount() == 0 && closedCtx.Load() == int64(rw.subs/len(groups)) {
-						break
+					// Until every Remove subscriber has been removed, every Close
+					// subscriber closed and the clients are behind. The first two
+					// do not imply the third: on a busy runner a queue also fills
+					// because its drain, or the engine's loop, runs more slowly
+					// than this loop publishes, long before the kernel's buffers
+					// for the connection are full, so the publishing goes on
+					// until the clients are behind (celeris#1665).
+					if groups[off+1].SubscriberCount() == 0 && closedCtx.Load() == int64(perGroup) {
+						if emptiedRound == 0 {
+							emptiedRound, emptiedKiB = i, lastSum>>10
+						}
+						if behind() {
+							// And still behind once the engine has had time to
+							// hand the kernel what it will take.
+							time.Sleep(300 * time.Millisecond)
+							if !sampleOnce() {
+								t.Fatalf("a client's unsent bytes reached %d, want at most %d", oneMax, bound)
+							}
+							if behind() {
+								break
+							}
+						}
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("after %v and %d events the clients are not where the test needs them: Remove has %d subscribers left, Close closed %d of %d, %d registered clients hold %d KiB unsent (want at least %d), by group %v KiB",
+							paceBehindBound, i, groups[off+1].SubscriberCount(), closedCtx.Load(), perGroup, lastLive, lastSum>>10, lastLive*rw.high/2>>10, reg.groupKiB(len(groups)))
 					}
 				}
+				dropped := make([]uint64, len(groups))
+				for g := range groups {
+					dropped[g] = groups[g].DroppedEvents()
+				}
+				t.Logf("PACE1665 remove_close_done_round=%d remove_close_done_kib=%d behind_round=%d behind_kib=%d threshold_kib=%d group_kib=%v group_dropped=%v",
+					emptiedRound, emptiedKiB, rounds, lastSum>>10, lastLive*rw.high/2>>10, reg.groupKiB(len(groups)), dropped)
 				// Offer more to the subscribers that are still registered, so that
 				// the default and the Drop groups see their queues full for a while.
 				for i := 0; i < 60; i++ {
@@ -787,7 +841,6 @@ func TestPaceBrokerManySlowSubscribers(t *testing.T) {
 
 				var ms1 runtime.MemStats
 				runtime.ReadMemStats(&ms1)
-				perGroup := rw.subs / len(groups)
 				sum, _, live := reg.sample()
 				if dropCalls.Load() == 0 || removeCalls.Load() == 0 || closeCalls.Load() == 0 {
 					t.Errorf("policy callbacks: drop %d, remove %d, close %d: each must have run", dropCalls.Load(), removeCalls.Load(), closeCalls.Load())
