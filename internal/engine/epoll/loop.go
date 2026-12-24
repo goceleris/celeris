@@ -6232,10 +6232,10 @@ func (l *Loop) shutdown() {
 	// to a client that reads more slowly than the loop shuts down.
 	drainStart := l.drainSends()
 
-	// Phase 2c (celeris#1695): every HTTP/1 conn the shutdown closes, and every
-	// one already lingering, lingers together, within what is left of the
-	// budget: SHUT_WR, then the peers' FINs, read and discarded, so that
-	// phase 3's close(2) finds no unread byte and sends no reset that would
+	// Phase 2c (celeris#1695): every HTTP/1 and HTTP/2 (celeris#1796) conn the
+	// shutdown closes, and every one already lingering, lingers together,
+	// within what is left of the budget: SHUT_WR, then the peers' FINs, read
+	// and discarded, so that phase 3's close(2) finds no unread byte and sends no reset that would
 	// destroy a response still in the send queue.
 	l.lingerAtShutdown(drainStart)
 
