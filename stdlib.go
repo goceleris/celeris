@@ -30,18 +30,19 @@ const maxToHandlerBodySize = maxBodySize
 //
 // An error the handler returns before it has written a response, closed its
 // StreamWriter or detached is answered as the celeris server's default error
-// handling answers it: an [HTTPError] with its code and message, a binding
-// or decode error with 400, [ErrEmptyBody] with 400, anything else with 500,
-// with the response headers the handler set before returning it. There is no
-// Server here, so no custom error handler ([Server.OnError]) runs. A panic
-// before the response has begun is answered 500, and so is an error or a
+// handling answers it: an [HTTPError] with its code and message, a binding or
+// decode error with 400, [ErrEmptyBody] with 400, anything else with 500, with
+// the response headers the handler set before returning it. There is no Server
+// here, so no custom error handler ([Server.OnError]) runs. Without Detach, a
+// panic before the response has begun is answered 500, and so is an error or a
 // panic after only an interim (1xx) head. On a detached Context, or after a
-// Close, the client gets an empty 200 instead if nothing was sent. An error or
-// a panic aborts a streamed response that has begun and was not closed. The
-// written bytes are sent, then ToHandler panics with [http.ErrAbortHandler], as
-// [net/http/httputil.ReverseProxy] does. A handler above that recovers must
-// panic with that value again, or the client can take the response for
-// complete. Without a net/http server around it, ToHandler aborts nothing.
+// Close, the client gets an empty 200 instead if no final response was sent.
+// An error or a panic aborts a streamed response that has begun and was not
+// closed. The written bytes are sent, then ToHandler panics with
+// [http.ErrAbortHandler], as [net/http/httputil.ReverseProxy] does. A handler
+// above that recovers must panic with that value again, or the client can take
+// the response for complete. Without a net/http server around it, ToHandler
+// aborts nothing.
 //
 // A handler that returns nil and has sent nothing is answered with an empty
 // 200. It carries the headers the handler set (on a detached Context, those
