@@ -429,22 +429,45 @@ func (c *Context) answerStopped(s *stream.Stream) {
 }
 
 // answerAtReturn gives the std engine's and HTTP/2's writers (stream.ReturnAnswerer)
-// the empty 200 of a handler that sent nothing, with the headers it set, as the
-// native HTTP/1 engines answer it (celeris#1788). It does nothing for any other
-// writer, once a head went out, or on a hijacked or upgraded connection. It runs
-// on the handler's goroutine at its return; for a detached request it writes no
-// field of the Context, which is its goroutine's. Cold.
+// the empty 200 of a handler that sent nothing, or only interim (1xx) heads, with
+// the headers it set, as the native HTTP/1 engines answer it (celeris#1788). A
+// detached request's are those set before Detach, as on every head it sends. It
+// does nothing for any other writer, once a final head went out, or on a
+// hijacked or upgraded connection. It runs on the handler's goroutine at its
+// return; for a detached request it writes no field of the Context, which is its
+// goroutine's. Cold.
 //
 //go:noinline
 func (c *Context) answerAtReturn(s *stream.Stream) {
 	ra, ok := s.ResponseWriter.(stream.ReturnAnswerer)
-	if !ok || s.GetHeadersSent() || c.hijacked || c.upgraded {
+	if !ok || s.GetHeadersSent() && !c.finalHeadOwed() || c.hijacked || c.upgraded {
 		return
 	}
-	ra.AnswerEmptyAtReturn(s, emptyAnswerHeaders(c, headRequest(s)))
+	ra.AnswerEmptyAtReturn(s, emptyAnswerHeadersOf(c.headHeaders(), headRequest(s)))
 	if !c.detached {
 		c.statusCode, c.written = 200, true
 	}
+}
+
+// answerWriterUnbegun is the end of an unmatched or OPTIONS chain that took a
+// StreamWriter and used it with nothing on the wire: closed first, or sent only
+// interim (1xx) heads. It is answered as a route's is, with the headers set on
+// the Context (celeris#1788). Cold.
+//
+//go:noinline
+func (c *Context) answerWriterUnbegun() {
+	if c.detached || !c.streamUsed.Load() && !c.interimOnly.Load() {
+		return
+	}
+	if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
+		c.answerUnbegunWriter(sw)
+	}
+}
+
+// finalHeadOwed reports that only interim (1xx) heads went out through a
+// StreamWriter, so that the request still owes its final answer.
+func (c *Context) finalHeadOwed() bool {
+	return c.interimOnly.Load() && !c.streamUsed.Load()
 }
 
 // emptyAnswerHeaders is the header list of an empty answer given for a handler
@@ -821,6 +844,9 @@ func (a *routerAdapter) runUnmatched(c *Context, s *stream.Stream, chain []Handl
 		c.bufferDepth = 1
 		_ = c.FlushResponse()
 	}
+	if c.streamTakenOnly {
+		c.answerWriterUnbegun()
+	}
 }
 
 // answerOptions runs optionsChain for an OPTIONS request the router answers
@@ -849,6 +875,8 @@ func (a *routerAdapter) answerOptions(c *Context, s *stream.Stream, allowVal str
 		c.statusCode = 200
 		_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, false), nil)
 		c.written = true
+	} else if c.streamTakenOnly {
+		c.answerWriterUnbegun()
 	}
 }
 

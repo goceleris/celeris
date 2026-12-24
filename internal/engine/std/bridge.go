@@ -435,8 +435,12 @@ func (rw *stdResponseWriter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]
 		dw.markOver(true)
 		dw.early = true
 		w = dw.ResponseWriter
-	}
-	if s.GetHeadersSent() {
+		if dw.final {
+			return // a goroutine's final head went out meanwhile
+		}
+		// Headers sent here are interim (1xx) ones only: the final answer is
+		// still owed, and net/http takes it after them.
+	} else if s.GetHeadersSent() {
 		return
 	}
 	h := w.Header()

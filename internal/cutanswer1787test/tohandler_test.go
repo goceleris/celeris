@@ -90,7 +90,7 @@ func TestToHandlerEmptyAnswerCarriesHeaders1788(t *testing.T) {
 			for _, method := range []string{"GET", "HEAD"} {
 				t.Run(proto+"/"+k.name+"/"+method, func(t *testing.T) {
 					length := "0"
-					if method == "HEAD" && k.name == "declared-length" {
+					if method == "HEAD" && strings.HasSuffix(k.name, "declared-length") {
 						length = "10"
 					}
 					checkEmpty(t, fetch(t, proto, method, base+"/empty/"+k.name), method, length, k.after)
@@ -134,6 +134,10 @@ func TestToHandlerRecorder1787(t *testing.T) {
 		})
 	}
 	for _, k := range emptyCases {
+		// A recorder keeps the first status and headers it is given: the 1xx.
+		if k.interim {
+			continue
+		}
 		t.Run(k.name, func(t *testing.T) {
 			res := serve(t, "/empty/"+k.name)
 			if res.StatusCode != 200 || res.Header.Get("X-Set") != "v" || len(res.Header.Values("Set-Cookie")) != 1 {

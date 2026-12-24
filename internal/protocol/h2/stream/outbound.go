@@ -687,6 +687,9 @@ func (s *Stream) NoteStreamHeader(status int, headers [][2]string) {
 // (NoteStreamHeader with a status of 200 and up). A 1xx does not count.
 func (s *Stream) FinalHeadSent() bool { return s.flags.Load()&flagFinalHead != 0 }
 
+// ResponseFailed reports whether FailResponse marked this use.
+func (s *Stream) ResponseFailed() bool { return s.flags.Load()&flagRespFailed != 0 }
+
 // FailResponse records that the handler failed after the response was under
 // way, with the failure swallowed above the processor: the router recovers a
 // panic and answers a handler's error with a 500 only when nothing was sent, so

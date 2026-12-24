@@ -865,7 +865,9 @@ func (a *h2InlineResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers 
 	s.EndUseAndWait()
 	if !s.GetHeadersSent() {
 		_ = a.WriteResponse(s, 200, headers, nil)
+		return
 	}
+	a.queue.answerAfterInterim(s, headers)
 }
 
 // AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
@@ -873,6 +875,20 @@ func (a *h2ResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]s
 	s.EndUseAndWait()
 	if !s.GetHeadersSent() {
 		_ = a.WriteResponse(s, 200, headers, nil)
+		return
+	}
+	a.answerAfterInterim(s, headers)
+}
+
+// answerAfterInterim gives a stream that sent only interim heads its final 200,
+// queued behind them, as the processor's queueOwedFinalHead does, with the
+// handler's headers (celeris#1788). A failed handler's stream is left to be
+// reset.
+//
+//go:noinline
+func (a *h2ResponseAdapter) answerAfterInterim(s *stream.Stream, headers [][2]string) {
+	if s.Streamed() && !s.FinalHeadSent() && !s.ResponseFailed() && a.WriteHeader(s, 200, headers) == nil {
+		_ = a.Close(s)
 	}
 }
 
@@ -2141,7 +2157,9 @@ func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
 	// the chunk path already counts; it is reset by every WriteHeader and by
 	// ResponseTaken, at a request's first take of a writer, so it is not another
 	// request's.
-	return !a.streamBegun && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
+	// An interim (1xx) head alone does not begin it: the final answer is still
+	// owed, and goes out with the handler's headers (celeris#1788).
+	return (!a.streamBegun || a.streamInterim && !a.streamBroken) && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
 }
 
 // AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
@@ -2167,7 +2185,9 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 			defer a.leaveStream()
 		}
 	}
-	if a.streamBegun || a.streamWritten != 0 {
+	// Begun by a final head (or one that a failure broke off); after interim
+	// heads only, the answer is still owed (AnswerPending).
+	if a.streamBegun && !(a.streamInterim && !a.streamBroken) || a.streamWritten != 0 {
 		return false, nil
 	}
 	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false

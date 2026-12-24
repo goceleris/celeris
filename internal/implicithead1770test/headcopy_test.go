@@ -107,14 +107,10 @@ func TestDetachedHeadSendsHeadersSetBeforeDetach1770(t *testing.T) {
 						h := getCopy1770(t, proto, "http://"+srv.addr+"/copy/"+kind)
 						got := h.Get("x-set")
 						// A writer that sent nothing before its Close or done is
-						// answered at the handler's return by net/http and the
-						// HTTP/2 processor, with none of the Context's headers;
-						// native HTTP/1 answers with those set before Detach.
-						if (kind == "close-first" || kind == "done-first") && (proto == "h2" || !srv.native()) {
-							if got != "" {
-								t.Errorf("x-set = %q, want none", got)
-							}
-						} else if got != "before" {
+						// answered (on std and HTTP/2 at the handler's return)
+						// with the headers set before Detach, as on every head
+						// (celeris#1788).
+						if got != "before" {
 							t.Errorf("x-set = %q, want %q: %v", got, "before", h)
 						}
 						if v := h.Get("x-late"); v != "" {

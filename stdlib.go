@@ -179,6 +179,11 @@ func ToHandler(h HandlerFunc) http.Handler {
 			// writer must not be used once ServeHTTP has returned.
 			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
 				g.end(true)
+				// Only interim (1xx) heads went out: the final 200 net/http
+				// sends at the return carries the headers (celeris#1788).
+				if c.finalHeadOwed() {
+					rw.answerNothingSent(c)
+				}
 				// A handler that failed with its response under way: the
 				// request is aborted, as httputil.ReverseProxy aborts one, and
 				// only under a server, so that a ResponseRecorder never sees a
@@ -474,7 +479,7 @@ func (rw *toStdlibResponseWriter) answerNothingSent(c *Context) {
 		w = g.ResponseWriter
 	}
 	head := headRequest(s)
-	hdrs := emptyAnswerHeaders(c, head)
+	hdrs := emptyAnswerHeadersOf(c.headHeaders(), head)
 	if !head {
 		// net/http says "content-length: 0" itself, and a handler above may
 		// still write a body.

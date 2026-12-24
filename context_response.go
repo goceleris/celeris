@@ -3699,6 +3699,11 @@ func (c *Context) answerOnDone(ch chan struct{}) bool {
 	if c.detachDone != ch || c.released() || !c.streamTakenOnly || c.hijacked {
 		return false
 	}
+	// After interim heads only, the final answer is completeDetached's, which
+	// knows whether the handler failed.
+	if c.interimOnly.Load() && !c.streamUsed.Load() {
+		return false
+	}
 	sw := c.streamWriter
 	if sw == nil || sw.refused.Load() != nil {
 		return false
@@ -3754,7 +3759,9 @@ func (c *Context) completeDetached() {
 	}
 	// done skips the empty answer while a Close holds the writer, and that
 	// Close, finding done called, writes nothing: answer it here.
-	if sw.bytesWritten.Load() == 0 {
+	// A failed handler that sent only interim heads is not answered: its
+	// response is cut (CompleteDetached).
+	if sw.bytesWritten.Load() == 0 && !((c.handlerFailed || c.donePanicked) && c.interimOnly.Load()) {
 		if answered, _ := c.answerEmpty(sw, true); answered && c.detachSnap != nil {
 			// What the collector records; read after this, on this goroutine.
 			c.detachSnap.status = 200
