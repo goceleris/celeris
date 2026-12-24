@@ -3,6 +3,7 @@ package compress
 import (
 	"errors"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/andybalholm/brotli"
@@ -115,9 +116,18 @@ func (cs *CompressedStream) writeRaw(p []byte) (int, error) {
 // WriteHeader sends the status line and headers with Content-Encoding and
 // Vary: Accept-Encoding added automatically (Vary only when headers do not
 // name Accept-Encoding already). Any Content-Length header is stripped because
-// streaming responses use chunked transfer encoding. Call it before the first
-// Write, Flush or Close: without it, that call sends a 200 head.
+// streaming responses use chunked transfer encoding. An interim (1xx) head
+// carries neither of the two, and the final head is still to be sent. Call it
+// before the first Write, Flush or Close: without it, that call sends a 200
+// head.
 func (cs *CompressedStream) WriteHeader(status int, headers [][2]string) error {
+	if status >= 100 && status < 200 && status != 101 {
+		// Not the response's head (celeris#1770): what the compressed head adds
+		// waits for the final one.
+		return cs.sw.WriteHeader(status, slices.DeleteFunc(slices.Clone(headers), func(h [2]string) bool {
+			return strings.EqualFold(h[0], "content-length")
+		}))
+	}
 	cs.headed = true
 	return cs.sw.WriteHeader(status, streamHeaders(cs.encoding, headers))
 }

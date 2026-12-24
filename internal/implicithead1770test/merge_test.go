@@ -554,8 +554,9 @@ func registerMergeSpecial1770(s *celeris.Server) {
 
 // TestExplicitContentLengthStatuses1770 shows, per engine, what a content-length
 // given to the explicit WriteHeader does on the HTTP/1.1 wire for GET 200, HEAD
-// 200, 204 and 304: the CLSTATUS lines. Asserted: a native chunked head (GET or
-// HEAD 200) carries none. 204 and 304 are not chunked: logged.
+// 200, 204 and 304: the CLSTATUS lines. Asserted: a native chunked head (GET
+// 200) carries none, and a native HEAD 200 keeps the length given and is not
+// chunked. 204 and 304 are not chunked: logged.
 func TestExplicitContentLengthStatuses1770(t *testing.T) {
 	for _, cell := range cells1770(t) {
 		t.Run(cell.name, func(t *testing.T) {
@@ -570,8 +571,12 @@ func TestExplicitContentLengthStatuses1770(t *testing.T) {
 					}
 					t.Logf("CLSTATUS %s %s %s: content-length %q transfer-encoding %q head %q", cell.name, tc.method, tc.code, r.hdr["content-length"], r.hdr["transfer-encoding"], r.head())
 					if srv.native() && tc.code == "200" {
-						if _, ok := r.hdr["content-length"]; ok {
+						length, ok := r.hdr["content-length"]
+						if tc.method == "GET" && ok {
 							t.Errorf("a chunked native head carries content-length: %q", r.head())
+						}
+						if tc.method == "HEAD" && (length != "5" || r.hdr["transfer-encoding"] != "") {
+							t.Errorf("a native HEAD head lost its length or is chunked: %q", r.head())
 						}
 					}
 				})
