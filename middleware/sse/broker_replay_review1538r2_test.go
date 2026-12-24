@@ -1,6 +1,7 @@
 package sse
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"runtime"
@@ -62,8 +63,32 @@ func TestR2CatchUpConvergesUnderSustainedPublishing(t *testing.T) {
 	}
 }
 
+// catchUpStall1803 is how long the last id on the wire may stand still, with
+// the subscriber still registered, before the catch-up counts as stalled;
+// catchUpPoll1803 how often it is read; catchUpBound1803 the most the whole
+// wait may take.
+const (
+	catchUpStall1803 = 5 * time.Second
+	catchUpPoll1803  = 100 * time.Millisecond
+	catchUpBound1803 = 3 * time.Minute
+)
+
+// tailID is the last event id on the wire, read from its newest chunks without
+// copying it.
+func (m *mockStreamer) tailID() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.chunks) - 1; i >= 0; i-- {
+		if bytes.Contains(m.chunks[i], []byte("id: ")) {
+			return lastWireID(string(m.chunks[i]))
+		}
+	}
+	return 0
+}
+
 func catchUpConverges(t *testing.T, rate time.Duration) {
-	st := &spyStore{ReplayStore: NewRingBuffer(1 << 22)}
+	const ring = 1 << 22
+	st := &spyStore{ReplayStore: NewRingBuffer(ring)}
 	b := NewBroker(BrokerConfig{ReplayStore: st, SubscriberBuffer: 1 << 16})
 	for range 1000 {
 		b.Publish(Event{Data: "old"})
@@ -77,6 +102,13 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 				case <-stop:
 					return
 				default:
+					// Never past half the ring: a cursor the ring has
+					// overwritten goes live and loses what was overwritten, as
+					// BrokerConfig.ReplayStore says, and this test is about a
+					// catch-up whose store still holds everything.
+					if b.recorded.Load() >= ring/2 {
+						return
+					}
 					b.Publish(Event{Data: "x"})
 					time.Sleep(rate)
 				}
@@ -103,22 +135,39 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 	total := int(b.recorded.Load())
 	// Wait until the wire carries the last recorded id, or until the broker has
 	// removed the subscriber: a catch-up that cannot go live is closed by the
-	// slow-subscriber policy and its wire ends short of total. The wire is read
-	// by its tail, and parsed in full only when the tail says it is complete.
-	removed := false
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+	// slow-subscriber policy and its wire ends short of total. Progress is
+	// judged, not a total time: flat out the publishers record millions of
+	// events, and how long their delivery takes says nothing about a stall. The
+	// last id is read from the tail of the wire, without copying it: a copy of
+	// the whole wire under the streamer's lock slows the stream being waited
+	// for, more the longer it grows (celeris#1803).
+	removed, stalled := false, false
+	tail := j.ms.(interface{ tailID() int })
+	began := time.Now()
+	firstID := tail.tailID()
+	lastID, lastMove := firstID, began
+	for time.Since(began) < catchUpBound1803 {
 		b.mu.RLock()
 		removed = b.subscribers[c] == nil
 		b.mu.RUnlock()
 		if removed {
 			break
 		}
-		if w := j.wire(); lastWireID(w) == total {
-			if g := rvIDs2(w); len(g) > 0 && g[len(g)-1] == total {
-				break
-			}
+		id := tail.tailID()
+		if id >= total {
+			break
 		}
-		time.Sleep(time.Millisecond)
+		if id != lastID {
+			lastID, lastMove = id, time.Now()
+		} else if time.Since(lastMove) >= catchUpStall1803 {
+			stalled = true
+			break
+		}
+		time.Sleep(catchUpPoll1803)
+	}
+	waited := time.Since(began)
+	if waited > 0 {
+		t.Logf("rate %v: the wire moved from id %d to %d in %v (%.0f events/s)", rate, firstID, tail.tailID(), waited.Round(time.Millisecond), float64(tail.tailID()-firstID)/waited.Seconds())
 	}
 	if removed {
 		// The policy removes the subscriber first, then counts it and cancels the
@@ -136,8 +185,11 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 		// The wire ends short of the last recorded id: that is only right if the
 		// slow-subscriber policy closed this subscriber. A subscriber that is
 		// still registered is a stall, not a policy close.
+		if !removed && stalled {
+			t.Fatalf("rate %v: the wire ends at id %d of %d, the subscriber is still registered and the id has not moved for %v: a stall, not a policy close", rate, lastIDOf(got), total, catchUpStall1803)
+		}
 		if !removed {
-			t.Fatalf("rate %v: the wire ends at id %d of %d and the subscriber is still registered after 10 s: a stall, not a policy close", rate, lastIDOf(got), total)
+			t.Fatalf("rate %v: the wire ends at id %d of %d and the subscriber is still registered after %v: the catch-up did not finish in time", rate, lastIDOf(got), total, catchUpBound1803)
 		}
 		if closedSubscribers != 1 || !clientDone {
 			t.Fatalf("rate %v: the wire ends at id %d of %d: ClosedSubscribers %d (want 1), client context done %v (want true)", rate, lastIDOf(got), total, closedSubscribers, clientDone)
