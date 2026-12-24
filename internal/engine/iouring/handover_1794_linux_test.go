@@ -37,10 +37,11 @@ func pair1794(t *testing.T, disableDefer bool) (addr string, x, y *eng98, nx, ny
 	return addr, x, y, nx, ny
 }
 
-// gone1794 waits for x to have no listener left.
+// gone1794 waits for x to have no listener left, and to have closed the last
+// one (closed98).
 func gone1794(t *testing.T, x *eng98, d time.Duration) {
 	t.Helper()
-	if !eventually98(d, func() bool { return x.e.ListenerCount() == 0 }) {
+	if !eventually98(d, func() bool { return x.e.ListenerCount() == 0 && closed98(x.e) }) {
 		t.Fatalf("the outgoing engine still has %d listeners after %v", x.e.ListenerCount(), d)
 	}
 }
@@ -100,10 +101,8 @@ func TestHandOverWaitsBeforeItCloses1794(t *testing.T) {
 	if got := x.e.CloseGateExtensions(); got != 0 {
 		t.Errorf("extensions = %d, want 0: the incoming engine listened", got)
 	}
-	// The count of listeners drops before the close (io_uring cancels its accept
-	// and drains first), so the kernel's table is given a moment.
-	if !eventually98(time.Second, func() bool { return listenersOn98(t, addr) == ny }) {
-		t.Errorf("LISTEN sockets on the port = %d, want %d (the incoming engine's)", listenersOn98(t, addr), ny)
+	if n := listenersOn98(t, addr); n != ny {
+		t.Errorf("LISTEN sockets on the port = %d, want %d (the incoming engine's)", n, ny)
 	}
 	if !getOK98(addr) {
 		t.Error("the port does not answer once the incoming engine listens alone")

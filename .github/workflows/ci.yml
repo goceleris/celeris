@@ -1136,7 +1136,7 @@ jobs:
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l)"
-          names='TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens|TestHandOverWaitsBeforeItCloses1794|TestPauseClosesAtOnceBesideAHandOver1794|TestShutdownDuringAHandOverWait1794|TestHeldListenerWaitsOnceMoreAfterTheGateOpens1794|TestGateOpeningInTheFirstWaitStillOwesAWait1794'
+          names='TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens|TestHandOverWaitsBeforeItCloses1794|TestPauseClosesAtOnceBesideAHandOver1794|TestShutdownDuringAHandOverWait1794|TestHeldListenerWaitsOnceMoreAfterTheGateOpens1794|TestGateOpeningInTheFirstWaitStillOwesAWait1794|TestListenerCountDropsBeforeThePausedListenerIsReleased1794'
           want=$(( $(tr '|' '\n' <<<"$names" | wc -l) ))
           go test -race -count=1 -timeout=300s -v -run "^(${names})\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1794.log
           ran=$(grep -cE "^=== RUN   (${names})\$" /tmp/c1794.log || true)

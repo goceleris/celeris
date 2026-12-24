@@ -265,6 +265,12 @@ func TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens(t *testing.T) 
 			if !getOK98(addr) {
 				t.Error("the port does not answer once the incoming engine listens alone")
 			}
+			// ListenerCount drops when a worker's close begins (closed98); the
+			// kernel's table is read once the workers say they closed, and then
+			// without a retry: a socket left behind fails.
+			if !eventually98(time.Second, func() bool { return closed98(x.e) }) {
+				t.Error("the outgoing workers did not finish closing their listeners")
+			}
 			if n := listenersOn98(t, addr); n != ny {
 				t.Errorf("LISTEN sockets on the port = %d, want %d (the incoming engine's)", n, ny)
 			}
@@ -301,7 +307,7 @@ func TestCloseGateDoesNotHoldWhileTheIncomingEngineIsPaused(t *testing.T) {
 	}
 	x.e.SetCloseGate(y.e.LacksListener)
 	x.e.BeginPauseAccept()
-	if !eventually98(3*time.Second, func() bool { return x.e.ListenerCount() == 0 }) {
+	if !eventually98(3*time.Second, func() bool { return x.e.ListenerCount() == 0 && closed98(x.e) }) {
 		t.Fatalf("the outgoing engine still has %d listeners: a paused incoming engine must not hold them", x.e.ListenerCount())
 	}
 	if got := x.e.CloseGateExtensions(); got != 0 {
@@ -392,6 +398,21 @@ func TestListenerCountAndLacksListener(t *testing.T) {
 	if !eventually98(3*time.Second, func() bool { return x.e.ListenerCount() == nw && !x.e.LacksListener() }) {
 		t.Fatalf("fault lifted: count %d, lacks %v, want %d and false", x.e.ListenerCount(), x.e.LacksListener(), nw)
 	}
+}
+
+// closed98 reports whether every worker of a paused engine has closed its
+// listener: the engine's own signal (the one PauseAccept waits on), set after
+// the close(2). ListenerCount is not that signal: a worker stops counting when
+// its close begins, so that the close gate of the other engine never counts on
+// a listener that is going away, and the socket listens until the accept has
+// been cancelled, its queue served and the socket shut down.
+func closed98(e *Engine) bool {
+	for _, w := range workers662(e) {
+		if !w.listenFDClosed.Load() && !w.exited.Load() {
+			return false
+		}
+	}
+	return true
 }
 
 // listenersOn98 is the number of TCP LISTEN sockets on addr's port, from
