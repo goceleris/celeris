@@ -2107,14 +2107,15 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
-// Detach is the way to keep writing the response after the handler returns:
-// a Context is valid until its handler returns, unless it was detached before
+// Detach is the way to keep writing the response after the handler returns: a
+// Context is valid until its handler returns, unless it was detached before
 // that, and then until done is called. Calling done without a Close completes
 // the response of a [StreamWriter]. Finish writing before done, and close a
-// stream that wraps the writer: a Write after done returns [ErrStreamEnded] and
-// sends nothing. On epoll, io_uring and Adaptive, done sends no HTTP/1.1 answer
-// for a request that took no StreamWriter. To keep reading the request only, use
-// [Context.Copy] instead. Any other use of the Context after its handler
+// stream that wraps the writer: a Write, Flush or WriteHeader after done
+// returns [ErrStreamEnded] and sends nothing. Do not call done while a Close
+// is running. On epoll, io_uring and Adaptive, done sends no HTTP/1.1 answer
+// for a request that took no StreamWriter. To keep reading the request only,
+// use [Context.Copy] instead. Any other use of the Context after its handler
 // returned is a mistake: in a race or validation build every method called on
 // it then panics (a detached Context is exempt until done is called and the
 // handler has returned); in other builds the call is not detected and can act
@@ -2859,12 +2860,14 @@ func contextHeaderAdded(h [2]string, caller [][2]string) bool {
 // given. A StreamWriter taken after Hijack or UpgradeWebSocket sends no
 // implicit head and adds no Context headers.
 //
-// After a final status has been sent, WriteHeader sends nothing and returns nil,
-// on every engine. After Close it returns [ErrStreamEnded].
+// After a final status has been sent, WriteHeader sends nothing and returns
+// nil, on every engine. After Close, or after done on a detached Context, it
+// returns [ErrStreamEnded].
 //
 // On epoll, io_uring and Adaptive over HTTP/1.1 a body is sent chunked, so a
-// Content-Length given to WriteHeader is sent only in the answer to a HEAD
-// request. A 1xx or 204 head never carries a Content-Length.
+// Content-Length given to WriteHeader is sent only with a response that has
+// no body: the answer to a HEAD request, or a 304. A 1xx or 204 head never
+// carries a Content-Length.
 func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	if r := sw.refused.Load(); r != nil {
 		return *r
@@ -3421,16 +3424,18 @@ func (c *Context) closeWritersWalk(sw, head *StreamWriter) {
 // nothing, and the field's default is 200). c.written is already true here (the
 // take marks it). Cold.
 //
-// The stream comes from the writer: the object c.stream holds for as long as the
-// request lasts, and a field nothing writes after the take. What is left of the
-// Context here (c.streamTakenOnly, c.method, c.detachSnap, c.respHeaders,
-// c.statusCode) is plain, and one misuse reaches it beside the release: a handler that returns
-// without Detach while a goroutine of its is inside a Close with nothing
-// written. -race reports that, and the adapter's own fields with it. Such a
-// Close, once past its test of refused, is not tested again: if it stalls until
-// the connection serves its next request, it can write an empty answer into that
-// request's response, ahead of its head or behind a response already written
-// whole. Keeping it out would take a lock shared with the release.
+// The stream comes from the writer: the object c.stream holds for as long as
+// the request lasts, and a field nothing writes after the take. What is left
+// of the Context here (c.streamTakenOnly, c.method, c.detachSnap,
+// c.respHeaders, c.statusCode) is plain, and one misuse reaches it beside the
+// release: a handler that returns without Detach while a goroutine of its is
+// inside a Close with nothing written. -race reports that, and the adapter's
+// own fields with it. Such a Close, once past its test of refused, is not
+// tested again: if it stalls until the connection serves its next request, it
+// can write an empty answer into that request's response, ahead of its head
+// or behind a response already written whole, and that answer then carries
+// the headers of that next request. Keeping it out would take a lock shared
+// with the release.
 //
 //go:noinline
 func (c *Context) answerEmpty(sw *StreamWriter, force bool) (bool, error) {
