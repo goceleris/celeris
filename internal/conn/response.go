@@ -1402,6 +1402,9 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
+	if a.isHEAD && !noContent && declaredLength(headers) >= 0 {
+		return a.headWithLength(status, headers)
+	}
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
 	a.streamBroken = false
 	a.streamInterim = status >= 100 && status < 200 && status != 101
@@ -1414,10 +1417,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	}
 	buf = appendStatusLine(buf, status)
 	buf = appendCachedDate(buf)
-	// A HEAD answer keeps the Content-Length the caller gave, the size a GET
-	// would have (RFC 9110 section 9.3.2), and is not chunked.
-	keepLength := a.isHEAD && !noContent && a.streamDeclared >= 0
-	if !noContent && !keepLength { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
+	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
 	for _, h := range headers {
@@ -1425,7 +1425,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
-		if status != 304 && !keepLength && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
 		// Same invariant as WriteResponse: headers reach this path
@@ -1461,6 +1461,9 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
+	if a.isHEAD && !noContent && declaredLength(headers) >= 0 {
+		return a.headWithLength(status, headers)
+	}
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
 	a.streamBroken = false
 	a.streamInterim = status >= 100 && status < 200 && status != 101
@@ -1473,10 +1476,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	}
 	buf = appendStatusLine(buf, status)
 	buf = appendCachedDate(buf)
-	// A HEAD answer keeps the Content-Length the caller gave, the size a GET
-	// would have (RFC 9110 section 9.3.2), and is not chunked.
-	keepLength := a.isHEAD && !noContent && a.streamDeclared >= 0
-	if !noContent && !keepLength { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
+	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
 	for _, h := range headers {
@@ -1484,7 +1484,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
-		if status != 304 && !keepLength && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
 		// Same invariant as WriteResponse: headers reach this path
@@ -1933,6 +1933,42 @@ func (a *h1ResponseAdapter) streamChunk(data []byte) error {
 // declaredInvalid is the declared length of a response whose content-length
 // cannot be held to: not a plain number, or given more than once.
 const declaredInvalid = -2
+
+// headWithLength is WriteHeader for a HEAD answer given one Content-Length:
+// the head keeps it, the size a GET would have (RFC 9110 section 9.3.2), has no
+// chunked framing and starts no body (celeris#1770). status is a final one that
+// may have content. Out of line, so that every other head is built as if this
+// were not there.
+//
+//go:noinline
+func (a *h1ResponseAdapter) headWithLength(status int, headers [][2]string) error {
+	a.streamBegun, a.streamNoBody = true, true
+	a.streamBroken, a.streamInterim, a.streamOpen = false, false, false
+	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
+	closing := a.closing(status, headers)
+	if closing {
+		headers = withoutConnectionHeaders(headers)
+	}
+	buf := appendStatusLine(a.respBuf[:0], status)
+	buf = appendCachedDate(buf)
+	for _, h := range headers {
+		buf = append(buf, h[0]...)
+		buf = append(buf, ": "...)
+		buf = append(buf, h[1]...)
+		buf = append(buf, crlf...)
+	}
+	if closing {
+		buf = append(buf, "connection: close\r\n"...)
+	}
+	buf = append(buf, crlf...)
+	a.respBuf = buf
+	// As in WriteHeader: asked with the size of the head.
+	if err := a.askWriteErr(len(buf)); err != nil {
+		return err
+	}
+	a.write(buf)
+	return a.askWriteErr(0)
+}
 
 // declaredLength is the content-length the headers of a streamed response
 // declare: -1 for none, declaredInvalid for one that cannot be held to (not

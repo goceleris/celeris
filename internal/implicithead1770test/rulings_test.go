@@ -4,12 +4,14 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/net/http2"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // celeris#1770: what a writer answers after done, what follows an interim head,
@@ -101,8 +103,10 @@ func TestWritesAfterDoneAreRefused1770(t *testing.T) {
 							if got.n1 != 0 || got.n2 != 0 {
 								t.Errorf("Write after done counted %d and %d bytes", got.n1, got.n2)
 							}
-							if got.clo != nil {
-								t.Errorf("Close after done = %v, want nil", got.clo)
+							// After the handler returned the request is released, and a
+							// Close answers ErrStreamEnded, as it did.
+							if got.clo != nil && (mode != "after" || !errors.Is(got.clo, celeris.ErrStreamEnded)) {
+								t.Errorf("Close after done = %v", got.clo)
 							}
 						})
 					}
@@ -112,9 +116,15 @@ func TestWritesAfterDoneAreRefused1770(t *testing.T) {
 	}
 }
 
+// beforeSend1770 counts the runs of the before-send function of the interim
+// handler's requests.
+var beforeSend1770 atomic.Int32
+
 // afterInterimHandler1770 sends a 103 and then what the kind names.
 func afterInterimHandler1770(c *celeris.Context) error {
 	c.SetHeader("x-mw", "1")
+	count := func() error { beforeSend1770.Add(1); return nil }
+	ctxkit.BeforeSend(c, &count)
 	sw := c.StreamWriter()
 	if err := sw.WriteHeader(103, [][2]string{{"link", "</a.css>; rel=preload"}}); err != nil {
 		return err
@@ -151,6 +161,12 @@ func TestInterimIsNotTheFinalHead1770(t *testing.T) {
 				for _, next := range []string{"write", "flush", "close", "return"} {
 					path := "/" + route + "/" + next
 					t.Run("h1/"+route+"/"+next, func(t *testing.T) {
+						beforeSend1770.Store(0)
+						defer func() {
+							if n := beforeSend1770.Load(); n != 1 {
+								t.Errorf("the before-send function ran %d times", n)
+							}
+						}()
 						c := dialH1(t, srv.addr)
 						c.send(path)
 						interim := c.readResponse(true)
@@ -161,12 +177,20 @@ func TestInterimIsNotTheFinalHead1770(t *testing.T) {
 						if r.err != nil || r.status != 200 || string(r.body) != want[next] {
 							t.Fatalf("final: status %d, body %q, %v; raw %q", r.status, r.body, r.err, r.raw)
 						}
-						if next != "return" && r.hdr["x-mw"] != "1" {
+						if next == "return" {
+							t.Logf("RETURN1770 x-mw on the final head: %q", r.hdr["x-mw"])
+						} else if r.hdr["x-mw"] != "1" {
 							t.Errorf("the final head has no x-mw: %q", r.head())
 						}
 						checkH1Next(t, c)
 					})
 					t.Run("h2/"+route+"/"+next, func(t *testing.T) {
+						beforeSend1770.Store(0)
+						defer func() {
+							if n := beforeSend1770.Load(); n != 1 {
+								t.Errorf("the before-send function ran %d times", n)
+							}
+						}()
 						c := dialH2(t, srv.addr)
 						c.get(1, path)
 						if !c.waitEnded(1, readTimeout1770) {
@@ -194,7 +218,9 @@ func TestInterimIsNotTheFinalHead1770(t *testing.T) {
 						if strings.Join(statuses, ",") != "103,200" || string(body) != want[next] || !fs[len(fs)-1].endStream() {
 							t.Fatalf("want 103, 200, body %q and the end: %s", want[next], describe1770(fs))
 						}
-						if next != "return" && final["x-mw"] != "1" {
+						if next == "return" {
+							t.Logf("RETURN1770 x-mw on the final head: %q", final["x-mw"])
+						} else if final["x-mw"] != "1" {
 							t.Errorf("the final head has no x-mw: %s", describe1770(fs))
 						}
 						if issues := c.connIssues(); issues != "" {
@@ -244,6 +270,19 @@ func TestHeadKeepsTheDeclaredLength1770(t *testing.T) {
 					}
 				}
 				s.GET("/next", func(c *celeris.Context) error { return c.String(200, markNext1770) })
+				s.HEAD("/closefirst", func(c *celeris.Context) error {
+					c.SetHeader("content-length", "5")
+					return c.StreamWriter().Close()
+				})
+			})
+			t.Run("close-first", func(t *testing.T) {
+				c := dialH1(t, srv.addr)
+				c.sendMethod("HEAD", "/closefirst")
+				r := c.readResponse(true)
+				if r.err != nil || r.hdr["content-length"] != "5" || r.hdr["transfer-encoding"] != "" {
+					t.Errorf("HEAD: %v %q", r.err, r.head())
+				}
+				checkH1Next(t, c)
 			})
 			for _, route := range []string{"inline", "pool"} {
 				for _, mode := range []string{"attached", "detached"} {

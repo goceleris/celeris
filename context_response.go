@@ -2869,12 +2869,6 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	if r := sw.refused.Load(); r != nil {
 		return *r
 	}
-	if status < 200 && status != 101 {
-		return sw.interimHead(status, headers)
-	}
-	if err := sw.markUsed(); err != nil {
-		return err
-	}
 	// The Context's headers join the caller's, after markUsed (the before-send
 	// functions have run, and may have set some: a session cookie) and before
 	// the engine is called (contextHead). Not for an interim (1xx) head, and not
@@ -2883,11 +2877,18 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	// written whole is born closed and returned above. A handler that passes
 	// c.ResponseHeaders() itself gets each header once.
 	if status >= 200 {
+		if err := sw.markUsed(); err != nil {
+			return err
+		}
 		merged, _, _, ok := sw.contextHead(headers, false)
 		if !ok {
 			return sw.headRefusal()
 		}
 		headers = merged
+	} else if status != 101 {
+		return sw.interimHead(status, headers)
+	} else if err := sw.markUsed(); err != nil {
+		return err
 	}
 	if sw.use != nil {
 		return sw.use.WriteHeaderUse(sw.stream, sw.gen, status, headers)
@@ -3179,9 +3180,8 @@ func (sw *StreamWriter) Close() error {
 	if sw.ctx.endByDone.Load() {
 		return sw.closeAfterDone()
 	}
-	r := sw.refused.Load()
-	if r != nil && r != errDone {
-		return closeRefused(r)
+	if r := sw.refused.Load(); r != nil {
+		return sw.closeRefused(r)
 	}
 	// A Close after only interim heads sends the final one first.
 	if err := sw.markUsedClose(); err != nil {
@@ -3190,12 +3190,12 @@ func (sw *StreamWriter) Close() error {
 	// The writer is claimed while the end is written (errClosing), so that the
 	// completion done starts waits for this Close instead of writing beside it.
 	// The release does not wait: it takes the writer as it is.
-	if !sw.refused.CompareAndSwap(r, errClosing) {
+	if !sw.refused.CompareAndSwap(nil, errClosing) {
 		return sw.closeAfterDone()
 	}
 	// Again under the claim: done may have been called since the test above.
 	if sw.ctx.endByDone.Load() {
-		sw.refused.CompareAndSwap(errClosing, r)
+		sw.refused.CompareAndSwap(errClosing, nil)
 		return nil
 	}
 	var err error
@@ -3216,17 +3216,11 @@ func (sw *StreamWriter) Close() error {
 	}
 	if err != nil {
 		// Only a Close that succeeded ends the response for the calls after it.
-		sw.refused.CompareAndSwap(errClosing, r)
+		sw.refused.CompareAndSwap(errClosing, nil)
 		return err
 	}
-	// Nothing to do if the release has taken the writer meanwhile. After done
-	// (std and HTTP/2, where a Close still ends the response) writes stay
-	// refused.
-	closed := errClosed
-	if r == errDone {
-		closed = errDoneClosed
-	}
-	sw.refused.CompareAndSwap(errClosing, closed)
+	// Nothing to do if the release has taken the writer meanwhile.
+	sw.refused.CompareAndSwap(errClosing, errClosed)
 	if c := sw.ctx; c.headBesideRelease() != sw || sw.prev != nil {
 		// Not the request's only writer (nearly every streamed response).
 		c.closeWriters(sw)
@@ -3242,21 +3236,63 @@ func (sw *StreamWriter) Close() error {
 //
 //go:noinline
 func (sw *StreamWriter) closeAfterDone() error {
-	if r := sw.refused.Load(); r != nil && r != errDone {
-		return closeRefused(r)
+	if r := sw.refused.Load(); r != nil {
+		return sw.closeRefused(r)
 	}
 	return nil
 }
 
-// closeRefused is what Close answers for a refusal: nil for a writer a Close
-// had ended before done, else refusedAnswer. Cold.
+// closeRefused is Close on a writer that holds a refusal: done's (errDone, a
+// writer still open; errDoneClosed, one a Close had ended) or any other, which
+// is answered as ever. Cold.
 //
 //go:noinline
-func closeRefused(r *error) error {
-	if r == errDoneClosed {
+func (sw *StreamWriter) closeRefused(r *error) error {
+	switch r {
+	case errDone:
+		return sw.closeRefusedByDone()
+	case errDoneClosed:
 		return nil
 	}
 	return refusedAnswer(r)
+}
+
+// closeRefusedByDone is Close on a writer that done has refused and that is
+// still open. On native HTTP/1 done ends the response (endByDone) and there is
+// nothing to do; on std and HTTP/2 it ends nothing, so Close ends the response
+// as it always does, and leaves writes refused. Cold.
+//
+//go:noinline
+func (sw *StreamWriter) closeRefusedByDone() error {
+	if sw.ctx.endByDone.Load() {
+		return nil
+	}
+	if err := sw.markUsed(); err != nil {
+		return err
+	}
+	if !sw.refused.CompareAndSwap(errDone, errClosing) {
+		return sw.closeAfterDone()
+	}
+	// Again under the claim, as in Close.
+	if sw.ctx.endByDone.Load() {
+		sw.refused.CompareAndSwap(errClosing, errDone)
+		return nil
+	}
+	var err error
+	if sw.use != nil {
+		err = sw.use.CloseUse(sw.stream, sw.gen)
+	} else {
+		err = sw.streamer.Close(sw.stream)
+	}
+	if err != nil {
+		sw.refused.CompareAndSwap(errClosing, errDone)
+		return err
+	}
+	sw.refused.CompareAndSwap(errClosing, errDoneClosed)
+	if c := sw.ctx; c.headBesideRelease() != sw || sw.prev != nil {
+		c.closeWriters(sw)
+	}
+	return nil
 }
 
 // refusedAnswer is what Flush and Close answer for a refusal: nil for a closed
@@ -3632,7 +3668,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// a writer of its own, born closed, below, celeris#1766.)
 	head := c.streamWriter
 	if head != nil {
-		if r := head.refused.Load(); refuses(r) || r == errDone || r == errDoneClosed {
+		if held(head.refused.Load()) {
 			return head
 		}
 	}
@@ -3762,7 +3798,13 @@ var errDone, errDoneClosed = &doneEnded, &doneClosedEnded
 // writes) and not a passing state. abortWrite runs beside a head write (an SSE
 // Close while the stream starts).
 func refuses(r *error) bool {
-	return r != nil && r != errClosed && r != errHeadBusy && r != errClosing && r != errDone && r != errDoneClosed
+	return held(r) && r != errDone && r != errDoneClosed
+}
+
+// held reports whether r stays with a Context's writers: a refusal, done's
+// included, so that a writer taken later is born with it (Context.StreamWriter).
+func held(r *error) bool {
+	return r != nil && r != errClosed && r != errHeadBusy && r != errClosing
 }
 
 // endedStreamWriter returns a writer whose every call returns
@@ -3815,7 +3857,7 @@ func (c *Context) endStreamWriters() {
 // request: the response is no longer theirs, and a goroutine that kept one
 // must not write a second response after the one the caller writes.
 func (c *Context) reclaimUnusedStreamWriter() bool {
-	if !c.streamTakenOnly || c.detached || c.streamUsed.Load() || c.interimOnly.Load() {
+	if !c.streamTakenOnly || c.detached || c.streamUsed.Load() {
 		return false
 	}
 	return c.giveBackStreamWriters()
@@ -3827,6 +3869,11 @@ func (c *Context) reclaimUnusedStreamWriter() bool {
 //
 //go:noinline
 func (c *Context) giveBackStreamWriters() bool {
+	// Not after an interim head: it is on the wire, and the response stays the
+	// writer's to finish (celeris#1770).
+	if c.interimOnly.Load() {
+		return false
+	}
 	c.endStreamWriters()
 	c.streamTakenOnly = false
 	c.clearStreamWriter()

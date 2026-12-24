@@ -75,12 +75,11 @@ func TestInterimThenFinalHeadOrder1770(t *testing.T) {
 							if last.typ != http2.FrameRSTStream {
 								t.Errorf("a handler error after a 103 does not reset the stream: %s", wire)
 							}
-						case "close":
-							// Close ends the stream after the 103 with no
-							// final head, as before this change (only the
-							// order is asserted).
-							if !last.endStream() {
-								t.Errorf("Close did not end the stream: %s", wire)
+						case "flush", "close":
+							// The writer's own final head, with the Context's
+							// headers (TestInterimIsNotTheFinalHead1770).
+							if fs[1].typ != http2.FrameHeaders || fs[1].status != "200" || !last.endStream() {
+								t.Errorf("want 103, then the final 200, then the end of the stream: %s", wire)
 							}
 						default:
 							if fs[1].typ != http2.FrameHeaders || fs[1].status != "200" || fs[1].fields["content-length"] != "0" || !last.endStream() {
