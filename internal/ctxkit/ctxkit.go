@@ -65,6 +65,15 @@ var ReclaimUnusedStreamWriter func(c any) bool
 // Detach) is invalid, and is not guarded here.
 var BeforeSend func(c any, fn *func() error)
 
+// DetachedHeaders is registered by the celeris package at init time: the list
+// of response headers that the heads of a detached Context are written from
+// (the copy Detach took), or nil for a Context that is not detached. c is the
+// *celeris.Context. A before-send function that has to take a header back on a
+// detached Context replaces this list: it runs on the goroutine that writes the
+// head, and the live headers are the handler goroutine's. The array of the list
+// must not be written in place.
+var DetachedHeaders func(c any) *[][2]string
+
 // JoinedHeader is registered by the celeris package at init time: it is
 // Context.joinedHeader for the proxy middleware. c is the *celeris.Context and
 // key a lowercase header name. It returns every non-empty line of the header,

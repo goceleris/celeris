@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -2165,9 +2166,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // its own context: on epoll and io_uring those may still refer to the
 // connection's receive buffer, so whoever stores them must clone them.
 //
-// A detached response sends the response headers that were set before Detach.
-// A header set on the Context later does not reach it: give it to
-// [StreamWriter.WriteHeader].
+// A final head that a detached [StreamWriter] sends carries the response
+// headers that were set before Detach. A header set on the Context later does
+// not reach it: give it to [StreamWriter.WriteHeader].
 //
 // On HTTP/2 the engine ends the stream when the handler returns, detached or
 // not, so [Context.Context] is cancelled then; it stays the request's
@@ -2291,17 +2292,17 @@ func (c *Context) Detach() (done func()) {
 				}
 			}
 			if sw := c.streamWriter; sw != nil {
-				if sw.bytesWritten.Load() == 0 {
-					answered = c.answerOnDone(ch)
-				}
 				// The end of this response is done's to write from here
 				// (completeDetached, once the handler has returned too): a
 				// later Close does nothing, so that the two cannot both
-				// write it. Stored before close(ch), which starts the
-				// completion. Not by a second done that finds the Context
-				// serving another request (detachDone).
+				// write it. Stored before the empty answer below and before
+				// close(ch), which starts the completion. Not by a second done
+				// that finds the Context serving another request (detachDone).
 				if _, ends := sw.streamer.(stream.DoneCompleter); ends && c.detachDone == ch && !c.hijacked && !c.upgraded {
 					c.endByDone.Store(true)
+				}
+				if sw.bytesWritten.Load() == 0 {
+					answered = c.answerOnDone(ch)
 				}
 			}
 		}
@@ -2591,10 +2592,15 @@ func (sw *StreamWriter) firstUse(implicit bool) error {
 			}
 		}
 		var err error
-		// The hijacked clause is defensive (see WriteHeader): a writer and a
-		// hijacked connection never meet.
-		if implicit && c.streamTakenOnly && !c.hijacked && !c.upgraded {
-			err = sw.writeImplicitHead()
+		if implicit {
+			headers, declared, adds, ok := sw.contextHead(nil, true)
+			if !ok {
+				// The request has ended: nothing of the Context is touched.
+				return sw.headRefusal()
+			}
+			if adds {
+				err = sw.writeImplicitHead(headers, declared)
+			}
 		}
 		// Marked used whether or not the head went out, as WriteHeader's is: the
 		// response may be on the wire, and the error path must not answer it again.
@@ -2605,19 +2611,15 @@ func (sw *StreamWriter) firstUse(implicit bool) error {
 }
 
 // writeImplicitHead sends the head of a response whose first call was a Write
-// or Flush: status 200 and the Context's response headers (what middleware
-// set: headHeaders), merged by the helper WriteHeader uses (mergeStreamHeaders, with no
-// caller headers), through the streamer and not through WriteHeader, which
-// would come back to markUsed. A HEAD answer keeps the Content-Length set on
-// the Context, the size of the body a GET would have; on the native HTTP/1
-// writer that head is not chunked, so it is written whole, as a Close answer
-// is. Cold: once per streamed response that does not begin with WriteHeader
-// (celeris#1770).
-func (sw *StreamWriter) writeImplicitHead() error {
-	set := sw.ctx.headHeaders()
-	headers := mergeStreamHeaders(set, nil)
-	if length, ok := contextLength(set); ok && headRequest(sw.stream) {
-		headers = append(headers[:len(headers):len(headers)], [2]string{"content-length", length})
+// or Flush: status 200 and headers, the Context's response headers (what
+// middleware set) as contextHead returned them, through the streamer and not
+// through WriteHeader, which would come back to markUsed. declared: a HEAD
+// answer that keeps the Content-Length set on the Context, the size of the body
+// a GET would have; on the native HTTP/1 writer that head is not chunked, so it
+// is written whole, as a Close answer is. Cold: once per streamed response that
+// does not begin with WriteHeader (celeris#1770).
+func (sw *StreamWriter) writeImplicitHead(headers [][2]string, declared bool) error {
+	if declared {
 		if ea, ok := sw.streamer.(stream.EmptyAnswerCloser); ok {
 			if answered, err := ea.AnswerEmptyOnClose(sw.stream, 200, headers, false); answered {
 				return err
@@ -2630,9 +2632,64 @@ func (sw *StreamWriter) writeImplicitHead() error {
 	return sw.streamer.WriteHeader(sw.stream, 200, headers)
 }
 
+// contextHead is where a streamed head reads the Context. It returns the head's
+// headers: the caller's and the Context's (mergeStreamHeaders), in a slice that
+// does not share the live list's array; adds is false, and they are the
+// caller's alone, for a writer that adds none (taken after a Hijack, or on an
+// upgraded connection; the hijacked clause is defensive: a writer and a
+// hijacked connection never meet). With implicit, a HEAD keeps the
+// Content-Length set on the Context, and declared reports it.
+//
+// The writer is claimed meanwhile (errHeadBusy), so that the release of the
+// request waits for the copy before it resets the Context (endStreamWriters):
+// two atomic operations, and nothing is written or waited for under the claim.
+// ok is false, and nothing was read, for a writer that is not open: its request
+// has ended. A goroutine that kept the writer past its handler therefore reads
+// its own request's headers or nothing (celeris#1770, #1789).
+//
+//go:noinline
+func (sw *StreamWriter) contextHead(caller [][2]string, implicit bool) (headers [][2]string, declared, adds, ok bool) {
+	if !sw.refused.CompareAndSwap(nil, errHeadBusy) {
+		return nil, false, false, false
+	}
+	c := sw.ctx
+	headers = caller
+	if c.streamTakenOnly && !c.hijacked && !c.upgraded {
+		adds = true
+		set := c.headHeaders()
+		headers = mergeStreamHeaders(set, caller)
+		// The live list is cleared at the release: what goes to the engine is a
+		// copy. The list Detach took is not written to.
+		if c.detachSnap == nil && len(set) > 0 && len(headers) > 0 && &headers[0] == &set[0] {
+			headers = slices.Clone(headers)
+		}
+		if implicit {
+			if length, has := contextLength(set); has && headRequest(sw.stream) {
+				headers = append(headers[:len(headers):len(headers)], [2]string{"content-length", length})
+				declared = true
+			}
+		}
+	}
+	sw.refused.Store(nil)
+	return headers, declared, adds, true
+}
+
+// headRefusal answers a head whose writer could not be claimed: the request has
+// ended, or another call on the writer is under way (which is not allowed).
+//
+//go:noinline
+func (sw *StreamWriter) headRefusal() error {
+	if r := sw.refused.Load(); r != nil {
+		return *r
+	}
+	return stream.ErrStreamEnded
+}
+
 // headHeaders are the Context's response headers as a head written through a
 // StreamWriter sends them: once the request is detached, the copy Detach took,
-// which nothing changes; before that, or without Detach, the live ones.
+// whose array nothing writes (the session middleware's before-send function
+// replaces the list to take its cookie back); before that, or without Detach,
+// the live ones.
 func (c *Context) headHeaders() [][2]string {
 	if s := c.detachSnap; s != nil {
 		return s.headers
@@ -2770,15 +2827,17 @@ func (sw *StreamWriter) WriteHeader(status int, headers [][2]string) error {
 	}
 	// The Context's headers join the caller's, after markUsed (the before-send
 	// functions have run, and may have set some: a session cookie) and before
-	// the engine is called. Not for an interim (1xx) head, and not for a writer
-	// taken after a Hijack (streamTakenOnly is false) or on a connection that
-	// is upgraded (upgraded is set); one taken after a response written whole is
-	// born closed and returned above. The hijacked clause is defensive: Hijack
-	// fails once c.written is set and StreamWriter() sets it, so a writer and a
-	// hijacked connection never meet. A handler that passes c.ResponseHeaders()
-	// itself gets each header once.
-	if c := sw.ctx; status >= 200 && c.streamTakenOnly && !c.hijacked && !c.upgraded {
-		headers = mergeStreamHeaders(c.headHeaders(), headers)
+	// the engine is called (contextHead). Not for an interim (1xx) head, and not
+	// for a writer taken after a Hijack (streamTakenOnly is false) or on a
+	// connection that is upgraded (upgraded is set); one taken after a response
+	// written whole is born closed and returned above. A handler that passes
+	// c.ResponseHeaders() itself gets each header once.
+	if status >= 200 {
+		merged, _, _, ok := sw.contextHead(headers, false)
+		if !ok {
+			return sw.headRefusal()
+		}
+		headers = merged
 	}
 	if sw.use != nil {
 		return sw.use.WriteHeaderUse(sw.stream, sw.gen, status, headers)
@@ -2873,7 +2932,7 @@ func (sw *StreamWriter) BytesWritten() int64 {
 func (sw *StreamWriter) Unsent() int {
 	// One load: the value is only tested, never used again. A closed writer
 	// (errClosed) is not refused: the engine answers for its stream.
-	if r := sw.refused.Load(); r != nil && r != errClosed {
+	if refuses(sw.refused.Load()) {
 		return 0
 	}
 	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
@@ -2894,7 +2953,7 @@ func (sw *StreamWriter) Unsent() int {
 // never reaches the stream's next use. The type assertion is made at the call,
 // as Unsent's is: the struct, at 80 bytes, gains nothing.
 func (sw *StreamWriter) abortWrite() {
-	if r := sw.refused.Load(); r != nil && r != errClosed {
+	if refuses(sw.refused.Load()) {
 		return
 	}
 	if a, ok := sw.streamer.(stream.WriteAborter); ok {
@@ -2909,7 +2968,7 @@ func (sw *StreamWriter) abortWrite() {
 // not public, and not on the write path. A writer whose request has ended, or
 // without the information, reports false.
 func (sw *StreamWriter) abortedByUs() bool {
-	if r := sw.refused.Load(); r != nil && r != errClosed {
+	if refuses(sw.refused.Load()) {
 		return false
 	}
 	if a, ok := sw.streamer.(stream.AbortResetReporter); ok {
@@ -3005,7 +3064,7 @@ func (sw *StreamWriter) WaitDrain(ctx context.Context, maxUnsent int) error {
 	// One load, and the error returned is the one that load saw: a second
 	// load could see another refusal stored in between. A closed writer
 	// (errClosed) is not refused: the engine answers for its stream.
-	if r := sw.refused.Load(); r != nil && r != errClosed {
+	if r := sw.refused.Load(); refuses(r) {
 		return *r
 	}
 	if d, ok := sw.streamer.(stream.DrainStreamer); ok {
@@ -3076,6 +3135,17 @@ func (sw *StreamWriter) Close() error {
 	if err := sw.markUsed(); err != nil {
 		return err
 	}
+	// The writer is claimed while the end is written (errClosing), so that the
+	// completion done starts waits for this Close instead of writing beside it.
+	// The release does not wait: it takes the writer as it is.
+	if !sw.refused.CompareAndSwap(nil, errClosing) {
+		return sw.closeAfterDone()
+	}
+	// Again under the claim: done may have been called since the test above.
+	if sw.ctx.endByDone.Load() {
+		sw.refused.CompareAndSwap(errClosing, nil)
+		return nil
+	}
 	var err error
 	if sw.use != nil {
 		err = sw.use.CloseUse(sw.stream, sw.gen)
@@ -3092,23 +3162,25 @@ func (sw *StreamWriter) Close() error {
 			err = sw.streamer.Close(sw.stream)
 		}
 	}
-	if err == nil {
+	if err != nil {
 		// Only a Close that succeeded ends the response for the calls after it.
-		if c := sw.ctx; c.headBesideRelease() == sw && sw.prev == nil {
-			// The request's only writer (nearly every streamed response): refused
-			// was nil at the top of this Close, so one CAS, no call, no second load.
-			sw.refused.CompareAndSwap(nil, errClosed)
-		} else {
-			c.closeWriters(sw)
-		}
+		sw.refused.CompareAndSwap(errClosing, nil)
+		return err
 	}
-	return err
+	// Nothing to do if the release has taken the writer meanwhile.
+	sw.refused.CompareAndSwap(errClosing, errClosed)
+	if c := sw.ctx; c.headBesideRelease() != sw || sw.prev != nil {
+		// Not the request's only writer (nearly every streamed response).
+		c.closeWriters(sw)
+	}
+	return nil
 }
 
-// closeAfterDone is a Close that comes after done on a response done ends
-// (native HTTP/1, Context.endByDone): it writes nothing and touches nothing of
-// the response, which done's completion may be ending on another goroutine. A
-// refusal answers as ever. Out of line (cold).
+// closeAfterDone is a Close that writes nothing and touches nothing of the
+// response: one that comes after done on a response done ends (native HTTP/1,
+// Context.endByDone), which done's completion may be ending on another
+// goroutine, or one that lost the writer to the completion, to the release or to
+// another call. A refusal answers as ever. Out of line (cold).
 //
 //go:noinline
 func (sw *StreamWriter) closeAfterDone() error {
@@ -3123,7 +3195,7 @@ func (sw *StreamWriter) closeAfterDone() error {
 //
 //go:noinline
 func refusedAnswer(r *error) error {
-	if r == errClosed {
+	if r == errClosed || r == errClosing {
 		return nil
 	}
 	return *r
@@ -3314,12 +3386,26 @@ func (c *Context) completeDetached() {
 		return
 	}
 	sw := c.streamWriter
-	if sw == nil || sw.refused.Load() != nil {
+	if sw == nil {
 		return
 	}
 	dc, ok := sw.streamer.(stream.DoneCompleter)
 	if !ok {
 		return
+	}
+	// A Close already running when done was called ends the response itself:
+	// wait for it. It hands bytes to the engine and waits for nothing of the
+	// client's.
+	for sw.refused.Load() == errClosing {
+		runtime.Gosched()
+	}
+	if sw.refused.Load() != nil {
+		return
+	}
+	// done skips the empty answer while a Close holds the writer, and that
+	// Close, finding done called, writes nothing: answer it here.
+	if sw.bytesWritten.Load() == 0 {
+		_, _ = c.answerEmpty(sw, true)
 	}
 	// Not an expired idle deadline: that gives what is still queued one second,
 	// and a client that reads later than that loses the rest of the bytes the
@@ -3327,6 +3413,9 @@ func (c *Context) completeDetached() {
 	if !dc.CompleteDetached(c.stream, c.handlerFailed || c.donePanicked) {
 		c.stream.CloseWhenSent()
 	}
+	// The response has its end: every writer of the request is closed, so a
+	// Close from now on writes nothing, whatever the release resets meanwhile.
+	c.closeWriters(sw)
 }
 
 // answerUnbegunWriter is the handler's return for a native HTTP/1 request whose
@@ -3439,7 +3528,7 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// a writer of its own, born closed, below, celeris#1766.)
 	head := c.streamWriter
 	if head != nil {
-		if r := head.refused.Load(); r != nil && r != errClosed {
+		if refuses(head.refused.Load()) {
 			return head
 		}
 	}
@@ -3546,6 +3635,24 @@ var errStreamEnded = &stream.ErrStreamEnded
 var closedEnded = stream.ErrStreamEnded
 var errClosed = &closedEnded
 
+// errHeadBusy and errClosing are the two passing states of a writer's refused,
+// neither of them a refusal: the writer is claimed by a call that is building
+// its head from the Context (contextHead; the release waits for it, and it
+// waits for nothing) or ending its response (Close; the completion done starts
+// waits for it, and the release does not). Pointers of their own, so that each
+// is told apart by comparing the pointer.
+var headBusyEnded, closingEnded = stream.ErrStreamEnded, stream.ErrStreamEnded
+var errHeadBusy, errClosing = &headBusyEnded, &closingEnded
+
+// refuses reports whether r, loaded from a writer's refused, is a refusal for
+// the calls that answer for a closed writer themselves (Unsent, WaitDrain,
+// abortWrite, abortedByUs, Context.StreamWriter): not nil, not closed and not a
+// passing state. abortWrite runs beside a head write (an SSE Close while the
+// stream starts).
+func refuses(r *error) bool {
+	return r != nil && r != errClosed && r != errHeadBusy && r != errClosing
+}
+
 // endedStreamWriter returns a writer whose every call returns
 // stream.ErrStreamEnded and sends nothing.
 func endedStreamWriter(c *Context) *StreamWriter {
@@ -3572,7 +3679,13 @@ func (c *Context) endStreamWriters() {
 		// racing the end of the request): read it again.
 		for {
 			r := sw.refused.Load()
-			if r != nil && r != errClosed {
+			if r == errHeadBusy {
+				// Another goroutine is copying this writer's head out of the
+				// Context: wait for the copy, never for a write.
+				runtime.Gosched()
+				continue
+			}
+			if r != nil && r != errClosed && r != errClosing {
 				break
 			}
 			if sw.refused.CompareAndSwap(r, errStreamEnded) {

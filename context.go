@@ -30,6 +30,12 @@ func init() {
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}
+	ctxkit.DetachedHeaders = func(c any) *[][2]string {
+		if s := c.(*Context).detachSnap; s != nil {
+			return &s.headers
+		}
+		return nil
+	}
 	ctxkit.JoinedHeader = func(c any, key string) string {
 		return c.(*Context).joinedHeader(key)
 	}
@@ -875,11 +881,13 @@ func (c *Context) OnRelease(fn func()) {
 }
 
 func (c *Context) reset() {
-	for i := len(c.onRelease) - 1; i >= 0; i-- {
-		func() {
-			defer func() { _ = recover() }()
-			c.onRelease[i]()
-		}()
+	// Only an extended request has release functions (OnRelease marks it). They
+	// run first, and resetExtended refuses the request's StreamWriters and waits
+	// for a head that another goroutine is copying out of the Context
+	// (endStreamWriters, celeris#1770): all before any field such a head reads
+	// is written below.
+	if c.extended {
+		c.releaseExtended()
 	}
 	// Not nil: the read-only stand-in (stream.Released), so a goroutine that
 	// kept the Context reads empty request values in the gap instead of
@@ -947,13 +955,25 @@ func (c *Context) reset() {
 	c.workerIDSet = false
 	c.startTimeNs = 0
 	c.startTime = time.Time{}
-	if c.extended {
-		c.resetExtended()
+}
+
+// releaseExtended is what an extended request's release does before reset
+// writes the other fields: its release functions, the last registered first, and
+// then resetExtended.
+//
+//go:noinline
+func (c *Context) releaseExtended() {
+	for i := len(c.onRelease) - 1; i >= 0; i-- {
+		func() {
+			defer func() { _ = recover() }()
+			c.onRelease[i]()
+		}()
 	}
+	c.resetExtended()
 }
 
 // resetExtended clears the state that only an extended request sets (see
-// Context.extended). reset calls it at the end of every extended request, and
+// Context.extended). releaseExtended calls it for every extended request, and
 // acquireContext when a call on the Context in the gap after its release (a
 // goroutine that kept it) set extended state again (celeris#1598).
 func (c *Context) resetExtended() {

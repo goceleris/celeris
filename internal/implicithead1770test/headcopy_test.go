@@ -20,23 +20,28 @@ import (
 // reach it. Run with -race: before the copy, the stream's goroutine read the
 // live headers while the handler's goroutine could still write them.
 
-// getCopy1770 sends GET over HTTP/1.1 or h2c and returns the response header.
-func getCopy1770(t *testing.T, proto, url string) http.Header {
-	t.Helper()
+// client1770 is a client of its own connection, over HTTP/1.1 or h2c.
+func client1770(proto string) (*http.Client, func()) {
 	var rt http.RoundTripper
+	var closeIdle func()
 	if proto == "h2" {
 		tr := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		}}
-		defer tr.CloseIdleConnections()
-		rt = tr
+		rt, closeIdle = tr, tr.CloseIdleConnections
 	} else {
 		tr := &http.Transport{DisableKeepAlives: true}
-		defer tr.CloseIdleConnections()
-		rt = tr
+		rt, closeIdle = tr, tr.CloseIdleConnections
 	}
-	client := &http.Client{Transport: rt, Timeout: 5 * time.Second}
+	return &http.Client{Transport: rt, Timeout: 5 * time.Second}, closeIdle
+}
+
+// getCopy1770 sends GET over HTTP/1.1 or h2c and returns the response header.
+func getCopy1770(t *testing.T, proto, url string) http.Header {
+	t.Helper()
+	client, closeIdle := client1770(proto)
+	defer closeIdle()
 	resp, err := client.Get(url)
 	if err != nil {
 		t.Fatalf("GET %s over %s: %v", url, proto, err)
