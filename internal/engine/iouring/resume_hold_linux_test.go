@@ -134,7 +134,19 @@ func switchState98(t *testing.T, x, y *eng98) (fail *atomic.Bool) {
 // at every probe), counts and logs the extension once, and closes at the next
 // check after y listens again, still without a refused connection, leaving no
 // listener or descriptor.
+//
+// It needs two io_uring workers per engine. A single worker has no listener
+// group of its own to steer new connections within (capweight registers none
+// for one loop), so a connection that arrives while x closes can be reset
+// (celeris#1794), and no user runs that shape: Config.Workers below 2 is
+// refused and a one-CPU host gets 2. The one-worker shape comes from the
+// runner's 8 MiB RLIMIT_MEMLOCK, so the test skips there, naming it; CI runs
+// it in its own step with memlock raised and skipping forbidden.
 func TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens(t *testing.T) {
+	if maxW := MaxWorkersForMemlock(); maxW >= 0 && maxW < resource.MinWorkers {
+		skipOrFail656(t, "RLIMIT_MEMLOCK funds %d io_uring worker per engine, the test needs %d "+
+			"(raise it: `ulimit -l unlimited`, or run as root; celeris#1794)", maxW, resource.MinWorkers)
+	}
 	oldBase, oldMax, oldRe := listenRetryBase, listenRetryMax, holdRecheck
 	listenRetryBase, listenRetryMax, holdRecheck = 80*time.Millisecond, 160*time.Millisecond, 40*time.Millisecond
 	t.Cleanup(func() { listenRetryBase, listenRetryMax, holdRecheck = oldBase, oldMax, oldRe })
