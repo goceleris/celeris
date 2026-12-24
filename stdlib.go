@@ -43,8 +43,8 @@ const maxToHandlerBodySize = maxBodySize
 // complete. Without a net/http server around it, ToHandler aborts nothing.
 //
 // A handler that returns nil and has sent nothing is answered with an empty
-// 200. It carries the headers the handler set, except Content-Length, which
-// only a HEAD keeps.
+// 200. It carries the headers the handler set (on a detached Context, those
+// set before Detach), except Content-Length, which only a HEAD keeps.
 //
 // A handler that calls [Context.Detach] is served as the celeris server serves
 // it: the returned handler's ServeHTTP does not return until done is called,
@@ -179,10 +179,16 @@ func ToHandler(h HandlerFunc) http.Handler {
 			// writer must not be used once ServeHTTP has returned.
 			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
 				g.end(true)
-				// Only interim (1xx) heads went out: the final 200 net/http
+				// Only interim (1xx) heads went out: a handler that failed without
+				// detaching is answered 500, and otherwise the final 200 net/http
 				// sends at the return carries the headers (celeris#1788).
 				if c.finalHeadOwed() {
-					rw.answerNothingSent(c)
+					if rw.failed && !c.detached {
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = w.Write([]byte("Internal Server Error"))
+					} else {
+						rw.answerNothingSent(c)
+					}
 				}
 				// A handler that failed with its response under way: the
 				// request is aborted, as httputil.ReverseProxy aborts one, and

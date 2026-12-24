@@ -435,8 +435,10 @@ func (rw *stdResponseWriter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]
 		dw.markOver(true)
 		dw.early = true
 		w = dw.ResponseWriter
-		if dw.final {
-			return // a goroutine's final head went out meanwhile
+		if dw.final || dw.failedInterim() {
+			// A goroutine's final head went out meanwhile, or returned owes
+			// the 500 of a handler that failed after only 1xx heads.
+			return
 		}
 		// Headers sent here are interim (1xx) ones only: the final answer is
 		// still owed, and net/http takes it after them.

@@ -3835,7 +3835,9 @@ func chainClosed(sw *StreamWriter) bool {
 // response belongs to the stream and an error is not written.
 // A handler that takes the writer, sends nothing and returns nil is answered
 // with an empty 200, as a handler that answers nothing is; so is one that sent
-// only an interim (1xx) response; on epoll, io_uring and Adaptive a 500 answers one that failed after it (std answers an empty 200).
+// only an interim (1xx) response; one that failed after it, without detaching,
+// is answered 500 (on HTTP/2 under epoll, io_uring and Adaptive the stream is
+// reset instead).
 //
 // On native engines (epoll, io_uring), the caller must call [Context.Detach]
 // before spawning a goroutine that uses the StreamWriter. Call Close() when done.

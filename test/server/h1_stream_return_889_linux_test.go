@@ -580,8 +580,8 @@ func TestH1NoAnswerWithHeaders889(t *testing.T) {
 }
 
 // A handler that sent only an interim response through the StreamWriter gets
-// its final response: an empty 200, or a 500 when it failed after the 1xx (std:
-// net/http answers 200 and the router swallows the error).
+// its final response: an empty 200, or a 500 when it failed after the 1xx, on
+// every engine (std: celeris#1787).
 func TestH1InterimOnlyIsAnswered889(t *testing.T) {
 	for _, a := range h1ReturnArms889() {
 		t.Run(a.name, func(t *testing.T) {
@@ -598,12 +598,8 @@ func TestH1InterimOnlyIsAnswered889(t *testing.T) {
 					t.Fatalf("GET %s: status %d err %v, want the 103", tc.path, st, err)
 				}
 				st, _, err = h.read("GET", 2*time.Second)
-				want := tc.final
-				if a.eng == celeris.Std {
-					want = 200
-				}
-				if st != want || err != nil {
-					t.Errorf("GET %s: after the 103 status %d err %v (timeout %v), want a final %d", tc.path, st, err, isTimeout889(err), want)
+				if st != tc.final || err != nil {
+					t.Errorf("GET %s: after the 103 status %d err %v (timeout %v), want a final %d", tc.path, st, err, isTimeout889(err), tc.final)
 				}
 				if tc.final == 200 || a.eng == celeris.Std {
 					if st, body, err := h.read("GET", 2*time.Second); st != 200 || body != "ok" || err != nil {

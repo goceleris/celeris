@@ -371,51 +371,144 @@ func TestEmptyAnswerDetachedGoroutineStillRunning1788(t *testing.T) {
 	}
 }
 
-// TestInterimThenError1788: a handler that fails after only a 1xx head. Nothing
-// of this changes which status the client gets (native HTTP/1 answers 500, std
-// and ToHandler 200, native HTTP/2 resets); where the answer is a 200 of the
-// server's own, it carries the handler's headers.
-func TestInterimThenError1788(t *testing.T) {
-	fail := func(c *celeris.Context) error {
+// interimFailures are handlers that fail after only a 1xx head: without
+// detaching, detached, and after a Close, which answers the request whole. pre:
+// run as a pre-middleware.
+var interimFailures = []struct {
+	name                 string
+	pre, detached, whole bool
+	h                    celeris.HandlerFunc
+}{
+	{name: "interim-error", h: func(c *celeris.Context) error {
 		setAnswerHeaders(c)
 		_ = c.StreamWriter().WriteHeader(103, nil)
 		return errHandler
+	}},
+	{name: "interim-panic", h: func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		_ = c.StreamWriter().WriteHeader(103, nil)
+		panic(errHandler)
+	}},
+	{name: "detached-interim-error", detached: true, h: func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		done := c.Detach()
+		_ = c.StreamWriter().WriteHeader(103, nil)
+		done()
+		return errHandler
+	}},
+	{name: "pre-interim-error", pre: true, h: func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		_ = c.StreamWriter().WriteHeader(103, nil)
+		return errHandler
+	}},
+	{name: "pre-interim-panic", pre: true, h: func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		_ = c.StreamWriter().WriteHeader(103, nil)
+		panic(errHandler)
+	}},
+	{name: "interim-close-error", whole: true, h: func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		sw := c.StreamWriter()
+		_ = sw.WriteHeader(103, nil)
+		_ = sw.Close()
+		return errHandler
+	}},
+}
+
+// check500 asserts a whole 500 without the failed handler's headers.
+func check500(t *testing.T, a answer) {
+	t.Helper()
+	if a.err != nil || a.resp.StatusCode != 500 || a.body != "Internal Server Error" || a.resp.Header.Get("X-Set") != "" {
+		t.Errorf("want a 500, got %+v (body %q)", a.resp, a.body)
+		if a.err != nil {
+			t.Errorf("err %v", a.err)
+		}
 	}
+}
+
+// check200 asserts a whole 200.
+func check200(t *testing.T, a answer) {
+	t.Helper()
+	if a.err != nil {
+		t.Fatalf("not a whole response: %v", a.err)
+	}
+	if a.resp.StatusCode != 200 || a.body != "" {
+		t.Errorf("status %d, body %q, want an empty 200", a.resp.StatusCode, a.body)
+	}
+}
+
+// TestInterimThenError1788: a handler that fails, with an error or a panic,
+// after only a 1xx head is answered 500 on std, through ToHandler and on native
+// HTTP/1; native HTTP/2 resets the stream. One that Closed first has answered.
+// A detached one gets the empty 200 on std and through ToHandler, and no final
+// response on the native engines, over either protocol.
+func TestInterimThenError1788(t *testing.T) {
 	for _, cl := range cells(t) {
 		t.Run(cl.name, func(t *testing.T) {
-			addr := startServer(t, cl, func(add func(string, celeris.HandlerFunc), _ *celeris.Server) {
-				add("interim-error", fail)
+			addr := startServer(t, cl, func(add func(string, celeris.HandlerFunc), s *celeris.Server) {
+				for _, k := range interimFailures {
+					if k.pre {
+						add(k.name, func(c *celeris.Context) error { return nil })
+					} else {
+						add(k.name, k.h)
+					}
+				}
+				s.Pre(func(c *celeris.Context) error {
+					for _, k := range interimFailures {
+						if k.pre && strings.HasSuffix(c.Path(), "/"+k.name) {
+							return k.h(c)
+						}
+					}
+					return nil
+				})
 			})
 			for _, proto := range protocols {
 				for _, mode := range modes {
-					t.Run(proto+"/"+mode, func(t *testing.T) {
-						a := fetch(t, proto, "GET", "http://"+addr+"/"+mode+"/interim-error")
-						switch {
-						case cl.engine == celeris.Std:
-							checkEmpty(t, a, "GET", "0", false)
-						case proto == "h1":
-							if a.err != nil || a.resp.StatusCode != 500 || a.resp.Header.Get("X-Set") != "" {
-								t.Errorf("want the engine's 500, got %+v", a)
+					for _, k := range interimFailures {
+						t.Run(proto+"/"+mode+"/"+k.name, func(t *testing.T) {
+							a := fetch(t, proto, "GET", "http://"+addr+"/"+mode+"/"+k.name)
+							switch {
+							case k.whole:
+								check200(t, a)
+							case k.detached && cl.engine == celeris.Std:
+								checkEmpty(t, a, "GET", "0", false)
+							case cl.engine == celeris.Std || proto == "h1" && !k.detached:
+								check500(t, a)
+							default:
+								if a.err == nil {
+									t.Errorf("want no final response, got status %d", a.resp.StatusCode)
+								}
 							}
-						default:
-							if a.err == nil {
-								t.Errorf("want a reset stream, got status %d", a.resp.StatusCode)
-							}
-						}
-					})
+						})
+					}
 				}
 			}
 		})
 	}
-	base := serveToHandler(t, func() *http.ServeMux {
-		mux := http.NewServeMux()
-		mux.Handle("/interim-error", celeris.ToHandler(fail))
-		return mux
-	}())
+	mux := http.NewServeMux()
+	for _, k := range interimFailures {
+		if !k.pre {
+			mux.Handle("/"+k.name, celeris.ToHandler(k.h))
+		}
+	}
+	base := serveToHandler(t, mux)
 	for _, proto := range protocols {
-		t.Run("tohandler/"+proto, func(t *testing.T) {
-			checkEmpty(t, fetch(t, proto, "GET", base+"/interim-error"), "GET", "0", false)
-		})
+		for _, k := range interimFailures {
+			if k.pre {
+				continue
+			}
+			t.Run("tohandler/"+proto+"/"+k.name, func(t *testing.T) {
+				a := fetch(t, proto, "GET", base+"/"+k.name)
+				switch {
+				case k.whole:
+					check200(t, a)
+				case k.detached:
+					checkEmpty(t, a, "GET", "0", false)
+				default:
+					check500(t, a)
+				}
+			})
+		}
 	}
 }
 
