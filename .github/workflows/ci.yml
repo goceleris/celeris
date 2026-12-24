@@ -2901,19 +2901,20 @@ jobs:
   # about 362 to 376 s of tests, 10 % apart, and the largest binary of each half 388 s and 266 s
   # instead of 655 s. The timeouts are 660 s for half 1 (70 % over 388 s, the warning at 495 s)
   # and 450 s for half 2 (69 % over 266 s, the warning at 338 s), each per binary. The growth of
-  # the last months was Shutdown tests, so half 1 is the one to watch. The two calls run one
-  # after the other (the job's one memlock budget), so the wall time of the step is the sum
-  # plus two more links of the two race binaries, the second call's and the guard's `-list`
-  # (the build cache keeps the compile): the job took 25.4 min on main 733eb3a5 (run
-  # 49276841314), so about 27 min of its 35 here, and a
-  # hang of half 1's server binary ends inside the limit (iouring 679 s, half 1 with its server
-  # binary hung at 660 s, half 2 in full, the builds: about 32 min); a hang of half 1's root
-  # binary does not (the server binary still runs in full after it: about 35.5 min), nor do
-  # hangs in several binaries at once: the job limit cuts them, after the first one's panic
-  # dump is logged (the single call before this change was worse: about 36 min). base-tier-split.sh
-  # checks from the two logs and `go test -list` that the halves together are the single call's
-  # tests, each once; the tally of the root list (base-tier-tally.sh root) reads the two logs
-  # joined, so its min-pass and its allow-list are the figures of the single call.
+  # the last months was Shutdown tests, so half 1 is the one to watch.
+  # celeris#1762: by 24 Dec 2026 half 1's ./test/server binary took 379 to 398 s on main
+  # (runs 51505396806, 51517826811, 51551596462) and 468 s with the tests of PR #1799 (run
+  # 51590050648), of 660 s. Half 1 is now two `go test` calls of its own over the same two
+  # packages, each binary with the 660 s of before: part b runs the names BASE_TIER_HALF1B
+  # matches, part a the other names of half 1 (-run half 1, -skip part b). Every alternative
+  # of BASE_TIER_HALF1B must contain `Shutdown`, so that part b is inside half 1; a new test
+  # of half 1 then runs in part a or part b whatever its name. On those four runs' times
+  # part a holds about 200 to 210 s of ./test/server's tests and part b 160 to 240 s. The
+  # two logs are joined into half 1's log, so base-tier-split.sh checks, as before, that
+  # half 1 and half 2 together are the single call's tests, each once (a name run by both
+  # parts, or a part b name outside Shutdown, fails it). The calls run one after the other
+  # (the job's one memlock budget). The job, without the engine package's step, has about
+  # 14 minutes of test time and links in its 35.
   # CELERIS_REQUIRE_ZONED_PEER=1, as in the unit job: the zoned link-local tests (celeris#885,
   # #1127) fail rather than skip on a runner without an fe80:: address, so they need no
   # allow-list entry.
@@ -2944,6 +2945,9 @@ jobs:
       # half 2's -skip). The second must be one of the alternatives of the first.
       BASE_TIER_RUN: Shutdown|Detach|SSE|Stream|WebSocket|Hijack|Drain
       BASE_TIER_HALF1: Shutdown
+      # Part b of half 1 (its -run, and part a's -skip), celeris#1762. Every alternative
+      # must contain BASE_TIER_HALF1.
+      BASE_TIER_HALF1B: '^TestShutdown[S-Z]|^TestH2Shutdown'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2960,11 +2964,17 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # -p 1: one test process at a time, so the runner's one memlock budget never funds two.
-          # The timeout is per binary: ./test/server takes 381 to 388 s here (celeris#1605), so 660 s is 70 % over it.
+          # The timeout is per binary. Half 1 is two calls (celeris#1762): part a, then part b.
           half1_timeout=660
-          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half1_timeout}s" -v -run "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-1.log
+          # Part b runs even when part a fails, so that one run reports every test.
+          rc=0
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half1_timeout}s" -v -run "$BASE_TIER_HALF1" -skip "$BASE_TIER_HALF1B" . ./test/server 2>&1 | tee /tmp/base-root-1a.log || rc=1
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half1_timeout}s" -v -run "$BASE_TIER_HALF1B" . ./test/server 2>&1 | tee /tmp/base-root-1b.log || rc=1
+          cat /tmp/base-root-1a.log /tmp/base-root-1b.log >/tmp/base-root-1.log
           echo "root and test/server, half 1 (-run '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
-          .github/scripts/timeout-headroom.sh /tmp/base-root-1.log "$half1_timeout"
+          [ "$rc" -eq 0 ] || exit 1
+          .github/scripts/timeout-headroom.sh /tmp/base-root-1a.log "$half1_timeout"
+          .github/scripts/timeout-headroom.sh /tmp/base-root-1b.log "$half1_timeout"
       - name: Root package and test/server, half 2 of 2, the other tests of the list at the base tier (race, tally of both halves)
         if: ${{ !cancelled() }}
         shell: bash
