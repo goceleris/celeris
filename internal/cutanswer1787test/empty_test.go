@@ -1,7 +1,11 @@
 package cutanswer1787test
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -98,8 +102,49 @@ func checkEmpty(t *testing.T, a answer, method, length string, after bool) {
 	}
 }
 
+// preCases are pre-middlewares that stop the request and send nothing.
+var preCases = []struct {
+	name string
+	h    celeris.HandlerFunc
+}{
+	{"pre-abort", func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		c.Abort()
+		return nil
+	}},
+	{"pre-abort-unused-writer", func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		_ = c.StreamWriter()
+		c.Abort()
+		return nil
+	}},
+	{"pre-abort-close-before-head", func(c *celeris.Context) error {
+		setAnswerHeaders(c)
+		c.Abort()
+		return c.StreamWriter().Close()
+	}},
+}
+
+// stopBefore installs preCases as one pre-middleware: a path that ends in a
+// case's name is that case.
+func stopBefore(s *celeris.Server) {
+	s.Pre(func(c *celeris.Context) error {
+		for _, p := range preCases {
+			if strings.HasSuffix(c.Path(), "/"+p.name) {
+				return p.h(c)
+			}
+		}
+		if strings.HasSuffix(c.Path(), "/pre-answered") {
+			c.Abort()
+			return c.String(200, "answered")
+		}
+		return nil
+	})
+}
+
 // TestEmptyAnswerCarriesHeaders1788: the empty 200 of a handler that sends
-// nothing carries the headers and cookies it set, on every engine and protocol.
+// nothing, and of a pre-middleware that stops the request and sends nothing,
+// carries the headers and cookies set, on every engine and protocol.
 func TestEmptyAnswerCarriesHeaders1788(t *testing.T) {
 	for _, cl := range cells(t) {
 		t.Run(cl.name, func(t *testing.T) {
@@ -107,14 +152,12 @@ func TestEmptyAnswerCarriesHeaders1788(t *testing.T) {
 				for _, k := range emptyCases {
 					add(k.name, k.h)
 				}
-				s.Pre(func(c *celeris.Context) error {
-					if strings.HasSuffix(c.Path(), "/pre-abort") {
-						setAnswerHeaders(c)
-						c.Abort()
-					}
-					return nil
-				})
-				add("pre-abort", func(c *celeris.Context) error { return nil })
+				stopBefore(s)
+				for _, p := range preCases {
+					add(p.name, func(c *celeris.Context) error { return nil })
+				}
+				add("pre-answered", func(c *celeris.Context) error { return nil })
+				add("next", func(c *celeris.Context) error { return c.String(200, "NEXT") })
 			})
 			for _, proto := range protocols {
 				native1 := cl.engine != celeris.Std && proto == "h1"
@@ -134,17 +177,67 @@ func TestEmptyAnswerCarriesHeaders1788(t *testing.T) {
 							})
 						}
 					}
-					// A pre-middleware that aborts and sends nothing: the native
-					// HTTP/1 engines send nothing at all there, before and after
-					// this change, so they are not asked.
-					if !native1 {
-						t.Run(proto+"/"+mode+"/pre-abort/GET", func(t *testing.T) {
-							checkEmpty(t, fetch(t, proto, "GET", "http://"+addr+"/"+mode+"/pre-abort"), "GET", "0", false)
-						})
+					for _, p := range preCases {
+						for _, method := range []string{"GET", "HEAD"} {
+							t.Run(proto+"/"+mode+"/"+p.name+"/"+method, func(t *testing.T) {
+								checkEmpty(t, fetch(t, proto, method, "http://"+addr+"/"+mode+"/"+p.name), method, "0", false)
+							})
+						}
+					}
+					t.Run(proto+"/"+mode+"/pre-answered/GET", func(t *testing.T) {
+						a := fetch(t, proto, "GET", "http://"+addr+"/"+mode+"/pre-answered")
+						if a.err != nil || a.resp.StatusCode != 200 || a.body != "answered" {
+							t.Errorf("a pre-middleware's own answer: %+v", a)
+						}
+					})
+					if proto == "h1" {
+						// One answer each: the response behind it on the
+						// connection is the next request's.
+						names := []string{"nil", "pre-answered"}
+						for _, p := range preCases {
+							names = append(names, p.name)
+						}
+						for _, name := range names {
+							t.Run(proto+"/"+mode+"/"+name+"/pipelined", func(t *testing.T) {
+								pipelined(t, addr, "/"+mode+"/"+name, "/"+mode+"/next")
+							})
+						}
 					}
 				}
 			}
 		})
+	}
+}
+
+// pipelined sends first and then next on one connection, and reads two
+// responses: the second must be next's own.
+func pipelined(t *testing.T, addr, first, next string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: x\r\n\r\nGET %s HTTP/1.1\r\nHost: x\r\n\r\n", first, next); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	var bodies [2]string
+	for i := range bodies {
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("response %d: %v", i+1, err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("response %d: status %d, %v", i+1, resp.StatusCode, err)
+		}
+		bodies[i] = string(b)
+	}
+	if bodies[1] != "NEXT" {
+		t.Errorf("the second response is not the next request's: bodies %q", bodies)
 	}
 }
 

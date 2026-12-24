@@ -89,10 +89,6 @@ func TestPanicAfterUnusedStreamWriterReachesErrorHandler888(t *testing.T) {
 				return err
 			}
 			_, _ = sw.Write([]byte("part888"))
-			// On the wire before the panic: std then cuts the response
-			// (celeris#1787), and what net/http still buffers is dropped with
-			// the connection.
-			_ = sw.Flush()
 			panic("after the stream is used")
 		})
 	})

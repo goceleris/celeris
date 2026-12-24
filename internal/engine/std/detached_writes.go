@@ -562,8 +562,9 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 // refused (markOver). If the handler failed after its response began and did
 // not Close, it then panics with http.ErrAbortHandler, on which net/http closes
 // an HTTP/1.1 connection without the last chunk and resets an HTTP/2 stream, so
-// a cut body is not taken for a whole one (celeris#1787). Bytes net/http still
-// buffers are dropped with it.
+// a cut body is not taken for a whole one (celeris#1787). What was written is
+// flushed first, as the native engines send it: net/http drops what it still
+// buffers when a handler aborts.
 //
 // After an early refusal (AnswerEmptyAtReturn) it does not cut again: a call
 // holding wmu now is only being refused, and a cut here would take the answer
@@ -573,6 +574,13 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 func (w *detachedWriter) returned() {
 	w.markOver(!w.early)
 	if w.failed && !w.ended && (w.final || w.wrote) && !w.hijacked.Load() {
+		if f, ok := w.ResponseWriter.(http.Flusher); ok {
+			// Bounded as every write of a detached stream is (the watchdog):
+			// its own write deadline is cleared.
+			d := w.begin()
+			f.Flush()
+			w.done(d)
+		}
 		panic(http.ErrAbortHandler)
 	}
 }

@@ -48,7 +48,9 @@ func detached(c *celeris.Context) {
 var cutCases = []cutCase{
 	{"error", true, func(c *celeris.Context) error { begin(c, true); return errHandler }},
 	{"panic", true, func(c *celeris.Context) error { begin(c, true); panic("the handler panicked") }},
-	{"error-unflushed", false, func(c *celeris.Context) error { begin(c, false); return errHandler }},
+	// The handler did not Flush: what it wrote still reaches the client ahead
+	// of the cut, on std as on the native engines.
+	{"error-unflushed", true, func(c *celeris.Context) error { begin(c, false); return errHandler }},
 	{"error-implicit-head", true, func(c *celeris.Context) error {
 		sw := c.StreamWriter()
 		_, _ = sw.Write([]byte("part"))

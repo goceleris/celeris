@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -132,6 +133,7 @@ func ToHandler(h HandlerFunc) http.Handler {
 		c.startTime = time.Now()
 		defer func() {
 			if rv := recover(); rv != nil {
+				rw.failed = true
 				// A detached Context's response is its goroutine's.
 				if !c.detached {
 					// The handler is over: a writer it left to a goroutine
@@ -139,10 +141,11 @@ func ToHandler(h HandlerFunc) http.Handler {
 					if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
 						g.end(true)
 					}
-					if !rw.flushed {
+					if !rw.flushed && !chainClosed(c.streamWriter) {
 						c.statusCode = 500
 						w.WriteHeader(500)
 						_, _ = w.Write([]byte("Internal Server Error"))
+						rw.flushed = true
 					}
 				}
 			}
@@ -165,6 +168,19 @@ func ToHandler(h HandlerFunc) http.Handler {
 			// writer must not be used once ServeHTTP has returned.
 			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
 				g.end(true)
+				// A handler that failed with its response under way: the
+				// request is aborted, as httputil.ReverseProxy aborts one, and
+				// only under a server, so that a ResponseRecorder never sees a
+				// panic (celeris#1787).
+				// (The request's context is read off the stream, which holds
+				// it, so that this closure captures no more than it did.)
+				if rw.failed && g.open && c.stream.ParentContext().Value(http.ServerContextKey) != nil {
+					releaseContext(c)
+					g.abort()
+				}
+			}
+			if !rw.flushed {
+				rw.answerNothingSent(c)
 			}
 			releaseContext(c)
 		}()
@@ -180,9 +196,11 @@ func ToHandler(h HandlerFunc) http.Handler {
 			}
 		}
 		if err != nil {
+			rw.failed = true
 			// A detached Context's response is its goroutine's: it may be
-			// writing it now.
-			if !c.detached && !rw.flushed {
+			// writing it now. One a Close ended is whole, and no error is
+			// written over it.
+			if !c.detached && !rw.flushed && !chainClosed(c.streamWriter) {
 				// ToHandler has no Server, so no custom error handler: the
 				// error is answered as the default error handling answers it,
 				// headers set before the error included.
@@ -196,12 +214,13 @@ func ToHandler(h HandlerFunc) http.Handler {
 // for use in ToHandler. It is 24 bytes, as it was before it could stream, and a
 // plain request (one that never takes a StreamWriter and never detaches) runs
 // its WriteResponse with plain stores, no lock, no defer and no atomic, and its
-// end of request is one inlined type test.
+// end of request is one inlined type test and one test of flushed.
 type toStdlibResponseWriter struct {
 	// w is net/http's writer, or, once the writer can escape the handler,
 	// that writer wrapped in its guard (escape).
 	w       http.ResponseWriter
 	flushed bool // the response has begun; under the guard once there is one
+	failed  bool // the handler returned an error or panicked; ServeHTTP's goroutine only
 }
 
 // toStdlibGuarded is the writer of a ToHandler request whose StreamWriter can
@@ -215,6 +234,9 @@ type toStdlibGuarded struct {
 	http.ResponseWriter
 	mu   sync.Mutex
 	over bool
+	// open: a StreamWriter began the response (a final head, or body bytes)
+	// and no Close ended it (celeris#1787). Under mu.
+	open bool
 }
 
 // Unwrap lets http.NewResponseController reach net/http's writer.
@@ -338,8 +360,8 @@ func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, s *st
 // StreamWriter kept past the handler without Detach, or used after done,
 // behaves as on the std engine. Context.StreamWriter guards every writer it
 // hands out first (StreamTaken, or StreamDetachedOn for a detached Context),
-// so a call on an unguarded writer is refused. Close flushes; net/http ends
-// the response when ServeHTTP returns.
+// so a call on an unguarded writer is refused. net/http ends the response when
+// ServeHTTP returns.
 func (rw *toStdlibResponseWriter) WriteHeader(s *stream.Stream, status int, headers [][2]string) error {
 	g, ok := rw.w.(*toStdlibGuarded)
 	if !ok {
@@ -361,6 +383,7 @@ func (rw *toStdlibResponseWriter) WriteHeader(s *stream.Stream, status int, head
 	}
 	g.WriteHeader(status)
 	rw.flushed = true
+	g.open = g.open || status >= 200
 	return nil
 }
 
@@ -376,6 +399,7 @@ func (rw *toStdlibResponseWriter) Write(_ *stream.Stream, data []byte) error {
 	}
 	// A body written without WriteHeader has started the response (200).
 	rw.flushed = true
+	g.open = true
 	_, err := g.Write(data)
 	return err
 }
@@ -390,16 +414,80 @@ func (rw *toStdlibResponseWriter) Flush(_ *stream.Stream) error {
 	if g.over {
 		return stream.ErrStreamEnded
 	}
-	if f, ok := g.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-		return nil
-	}
-	// A wrapping writer that offers only Unwrap.
-	_ = http.NewResponseController(g.ResponseWriter).Flush()
+	g.flush()
 	return nil
 }
 
-func (rw *toStdlibResponseWriter) Close(s *stream.Stream) error { return rw.Flush(s) }
+func (g *toStdlibGuarded) flush() {
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+		return
+	}
+	// A wrapping writer that offers only Unwrap.
+	_ = http.NewResponseController(g.ResponseWriter).Flush()
+}
+
+// Close flushes what was sent. With nothing sent it sends no head of its own,
+// so that the empty 200 carries the Context's headers (answerNothingSent,
+// celeris#1788).
+func (rw *toStdlibResponseWriter) Close(_ *stream.Stream) error {
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok {
+		return stream.ErrStreamEnded
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.over {
+		return stream.ErrStreamEnded
+	}
+	g.open = false
+	if rw.flushed {
+		g.flush()
+	}
+	return nil
+}
+
+// answerNothingSent puts the headers of a handler that sent nothing into
+// net/http's header map (celeris#1788). No status is written: net/http sends
+// the empty 200 when ServeHTTP returns, and a handler above ToHandler can still
+// answer. Called once every StreamWriter call is refused.
+//
+//go:noinline
+func (rw *toStdlibResponseWriter) answerNothingSent(c *Context) {
+	if c.hijacked || c.upgraded {
+		return
+	}
+	s := c.stream
+	w := rw.w
+	if g, ok := w.(*toStdlibGuarded); ok {
+		w = g.ResponseWriter
+	}
+	head := headRequest(s)
+	hdrs := emptyAnswerHeaders(c, head)
+	if !head {
+		// net/http says "content-length: 0" itself, and a handler above may
+		// still write a body.
+		hdrs = slices.DeleteFunc(hdrs, func(h [2]string) bool { return h[0] == "content-length" })
+	}
+	if s.ProtoMajor() == 2 {
+		std.AddH2ResponseFields(w.Header(), hdrs)
+		return
+	}
+	for _, hdr := range hdrs {
+		w.Header().Add(hdr[0], hdr[1])
+	}
+}
+
+// abort ends a request whose handler failed after its response began and did
+// not Close, so that the body is not taken for a whole one: what was written is
+// flushed, then net/http closes an HTTP/1.1 connection without the last chunk
+// and resets an HTTP/2 stream (celeris#1787).
+//
+//go:noinline
+func (g *toStdlibGuarded) abort() {
+	g.flush()
+	panic(http.ErrAbortHandler)
+}
 
 var (
 	_ stream.TakeNotifier     = (*toStdlibResponseWriter)(nil)

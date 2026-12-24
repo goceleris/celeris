@@ -420,6 +420,10 @@ func (s *Stream) BindParentContext(parent context.Context) {
 	s.parent = parent
 }
 
+// ParentContext is the context BindParentContext bound this use to, nil if
+// none. celeris.ToHandler reads the request's own context here.
+func (s *Stream) ParentContext() context.Context { return s.parent }
+
 // bindTo binds c, a context no one has seen yet, to the parent if there is
 // one.
 func (s *Stream) bindTo(c *streamCtx) {

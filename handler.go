@@ -219,11 +219,12 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				c.bufferDepth = 1
 				_ = c.FlushResponse()
 			}
-			// On std and HTTP/2, a pre-middleware that sent nothing is answered
-			// with the headers it set, like a handler (a detached one:
-			// recoverAndRelease).
-			if !c.written && !c.detached {
-				c.answerAtReturn(s)
+			// A pre-middleware that stopped the request and sent nothing is
+			// answered as a handler that sent nothing is, with the headers it set
+			// (celeris#1788; a detached one: recoverAndRelease on std and
+			// HTTP/2). A writer it only took marks the response written too.
+			if (!c.written || c.streamTakenOnly) && !c.detached {
+				c.answerStopped(s)
 			}
 			return nil
 		}
@@ -399,6 +400,32 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		}
 	}
 	return nil
+}
+
+// answerStopped is the end of HandleStream's answer for a request a
+// pre-middleware stopped: the empty 200 for one that put nothing on the wire,
+// on every engine (celeris#1788). The route path writes the same rules in line,
+// where a plain request runs them. Cold.
+//
+//go:noinline
+func (c *Context) answerStopped(s *stream.Stream) {
+	if s.ResponseWriter == nil {
+		return
+	}
+	if c.written && !c.reclaimUnusedStreamWriter() {
+		// A writer was taken on an unwritten response and used.
+		if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
+			c.answerUnbegunWriter(sw)
+		}
+		return
+	}
+	if _, ok := s.ResponseWriter.(interface{ NeedsEmptyAnswer() }); !ok {
+		c.answerAtReturn(s)
+		return
+	}
+	c.statusCode = 200
+	_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, s.Method == "HEAD"), nil)
+	c.written = true
 }
 
 // answerAtReturn gives the std engine's and HTTP/2's writers (stream.ReturnAnswerer)

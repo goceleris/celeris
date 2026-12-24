@@ -3860,13 +3860,14 @@ func chainClosed(sw *StreamWriter) bool {
 // declared a content-length is ended only if the handler wrote exactly that
 // many bytes. A handler that panicked or returned an error after its headers
 // went out, or wrote a body that is not as long as it declared, has not
-// finished a response, so the last chunk is not sent: on epoll, io_uring and
-// Adaptive the connection is closed without it, and the client sees a
-// truncated body (the HTTP/1.1 form of the reset above; on the std engine the
-// router recovers a panic and swallows an error before net/http sees it, so
-// net/http ends the response). An explicit Close ends the response whatever was
-// written. A Context that was detached before the handler returned is the
-// goroutine's to end: nothing is sent at the handler's return.
+// finished a response, so the last chunk is not sent: the connection is closed
+// without it, on every engine, and the client sees a truncated body (the
+// HTTP/1.1 form of the reset above). On std an HTTP/1.0 client cannot tell,
+// because the end of its response is the close. An explicit Close ends the
+// response whatever was written. On epoll, io_uring and Adaptive a Context that
+// was detached before the handler returned is the goroutine's to end: nothing
+// is sent at the handler's return. On std the response ends when the handler
+// returns.
 // On epoll, io_uring and Adaptive over HTTP/1.1, done answers a detached request
 // whose StreamWriter has sent nothing with an empty 200 and Connection: close. A
 // response that was refused, hijacked or already written is left as it is.
