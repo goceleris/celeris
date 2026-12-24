@@ -1123,7 +1123,10 @@ jobs:
       # connections within, no user runs that shape, and the test skips there
       # (the package step's allow-list names it). It runs here with memlock
       # raised and CELERIS_REQUIRE_IOURING_WORKERS=1: one top-level RUN and PASS,
-      # no SKIP line, and both subtests with two workers in each engine.
+      # no SKIP line, and both subtests with two workers in each engine. The
+      # hand-over tests of the same issue run here too: the package step runs
+      # them with one worker, where their check that the outgoing listeners
+      # weigh nothing during the wait has no group to look at.
       - name: celeris#1794 close gate, two io_uring workers (memlock raised, skipping forbidden)
         if: ${{ !cancelled() }}
         shell: bash
@@ -1133,15 +1136,16 @@ jobs:
           set -o pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l)"
-          top='TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens'
-          go test -race -count=1 -timeout=300s -v -run "^${top}\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1794.log
-          ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/c1794.log || true)
-          passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/c1794.log || true)
+          names='TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens|TestHandOverWaitsBeforeItCloses1794|TestPauseClosesAtOnceBesideAHandOver1794|TestShutdownDuringAHandOverWait1794|TestHeldListenerWaitsOnceMoreAfterTheGateOpens1794|TestGateOpeningInTheFirstWaitStillOwesAWait1794|TestListenerCountDropsBeforeThePausedListenerIsReleased1794'
+          want=$(( $(tr '|' '\n' <<<"$names" | wc -l) ))
+          go test -race -count=1 -timeout=300s -v -run "^(${names})\$" ./internal/engine/iouring/ 2>&1 | tee /tmp/c1794.log
+          ran=$(grep -cE "^=== RUN   (${names})\$" /tmp/c1794.log || true)
+          passed=$(grep -cE "^--- PASS: (${names}) \(" /tmp/c1794.log || true)
           two=$(grep -cE 'workers: outgoing 2, incoming 2$' /tmp/c1794.log || true)
           skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1794.log)
-          echo "celeris#1794 close gate: RUN $ran PASS $passed (want 1), subtests with two workers per engine $two (want 2), SKIP lines $skipped (want 0)"
-          if [ "$ran" -ne 1 ] || [ "$passed" -ne 1 ] || [ "$two" -ne 2 ] || [ "$skipped" -ne 0 ]; then
-            echo "expected $top to run once and PASS with two io_uring workers per engine and no SKIP line"
+          echo "celeris#1794 close gate and hand-over: want $want, ran $ran, passed $passed; close-gate subtests with two workers per engine $two (want 2), SKIP lines $skipped (want 0)"
+          if [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ] || [ "$two" -ne 2 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected $want top-level tests to run and PASS, the close-gate test with two io_uring workers per engine, and no SKIP line"
             exit 1
           fi
       # celeris#662: at net.ipv4.tcp_synack_retries=0, clearing

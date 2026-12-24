@@ -184,25 +184,12 @@ type Config struct {
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and
 	// why. [Config.MaxConns] is server-wide and does not follow the count.
-	// Measured on one big.LITTLE host (arm64, 8 big and 4 little CPUs,
-	// the NIC interrupt pinned to a big CPU; two dispatches, 35 s windows with
-	// 5 repetitions per cell, 90 s windows with 4 at io_uring with 512
-	// connections), against celeris v1.5.11 (all 12 loops pinned, 4 of them on
-	// the little CPUs): 1.43 times the
-	// requests per second at io_uring with 256 connections, 1.09 times at
-	// adaptive with 128 connections, 1.51 times at io_uring with 512
-	// connections, 1.04 times for epoll with 4 KiB POST bodies, and 0.95
-	// times for epoll with 512 connections. The behaviour before this change
-	// (4 floating loops) served those POST bodies at 0.47 times v1.5.11 in an
-	// earlier run. The tail costs something: for epoll with 4 KiB POST bodies
-	// the median p99.99 was 99 ms against 48 ms for v1.5.11, and at io_uring
-	// with 512 connections a 90 s run had a median of 61 requests of 1 s or
-	// more and its longest took 1.0 to 2.5 s, against 664 and 12 to 21 s for
-	// v1.5.11. A Workers above the non-little CPU count is wrapped over the
-	// pinned big CPUs; it ran once, in an earlier run (35 s windows, 3 repetitions), and showed a worse tail
-	// than the default at io_uring with 512 connections (0.10% to 0.20% of
-	// requests at about 208 ms, maxima of 2.1 to 2.2 s in two of three cells,
-	// against 0.01% to 0.02% and 0.6 to 1.1 s for the default).
+	// Measured on one such host (arm64, 8 big and 4 little CPUs) at full load
+	// with plain GETs, against v1.5.11, which ran 12 loops on all 12 CPUs:
+	// Adaptive serves 1.10 times the requests per second at 256 connections, as
+	// many at 512 and 0.94 times at 1,024. Epoll serves 0.95, 0.92 and 0.90
+	// times. A request costs 21 to 36 % less CPU. A Workers above the count of
+	// big CPUs changed the rate by 3 % at most at 512 and 1,024 connections.
 	//
 	// With Workers unset on that kind of host, and a default count of at least one
 	// loop for each non-little CPU (a lower GOMAXPROCS, such as the default under
@@ -1239,16 +1226,20 @@ type Config struct {
 	// connections are not refused across that restart; a request already on
 	// its way on a kept-alive connection when the old process closes it gets
 	// no answer and must be sent again, as with any HTTP/1.1 server
-	// (celeris#1591; see [Server.Shutdown]). On the native engines only the
-	// process that joins needs the option: their listeners always have
-	// SO_REUSEPORT. On the standard engine every process on the address must
-	// set it: its listener has SO_REUSEPORT only with the option. A restart
-	// that hands the socket over through [InheritListener] and
-	// [Server.StartWithListener] (the standard engine's recipe) needs no
-	// ReusePort for its first start. The group is a SO_REUSEPORT group, so it
-	// forms only among listeners of one user that set SO_REUSEPORT; when the
-	// listener on the address does not (net.Listen's, std without the
-	// option) the start fails and the error says the option cannot help.
+	// (celeris#1591; see [Server.Shutdown]). When a listener of the shared
+	// port closes, at a restart or when Adaptive switches engines, the kernel
+	// can reset a connection that still waits on it. On Linux 5.14 or later,
+	// net.ipv4.tcp_migrate_req=1 lets the kernel move it to another listener
+	// instead. On the native engines only the process that joins needs the
+	// option: their listeners always have SO_REUSEPORT. On the standard engine
+	// every process on the address must set it: its listener has SO_REUSEPORT
+	// only with the option. A restart that hands the socket over through
+	// [InheritListener] and [Server.StartWithListener] (the standard engine's
+	// recipe) needs no ReusePort for its first start. The group is a
+	// SO_REUSEPORT group, so it forms only among listeners of one user that
+	// set SO_REUSEPORT; when the listener on the address does not
+	// (net.Listen's, std without the option) the start fails and the error
+	// says the option cannot help.
 	//
 	// The check is made at start: two servers started within milliseconds of
 	// each other in different processes can both pass it (within one process
