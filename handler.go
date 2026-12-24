@@ -219,6 +219,12 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				c.bufferDepth = 1
 				_ = c.FlushResponse()
 			}
+			// On std and HTTP/2, a pre-middleware that sent nothing is answered
+			// with the headers it set, like a handler (a detached one:
+			// recoverAndRelease).
+			if !c.written && !c.detached {
+				c.answerAtReturn(s)
+			}
 			return nil
 		}
 		// Reset for the actual handler chain.
@@ -354,9 +360,11 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 	// took a StreamWriter and never used it (celeris#889). The native HTTP/1
 	// engines would otherwise send nothing, and the next response on the
 	// connection would be read as this request's. Only their writer asks for it
-	// (the std engine's net/http answers by itself, HTTP/2's processor answers a
-	// stream that sent no headers). A detached or hijacked request answers for
-	// itself (hijack marks the response written).
+	// (the std engine's net/http and HTTP/2's processor answer by themselves, but
+	// without the Context's headers, so their writers are given them here,
+	// answerAtReturn, celeris#1788). A detached or hijacked request answers for
+	// itself (hijack marks the response written); on std and HTTP/2 a detached one
+	// is answered at its return all the same (recoverAndRelease).
 	if !c.detached && s.ResponseWriter != nil {
 		// One test per branch a request takes: a response written whole (c.written
 		// set, no writer taken: nearly every request) tests !c.written (as before)
@@ -385,10 +393,31 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				c.statusCode = 200
 				_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, s.Method == "HEAD"), nil)
 				c.written = true
+			} else {
+				c.answerAtReturn(s)
 			}
 		}
 	}
 	return nil
+}
+
+// answerAtReturn gives the std engine's and HTTP/2's writers (stream.ReturnAnswerer)
+// the empty 200 of a handler that sent nothing, with the headers it set, as the
+// native HTTP/1 engines answer it (celeris#1788). It does nothing for any other
+// writer, once a head went out, or on a hijacked or upgraded connection. It runs
+// on the handler's goroutine at its return; for a detached request it writes no
+// field of the Context, which is its goroutine's. Cold.
+//
+//go:noinline
+func (c *Context) answerAtReturn(s *stream.Stream) {
+	ra, ok := s.ResponseWriter.(stream.ReturnAnswerer)
+	if !ok || s.GetHeadersSent() || c.hijacked || c.upgraded {
+		return
+	}
+	ra.AnswerEmptyAtReturn(s, emptyAnswerHeaders(c, headRequest(s)))
+	if !c.detached {
+		c.statusCode, c.written = 200, true
+	}
 }
 
 // emptyAnswerHeaders is the header list of an empty answer given for a handler
@@ -584,6 +613,11 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 		a.handlePanic(c, s, r)
 	}
 	if c.detached {
+		// The std engine and HTTP/2 end a detached request at its handler's
+		// return: with nothing sent, it is answered here (celeris#1788). Before
+		// the return is marked, so that a done on another goroutine cannot
+		// answer first, without the headers.
+		c.answerAtReturn(s)
 		c.handlerReturned()
 		go func() {
 			<-c.detachDone
@@ -671,12 +705,17 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 // failResponse tells the engine that a streamed response under way was broken
 // off by its handler, with the failure swallowed here: on HTTP/2 the processor
 // resets the stream (Stream.FailResponse), on HTTP/1 the native engines close
-// the connection without the last chunk (the writer's FailResponse). Neither
-// may end the response as if it were whole: a truncated body must not look
-// complete. A detached request's writer belongs to its goroutine and is not
-// touched.
+// the connection without the last chunk (the writer's FailResponse), and the std
+// engine aborts the request at the handler's return (FailAtReturn,
+// celeris#1787). None may end the response as if it were whole: a truncated body
+// must not look complete. A detached native request's writer belongs to its
+// goroutine and is not touched; the std writer only records the failure, for the
+// handler's return, which ends the response detached or not.
 func failResponse(c *Context, s *stream.Stream) {
 	s.FailResponse()
+	if f, ok := s.ResponseWriter.(stream.ReturnFailer); ok {
+		f.FailAtReturn(!c.detached && c.streamWriter != nil && c.streamWriter.bytesWritten.Load() > 0)
+	}
 	if c.detached {
 		c.handlerFailed = true // completeDetached then does not end it (celeris#1770)
 		return

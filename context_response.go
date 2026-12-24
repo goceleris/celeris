@@ -3771,22 +3771,28 @@ func (c *Context) completeDetached() {
 	c.closeWriters(sw)
 }
 
-// answerUnbegunWriter is the handler's return for a native HTTP/1 request whose
-// StreamWriter was taken and used only in ways that put nothing on the wire (a
-// Flush on an upgraded connection that was not detached): the response has not
-// begun, so it is answered with the empty 200 like a handler that sent nothing,
-// as the writer's own state says (celeris#1766). A
-// response that began is ended as before, one written whole before the take is
-// not answered twice, and a Close that answered or a writer a before-send
-// function refused holds a refusal and is skipped. Cold; HandleStream calls it
-// only for a Context whose writer was taken on an unwritten response.
+// answerUnbegunWriter is the handler's return for a request whose StreamWriter
+// was taken and wrote no bytes. On a native HTTP/1 request the writer may have
+// been used only in ways that put nothing on the wire (a Flush on an upgraded
+// connection that was not detached): the response has not begun, so it is
+// answered with the empty 200 like a handler that sent nothing, as the writer's
+// own state says (celeris#1766). A response that began is ended as before, one
+// written whole before the take is not answered twice, and a Close that answered
+// or a writer a before-send function refused holds a refusal and is skipped. On
+// std and HTTP/2 a Close before any head sends nothing, so such a request is
+// answered by answerAtReturn (celeris#1788), which does nothing once a head went
+// out. Cold; HandleStream calls it only for a Context whose writer was taken on
+// an unwritten response.
 //
 //go:noinline
 func (c *Context) answerUnbegunWriter(sw *StreamWriter) {
-	if c.hijacked || sw.refused.Load() != nil {
+	if c.hijacked {
 		return
 	}
-	_, _ = c.answerEmpty(sw, false)
+	if sw.refused.Load() == nil {
+		_, _ = c.answerEmpty(sw, false)
+	}
+	c.answerAtReturn(c.stream)
 }
 
 // chainClosed reports whether a writer in the chain that ends at sw holds

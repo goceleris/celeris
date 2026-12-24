@@ -406,11 +406,49 @@ func (rw *stdResponseWriter) StreamTaken() {
 
 // handlerReturned is called when the handler has returned, before the bridge
 // writes anything of its own: later calls of a guarded writer are refused, and
-// a write that a goroutine is parked in is cut (detachedWriter.markOver).
+// a write that a goroutine is parked in is cut (detachedWriter.markOver). A
+// handler that failed with a response under way ends here
+// (detachedWriter.returned).
 func (rw *stdResponseWriter) handlerReturned() {
 	if dw, ok := rw.w.(*detachedWriter); ok {
-		dw.markOver(true)
+		dw.returned() // out of line, so that this stays inlined in ServeHTTP
 	}
+}
+
+// FailAtReturn implements stream.ReturnFailer (celeris#1787). A response under
+// way on a StreamWriter has a guarded writer (StreamTaken); any other is written
+// whole, and there is nothing to cut.
+func (rw *stdResponseWriter) FailAtReturn(wrote bool) {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.failed, dw.wrote = true, wrote
+	}
+}
+
+// AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788): the empty
+// 200 of a handler that sent nothing, with the headers the router built. A
+// detached handler's goroutine may still hold the writer, so its later calls
+// are refused first, as handlerReturned does right after. net/http sends the
+// answer when ServeHTTP returns, so there is no Flush here.
+func (rw *stdResponseWriter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
+	w := rw.w
+	if dw, ok := w.(*detachedWriter); ok {
+		dw.markOver(true)
+		dw.early = true
+		w = dw.ResponseWriter
+	}
+	if s.GetHeadersSent() {
+		return
+	}
+	h := w.Header()
+	if s.ProtoMajor() == 2 {
+		AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	s.SetHeadersSent()
 }
 
 // streamEnded is called as the request's ServeHTTP returns (see
@@ -463,6 +501,8 @@ var _ stream.Streamer = (*stdResponseWriter)(nil)
 var _ stream.DetachNotifier = (*stdResponseWriter)(nil)
 var _ stream.TakeNotifier = (*stdResponseWriter)(nil)
 var _ stream.WriteAborter = (*stdResponseWriter)(nil)
+var _ stream.ReturnAnswerer = (*stdResponseWriter)(nil)
+var _ stream.ReturnFailer = (*stdResponseWriter)(nil)
 
 // AppendRequestHeaders appends the fields of h to hdrs as the stream's request
 // headers: names lowercased, and several Cookie lines joined into one field

@@ -860,6 +860,24 @@ func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCo
 	a.queue.ResetStream(s, code)
 }
 
+// AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
+func (a *h2InlineResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
+	s.EndUseAndWait()
+	if !s.GetHeadersSent() {
+		_ = a.WriteResponse(s, 200, headers, nil)
+	}
+}
+
+// AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
+func (a *h2ResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
+	s.EndUseAndWait()
+	if !s.GetHeadersSent() {
+		_ = a.WriteResponse(s, 200, headers, nil)
+	}
+}
+
+var _ stream.ReturnAnswerer = (*h2InlineResponseAdapter)(nil)
+var _ stream.ReturnAnswerer = (*h2ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.WriteAborter = (*h2InlineResponseAdapter)(nil)

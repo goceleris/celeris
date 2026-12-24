@@ -606,6 +606,16 @@ func (s *Stream) Gen() uint64 { return s.gen.Load() }
 // stream for the detached goroutines.
 func (s *Stream) EndUse() { s.gen.Add(1) }
 
+// EndUseAndWait is EndUse under s.mu held for writing: a call that holds the
+// use (UseLock) has finished when it returns, so what that call sent can be
+// seen, and every later one is refused. For an answer given on the handler's
+// goroutine while a detached one may still hold the writer (celeris#1788).
+func (s *Stream) EndUseAndWait() {
+	s.mu.Lock()
+	s.gen.Add(1)
+	s.mu.Unlock()
+}
+
 // MarkDetached records that Context.Detach gave this use to a goroutine that
 // may outlive the handler. When the use ends the stream is reset but not
 // pooled, so a call the Context makes later (c.Header, c.NoContent, c.Hijack,

@@ -703,9 +703,9 @@ func TestStreamWriterCloseAnswerParity1766(t *testing.T) {
 // returns. The Flush sends the implicit 200 head (celeris#1770, as net/http's
 // does), so the response has begun: the return ends it with no body and the next
 // request on the connection is served. With an error returned after the Flush the
-// response is cut, as any begun one is: on the native engines HTTP/1.1 closes the
-// connection without the last chunk and HTTP/2 resets the stream. std ends it, as
-// net/http does when a handler returns.
+// response is cut, as any begun one is: on every engine HTTP/1.1 closes the
+// connection without the last chunk and HTTP/2 resets the stream (std since
+// celeris#1787).
 func TestStreamWriterFlushOnly1766(t *testing.T) {
 	for _, cell := range cells1766(t) {
 		t.Run(cell.name, func(t *testing.T) {
@@ -713,7 +713,7 @@ func TestStreamWriterFlushOnly1766(t *testing.T) {
 			for _, kind := range []string{"flush", "flusherr"} {
 				t.Run("h1/"+kind, func(t *testing.T) {
 					var res result1766
-					if kind == "flusherr" && srv.native() {
+					if kind == "flusherr" {
 						srv.rec.drain()
 						c := dialH1(t, srv.addr)
 						c.send("/fl/" + kind)
@@ -737,7 +737,7 @@ func TestStreamWriterFlushOnly1766(t *testing.T) {
 				})
 				t.Run("h2/"+kind, func(t *testing.T) {
 					var res result1766
-					if kind == "flusherr" && srv.native() {
+					if kind == "flusherr" {
 						srv.rec.drain()
 						c := dialH2(t, srv.addr)
 						c.get(1, "/fl/"+kind)
