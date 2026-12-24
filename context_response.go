@@ -587,7 +587,7 @@ func (c *Context) Blob(code int, contentType string, data []byte) error {
 		return ErrResponseWritten
 	}
 	if c.detached {
-		return ErrDetached
+		return c.refuseDetached()
 	}
 	if c.bufferDepth > 0 {
 		c.capturedBody = append(c.capturedBody[:0], data...)
@@ -671,7 +671,7 @@ func (c *Context) NoContent(code int) error {
 		return ErrResponseWritten
 	}
 	if c.detached {
-		return ErrDetached
+		return c.refuseDetached()
 	}
 	if c.bufferDepth > 0 {
 		c.capturedStatus = code
@@ -1209,7 +1209,7 @@ func (c *Context) serveOpened(f *os.File, filePath, contentType string, onOpen f
 	// The answer Blob or the sendfile path below would give, given before the
 	// request's headers are read: a Context released while a goroutine kept
 	// it no longer has them (celeris#1598).
-	if c.written {
+	if c.isWritten() {
 		return ErrResponseWritten
 	}
 	c.SetHeader("accept-ranges", "bytes")
@@ -1604,7 +1604,7 @@ func (c *Context) Respond(code int, v any) error {
 	// The answer the response method below would give, given before Negotiate
 	// reads the request's Accept: a Context released while a goroutine kept it
 	// no longer has the request (celeris#1598).
-	if c.written {
+	if c.isWritten() {
 		return ErrResponseWritten
 	}
 	best := c.Negotiate("application/json", "application/xml", "text/plain")
@@ -1679,7 +1679,7 @@ func (c *Context) FlushResponse() error {
 	if keptContextCheck {
 		c.panicIfKept("FlushResponse")
 	}
-	if c.written {
+	if c.isWritten() {
 		return ErrResponseWritten
 	}
 	if !c.buffered {
@@ -1754,7 +1754,7 @@ func (c *Context) IsWritten() bool {
 	if keptContextCheck {
 		c.panicIfKept("IsWritten")
 	}
-	return c.written
+	return c.isWritten()
 }
 
 // BytesWritten returns the response body size in bytes, or 0 if no response
@@ -1764,6 +1764,13 @@ func (c *Context) IsWritten() bool {
 func (c *Context) BytesWritten() int {
 	if keptContextCheck {
 		c.panicIfKept("BytesWritten")
+	}
+	// Detached: not c.streamWriter, which a detached goroutine may be storing.
+	if c.detached {
+		if sw := c.takenWriter(); sw != nil {
+			return int(sw.bytesWritten.Load())
+		}
+		return c.bytesWritten
 	}
 	if c.streamWriter != nil {
 		return int(c.streamWriter.bytesWritten.Load())
@@ -1833,7 +1840,7 @@ func (c *Context) Hijack() (net.Conn, error) {
 	if c.detached {
 		return nil, ErrHijackAfterDetach
 	}
-	if c.written {
+	if c.isWritten() {
 		return nil, errors.New("celeris: cannot hijack after response written")
 	}
 	h, ok := c.stream.ResponseWriter.(stream.Hijacker)
@@ -2272,6 +2279,9 @@ func (c *Context) Detach() (done func()) {
 	// writes to.
 	snap := &detachSnapshot{headers: slices.Clone(c.respHeaders)}
 	c.detachSnap = snap
+	if sw := c.streamWriter; sw != nil {
+		c.publishWriter(sw) // taken before Detach
+	}
 	c.detached = true
 	return func() {
 		// A detached native HTTP/1 request that never began its response is
@@ -3945,8 +3955,15 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// extended path. Without this a StreamWriter used without Detach stayed
 	// on the pooled Context, and the next request on it reported its bytes
 	// as its own (BytesWritten).
-	c.extended = true
-	c.written = true
+	//
+	// On a detached Context neither is stored: its handler's goroutine may
+	// still be reading c.written (Next, after the handler returned), and
+	// Detach set extended already. That the response is written is then read
+	// from the published writer (isWritten).
+	if !c.detached {
+		c.extended = true
+		c.written = true
+	}
 	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c, prev: head}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
@@ -3959,6 +3976,9 @@ func (c *Context) StreamWriter() *StreamWriter {
 		sw.refused.Store(errClosed)
 	}
 	c.streamWriter = sw
+	if c.detached {
+		c.publishWriter(sw)
+	}
 	return sw
 }
 
@@ -3971,7 +3991,39 @@ func closedStreamWriter(c *Context, head *StreamWriter) *StreamWriter {
 	sw := &StreamWriter{ctx: c, prev: head}
 	sw.refused.Store(errClosed)
 	c.streamWriter = sw
+	c.publishWriter(sw)
 	return sw
+}
+
+// publishWriter records the StreamWriter of a detached request where its
+// handler's goroutine can read it while another goroutine takes one.
+func (c *Context) publishWriter(sw *StreamWriter) {
+	if s := c.detachSnap; s != nil {
+		s.writer.Store(sw)
+	}
+}
+
+// takenWriter is a detached request's published StreamWriter, nil before any
+// was taken.
+func (c *Context) takenWriter() *StreamWriter {
+	if s := c.detachSnap; s != nil {
+		return s.writer.Load()
+	}
+	return nil
+}
+
+// isWritten is IsWritten without the kept-Context check: c.written, or a
+// StreamWriter taken on a detached Context, which does not store it.
+func (c *Context) isWritten() bool {
+	return c.written || c.detached && c.takenWriter() != nil
+}
+
+// refuseDetached is what a response method answers on a detached Context.
+func (c *Context) refuseDetached() error {
+	if c.takenWriter() != nil {
+		return ErrResponseWritten
+	}
+	return ErrDetached
 }
 
 // errStreamEnded is the error a writer of an ended request returns. A pointer
@@ -4073,7 +4125,9 @@ func (c *Context) endStreamWriters() {
 // request: the response is no longer theirs, and a goroutine that kept one
 // must not write a second response after the one the caller writes.
 func (c *Context) reclaimUnusedStreamWriter() bool {
-	if !c.streamTakenOnly || c.detached || c.streamUsed.Load() {
+	// detached first: the handler's goroutine comes here while a detached one
+	// may be storing streamTakenOnly.
+	if c.detached || !c.streamTakenOnly || c.streamUsed.Load() {
 		return false
 	}
 	return c.giveBackStreamWriters()

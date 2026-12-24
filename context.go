@@ -1162,4 +1162,7 @@ type detachSnapshot struct {
 	// is the refusal that sends such a call there (Context.guardWriters).
 	mu   sync.Mutex
 	late error
+	// writer is the request's StreamWriter as the handler's goroutine may
+	// read it while a detached goroutine takes one (Context.takenWriter).
+	writer atomic.Pointer[StreamWriter]
 }
