@@ -36,6 +36,11 @@
 # -coverpkg=github.com/goceleris/celeris and its profile is attributed to the
 # root package alone, exactly as before the move. No other package gets -coverpkg.
 #
+# celeris#1762: three packages whose test binary came close to its -timeout under
+# coverage run in the `coverage-package-halves` job instead of the `coverage` job,
+# one runner each, the package in two `go test` calls: ./internal/engine/iouring,
+# ./internal/engine/epoll and ./middleware/sse.
+#
 # (The file is test-coverage.yml, not coverage.yml: .gitignore ignores
 # `coverage.*` for local coverage output.)
 name: Coverage
@@ -59,26 +64,21 @@ jobs:
     name: Coverage (root + middleware sub-modules)
     runs-on: ubuntu-latest
     # 45: each go test binary has its own -timeout, and a multi-package invocation can
-    # run longer than that, so the step limits do not add up to a bound: the root step's
-    # first invocation took 765 to 866 s of wall time (runs 41259965862, 41262675953 and
-    # 41268784922) for binaries of at most 401.0 s (epoll) and 322.8 s (./test/server),
-    # the rest being builds and the packages queued behind the slowest. At their own
+    # run longer than that, so the step limits do not add up to a bound. At their own
     # limits the steps are 600 s and 780 s (the root step's two invocations: the other
-    # packages, then ./test/server), 780 s (iouring) and 4 x 120 s (middleware), 40 min
-    # (it was 36 min of 40 before the root step went to 600 s and the iouring step to
-    # 780 s, 30 before ./test/server got an invocation of its own, and 40 while the root
-    # step's limit was 1200 s). The job takes 22.6 to 24.8 min on main (seven runs from
-    # 5aecd53 to 86981b3; 19.5 to 19.8 min in runs 39408130885, 39404206705 and
-    # 39331135786 earlier), the iouring step 516 to 538 s of it (see its comment below).
-    # 45 min covers the job and one hung binary (at most about 260 s more). Refs #890.
+    # packages, then ./test/server) and 4 x 120 s (middleware), 31 min. The job took
+    # 32.5 to 37.8 min on main on 24 Dec 2026 (runs 51498644976 to 51551596506), of
+    # which the internal/engine/iouring step, 602 to 617 s, has since left it, as have
+    # the binaries of internal/engine/epoll and middleware/sse in the root step
+    # (celeris#1762, job `coverage-package-halves`). Refs #890.
     timeout-minutes: 45
     env:
       # ci.yml's unit selection (see "Same packages as ci.yml" below).
       COVER_EXCLUDE: "/test/|/adaptive($|/)|/middleware/websocket($|/)"
-      # Of those packages, the one that runs in a step of its own, after the
-      # others (see "internal/engine/iouring" below); its profile is added to
-      # the root profile, so the root upload covers the same packages.
-      COVER_OWN_STEP: "/internal/engine/iouring$"
+      # Of those packages, the ones that run in the `coverage-package-halves` job
+      # (its matrix names them); each uploads its own profiles under the root
+      # flag, so the root flag covers the same packages.
+      COVER_OWN_STEP: "/internal/engine/(iouring|epoll)$|/middleware/sse$"
       # The root package's tests of the exported API (ci.yml's unit job adds
       # ./test/server back after its /test/ exclusion). It runs in its own
       # invocation of the root step, with -coverpkg on the root package.
@@ -100,10 +100,11 @@ jobs:
 
       # ci.yml's unit job takes `go list ./...` minus the pattern on its one
       # `go list ./... | grep -vE '...'` line, and runs ./internal/engine/iouring in a
-      # step of its own; so does this job (COVER_OWN_STEP), and both steps
-      # write to the root profile. The step fails, with the diff, when the two
-      # package sets differ, when COVER_OWN_STEP selects anything but
-      # ./internal/engine/iouring, and when ci.yml no longer has exactly one
+      # step of its own; here that package and two more (COVER_OWN_STEP) run in the
+      # `coverage-package-halves` job. The step fails, with the diff, when the two
+      # package sets differ, when COVER_OWN_STEP selects anything but the packages
+      # that job's matrix names (a package left out here and in no leg would run
+      # nowhere), and when ci.yml no longer has exactly one
       # such line or `go list` fails. ./test/server is the other package both jobs
       # add: ci.yml's unit step appends `go list ./test/server` after its grep,
       # and the check below requires that line and adds the package to both sets.
@@ -116,7 +117,7 @@ jobs:
             exit 1
           fi
           ci_exclude=$ci_lines
-          echo "ci.yml excludes:        $ci_exclude (+ ./internal/engine/iouring in its own step)"
+          echo "ci.yml excludes:        $ci_exclude (+ ./internal/engine/iouring in a step or job of its own)"
           echo "test-coverage excludes: $COVER_EXCLUDE"
           # Outside a process substitution, so that set -e sees a failure.
           # shellcheck disable=SC2016  # the text is searched for literally, not expanded
@@ -128,9 +129,14 @@ jobs:
           iouring=$(go list ./internal/engine/iouring)
           server=$(go list "$COVER_SERVER_STEP")
           ci_pkgs=$({ grep -vE "$ci_exclude" <<< "$all" || true; echo "$iouring"; echo "$server"; } | sort -u)
-          own=$({ grep -vE "$COVER_EXCLUDE" <<< "$all" || true; } | { grep -E "$COVER_OWN_STEP" || true; })
-          if [ "$own" != "$iouring" ]; then
-            echo "::error::COVER_OWN_STEP should select $iouring alone; it selects: ${own:-nothing}"
+          own=$({ grep -vE "$COVER_EXCLUDE" <<< "$all" || true; } | { grep -E "$COVER_OWN_STEP" || true; } | sort)
+          legs=$(sed -nE 's/^ +pkg: ([.]\/[^ ]+)$/\1/p' .github/workflows/test-coverage.yml)
+          [ -n "$legs" ] || { echo "::error::no \`pkg:\` line in this workflow's coverage-package-halves matrix"; exit 1; }
+          # shellcheck disable=SC2086  # one package per arg
+          leg_pkgs=$(go list $legs | sort)
+          if [ "$own" != "$leg_pkgs" ]; then
+            echo "::error::COVER_OWN_STEP selects other packages than the coverage-package-halves matrix names (< selected, > matrix)"
+            diff <(echo "$own") <(echo "$leg_pkgs") || true
             exit 1
           fi
           cover_pkgs=$({ grep -vE "$COVER_EXCLUDE" <<< "$all" || true; echo "$server"; } | sort -u)
@@ -166,6 +172,10 @@ jobs:
           # child processes for minutes; ci.yml's "celeris#1589 address check" step runs
           # them, memlock raised, skipping forbidden.
           skip="$skip|1589$"
+          # celeris#1762: with ./internal/engine/epoll and ./middleware/sse gone from this
+          # call, the longest binary is the root package's own (324 to 438 s, 54 to 73 % of
+          # 600 s, in runs 51498644976 to 51551596506, beside the two that left; it had 345
+          # to 437 s of that with them). The figures below are from before.
           # -timeout=600s for the other packages: the tests that stay in the root package
           # took 176.4 s under coverage on the runner (run 38348908034; 620.8 s for the
           # whole package before the shards, run 38327908174), but the longest binary of
@@ -183,7 +193,7 @@ jobs:
           # .github/root-test-shards.txt took its 58 slowest tests out of the step below (it ran 612 to
           # 632 s of 780 s, 78 to 81 %, in runs 49186237460, 49205475145 and 49276841437). The limit stays at
           # 780 s until three runs on main show the new time (timeout-headroom.sh prints it; about 150 s of test
-          # time was left in it). The step limits still add up to 44 min (600 + 780 + 780 + 4 x 120 s) inside the job's 45.
+          # time was left in it). The step limits add up to 31 min (600 + 780 + 4 x 120 s) inside the job's 45 (celeris#1762).
           root_timeout=600
           # shellcheck disable=SC2086  # word-splitting is intentional -- `go test` wants one package per arg
           go test -race -count=1 -timeout="${root_timeout}s" -covermode=atomic -skip "$skip" \
@@ -200,54 +210,6 @@ jobs:
             -coverpkg=github.com/goceleris/celeris \
             -coverprofile="$RUNNER_TEMP/cover-root-server.out" "$COVER_SERVER_STEP" 2>&1 | tee /tmp/cover-server.log
           .github/scripts/timeout-headroom.sh /tmp/cover-server.log "$server_timeout"
-      # ./internal/engine/iouring on its own, as ci.yml's unit job runs it.
-      # io_uring charges ring memory to the user, so every test process of the
-      # runner user shares one 8 MiB memlock budget. In the root step, the
-      # package's tests ran beside other packages' io_uring servers (the root
-      # package's, for its whole run) and failed with io_uring_setup ENOMEM
-      # (celeris#938: 3 of 7 attempts). Its profile is added to the root one:
-      # the packages are disjoint, so the blocks are appended after the mode
-      # line.
-      #
-      # -timeout=780s, the unit job's own for this package. Under -race and
-      # -covermode=atomic the package took 291.9 s on main (61ea3cb) and 296.7 s
-      # on celeris#990's branch, of a 300 s timeout; the celeris#895/#896 tests
-      # add about 12 s, and the run ended in a timeout panic. 309.9 s on main
-      # (3cfee4b) and 341.7 s with celeris#811's tests (PR #994 at 5adaf15: the
-      # WriteTimeout bound test alone is about 16 s), of 420 s: under 25%
-      # margin, so 480 s (40%). It then grew to 410.8 to 426.2 s in seven
-      # Coverage runs on main from 13fa176 (2026-10-18) to 6ab5c28 (2026-10-20)
-      # (run 39331135786: 425.6 s), and 437.3 s in an eighth (run 39334596754,
-      # which failed on a test, not on the timeout): 480 s was 10% over that, 600 s
-      # was 37% over (celeris#890 item 66). Since celeris#1178 moved the stepped-clock
-      # test out (with it this step took 594.96 s of 600 s): 515.9 to 537.6 s (median
-      # 523.9 s, 90th percentile 531.9 s) in the fourteen Coverage runs on main from
-      # 1002dcb (2026-10-30) to 64fe9e5 (2026-11-01; 525.1 s in run 41262675953;
-      # 537.6 s in run 41219055572), which left 600 s 12% over the longest. 780 s is
-      # 45% over 537.6 s. The unit job's step has the same limit and its figures
-      # (ci.yml: no handful of tests dominates the package, so the step raises its
-      # timeout and warns above 75% of it, 585 s, with timeout-headroom.sh).
-      - name: internal/engine/iouring (own step, ci.yml unit set)
-        run: |
-          set -o pipefail
-          echo "memlock (KiB): $(ulimit -l)"
-          # celeris#1178: the engines' stepped-clock test (80 s under -race; with it this step
-          # took 594.96 s of 600 s) is skipped by name; ci.yml runs it in the base-tier job and
-          # in the canary step.
-          iouring_timeout=780
-          go test -race -count=1 -timeout="${iouring_timeout}s" -covermode=atomic -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' \
-            -coverprofile="$RUNNER_TEMP/cover-iouring.out" ./internal/engine/iouring/ 2>&1 | tee /tmp/cover-iouring.log
-          .github/scripts/timeout-headroom.sh /tmp/cover-iouring.log "$iouring_timeout"
-          root="$RUNNER_TEMP/cover-root.out"
-          own="$RUNNER_TEMP/cover-iouring.out"
-          if [ "$(head -n1 "$own")" != "$(head -n1 "$root")" ]; then
-            echo "::error::mode lines differ: $(head -n1 "$own") vs $(head -n1 "$root")"
-            exit 1
-          fi
-          blocks=$(grep -vc '^mode: ' "$own" || true)
-          echo "cover-iouring.out: $blocks blocks, appended to cover-root.out"
-          [ "$blocks" -gt 0 ]
-          tail -n +2 "$own" >> "$root"
       - name: middleware/compress
         working-directory: middleware/compress
         run: go test -race -count=1 -timeout=120s -covermode=atomic -coverprofile="$RUNNER_TEMP/cover-compress.out" ./...
@@ -325,12 +287,94 @@ jobs:
           fail_ci_if_error: true
           use_oidc: true
 
+  # celeris#1762: the packages whose test binary came close to its -timeout in the
+  # `coverage` job, one runner per package, each in two `go test` calls with the
+  # -timeout the package had there (nothing is raised). Before, on main (24 Dec
+  # 2026, runs 51498644976, 51505396972, 51517827010 and 51551596506):
+  # middleware/sse 506 to 567 s of 600 s (84 to 95 %), internal/engine/iouring 594
+  # to 605 s of 780 s (76 to 78 %), internal/engine/epoll 459 to 488 s of 600 s
+  # (76 to 81 %). Half 1 is the tests `half1` matches, half 2 every other one:
+  # `-run half1` and `-skip half1` are complements, so a new test runs in one of
+  # the two whatever its name. `skip` is what neither half runs: the stepped-clock
+  # test of the engines (celeris#1178), which ci.yml runs; `^$` matches no test.
+  # The halves run one after the other: io_uring charges ring memory to the user,
+  # so two test processes of one runner would share one 8 MiB memlock budget
+  # (celeris#938). Each leg uploads its two profiles as one upload under the `root`
+  # flag (Codecov merges them; codecov.yml counts the upload). The `coverage` job's
+  # "Same packages" step checks the `pkg:` lines of this matrix.
+  coverage-package-halves:
+    name: Coverage package halves (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    # Two calls of at most 13 minutes each (780 s), and the builds.
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iouring
+            pkg: ./internal/engine/iouring
+            half1: '^Test[A-H]'
+            skip: '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$'
+            limit: 780
+          - name: epoll
+            pkg: ./internal/engine/epoll
+            half1: '^Test[E-O]'
+            skip: '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$'
+            limit: 600
+          - name: sse
+            pkg: ./middleware/sse
+            half1: '^Test[A-OS]'
+            skip: '^$'
+            limit: 600
+    permissions:
+      contents: read # checkout
+      id-token: write # Codecov upload over OIDC, as the job above
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: The package in two halves, each with a coverage profile
+        shell: bash
+        env:
+          PKG: ${{ matrix.pkg }}
+          HALF1: ${{ matrix.half1 }}
+          SKIP: ${{ matrix.skip }}
+          LIMIT: ${{ matrix.limit }}
+        run: |
+          set -o pipefail
+          echo "memlock (KiB): $(ulimit -l)"
+          # Both halves run even when the first fails, so that one run reports every test.
+          rc=0
+          go test -race -count=1 -timeout="${LIMIT}s" -covermode=atomic -run "$HALF1" -skip "$SKIP" \
+            -coverprofile="$RUNNER_TEMP/cover-half-1.out" "$PKG" 2>&1 | tee /tmp/cover-half-1.log || rc=1
+          go test -race -count=1 -timeout="${LIMIT}s" -covermode=atomic -skip "$HALF1|$SKIP" \
+            -coverprofile="$RUNNER_TEMP/cover-half-2.out" "$PKG" 2>&1 | tee /tmp/cover-half-2.log || rc=1
+          [ "$rc" -eq 0 ] || exit 1
+          for h in 1 2; do
+            .github/scripts/timeout-headroom.sh "/tmp/cover-half-$h.log" "$LIMIT"
+            blocks=$(grep -vc '^mode: ' "$RUNNER_TEMP/cover-half-$h.out" || true)
+            echo "cover-half-$h.out: $blocks blocks"
+            [ "$blocks" -gt 0 ]
+          done
+      - name: Upload root (package halves)
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: ${{ runner.temp }}/cover-half-1.out,${{ runner.temp }}/cover-half-2.out
+          flags: root
+          name: root-halves-${{ matrix.name }}
+          disable_search: true
+          fail_ci_if_error: true
+          use_oidc: true
+
   # celeris#890: the root package's slowest tests (.github/root-test-shards.txt),
   # one shard per runner, as ci.yml's `unit-root-shard` runs them (own runner,
   # own 8 MiB memlock). Each shard writes a profile of the root package for its
   # tests and uploads it under the `root` flag; the `coverage` job uploads the
   # rest under the same flag, and Codecov adds the uploads of a commit together
-  # (codecov.yml waits for all eleven). The shard's tests must each run and PASS
+  # (codecov.yml waits for all fourteen). The shard's tests must each run and PASS
   # by name, as in ci.yml. Not a required check, like the job above.
   #
   # -timeout=660s: the shards took 215.5 s (a) and 221.2 s (b) under coverage on
@@ -340,7 +384,7 @@ jobs:
   # d, e and f (celeris#1605) are the slow tests of ./test/server that still ran in the
   # `coverage` job's ./test/server step: about 185 s each of CI test time, 28 % of the 660 s
   # without coverage, calibrated by the first runs on main. Each is one more upload under
-  # the `root` flag, so codecov.yml's upload count is eleven.
+  # the `root` flag, each counted in codecov.yml's upload count.
   coverage-root-shard:
     name: Coverage root shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
