@@ -949,8 +949,8 @@ func New(config ...Config) celeris.HandlerFunc {
 		//     request handler immediately, freeing the engine thread.
 		//   - std engine: the handler runs in net/http's per-request
 		//     goroutine. Returning from the request handler signals
-		//     "response complete" and net/http closes the conn. The
-		//     middleware must run the stream inline.
+		//     "response complete": the response ends when the handler
+		//     returns. The middleware must run the stream inline.
 		//
 		// Pre-v1.4.4 the middleware always ran inline, which manifested
 		// as the SSE row of celeris#273's repro matrix
@@ -1013,29 +1013,12 @@ func New(config ...Config) celeris.HandlerFunc {
 					onDisconnect(c, client)
 				}
 				releaseClient(client)
-				// Ask the engine to reap the connection now that the
-				// stream is over. After Detach the native engines apply
-				// neither ReadTimeout nor IdleTimeout to this conn (checkTimeouts
-				// honours only IdleDeadlineNs for them on Detached conns; the
-				// write timeout applies as "no progress for WriteTimeout", see
-				// the package documentation) and never serve another request on
-				// it, so without
-				// this a finished SSE conn stays open, holding its fd and
-				// connState, until the peer happens to close. This is not
-				// what protects the stream from bytes the peer sends on the
-				// conn while it is live, or after it: ProcessH1 closes a
-				// Detached conn that has no WebSocket sink with
-				// errConnectionClose instead of parsing those bytes as a
-				// new request on the cached stream/Context (celeris#497,
-				// internal/conn/h1.go).
-				// A 1 ns deadline makes the next idle sweep run closeConn:
-				// OnDetachClose fires our (idempotent, already spent)
-				// cancel and the engine sends FIN after the terminal chunk
-				// (io_uring defers the fd close until pending sends drain;
-				// epoll's guarded fn flushed inline). Atomic store; MUST
-				// precede done() because c is returned to the pool once
-				// detachDone closes. No-op on std and H2 (no hook).
-				c.SetWSIdleDeadline(1)
+				// done ends the connection: on the native engines a detached
+				// HTTP/1.1 request is the last on its connection, which the
+				// server closes once this handler has returned, done was
+				// called and the queued bytes have been sent (celeris#1768).
+				// No idle deadline is set here: an expired one gives a client
+				// still reading the stream's last bytes one second.
 				done()
 			}()
 
