@@ -19,6 +19,16 @@ import (
 func deferredHandler1770(c *celeris.Context) error {
 	done := c.Detach()
 	sw := c.StreamWriter()
+	if c.Param("kind") == "plain" {
+		// The head, then only a deferred trailer and Close.
+		if err := sw.WriteHeader(200, nil); err != nil {
+			return err
+		}
+		defer func() { _ = sw.Close() }()
+		defer func() { _, _ = sw.Write([]byte("trailer")) }()
+		defer done()
+		return nil
+	}
 	switch c.Param("kind") {
 	case "head":
 		if err := sw.WriteHeader(200, nil); err != nil {
@@ -49,8 +59,8 @@ func deferredHandler1770(c *celeris.Context) error {
 // (WriteHeader, Write, Flush, Close) is sent, on every engine, over HTTP/1.1 and HTTP/2, inline and Async,
 // 20 requests each.
 func TestDeferredOrdersAreWhole1770(t *testing.T) {
-	want := map[string]string{"head": "trailer", "body": "body trailer", "nothing": "trailer"}
-	status := map[string]int{"head": 200, "body": 200, "nothing": 201}
+	want := map[string]string{"plain": "trailer", "head": "trailer", "body": "body trailer", "nothing": "trailer"}
+	status := map[string]int{"plain": 200, "head": 200, "body": 200, "nothing": 201}
 	for _, cell := range cells1770(t) {
 		t.Run(cell.name, func(t *testing.T) {
 			srv := startServer1770(t, cell, func(s *celeris.Server, _ *rec1770) {
@@ -59,7 +69,7 @@ func TestDeferredOrdersAreWhole1770(t *testing.T) {
 			})
 			for _, proto := range []string{"h1", "h2"} {
 				for _, route := range []string{"inline", "pool"} {
-					for _, kind := range []string{"head", "body", "nothing"} {
+					for _, kind := range []string{"plain", "head", "body", "nothing"} {
 						t.Run(proto+"/"+route+"/"+kind, func(t *testing.T) {
 							client, closeIdle := client1770(proto)
 							defer closeIdle()

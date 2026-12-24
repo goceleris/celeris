@@ -586,7 +586,8 @@ func TestStreamWriterCloseBeforeHeadAnswersLikeTheHandlerReturn1766(t *testing.T
 }
 
 // A detached native HTTP/1 connection serves one response: the answer of a Close
-// before the head carries Connection: close; and a done() that finds the response
+// before the head carries Connection: close; and a done() that comes after the
+// handler's return (handlerReturned here) and finds the response
 // not begun (the StreamWriter taken, nothing sent) writes the empty answer once,
 // with Connection: close, and records 200; a writer that began its response, one
 // whose Close answered, and a detached Context that took no writer (the WebSocket
@@ -617,6 +618,7 @@ func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
 		c.statusCode = 500
 		_ = c.StreamWriter()
 		done := c.Detach()
+		c.handlerReturned()
 		done()
 		if len(rec.answers) != 1 || !rec.answers[0].closeConn || rec.answers[0].status != 200 || !hasHeader1766(rec.answers[0].headers, "x-mw", "1") {
 			t.Errorf("answers %+v, want one empty 200 with the middleware header and closeConn", rec.answers)
@@ -629,6 +631,7 @@ func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		sw := c.StreamWriter()
 		done := c.Detach()
+		c.handlerReturned()
 		if err := sw.WriteHeader(200, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -644,6 +647,7 @@ func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		sw := c.StreamWriter()
 		done := c.Detach()
+		c.handlerReturned()
 		if err := sw.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -655,6 +659,7 @@ func TestStreamWriterDetachedAnswerOnClose1766(t *testing.T) {
 	t.Run("done writes nothing for a detached Context that took no writer", func(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		done := c.Detach()
+		c.handlerReturned()
 		done()
 		if len(rec.answers) != 0 {
 			t.Errorf("done answered a request that took no StreamWriter: %+v", rec.answers)
@@ -698,6 +703,7 @@ func TestStreamWriterDoneAnswersOnlyOnce1766(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		_ = c.StreamWriter()
 		done := c.Detach()
+		c.handlerReturned()
 		done()
 		if len(rec.answers) != 1 {
 			t.Fatalf("the first done answered %d times, want 1", len(rec.answers))
@@ -714,6 +720,7 @@ func TestStreamWriterDoneAnswersOnlyOnce1766(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		_ = c.StreamWriter()
 		done := c.Detach()
+		c.handlerReturned()
 		releaseContext(c) // the Context is back in the pool (or taken by another request)
 		done()
 		if len(rec.answers) != 0 {

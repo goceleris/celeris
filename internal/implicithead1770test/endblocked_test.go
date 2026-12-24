@@ -24,7 +24,8 @@ import (
 
 type blocked1770 struct {
 	returned, released chan time.Time
-	ended              chan int // bytes accepted when a Write answered ErrStreamEnded
+	ended              chan int  // bytes accepted when a Write answered ErrStreamEnded
+	refused            chan bool // whether the engine had refused a Write before the return
 }
 
 func blockedHandler1770(out blocked1770) celeris.HandlerFunc {
@@ -54,7 +55,14 @@ func blockedHandler1770(out blocked1770) celeris.HandlerFunc {
 			// so that a call is running when the handler returns.
 			chunk := bytes.Repeat([]byte("z"), 64<<10)
 			accepted, signalled := 0, false
-			for start := time.Now(); time.Since(start) < 4*time.Second; {
+			signal := func(refused bool) {
+				if !signalled {
+					signalled = true
+					out.refused <- refused
+					close(busy)
+				}
+			}
+			for start := time.Now(); time.Since(start) < 6*time.Second; {
 				if !doneFirst {
 					select {
 					case <-gone:
@@ -64,9 +72,20 @@ func blockedHandler1770(out blocked1770) celeris.HandlerFunc {
 				}
 				n, err := sw.Write(chunk)
 				accepted += n
-				if !signalled && (accepted >= 32<<20 || time.Since(start) > 200*time.Millisecond) {
-					signalled = true
-					close(busy)
+				// Past the native HTTP/1 cap (64 MiB) a writer that still
+				// accepts gets one byte at a time, so that calls go on and
+				// memory does not.
+				if accepted > 80<<20 {
+					chunk = chunk[:1]
+				}
+				// The return waits until the engine refuses a Write (native:
+				// its backlog cap, 64 MiB), or a while where a Write waits for
+				// the peer's window or socket instead (std, HTTP/2).
+				switch {
+				case err != nil:
+					signal(true)
+				case time.Since(start) > 1500*time.Millisecond:
+					signal(false)
 				}
 				if errors.Is(err, celeris.ErrStreamEnded) {
 					select {
@@ -80,16 +99,14 @@ func blockedHandler1770(out blocked1770) celeris.HandlerFunc {
 					time.Sleep(100 * time.Microsecond)
 				}
 			}
-			if !signalled {
-				close(busy)
-			}
+			signal(false)
 			out.ended <- -accepted
 		}()
 		// A Write that waits for the client would keep the signal from coming:
 		// the handler returns all the same.
 		select {
 		case <-busy:
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 		}
 		close(gone)
 		out.returned <- time.Now()
@@ -134,7 +151,7 @@ func TestSilentPeerDoesNotHoldTheReturn1770(t *testing.T) {
 	for _, cell := range cells1770(t) {
 		for _, async := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/async=%v", cell.name, async), func(t *testing.T) {
-				out := blocked1770{returned: make(chan time.Time, 1), released: make(chan time.Time, 1), ended: make(chan int, 1)}
+				out := blocked1770{returned: make(chan time.Time, 1), released: make(chan time.Time, 1), ended: make(chan int, 1), refused: make(chan bool, 1)}
 				r := nativetest.StartAddr(t, func(addr string) *celeris.Server {
 					s := celeris.New(celeris.Config{Engine: cell.engine, Addr: addr, AsyncHandlers: async, WriteTimeout: 30 * time.Second, ShutdownTimeout: 2 * time.Second})
 					s.GET("/b/:order", blockedHandler1770(out))
@@ -148,7 +165,7 @@ func TestSilentPeerDoesNotHoldTheReturn1770(t *testing.T) {
 							var returned, released time.Time
 							select {
 							case returned = <-out.returned:
-							case <-time.After(3 * time.Second):
+							case <-time.After(5 * time.Second):
 								t.Fatal("the handler did not return")
 							}
 							// Other requests are served meanwhile.
@@ -163,7 +180,7 @@ func TestSilentPeerDoesNotHoldTheReturn1770(t *testing.T) {
 							var accepted int
 							select {
 							case accepted = <-out.ended:
-							case <-time.After(6 * time.Second):
+							case <-time.After(8 * time.Second):
 								t.Fatal("the writing goroutine did not come back: a Write is waiting for the client")
 							}
 							select {
@@ -171,7 +188,19 @@ func TestSilentPeerDoesNotHoldTheReturn1770(t *testing.T) {
 							case <-time.After(3 * time.Second):
 								t.Fatal("the request was not released: done plus return hang behind the peer")
 							}
-							t.Logf("BLOCKED1770 %s async=%v %s %s: %d bytes accepted, released %v after the return", cell.name, async, proto, order, accepted, released.Sub(returned).Round(time.Millisecond))
+							// The goroutine reports once, before the handler returns
+							// or, if it was stuck in a Write then, never.
+							refused := false
+							select {
+							case refused = <-out.refused:
+							default:
+							}
+							t.Logf("BLOCKED1770 %s async=%v %s %s: %d bytes accepted, a Write refused before the return: %v, released %v after it", cell.name, async, proto, order, accepted, refused, released.Sub(returned).Round(time.Millisecond))
+							// The case the lock matters for: the engine's backlog
+							// is full while calls go through it.
+							if cell.engine != celeris.Std && proto == "h1" && !refused {
+								t.Errorf("the backlog cap was not reached before the return (%d bytes accepted)", accepted)
+							}
 							if accepted < 0 {
 								t.Errorf("Write never answered ErrStreamEnded (%d bytes accepted)", -accepted)
 							}

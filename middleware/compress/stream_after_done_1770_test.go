@@ -45,8 +45,13 @@ func TestCompressedStreamClosedAfterDone1770(t *testing.T) {
 					cs := NewCompressedStream(c.StreamWriter(), c.Param("enc"))
 					defer func() { closed <- cs.Close() }()
 					defer done()
-					if c.Param("first") == "write" {
+					switch c.Param("first") {
+					case "write":
 						_, err = cs.Write([]byte(payload))
+					case "head":
+						if err = cs.WriteHeader(200, nil); err == nil {
+							_, err = cs.Write([]byte(payload))
+						}
 					}
 					return err
 				}
@@ -68,10 +73,10 @@ func TestCompressedStreamClosedAfterDone1770(t *testing.T) {
 				for _, route := range []string{"inline", "pool"} {
 					for _, enc := range []string{"gzip", "br"} {
 						// "close": nothing is written before done.
-						for _, first := range []string{"write", "close"} {
+						for _, first := range []string{"head", "write", "close"} {
 							t.Run(proto+"/"+route+"/"+enc+"/"+first, func(t *testing.T) {
 								want := ""
-								if first == "write" {
+								if first != "close" {
 									want = payload
 								}
 								bad, last := 0, ""
