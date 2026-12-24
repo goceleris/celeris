@@ -1402,8 +1402,10 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
-	if a.isHEAD && !noContent && declaredLength(headers) >= 0 {
-		return a.headWithLength(status, headers)
+	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
+		if !noContent && declaredLength(headers) >= 0 {
+			return a.headWithLength(status, headers)
+		}
 	}
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
 	a.streamBroken = false
@@ -1461,8 +1463,10 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
-	if a.isHEAD && !noContent && declaredLength(headers) >= 0 {
-		return a.headWithLength(status, headers)
+	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
+		if !noContent && declaredLength(headers) >= 0 {
+			return a.headWithLength(status, headers)
+		}
 	}
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
 	a.streamBroken = false
