@@ -157,7 +157,8 @@ type Loop struct {
 	// deferCapable records whether listenFD was created with
 	// TCP_DEFER_ACCEPT, which is whether a pause has anything to clear and
 	// linger for. A listener created without it (DisableDeferAccept) closes
-	// at once. Loop-thread-only.
+	// at once, but for the wait of a hand-over (celeris#1794).
+	// Loop-thread-only.
 	deferCapable bool
 	// exited (declared here, after deferCapable, to sit in the padding
 	// that follows it and leave the layout of the fields below unchanged) is set by Engine.runWatched when the loop goroutine is gone,
@@ -442,10 +443,14 @@ type Loop struct {
 	// hasListener is true while the loop holds an open listener (set when it
 	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
 	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
-	// linger (holdListenerOpen). Both declared last, cold, so that no other field
-	// moves.
+	// linger (holdListenerOpen). Declared last with handOver, cold, so that no
+	// other field moves.
 	hasListener atomic.Bool
-	gate        *engine.CloseGate
+	// handOver is what this loop knows about the hand-over waits of the pause
+	// in progress (celeris#1794, deferlinger.HandOver). In the padding before
+	// gate, at the end of the struct, so that no other field moves. Loop-thread-only.
+	handOver deferlinger.HandOver
+	gate     *engine.CloseGate
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -1657,7 +1662,10 @@ func (l *Loop) acceptQueuedOnPause(ctx context.Context) {
 //     edge like any other, and one that arrives after the clear enters the
 //     accept queue at once. A listener created without the option, or a
 //     zero linger, closes at once instead: nothing on it can be deferred.
-//   - LINGERING, before the deadline: nothing.
+//     In a hand-over (BeginHandOver, celeris#1794) it does not close at once:
+//     it steers new connections away and waits deferlinger.HandOverGrace.
+//   - LINGERING, before the deadline: nothing. A hand-over's wait ends at once
+//     when the pause is no longer a hand-over (a PauseAccept).
 //   - LINGERING → CLOSED at the deadline: the drain-and-close.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
 //     the same descriptor, which is never closed, and the member weighs again
@@ -1671,18 +1679,32 @@ func (l *Loop) stepAcceptPause(ctx context.Context, paused bool) {
 		// the group's model, the same step as the option goes back.
 		capweight.Resume(l.listenFD)
 		l.lingerUntil = 0
+		l.handOver = 0
 	case l.lingerUntil == 0:
 		if !l.pause.Observed() {
 			return // test hook only: model a loop that sees the pause late
 		}
-		if l.lingerUntil = deferlinger.Enter(l.listenFD, l.deferCapable, l.pause, l.logger, "loop", l.id); l.lingerUntil == 0 {
-			l.closeListenerAfterDrain(ctx)
-		} else {
-			// The listener lingers: new connections go to the members that stay
-			// (internal/capweight), until it closes or a resume ends the pause.
-			capweight.Pause(l.listenFD)
+		handOver := l.pause.IsHandOver()
+		if handOver && l.gate != nil && l.gate.Hold() {
+			// The incoming engine has no listener yet, so there is nothing to
+			// steer to until it has one (the gate's wait, below).
+			l.handOver = deferlinger.HandOverOwed
 		}
-	case l.lingerUntil.Passed():
+		l.lingerUntil = deferlinger.Enter(l.listenFD, l.deferCapable, l.pause, l.logger, "loop", l.id)
+		if l.lingerUntil == 0 && !handOver {
+			l.closeListenerAfterDrain(ctx)
+			return
+		}
+		// The listener stays for a while: new connections go to the members that
+		// stay (internal/capweight), until it closes or a resume ends the pause.
+		capweight.Pause(l.listenFD)
+		if l.lingerUntil == 0 {
+			// A hand-over with nothing to linger for (celeris#1794): a connection
+			// taken before the draw changed still completes into the queue.
+			l.lingerUntil = deferlinger.After(deferlinger.HandOverGrace())
+			l.handOver |= deferlinger.HandOverWaiting
+		}
+	case l.lingerUntil.Passed(), l.handOver&deferlinger.HandOverWaiting != 0 && !l.pause.IsHandOver():
 		l.closeListenerAfterDrain(ctx)
 	}
 }
@@ -1752,6 +1774,7 @@ func (l *Loop) closeListenerAfterDrain(ctx context.Context) {
 	// epoll_wait at 0ms (busy-spin) while paused/suspended.
 	l.listenHot = false
 	l.lingerUntil = 0
+	l.handOver = 0
 	deferlinger.NoteClose()
 	l.listenFDClosed.Store(true)
 	l.pause.Notify()
@@ -6209,10 +6232,10 @@ func (l *Loop) shutdown() {
 	// to a client that reads more slowly than the loop shuts down.
 	drainStart := l.drainSends()
 
-	// Phase 2c (celeris#1695): every HTTP/1 conn the shutdown closes, and every
-	// one already lingering, lingers together, within what is left of the
-	// budget: SHUT_WR, then the peers' FINs, read and discarded, so that
-	// phase 3's close(2) finds no unread byte and sends no reset that would
+	// Phase 2c (celeris#1695): every HTTP/1 and HTTP/2 (celeris#1796) conn the
+	// shutdown closes, and every one already lingering, lingers together,
+	// within what is left of the budget: SHUT_WR, then the peers' FINs, read
+	// and discarded, so that phase 3's close(2) finds no unread byte and sends no reset that would
 	// destroy a response still in the send queue.
 	l.lingerAtShutdown(drainStart)
 

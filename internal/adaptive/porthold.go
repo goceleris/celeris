@@ -27,14 +27,15 @@ import (
 // and any socket that bound it in between made Listen fail with EADDRINUSE.
 // The socket returned here closes that window. It also keeps the port bound
 // while no sub-engine listens on it: a switch under DisableDeferAccept closes
-// the outgoing engine's listen sockets at once, and the incoming engine's are
-// up a moment after its resume (a lost bind there ends in ErrorListenerRecreate
-// and a worker that does not serve again). performSwitch pauses the outgoing
-// engine only after the incoming one has a listener, so the gap is open only
-// where the wait for that listener gives up (its timeout, or an error listing
-// the listeners). The sub-engines' sockets bind beside the hold, so
-// Engine.Listen keeps the hold until it returns, and Engine.Shutdown closes it
-// as it begins, which for an engine that is never started is the only release.
+// the outgoing engine's listen sockets without a linger, and the incoming
+// engine's are up a moment after its resume (a lost bind there ends in
+// ErrorListenerRecreate and a worker that does not serve again).
+// performSwitch pauses the outgoing engine only after the incoming one has a
+// listener, so the gap is open only where the wait for that listener gives up
+// (its timeout, or an error listing the listeners). The sub-engines' sockets
+// bind beside the hold, so Engine.Listen keeps the hold until it returns, and
+// Engine.Shutdown closes it as it begins, which for an engine that is never
+// started is the only release.
 //
 // The socket is bound the way the sub-engines bind (epoll and io_uring
 // createListenSocket), with two differences, and both are what make it safe:

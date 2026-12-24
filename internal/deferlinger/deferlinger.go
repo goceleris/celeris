@@ -51,6 +51,22 @@
 // TCP_SYNCNT stays set after a resume; one retransmission is more lenient than
 // the host's zero.
 //
+// # A hand-over
+//
+// An adaptive switch pauses the engine it leaves while the other engine keeps
+// the port (BeginHandOver, celeris#1794). Such a pause takes the closing
+// listener out of the draw for new connections first (internal/capweight)
+// and only then empties its accept queue and closes it. A listener with
+// TCP_DEFER_ACCEPT lingers as above, which covers that. One without it has
+// nothing to linger for, but a connection whose handshake is still in progress
+// when the draw changes would be reset by a close made at once, so it keeps
+// accepting for HandOverGrace first. A listener that was held open because the
+// incoming engine had no listener yet (engine.CloseGate) waits HandOverGrace
+// once more after the incoming engine has one. A pause that is not a
+// hand-over (PauseAccept) waits for neither, and one that arrives during such a
+// wait ends it. A listener nothing can steer away from (no model, see
+// internal/capweight) waits the same and gains nothing by it.
+//
 // # Residuals
 //
 // A handshake still in flight when the listener finally closes, or one that
@@ -60,7 +76,7 @@
 // promoted later than the linger and can be lost too. A server that needs an
 // instant pause that loses nothing sets resource.Config.DisableDeferAccept:
 // with no option to clear, there is nothing to linger for, and the listener
-// closes at once.
+// closes at once (a switch's hand-over waits HandOverGrace, above).
 package deferlinger
 
 import (
@@ -77,6 +93,12 @@ import (
 // TCP_DEFER_ACCEPT: the kernel's initial retransmission timeout of one
 // second, the timer wheel's round-up, and margin.
 const DefaultLinger = 1500 * time.Millisecond
+
+// DefaultHandOverGrace is how long a listener with nothing to linger for keeps
+// accepting after a hand-over has steered new connections away from it, and
+// how long a listener held open by the close gate waits after the gate opens:
+// one round trip of a real client, with margin.
+const DefaultHandOverGrace = 250 * time.Millisecond
 
 // epoch anchors the package's clock. time.Now carries a monotonic clock
 // reading, and time.Since between two readings that both carry one uses the
@@ -112,6 +134,7 @@ func (d Deadline) Left() time.Duration { return time.Duration(int64(d) - Now()) 
 // parallel with other engine tests.
 var (
 	lingerNs     atomic.Int64
+	graceNs      atomic.Int64
 	clearOnPause atomic.Bool
 	guardEnabled atomic.Bool
 	observeDelay atomic.Int64
@@ -119,6 +142,7 @@ var (
 
 func init() {
 	lingerNs.Store(int64(DefaultLinger))
+	graceNs.Store(int64(DefaultHandOverGrace))
 	clearOnPause.Store(true)
 	guardEnabled.Store(true)
 }
@@ -131,6 +155,15 @@ func Linger() time.Duration { return time.Duration(lingerNs.Load()) }
 // SetLinger replaces Linger and returns the previous value. Test hook.
 func SetLinger(d time.Duration) (old time.Duration) {
 	return time.Duration(lingerNs.Swap(int64(d)))
+}
+
+// HandOverGrace reports the wait of a hand-over (DefaultHandOverGrace).
+func HandOverGrace() time.Duration { return time.Duration(graceNs.Load()) }
+
+// SetHandOverGrace replaces HandOverGrace and returns the previous value. Test
+// hook.
+func SetHandOverGrace(d time.Duration) (old time.Duration) {
+	return time.Duration(graceNs.Swap(int64(d)))
 }
 
 // ClearOnPause reports whether a pausing listener clears TCP_DEFER_ACCEPT.
@@ -242,14 +275,36 @@ func Snapshot() Stats {
 // NoteClose records that the pause path closed a listener.
 func NoteClose() { closes.Add(1) }
 
+// The kind of the pause in progress: the bits of PauseState.flags.
+const (
+	pauseGuard    uint32 = 1 << iota // its listeners get the tcp_synack_retries=0 guard
+	pauseHandOver                    // another engine takes the port over (BeginHandOver)
+)
+
+// HandOver is what a loop or worker keeps, for the pause in progress, about the
+// hand-over waits of its listener (package comment, "A hand-over"). Loop
+// thread only.
+type HandOver uint8
+
+// The bits of HandOver.
+const (
+	// HandOverWaiting: the deadline in force is a hand-over's wait, which a
+	// pause that is no longer a hand-over ends at once.
+	HandOverWaiting HandOver = 1 << iota
+	// HandOverOwed: the incoming engine had no listener when the pause began or
+	// when the listener last asked the gate, so it gets one wait more once the
+	// incoming engine has one.
+	HandOverOwed
+)
+
 // PauseState is one engine's record of the pause in progress, and the place
-// its PauseAccept waits. Begin writes it off the loop threads before the
-// pause flag is set; the loops read it in their pause step. A nil
-// *PauseState is valid: it never guards and never delays, and Notify on it
-// does nothing.
+// its PauseAccept waits. Begin or BeginHandOver writes it off the loop threads
+// before the pause flag is set; the loops read it in their pause step. A nil
+// *PauseState is valid: it never guards, never delays and is no hand-over, and
+// Notify on it does nothing.
 type PauseState struct {
 	began atomic.Int64
-	guard atomic.Bool
+	flags atomic.Uint32
 
 	// Each warning is logged once per engine; later occurrences are only
 	// counted (SynackUnread, SetFailures).
@@ -268,6 +323,17 @@ type PauseState struct {
 // tcp_synack_retries=0 guard. It reads the sysctl once, here, so no loop
 // thread touches /proc. Call it before setting the engine's pause flag.
 func (p *PauseState) Begin(logger *slog.Logger, engineName string) {
+	p.begin(logger, engineName, 0)
+}
+
+// BeginHandOver is Begin for a pause that hands the port over to another
+// engine of the process (an adaptive switch). A later Begin on the same
+// PauseState replaces it: the pause is then an ordinary one.
+func (p *PauseState) BeginHandOver(logger *slog.Logger, engineName string) {
+	p.begin(logger, engineName, pauseHandOver)
+}
+
+func (p *PauseState) begin(logger *slog.Logger, engineName string, flags uint32) {
 	guard, readable := GuardWanted()
 	if !readable {
 		synackUnread.Add(1)
@@ -277,8 +343,16 @@ func (p *PauseState) Begin(logger *slog.Logger, engineName string) {
 				"engine", engineName, "path", synackRetriesPath)
 		}
 	}
-	p.guard.Store(guard)
+	if guard {
+		flags |= pauseGuard
+	}
+	p.flags.Store(flags)
 	p.began.Store(Now())
+}
+
+// IsHandOver reports whether the pause in progress hands the port over.
+func (p *PauseState) IsHandOver() bool {
+	return p != nil && p.flags.Load()&pauseHandOver != 0
 }
 
 // Began reports when the current pause began, on the Now clock.
@@ -346,7 +420,7 @@ func WaitChanged(changed <-chan struct{}, deadline time.Time) bool {
 
 // Guard reports whether the current pause's listeners get TCP_SYNCNT=1.
 func (p *PauseState) Guard() bool {
-	return p != nil && p.guard.Load() && GuardEnabled()
+	return p != nil && p.flags.Load()&pauseGuard != 0 && GuardEnabled()
 }
 
 // Observed reports whether a loop may act on the current pause now. It is
