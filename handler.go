@@ -764,7 +764,10 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 func failResponse(c *Context, s *stream.Stream) {
 	s.FailResponse()
 	if f, ok := s.ResponseWriter.(stream.ReturnFailer); ok {
-		f.FailAtReturn(!c.detached && c.streamWriter != nil && c.streamWriter.bytesWritten.Load() > 0)
+		// Not what a writer born closed, or closed since, counted: a Close ended
+		// the response whole, and what it was given was discarded.
+		f.FailAtReturn(!c.detached && c.streamWriter != nil && c.streamWriter.bytesWritten.Load() > 0 &&
+			c.streamWriter.refused.Load() != errClosed)
 	}
 	if c.detached {
 		c.handlerFailed = true // completeDetached then does not end it (celeris#1770)

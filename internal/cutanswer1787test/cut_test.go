@@ -136,6 +136,18 @@ var wholeCases = []wholeCase{
 		_ = c.StreamWriter()
 		return errHandler
 	}},
+	// A StreamWriter taken after the whole response is born closed: what it is
+	// given is discarded, and is not a response under way.
+	{"whole-then-writer-write-then-error", 200, "part", func(c *celeris.Context) error {
+		_ = c.String(200, "part")
+		_, _ = c.StreamWriter().Write([]byte("discarded"))
+		return errHandler
+	}},
+	{"whole-then-writer-write-then-panic", 200, "part", func(c *celeris.Context) error {
+		_ = c.String(200, "part")
+		_, _ = c.StreamWriter().Write([]byte("discarded"))
+		panic("after a whole response")
+	}},
 	{"close-before-head-then-error", 200, "", func(c *celeris.Context) error {
 		_ = c.StreamWriter().Close()
 		return errHandler
