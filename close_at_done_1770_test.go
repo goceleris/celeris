@@ -8,7 +8,8 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
-// celeris#1770: done called while a Close is running, and the Close then fails.
+// celeris#1770: done called, with the handler returned, while a Close is
+// running, and the Close then fails.
 // done finds the writer claimed by the Close and leaves it; the Close, giving
 // the claim up, must not leave the writer open: from done on every Write, Flush
 // and WriteHeader answers ErrStreamEnded and reaches no engine. (Where done
@@ -43,7 +44,7 @@ func TestFailedCloseDoesNotReopenAfterDone1770(t *testing.T) {
 		t.Fatal(err)
 	}
 	boom := errors.New("the close failed")
-	rec.during, rec.closeErr = done, boom
+	rec.during, rec.closeErr = func() { c.handlerReturned(); done() }, boom
 	if err := sw.Close(); !errors.Is(err, boom) {
 		t.Fatalf("Close = %v, want the engine's error", err)
 	}

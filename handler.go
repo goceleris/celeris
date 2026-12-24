@@ -584,6 +584,7 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 		a.handlePanic(c, s, r)
 	}
 	if c.detached {
+		c.handlerReturned()
 		go func() {
 			<-c.detachDone
 			c.completeDetached()

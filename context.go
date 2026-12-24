@@ -182,8 +182,9 @@ type Context struct {
 	// look for and returns. It sits in the padding after the three bools:
 	// Context keeps its size and every field its offset.
 	respMulti bool
-	// endByDone: done was called on a detached request whose response done ends
-	// (completeDetached, native HTTP/1), so a Close from then on does nothing:
+	// endByDone: done was called and the handler has returned on a detached
+	// request whose response that pair ends (endDetached, completeDetached,
+	// native HTTP/1), so a Close from then on does nothing:
 	// only one of the two writes the end. In the same padding, after respMulti.
 	// Atomic: a late Close reads it while the release resets it.
 	endByDone atomic.Bool
@@ -1145,8 +1146,20 @@ func (c *Context) runBeforeSend() error {
 // which the handler's goroutine may go on changing (celeris#1770). status and
 // elapsed are the response status and request elapsed time at the moment the
 // detached handler signals completion via Detach's returned done().
+//
+// doneCalled and returned are the two halves of the end of a detached request
+// (Context.endDetached): done stores the first and loads the second, the
+// handler's return stores the second and loads the first, so whichever comes
+// last sees both. They live here so that no other request pays for them.
 type detachSnapshot struct {
-	status  int
-	elapsed time.Duration
-	headers [][2]string
+	status     int
+	elapsed    time.Duration
+	headers    [][2]string
+	doneCalled atomic.Bool
+	returned   atomic.Bool
+	// mu is held by a call made on a writer between the two (lateCall), and
+	// taken before the response is ended, so that the end waits for it. late
+	// is the refusal that sends such a call there (Context.guardWriters).
+	mu   sync.Mutex
+	late error
 }

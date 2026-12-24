@@ -60,8 +60,8 @@ func WithBrotliLevel(level Level) StreamOption {
 // options, library defaults are used (gzip level 6, brotli level 6).
 //
 // Send the head through [CompressedStream.WriteHeader] or let the first Write
-// send it. Once sw itself has sent a final status, the client gets a
-// compressed body without a Content-Encoding header.
+// send it. Once sw itself has sent a final status, a CompressedStream can add
+// no header, so that head must name the Content-Encoding.
 //
 // Content-Encoding and Vary headers are set automatically on
 // [CompressedStream.WriteHeader]. Any Content-Length in the user headers

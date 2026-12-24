@@ -184,7 +184,8 @@ type H2Controller interface {
 // WriteResponse path is preserved for non-streaming responses (hot path).
 type Streamer interface {
 	// WriteHeader sends the status line and headers. Call it before the first
-	// Write or Flush: without it, that call sends a 200 head.
+	// Write or Flush: a StreamWriter sends a 200 head when its first call is a
+	// Write or Flush; a Streamer does not.
 	WriteHeader(stream *Stream, status int, headers [][2]string) error
 	// Write sends a chunk of the response body. May be called multiple times.
 	Write(stream *Stream, data []byte) error

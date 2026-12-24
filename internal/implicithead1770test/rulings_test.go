@@ -28,13 +28,25 @@ func afterDoneHandler1770(out chan afterDone1770) celeris.HandlerFunc {
 		kind, mode := c.Param("kind"), c.Param("mode")
 		done := c.Detach()
 		sw := c.StreamWriter()
-		run := func() {
+		called := make(chan struct{})
+		kept := make(chan struct{})
+		returned := make(chan struct{})
+		go func() {
 			var got afterDone1770
 			_, _ = sw.Write([]byte("kept"))
 			if kind == "closed" {
 				_ = sw.Close()
 			}
-			done()
+			close(kept)
+			if mode == "done-first" {
+				done() // while the handler is still running
+				close(called)
+			}
+			<-returned
+			time.Sleep(100 * time.Millisecond) // the handler is gone
+			if mode == "return-first" {
+				done()
+			}
 			got.n1, got.write1 = sw.Write([]byte("lost"))
 			time.Sleep(20 * time.Millisecond)
 			got.n2, got.write2 = sw.Write([]byte("lost"))
@@ -42,21 +54,22 @@ func afterDoneHandler1770(out chan afterDone1770) celeris.HandlerFunc {
 			got.writeHeader = sw.WriteHeader(200, nil)
 			got.clo = sw.Close()
 			out <- got
+		}()
+		defer close(returned)
+		// std and HTTP/2 end the response at the return: write first.
+		<-kept
+		if mode == "done-first" {
+			<-called
 		}
-		if mode == "joined" {
-			finished := make(chan struct{})
-			go func() { defer close(finished); run() }()
-			<-finished
-			return nil
-		}
-		go run()
 		return nil
 	}
 }
 
-// TestWritesAfterDoneAreRefused1770: from done on, Write, Flush and WriteHeader
-// answer ErrStreamEnded and send nothing, at once and later, on every engine
-// and protocol; Close answers as before.
+// TestWritesAfterDoneAreRefused1770: once done has been called and the handler
+// has returned, in either order, Write, Flush and WriteHeader answer
+// ErrStreamEnded and send nothing, at once and later. (std and HTTP/2 end the
+// response when the handler returns, so there the goroutine's writes are
+// refused by that already.)
 func TestWritesAfterDoneAreRefused1770(t *testing.T) {
 	for _, cell := range cells1770(t) {
 		t.Run(cell.name, func(t *testing.T) {
@@ -64,15 +77,8 @@ func TestWritesAfterDoneAreRefused1770(t *testing.T) {
 			srv := startServer1770(t, cell, func(s *celeris.Server, _ *rec1770) {
 				s.GET("/d/:kind/:mode", afterDoneHandler1770(out)).Async()
 			})
-			modes := []string{"joined"}
-			if cell.engine != celeris.Std {
-				modes = append(modes, "after")
-			}
 			for _, proto := range []string{"h1", "h2"} {
-				for _, mode := range modes {
-					if proto == "h2" && mode == "after" {
-						continue // the stream ended with the handler
-					}
+				for _, mode := range []string{"done-first", "return-first"} {
 					for _, kind := range []string{"open", "closed"} {
 						t.Run(proto+"/"+mode+"/"+kind, func(t *testing.T) {
 							client, closeIdle := client1770(proto)
@@ -103,9 +109,9 @@ func TestWritesAfterDoneAreRefused1770(t *testing.T) {
 							if got.n1 != 0 || got.n2 != 0 {
 								t.Errorf("Write after done counted %d and %d bytes", got.n1, got.n2)
 							}
-							// After the handler returned the request is released, and a
-							// Close answers ErrStreamEnded, as it did.
-							if got.clo != nil && (mode != "after" || !errors.Is(got.clo, celeris.ErrStreamEnded)) {
+							// Once the request is released a Close answers ErrStreamEnded,
+							// as it did; before that, nil.
+							if got.clo != nil && !errors.Is(got.clo, celeris.ErrStreamEnded) {
 								t.Errorf("Close after done = %v", got.clo)
 							}
 						})
