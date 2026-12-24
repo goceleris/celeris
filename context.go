@@ -254,6 +254,10 @@ type Context struct {
 	streamUsed    atomic.Bool
 
 	detached bool
+	// interimOnly: a StreamWriter's first use was an interim head, so the final
+	// one is owed (interimHead) and the response is not given back. In the
+	// padding before detachGen. Atomic, as streamUsed.
+	interimOnly atomic.Bool
 	// detachGen is the stream's use token (Stream.Gen) when Detach ran, while
 	// the handler was still running. On HTTP/2 the stream ends with the
 	// handler and goes back to a pool shared by every connection, so a call a
@@ -1019,6 +1023,9 @@ func (c *Context) resetExtended() {
 		// first, so only a request that set it stores.
 		if c.endByDone.Load() {
 			c.endByDone.Store(false)
+		}
+		if c.interimOnly.Load() {
+			c.interimOnly.Store(false)
 		}
 	}
 	c.streamTakenOnly = false

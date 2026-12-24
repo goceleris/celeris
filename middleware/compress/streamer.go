@@ -58,6 +58,10 @@ func WithBrotliLevel(level Level) StreamOption {
 // Optional [StreamOption] values configure compression levels. Without
 // options, library defaults are used (gzip level 6, brotli level 6).
 //
+// Send the head through [CompressedStream.WriteHeader] or let the first Write
+// send it. After a WriteHeader on sw itself, the client gets a compressed body
+// without a Content-Encoding header.
+//
 // Content-Encoding and Vary headers are set automatically on
 // [CompressedStream.WriteHeader]. Any Content-Length in the user headers
 // is stripped (streaming responses use chunked transfer encoding).
@@ -111,8 +115,8 @@ func (cs *CompressedStream) writeRaw(p []byte) (int, error) {
 // WriteHeader sends the status line and headers with Content-Encoding and
 // Vary: Accept-Encoding added automatically (Vary only when headers do not
 // name Accept-Encoding already). Any Content-Length header is stripped because
-// streaming responses use chunked transfer encoding. Must be called once
-// before Write.
+// streaming responses use chunked transfer encoding. Call it before the first
+// Write, Flush or Close: without it, that call sends a 200 head.
 func (cs *CompressedStream) WriteHeader(status int, headers [][2]string) error {
 	cs.headed = true
 	return cs.sw.WriteHeader(status, streamHeaders(cs.encoding, headers))

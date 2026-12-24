@@ -1414,7 +1414,10 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	}
 	buf = appendStatusLine(buf, status)
 	buf = appendCachedDate(buf)
-	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
+	// A HEAD answer keeps the Content-Length the caller gave, the size a GET
+	// would have (RFC 9110 section 9.3.2), and is not chunked.
+	keepLength := a.isHEAD && !noContent && a.streamDeclared >= 0
+	if !noContent && !keepLength { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
 	for _, h := range headers {
@@ -1422,7 +1425,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
-		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+		if status != 304 && !keepLength && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
 		// Same invariant as WriteResponse: headers reach this path
@@ -1470,7 +1473,10 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	}
 	buf = appendStatusLine(buf, status)
 	buf = appendCachedDate(buf)
-	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
+	// A HEAD answer keeps the Content-Length the caller gave, the size a GET
+	// would have (RFC 9110 section 9.3.2), and is not chunked.
+	keepLength := a.isHEAD && !noContent && a.streamDeclared >= 0
+	if !noContent && !keepLength { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
 	for _, h := range headers {
@@ -1478,7 +1484,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
-		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+		if status != 304 && !keepLength && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
 		// Same invariant as WriteResponse: headers reach this path
