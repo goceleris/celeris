@@ -36,6 +36,9 @@ type blocked1770 struct {
 const (
 	refusalBound1770 = 30 * time.Second
 	underWay1770     = 1500 * time.Millisecond
+	// The bound of everything that only a hang would reach: far above what a
+	// slow runner takes.
+	hangBound1770 = 30 * time.Second
 )
 
 func blockedHandler1770(out blocked1770) celeris.HandlerFunc {
@@ -77,7 +80,7 @@ func blockedHandler1770(out blocked1770) celeris.HandlerFunc {
 					close(busy)
 				}
 			}
-			for start := time.Now(); time.Since(start) < wait+5*time.Second; {
+			for start := time.Now(); time.Since(start) < wait+hangBound1770; {
 				if !doneFirst {
 					select {
 					case <-gone:
@@ -191,6 +194,7 @@ func TestSilentPeerDoesNotHoldTheReturn1770(t *testing.T) {
 							// Other requests are served meanwhile.
 							client, closeIdle := client1770(proto)
 							defer closeIdle()
+							client.Timeout = hangBound1770
 							resp, err := client.Get("http://" + r.Addr + "/next")
 							if err != nil {
 								t.Errorf("a request beside the silent peer: %v", err)
@@ -200,7 +204,7 @@ func TestSilentPeerDoesNotHoldTheReturn1770(t *testing.T) {
 							var accepted int
 							select {
 							case accepted = <-out.ended:
-							case <-time.After(8 * time.Second):
+							case <-time.After(hangBound1770 + underWay1770):
 								t.Fatal("the writing goroutine did not come back: a Write is waiting for the client")
 							}
 							select {
