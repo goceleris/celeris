@@ -140,7 +140,7 @@ jobs:
       # (it fails closed) (celeris#890).
       - name: timeout-headroom.sh self-test
         run: .github/scripts/timeout-headroom-test.sh
-      # host-skip-reason.sh (the iouring steps of the unit job and the base-tier job call it)
+      # host-skip-reason.sh (the iouring steps of the unit job and of the base-tier engine job call it)
       # lets two tests skip on a host that cannot make the condition they test, and only for
       # that reason: the self-test runs it on fixture logs with the right reason, another
       # reason of the same test, no reason line, another test's reason line, a test that ran
@@ -343,8 +343,8 @@ jobs:
           skip=$(.github/scripts/root-shards.sh skip-regex)
           # celeris#1178: the engines' stepped-clock test (80 s under -race, per engine)
           # is not run here: with it this set and the iouring step beside it sat at 99 per
-          # cent of their timeouts. It runs under -race in the base-tier job (66 per cent
-          # of its timeout) and without -race, with the clock skewed by +1 h, in the canary
+          # cent of their timeouts. It runs under -race in the base-tier engine job and
+          # without -race, with the clock skewed by +1 h, in the canary
           # step of the unit job.
           skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
           # celeris#1589: the address-check tests (root package and
@@ -538,8 +538,18 @@ jobs:
       # the next step if the package passes that (celeris#890 item 66). The Coverage
       # workflow's own step for the same package has the same limit and its figures.
       # celeris#1178: the stepped-clock test (80 s under -race) is skipped here by name; it runs
-      # under -race in the base-tier job and without it in the canary step. With it this
+      # under -race in the base-tier engine job and without it in the canary step. With it this
       # step took 592.7 s of 600 s.
+      #
+      # celeris#1762: the split announced above. By 24 Dec 2026 the package took 588 to
+      # 592 s here (75 to 76 % of 780 s; runs 51505396806, 51517826811, 51551596462),
+      # about 590 s of test time in 751 top-level tests. It runs as two `go test` calls,
+      # one after the other (one memlock budget, celeris#662 r6 and #938), each with the
+      # 780 s of before: half 1 is the tests that `half1` matches, about 265 s; half 2 is
+      # every other one, about 325 s. `-run half1` and `-skip half1` are complements, so
+      # a new test runs in one of the two whatever its name. The two logs are joined into
+      # /tmp/iouring-pkg.log, which the tallies below and the by-name tally step read as
+      # before; timeout-headroom.sh reads each half's own log.
       - name: internal/engine/iouring — race tests at the runner's memlock (every skip accounted for)
         if: ${{ !cancelled() }}
         shell: bash
@@ -547,7 +557,14 @@ jobs:
           set -o pipefail
           echo "memlock (KiB): $(ulimit -l)"
           iouring_timeout=780
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$' -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg.log
+          half1='^Test[A-H]'
+          skips='^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$'
+          # Both halves run even when the first fails, so that one run reports every test.
+          rc=0
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -run "$half1" -skip "$skips" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg-1.log || rc=1
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip "$half1|$skips" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg-2.log || rc=1
+          cat /tmp/iouring-pkg-1.log /tmp/iouring-pkg-2.log >/tmp/iouring-pkg.log
+          [ "$rc" -eq 0 ] || exit 1
           # The TestCapWeightIOUring tests need one worker per CPU that is not little
           # and skip when the runner's memlock does not fund them; the step "capacity
           # weighting, every engine" runs them with memlock raised and forbids the skip.
@@ -585,7 +602,8 @@ jobs:
             echo "removed or failed?"
             exit 1
           fi
-          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg.log "$iouring_timeout"
+          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg-1.log "$iouring_timeout"
+          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg-2.log "$iouring_timeout"
       # celeris#890 items 18, 19, 61 and 4: six groups of tests that the two steps
       # above run (-v, so their logs are /tmp/root.log and /tmp/iouring-pkg.log)
       # and count only as part of a skip tally, never by name. A tally of skips
@@ -2845,7 +2863,8 @@ jobs:
   # not reach the same way. Until this job only local runs covered it.
   #
   # Three steps, each with memlock raised (the tests that ask for several workers
-  # need it) and the cap in the environment:
+  # need it) and the cap in the environment; since celeris#1762 the first is in the
+  # job `iouring-base-tier-engine` below and the other two are in this job:
   #   * ./internal/engine/iouring under -race. The cap must have taken effect:
   #     TestReportTier844 must print io_uring_tier=base for the capped probe
   #     and no engine arm may report tier=high (a misspelled value counts as
@@ -2932,20 +2951,6 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
-      - name: internal/engine/iouring at the base tier (race, tier asserted, skips accounted for)
-        shell: bash
-        run: |
-          set -o pipefail
-          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
-          echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
-          start=$SECONDS
-          iouring_timeout=900
-          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -race -count=1 -timeout="${iouring_timeout}s" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/base-iouring.log
-          echo "internal/engine/iouring at the base tier took $((SECONDS - start)) s"
-          .github/scripts/base-tier-tally.sh iouring /tmp/base-iouring.log TestShutdownDetachedPartialWriteIsFlushed806 TestReportTier844
-          # The two host-dependent skips the data file allows (base-tier-skips-iouring.txt) must carry their reason.
-          .github/scripts/host-skip-reason.sh /tmp/base-iouring.log
-          .github/scripts/timeout-headroom.sh /tmp/base-iouring.log "$iouring_timeout"
       - name: Root package and test/server, half 1 of 2, the Shutdown tests at the base tier (race)
         if: ${{ !cancelled() }}
         shell: bash
@@ -2980,6 +2985,51 @@ jobs:
           .github/scripts/base-tier-tally.sh root /tmp/base-root.log
           .github/scripts/base-tier-split.sh check "$BASE_TIER_RUN" "$BASE_TIER_HALF1" /tmp/base-root-1.log /tmp/base-root-2.log
           .github/scripts/timeout-headroom.sh /tmp/base-root-2.log "$half2_timeout"
+
+  # celeris#1762: the engine package's step of the job above, in a job of its own. It took
+  # 683 to 700 s of its 900 s there (76 to 78 %, the headroom warning; runs 51505396806,
+  # 51517826811, 51551596462), and the job above had no room for a second `go test` call
+  # (steps of 900 + 660 + 450 s in its 35 minutes). It runs as two calls, one after the
+  # other, each with the same 900 s: half 1 is the tests that `half1` matches, about 360 s;
+  # half 2 is every other one, about 340 s. `-run half1` and `-skip half1` are complements,
+  # so a new test runs in one of the two whatever its name. The two logs are joined, so the
+  # tally, its min-pass and its allow-list (.github/base-tier-skips-iouring.txt) are the
+  # figures of the single call. 35 minutes: the two limits and five for the builds. Not a
+  # required check for merging; like every job here, a gate of releases (release.yml).
+  iouring-base-tier-engine:
+    name: io_uring base tier, engine package (CELERIS_MAX_IOURING_TIER=base, celeris#1762)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CELERIS_MAX_IOURING_TIER: base
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: internal/engine/iouring at the base tier (race, tier asserted, skips accounted for)
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
+          start=$SECONDS
+          iouring_timeout=900
+          half1='^Test[A-H]'
+          # Both halves run even when the first fails, so that one run reports every test.
+          rc=0
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -race -count=1 -timeout="${iouring_timeout}s" -run "$half1" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/base-iouring-1.log || rc=1
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip "$half1" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/base-iouring-2.log || rc=1
+          cat /tmp/base-iouring-1.log /tmp/base-iouring-2.log >/tmp/base-iouring.log
+          echo "internal/engine/iouring at the base tier took $((SECONDS - start)) s"
+          [ "$rc" -eq 0 ] || exit 1
+          .github/scripts/base-tier-tally.sh iouring /tmp/base-iouring.log TestShutdownDetachedPartialWriteIsFlushed806 TestReportTier844
+          # The two host-dependent skips the data file allows (base-tier-skips-iouring.txt) must carry their reason.
+          .github/scripts/host-skip-reason.sh /tmp/base-iouring.log
+          .github/scripts/timeout-headroom.sh /tmp/base-iouring-1.log "$iouring_timeout"
+          .github/scripts/timeout-headroom.sh /tmp/base-iouring-2.log "$iouring_timeout"
 
   # NOT a required check for merging, but a gate of releases (release.yml calls this
   # workflow and tag-submodules needs its result to be success). celeris#890 item 92: the large-response tests of
