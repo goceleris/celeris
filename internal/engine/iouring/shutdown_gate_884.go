@@ -418,7 +418,15 @@ func (w *Worker) h1RequestInProgress() bool {
 		if cs == nil || cs.closing {
 			continue
 		}
-		if cs.gateRead && !cs.writeEnded.Load() {
+		// The mark counts only for a conn the gate reads on, HTTP/1 or not yet
+		// decided (handleRecv asks gateReadsOn of no other). It lasts as long as
+		// the conn, and an HTTP/2 conn can carry it: holdPostedRecvs marks every
+		// conn with a recv posted, and an undecided or upgrading one can turn out
+		// to be HTTP/2. Counted there it held the drain until the client closed
+		// or the budget ran out (celeris#1796); h2PoolSettled and the pending
+		// sends are what an HTTP/2 conn is waited for by.
+		if cs.gateRead && !cs.writeEnded.Load() &&
+			(!cs.detected || engine.Protocol(cs.protocol.Load()) == engine.HTTP1) {
 			// The gate's first pass found a request that reached the kernel
 			// before it (holdUnreadAtGate, holdPostedRecvs): it is read on and
 			// answered (gateReadsOn), and the worker waits for that. The conn
