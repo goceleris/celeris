@@ -42,7 +42,9 @@ func TestShutdownGateMarkDoesNotHoldAnHTTP2Conn1796(t *testing.T) {
 		cs.h1State = nil
 		armPostedRecv1104(t, w, cs, peers[0], ping)
 		w.closeIdleH1()
-		t.Logf("gateRead=%v after the pass", cs.gateRead)
+		if !cs.gateRead {
+			t.Fatal("premise: the pass did not mark the HTTP/2 conn")
+		}
 		if w.conns[cs.fd] != cs || cs.closing {
 			t.Fatal("premise: the gate closed an HTTP/2 conn")
 		}
@@ -76,6 +78,8 @@ func TestShutdownGateMarkDoesNotHoldAnHTTP2Conn1796(t *testing.T) {
 		w, css, peers := gateRig884(t, 1)
 		cs := css[0]
 		cs.detected, cs.h1State = false, nil
+		// A conn whose protocol is not decided yet stores none.
+		cs.protocol.Store(0)
 		if _, err := unix.Write(peers[0], []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")); err != nil {
 			t.Fatal(err)
 		}
