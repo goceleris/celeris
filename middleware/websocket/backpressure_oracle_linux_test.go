@@ -1363,6 +1363,9 @@ func (g *wsoRig) watch() (stop func() []*wsoStall) {
 				now := g.since()
 				v := g.srvViewOf(s)
 				g.watchSample(w, s, v, now)
+				// celeris#1792: beat per connection, so that a long pass is
+				// not taken for a goroutine that was not run.
+				sdWatcherBeat()
 			}
 			idleFrom = g.since()
 		}
