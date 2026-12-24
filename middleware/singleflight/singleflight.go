@@ -182,6 +182,12 @@ func New(config ...Config) celeris.HandlerFunc {
 			c.Abort()
 			c.SetResponseHeaders(entry.headers)
 			c.AddHeader("x-singleflight", "HIT")
+			// A leader that wrote nothing has no response to copy: what
+			// answered it is the error handler, or the server's empty 200. This
+			// request is answered the same way, by writing nothing here.
+			if entry.status == 0 {
+				return entry.err
+			}
 			// A NoContent response has no type and no body; a body with no type
 			// (c.Blob(code, "", data)) is a Blob and keeps its body
 			// (celeris#1155).

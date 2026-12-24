@@ -439,6 +439,14 @@ func replay(c *celeris.Context, cfg Config, rep store.EncodedResponse) error {
 	if cfg.HeaderName != "" {
 		c.SetHeader(cfg.HeaderName, "HIT")
 	}
+	// Status 0 is a handler that wrote nothing (stored only when
+	// StatusFilter accepts it): the replay writes nothing too.
+	if rep.Status == 0 {
+		if typed {
+			c.SetHeader("content-type", ct)
+		}
+		return nil
+	}
 	if ct == "" && len(rep.Body) == 0 {
 		return c.NoContent(rep.Status)
 	}

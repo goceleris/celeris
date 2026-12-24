@@ -286,6 +286,14 @@ func replay(c *celeris.Context, rep store.EncodedResponse) error {
 	if !typed && len(rep.Body) > 0 {
 		ct = "application/octet-stream"
 	}
+	// Status 0 is a handler that wrote nothing: the replay writes nothing
+	// too, and the server answers it as it answered the first request.
+	if rep.Status == 0 {
+		if typed {
+			c.SetHeader("content-type", ct)
+		}
+		return nil
+	}
 	if ct == "" && len(rep.Body) == 0 {
 		return c.NoContent(rep.Status)
 	}
