@@ -41,7 +41,7 @@ func TestStreamWriterCloseStillRunningAtRelease(t *testing.T) {
 		takes int // writers taken; the first one is closed
 	}{
 		{"one writer", 1},    // Close's own read
-		{"two writers", 2},   // and closeWriters' read
+		{"two writers", 2},   // and the path through closeWriters
 		{"three writers", 3}, // with a chain below the head
 	} {
 		t.Run(tc.name, func(t *testing.T) {
