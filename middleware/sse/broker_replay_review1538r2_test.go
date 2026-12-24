@@ -195,6 +195,11 @@ func catchUpConverges(t *testing.T, rate time.Duration) {
 			t.Fatalf("rate %v: the wire ends at id %d of %d: ClosedSubscribers %d (want 1), client context done %v (want true)", rate, lastIDOf(got), total, closedSubscribers, clientDone)
 		}
 	}
+	// The client had id 500: the first event it gets is 501, or the backlog
+	// was skipped. The publishers stay inside the ring, so all of it is there.
+	if len(got) > 0 && got[0] != 501 {
+		t.Fatalf("rate %v: the first event on the wire is id %d, want 501", rate, got[0])
+	}
 	for i := 1; i < len(got); i++ {
 		if got[i] != got[i-1]+1 {
 			t.Fatalf("hole or duplicate at %d -> %d", got[i-1], got[i])
