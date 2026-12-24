@@ -185,7 +185,9 @@ type H2Controller interface {
 type Streamer interface {
 	// WriteHeader sends the status line and headers. Call it before the first
 	// Write or Flush: a StreamWriter sends a 200 head when its first call is a
-	// Write or Flush; a Streamer does not.
+	// Write or Flush. What a Streamer itself does then is the engine's: the ones
+	// over net/http (std and ToHandler) send the 200 that net/http implies, and
+	// those of the native engines send no head.
 	WriteHeader(stream *Stream, status int, headers [][2]string) error
 	// Write sends a chunk of the response body. May be called multiple times.
 	Write(stream *Stream, data []byte) error
