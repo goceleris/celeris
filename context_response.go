@@ -3195,7 +3195,8 @@ func (sw *StreamWriter) Close() error {
 	}
 	// Again under the claim: done may have been called since the test above.
 	if sw.ctx.endByDone.Load() {
-		sw.refused.CompareAndSwap(errClosing, nil)
+		// done's refusal, not nil: it found this claim and left it to us.
+		sw.refused.CompareAndSwap(errClosing, errDone)
 		return nil
 	}
 	var err error
@@ -3215,8 +3216,7 @@ func (sw *StreamWriter) Close() error {
 		}
 	}
 	if err != nil {
-		// Only a Close that succeeded ends the response for the calls after it.
-		sw.refused.CompareAndSwap(errClosing, nil)
+		sw.unclaimFailedClose()
 		return err
 	}
 	// Nothing to do if the release has taken the writer meanwhile.
@@ -3226,6 +3226,20 @@ func (sw *StreamWriter) Close() error {
 		c.closeWriters(sw)
 	}
 	return nil
+}
+
+// unclaimFailedClose gives up the claim of a Close that failed: only a Close
+// that succeeded ends the response for the calls after it. A done called while
+// the Close ran found the claim and left it, so where done ends the response
+// (native HTTP/1, endByDone) its refusal is stored here. Cold.
+//
+//go:noinline
+func (sw *StreamWriter) unclaimFailedClose() {
+	var to *error
+	if sw.ctx.endByDone.Load() {
+		to = errDone
+	}
+	sw.refused.CompareAndSwap(errClosing, to)
 }
 
 // closeAfterDone is a Close that writes nothing and touches nothing of the
