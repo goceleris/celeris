@@ -1224,7 +1224,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 		)
 		e.freezeState.Unlock()
 		if freshlyBuilt {
-			beginSwitchPause(newActive, newStandby)
+			beginSwitchPause(newActive, newStandby, e.userPaused)
 			e.applyTransplant(newStandby, newActive)
 		}
 		return
@@ -1289,9 +1289,10 @@ func (e *Engine) performSwitchFor(fault bool) {
 	e.freezeState.Unlock()
 
 	// celeris#683: the resume above returns before the incoming engine's loops
-	// have listened. Where the outgoing engine's pause closes its listeners
-	// at once, wait for the incoming engine's first, so the port is never left
-	// with none. Bounded, and not under freezeState.
+	// have listened. Where the outgoing engine's pause does not linger, wait for
+	// the incoming engine's first, so the port is never left with none and the
+	// outgoing listeners have somewhere to steer new connections to
+	// (celeris#1794). Bounded, and not under freezeState.
 	e.awaitIncomingListener(watch)
 
 	// Pause the old active, and do not wait for it (celeris#662). The
@@ -1305,7 +1306,7 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// the option on the same listeners. Inline (not in a goroutine) so unit
 	// tests observing pauseCalls right after performSwitch returns see the
 	// effect.
-	beginSwitchPause(newStandby, newActive)
+	beginSwitchPause(newStandby, newActive, e.userPaused)
 
 	e.logger.Info("engine switch completed",
 		"now_active", newActive.Type().String(),
@@ -1365,22 +1366,36 @@ func beginPause(eng engine.Engine) {
 	}
 }
 
-// beginSwitchPause is beginPause for the engine a switch leaves, with the
+// handOverPauser is the pause of a sub-engine a switch leaves, which the epoll
+// and io_uring sub-engines implement: the other engine takes the port over, so
+// a listener with nothing to linger for steers new connections away and waits a
+// moment before it closes (celeris#1794).
+type handOverPauser interface {
+	BeginHandOver()
+}
+
+// beginSwitchPause is beginPause for the engine a switch leaves, as a
+// hand-over (handOverPauser; not while the caller has paused accepting, when
+// nothing takes the port over and the pause is the caller's), with the
 // switch's close gate: at the end of its linger the outgoing engine keeps its
-// listeners open while the incoming engine is meant to accept and has none (its
-// loops could not re-create theirs), so that the port stays served. The gate
-// asks the incoming engine whether it is not paused and has no listener, so a
-// user's PauseAccept, which pauses both sub-engines, never holds a listener
-// open. Nothing is reverted: the incoming engine stays the active one, and the
-// outgoing engine's listeners close at the next check after it has one. The
-// caller holds e.mu.
-func beginSwitchPause(outgoing, incoming engine.Engine) {
+// listeners open while the incoming engine is meant to accept and has none
+// (its loops could not re-create theirs), so that the port stays served. The
+// gate asks the incoming engine whether it is not paused and has no listener,
+// so a user's PauseAccept, which pauses both sub-engines, never holds a
+// listener open. Nothing is reverted: the incoming engine stays the active
+// one, and the outgoing engine's listeners close at the next check after it
+// has one. The caller holds e.mu.
+func beginSwitchPause(outgoing, incoming engine.Engine, userPaused bool) {
 	if gs, ok := outgoing.(engine.CloseGateSetter); ok {
 		var fn func() bool
 		if lw, ok := incoming.(engine.ListenerWatcher); ok {
 			fn = lw.LacksListener
 		}
 		gs.SetCloseGate(fn)
+	}
+	if hp, ok := outgoing.(handOverPauser); ok && !userPaused {
+		hp.BeginHandOver()
+		return
 	}
 	beginPause(outgoing)
 }

@@ -274,11 +274,11 @@ func TestCapWeightPausedMembersWeighZeroOnlyWhileAnotherServes(t *testing.T) {
 	check("a listener re-created")
 }
 
-// TestCapWeightPausedMemberOfAnUnpinnedSetKeepsTheHash: an unpinned member
-// cannot be weighted, so the group has the hash program and the pause mark does
-// nothing (the zero would have to be in the weighted program): behaviour as
-// before the fix.
-func TestCapWeightPausedMemberOfAnUnpinnedSetKeepsTheHash(t *testing.T) {
+// TestCapWeightPausedMemberOfAnUnpinnedSetTakesNothing: an unpinned member
+// cannot be weighted, so the group has no weights by capacity; while a member
+// is paused it gets the program of the pause, not the hash program, which would
+// give the paused listener its share until it closes (celeris#1794).
+func TestCapWeightPausedMemberOfAnUnpinnedSetTakesNothing(t *testing.T) {
 	key, port, cpus, _ := testGroup(t)
 	if len(cpus) < 2 {
 		t.Skip("PREMISE: a one-CPU mask: every thread is pinned to one CPU")
@@ -302,14 +302,12 @@ func TestCapWeightPausedMemberOfAnUnpinnedSetKeepsTheHash(t *testing.T) {
 		}
 	})
 	Pause(fds[0])
-	if !slices.Equal(*last, hashProgram()) {
-		t.Errorf("an unpinned set with a paused member attached %d instructions, want the hash program", len(*last))
+	if want := weightedProgram([]float64{0, 1, 1}); !slices.Equal(*last, want) {
+		t.Errorf("an unpinned set with a paused member attached %d instructions, want the pause's %d", len(*last), len(want))
 	}
 	counts := count(t, fds, port, 300)
-	for i, c := range counts {
-		if c == 0 {
-			t.Errorf("listener %d got nothing under the hash program with member 0 paused: %v", i, counts)
-		}
+	if counts[0] != 0 || counts[1] == 0 || counts[2] == 0 {
+		t.Errorf("connections %v with member 0 paused: it must get none, the others some", counts)
 	}
 	m, _, _ := Snapshot(key)
 	for _, x := range m {
