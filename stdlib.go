@@ -50,10 +50,11 @@ const maxToHandlerBodySize = maxBodySize
 // lifts it for a detached stream; under ToHandler the server is yours).
 //
 // A StreamWriter call made once the request is over (the handler returned
-// without Detach, or done was called) returns [ErrStreamEnded] and sends
-// nothing, as on the std engine: net/http's ResponseWriter must not be used
-// after ServeHTTP returns. The calls are serialized, and one in progress when
-// the request ends is cut by a write deadline in the past. If the
+// without Detach, or, after Detach, done was called and the handler returned)
+// returns [ErrStreamEnded] and sends nothing, as on the std engine: net/http's
+// ResponseWriter must not be used after ServeHTTP returns. The calls are
+// serialized, and one in progress when the request ends is cut by a write
+// deadline in the past. If the
 // http.ResponseWriter in front of ToHandler cannot take a deadline (a wrapper
 // that does not unwrap to the server's own), such a call is waited for: with no
 // WriteTimeout and a client that stays connected and reads nothing, ServeHTTP
@@ -154,6 +155,10 @@ func ToHandler(h HandlerFunc) http.Handler {
 			// does ServeHTTP, because the goroutine writes through w
 			// (celeris#1615).
 			if c.detached {
+				// The handler has returned: from here a done, called already
+				// or later, refuses the writers, as on the router
+				// (celeris#1770).
+				c.handlerReturned()
 				<-c.detachDone
 			}
 			// Before ServeHTTP returns, every later StreamWriter call is
