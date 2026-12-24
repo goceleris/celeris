@@ -28,21 +28,23 @@ const maxToHandlerBodySize = maxBodySize
 // (r.Context()), on HTTP/1 and HTTP/2: a client that goes away, a stream the
 // client resets, or an http.TimeoutHandler above ToHandler cancels it.
 //
-// An error the handler returns before it has written a response or closed its
-// StreamWriter is answered as the celeris server's default error handling
-// answers it: an [HTTPError] with its code and message, a binding or decode
-// error with 400, [ErrEmptyBody] with 400, anything else with 500, with the
-// response headers the handler set before returning it. There is no Server
-// here, so no custom error handler ([Server.OnError]) runs. A panic before the
-// response has begun is answered 500. An error or a panic after it has begun,
-// without a Close, aborts the request with [http.ErrAbortHandler] once the
-// written bytes are sent, as [net/http/httputil.ReverseProxy] does. A handler
-// above that recovers must panic with that value again, or the client can take
-// the response for complete. Without a net/http server around it, ToHandler
-// aborts nothing.
+// An error the handler returns before it has written a response, closed its
+// StreamWriter or detached is answered as the celeris server's default error
+// handling answers it: an [HTTPError] with its code and message, a binding
+// or decode error with 400, [ErrEmptyBody] with 400, anything else with 500,
+// with the response headers the handler set before returning it. There is no
+// Server here, so no custom error handler ([Server.OnError]) runs. A panic
+// is answered 500 if the response has not begun. On a detached Context, or
+// after a Close, the client gets an empty 200 instead. An error or a panic
+// aborts a streamed response that has begun and was not closed. The written
+// bytes are sent, then ToHandler panics with [http.ErrAbortHandler], as
+// [net/http/httputil.ReverseProxy] does. A handler above that recovers must
+// panic with that value again, or the client can take the response for
+// complete. Without a net/http server around it, ToHandler aborts nothing.
 //
-// A handler that returns nil and has sent nothing is answered with an empty 200
-// that carries the headers it set.
+// A handler that returns nil and has sent nothing is answered with an empty
+// 200. It carries the headers the handler set, except Content-Length, which
+// only a HEAD keeps.
 //
 // A handler that calls [Context.Detach] is served as the celeris server serves
 // it: the returned handler's ServeHTTP does not return until done is called,
