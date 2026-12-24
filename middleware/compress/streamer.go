@@ -1,7 +1,9 @@
 package compress
 
 import (
+	"errors"
 	"io"
+	"strings"
 
 	"github.com/andybalholm/brotli"
 	kgzip "github.com/klauspost/compress/gzip"
@@ -24,6 +26,9 @@ type CompressedStream struct {
 	writer   io.WriteCloser
 	encoding string
 	closed   bool
+	// headed: the head has been sent, by WriteHeader or by the first Write,
+	// Flush or Close (celeris#1770).
+	headed bool
 }
 
 // StreamOption configures streaming compression.
@@ -109,7 +114,29 @@ func (cs *CompressedStream) writeRaw(p []byte) (int, error) {
 // streaming responses use chunked transfer encoding. Must be called once
 // before Write.
 func (cs *CompressedStream) WriteHeader(status int, headers [][2]string) error {
+	cs.headed = true
 	return cs.sw.WriteHeader(status, streamHeaders(cs.encoding, headers))
+}
+
+// ensureHead sends the head of a response that began without WriteHeader: the
+// status 200 with Content-Encoding and Vary, as WriteHeader(200, nil) sends.
+// The StreamWriter under a CompressedStream would send its own implicit head
+// at the first compressed byte, with the Context's headers and no
+// Content-Encoding, and the bytes would go out under a head that does not name
+// the encoding (celeris#1770). Called before the compressor is first written,
+// flushed or closed, each of which can put bytes (a gzip header) on the
+// StreamWriter. A StreamWriter that is closed or whose request has ended
+// refuses the head with ErrStreamEnded: that is not reported here, the Write,
+// Flush or Close that follows answers as the StreamWriter does (nil after a
+// Close, celeris#1766).
+func (cs *CompressedStream) ensureHead() error {
+	if cs.headed || cs.sw == nil {
+		return nil
+	}
+	if err := cs.WriteHeader(200, nil); err != nil && !errors.Is(err, celeris.ErrStreamEnded) {
+		return err
+	}
+	return nil
 }
 
 // streamHeaders returns the headers WriteHeader sends: Content-Encoding,
@@ -123,7 +150,9 @@ func streamHeaders(encoding string, headers [][2]string) [][2]string {
 		extra = append(extra, [2]string{"vary", "Accept-Encoding"})
 	}
 	for _, h := range headers {
-		if h[0] != "content-length" {
+		// Any case: the compressed body is not the length the caller has (a
+		// mixed-case name from a caller that does not lowercase survived).
+		if len(h[0]) != len("content-length") || !strings.EqualFold(h[0], "content-length") {
 			extra = append(extra, h)
 		}
 	}
@@ -132,11 +161,19 @@ func streamHeaders(encoding string, headers [][2]string) [][2]string {
 
 // Write compresses data and sends it to the underlying StreamWriter.
 func (cs *CompressedStream) Write(data []byte) (int, error) {
+	if !cs.headed {
+		if err := cs.ensureHead(); err != nil {
+			return 0, err
+		}
+	}
 	return cs.writer.Write(data)
 }
 
 // Flush flushes the compressor and the underlying StreamWriter.
 func (cs *CompressedStream) Flush() error {
+	if err := cs.ensureHead(); err != nil {
+		return err
+	}
 	switch w := cs.writer.(type) {
 	case *kgzip.Writer:
 		if err := w.Flush(); err != nil {
@@ -157,6 +194,9 @@ func (cs *CompressedStream) Close() error {
 		return nil
 	}
 	cs.closed = true
+	if err := cs.ensureHead(); err != nil {
+		return err
+	}
 	err := cs.writer.Close()
 	if cs.sw != nil {
 		if cerr := cs.sw.Close(); cerr != nil && err == nil {

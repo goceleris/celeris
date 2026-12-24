@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris/internal/mono"
+	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
 // The lingering close of an HTTP/1 connection that the server ends after a
@@ -235,7 +236,10 @@ func (l *Loop) lingerAtShutdown(drainStart time.Time) {
 			continue
 		}
 		if cs.linger != lingerActive {
-			if !cs.detected || cs.h1State == nil || cs.h2State != nil || cs.h1State.Detached.Load() {
+			// A detached conn is its middleware's, unless it is marked to close
+			// once sent (celeris#1768).
+			if !cs.detected || cs.h1State == nil || cs.h2State != nil || (cs.h1State.Detached.Load() &&
+				cs.h1State.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent) {
 				continue
 			}
 			if unix.Shutdown(cs.fd, unix.SHUT_WR) != nil {

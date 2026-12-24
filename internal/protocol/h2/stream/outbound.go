@@ -676,8 +676,16 @@ func (s *Stream) NoteStreamHeader(status int, headers [][2]string) {
 		}
 	}
 	s.respDeclared.Store(declared + 1)
+	if status >= 200 {
+		s.flags.Or(flagStreamed | flagFinalHead)
+		return
+	}
 	s.flags.Or(flagStreamed)
 }
+
+// FinalHeadSent reports whether a StreamWriter has sent this use's final head
+// (NoteStreamHeader with a status of 200 and up). A 1xx does not count.
+func (s *Stream) FinalHeadSent() bool { return s.flags.Load()&flagFinalHead != 0 }
 
 // FailResponse records that the handler failed after the response was under
 // way, with the failure swallowed above the processor: the router recovers a

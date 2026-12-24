@@ -792,6 +792,14 @@ func ProcessH1(ctx context.Context, data []byte, state *H1State, handler stream.
 		// than silently discarding: dropping the bytes would leave a
 		// half-talking client waiting forever for a response we will never
 		// send.
+		//
+		// Not on a connection marked to close once its queued bytes have been
+		// sent (stream.CloseWhenSent, celeris#1768): as behind any response that
+		// said Connection: close, what else the peer sent is dropped, and a
+		// close here would cut the response still going out.
+		if state.IdleDeadlineNs.Load() == stream.IdleDeadlineCloseWhenSent {
+			return nil
+		}
 		return errConnectionClose
 	}
 

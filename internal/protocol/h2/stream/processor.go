@@ -416,7 +416,14 @@ func (p *Processor) settleStreamed(stream *Stream) {
 	if o == outcomeComplete {
 		st, ok := stream.ResponseWriter.(Streamer)
 		if ok {
-			err := st.Close(stream)
+			var err error
+			if written == 0 && !stream.FinalHeadSent() {
+				// Only interim (1xx) responses were sent: the final one is owed,
+				// as at a handler's return on HTTP/1.1 (celeris#1770).
+				err = stream.ResponseWriter.WriteResponse(stream, 200, [][2]string{{"content-length", "0"}}, nil)
+			} else {
+				err = st.Close(stream)
+			}
 			if err == nil {
 				p.handlerUnfinished(stream.ID, false, written, declared, nil)
 				return

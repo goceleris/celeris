@@ -8746,6 +8746,11 @@ func (w *Worker) checkTimeouts() {
 		// engine-config-driven timeouts do not apply to a detached conn —
 		// the middleware owns its I/O lifecycle.
 		if h1Detached {
+			// Marked to close once sent (celeris#1768).
+			if idleDL == stream.IdleDeadlineCloseWhenSent {
+				w.closeWhenSent(cs, fd)
+				continue
+			}
 			w.dueAt(idleDL+1, now)
 			if idleDL > 0 && now > idleDL {
 				w.closeConn(fd)

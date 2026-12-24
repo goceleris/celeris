@@ -346,6 +346,7 @@ func (rw *toStdlibResponseWriter) WriteHeader(s *stream.Stream, status int, head
 	if g.over {
 		return stream.ErrStreamEnded
 	}
+	headers = std.StreamHeadFields(status, headers)
 	h := g.Header()
 	if s.ProtoMajor() == 2 {
 		std.AddH2ResponseFields(h, headers)

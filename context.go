@@ -229,10 +229,18 @@ type Context struct {
 	// them). Together they let an error before the first use still be
 	// answered (celeris#835, reclaimUnusedStreamWriter).
 	streamTakenOnly bool
-	// upgraded is set by UpgradeWebSocket, so that it registers releaseUpgrade
-	// once per request. releaseUpgrade clears it.
-	upgraded   bool
-	streamUsed atomic.Bool
+	// upgraded is set by UpgradeWebSocket when it returns true. It registers
+	// releaseUpgrade once per request, which clears it (celeris#1775), and while
+	// it is set a StreamWriter puts no HTTP head or answer of its own on an
+	// upgraded connection (celeris#1770). In the padding after streamTakenOnly.
+	upgraded bool
+	// handlerFailed: a detached request's handler returned an error or panicked
+	// after its response began; donePanicked: done ran as the deferred call of a
+	// panicking goroutine. Each has one writer, and completeDetached reads both
+	// after done (celeris#1770). In padding, as upgraded is.
+	handlerFailed bool
+	donePanicked  bool
+	streamUsed    atomic.Bool
 
 	detached bool
 	// detachGen is the stream's use token (Stream.Gen) when Detach ran, while
@@ -982,6 +990,8 @@ func (c *Context) resetExtended() {
 		c.clearStreamWriter()
 	}
 	c.streamTakenOnly = false
+	c.handlerFailed = false
+	c.donePanicked = false
 	c.streamUsed.Store(false)
 	c.detached = false
 	c.detachGen = 0

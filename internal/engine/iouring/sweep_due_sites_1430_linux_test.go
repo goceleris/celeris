@@ -52,6 +52,10 @@ var groups1430 = []group1430{
 	{
 		file:  "worker.go",
 		funcs: []string{"checkTimeouts"},
+		exempt: map[string]string{
+			"IdleDeadlineCloseWhenSent": "a constant, not a clock: the idle deadline's value that marks a detached conn to close once sent " +
+				"(celeris#1768), which the sweep that sees it starts",
+		},
 	},
 	{
 		file:     "worker.go",

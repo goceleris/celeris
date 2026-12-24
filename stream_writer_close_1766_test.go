@@ -18,7 +18,7 @@ import (
 // A StreamWriter stays in its 80-byte class (compile-time pin: a size over 80
 // makes the array length negative; before_send_test.go's TestStreamWriterSize
 // holds the same at run time) and the Context keeps the size and the offsets it
-// had on main 2c937fdf (1672 bytes, streamWriter, a plain pointer as on main, at
+// had on main 0f0ca768 (1672 bytes, streamWriter, a plain pointer as on main, at
 // 616).
 var _ [80 - unsafe.Sizeof(StreamWriter{})]byte
 
@@ -46,7 +46,7 @@ func TestStreamWriterAndContextLayout1766(t *testing.T) {
 		t.Errorf("Context.streamWriter is %d bytes, want 8", n)
 	}
 	if n, off, off2 := unsafe.Sizeof(c), unsafe.Offsetof(c.streamWriter), unsafe.Offsetof(c.streamTakenOnly); n != 1672 || off != 616 || off2 != 624 {
-		t.Errorf("Context is %d bytes with streamWriter at %d and streamTakenOnly at %d, want 1672, 616 and 624 (main 2c937fdf)", n, off, off2)
+		t.Errorf("Context is %d bytes with streamWriter at %d and streamTakenOnly at %d, want 1672, 616 and 624 (main 0f0ca768)", n, off, off2)
 	}
 }
 
@@ -565,14 +565,16 @@ func TestStreamWriterCloseBeforeHeadAnswersLikeTheHandlerReturn1766(t *testing.T
 			t.Errorf("answers %v, engine %v, want none and the ordinary Close", rec.answers, rec.streamed)
 		}
 	})
-	t.Run("after a Flush with no head it is still answered", func(t *testing.T) {
+	// celeris#1770: a Flush sends the implicit 200 head, as net/http's does, so
+	// the response has begun and the Close ends it the ordinary way.
+	t.Run("after a Flush the response has begun and is closed", func(t *testing.T) {
 		c, rec := newEmptyCloser1766(t, "GET")
 		sw := c.StreamWriter()
 		if err := sw.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := sw.Close(); err != nil || len(rec.answers) != 1 {
-			t.Errorf("Close = %v, answers %v, want one", err, rec.answers)
+		if err := sw.Close(); err != nil || len(rec.answers) != 0 || !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Flush", "Close"}) {
+			t.Errorf("Close = %v, answers %v, engine %v, want no answer and the ordinary Close", err, rec.answers, rec.streamed)
 		}
 	})
 	t.Run("a writer that is not the native HTTP/1 one is not answered here", func(t *testing.T) {
@@ -721,11 +723,10 @@ func TestStreamWriterDoneAnswersOnlyOnce1766(t *testing.T) {
 }
 
 // The handler's return answers a native HTTP/1 response that has not begun on the
-// wire, whatever the writer was used for: a Flush with nothing begun is the case
-// (a handler that flushes to send headers early and then returns without any).
-// HandleStream is driven with a writer that answers like the adapter. The
-// documented rule for an error after a use stands: the error is not written, the
-// empty 200 is the response.
+// wire. A Flush begins it (celeris#1770: it sends the implicit 200 head, as
+// net/http's does), so after a Flush there is nothing to answer: the response is
+// ended, or cut after an error, by the engine. HandleStream is driven with a
+// writer that answers like the adapter.
 func TestHandlerReturnAnswersAWriterThatSentNothing1766(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -738,12 +739,12 @@ func TestHandlerReturnAnswersAWriterThatSentNothing1766(t *testing.T) {
 			sw := c.StreamWriter()
 			_ = sw.Flush()
 			return nil
-		}, 1, "", "Flush"},
+		}, 0, "", "WriteHeader 200|Flush"},
 		{"flush then error", func(c *Context) error {
 			sw := c.StreamWriter()
 			_ = sw.Flush()
 			return errors.New("after a flush")
-		}, 1, "", "Flush"},
+		}, 0, "", "WriteHeader 200|Flush"},
 		{"taken and returned (the unused writer is reclaimed: the handler-return answer as before)", func(c *Context) error {
 			_ = c.StreamWriter()
 			return nil
@@ -1051,10 +1052,10 @@ func TestStreamWriterResponseTakenOncePerRequest1766(t *testing.T) {
 	}
 }
 
-// A Write with no WriteHeader stages a bare chunk (the fake counts staged bytes as
-// the adapter's streamWritten): nothing of the answer path is added behind it, by
-// the handler's return, a Close or a done; a HEAD request stages nothing for such a
-// Write (main's behaviour: it stays unanswered until celeris#1770).
+// A Write with no WriteHeader sends the implicit head and then the chunk
+// (celeris#1770; the fake counts staged bytes as the adapter's streamWritten):
+// nothing of the answer path is added behind it, by the handler's return, a Close
+// or a done; a HEAD request stages no body bytes for such a Write.
 func TestBareChunkIsNotAnsweredBehindAtTheRoot1766(t *testing.T) {
 	for _, method := range []string{"GET", "HEAD"} {
 		t.Run(method+"/return", func(t *testing.T) {
@@ -1101,7 +1102,7 @@ func TestBareChunkIsNotAnsweredBehindAtTheRoot1766(t *testing.T) {
 			if len(rec.answers) != 0 {
 				t.Errorf("%s: a Close answered behind a bare chunk: %v", method, rec.answers)
 			}
-			if !slices.Equal(rec.streamed, []string{"Write x", "Close"}) {
+			if !slices.Equal(rec.streamed, []string{"WriteHeader 200", "Write x", "Close"}) {
 				t.Errorf("%s: the engine saw %v", method, rec.streamed)
 			}
 		})

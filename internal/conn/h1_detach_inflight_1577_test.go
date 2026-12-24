@@ -140,7 +140,9 @@ func inflight1577(t *testing.T, r *rig1577, op func(a *h1ResponseAdapter), swap 
 
 func TestDetachSwapsTheWriteHookWhileACallIsInFlight1577(t *testing.T) {
 	r := newRig1577(300)
-	n := inflight1577(t, r, func(a *h1ResponseAdapter) { _ = a.WriteHeader(nil, 200, nil) },
+	// Each call is a fresh head: a second final head sends nothing (celeris#1770), so the
+	// response is reset between the calls (the goroutine that writes is this one).
+	n := inflight1577(t, r, func(a *h1ResponseAdapter) { a.streamBegun = false; _ = a.WriteHeader(nil, 200, nil) },
 		func() { r.state.UpdateWriteFn(r.new) })
 	if r.oldAfter.Load() != 0 {
 		t.Errorf("%d call(s) entered the old hook after the swap returned", r.oldAfter.Load())
@@ -346,7 +348,9 @@ func TestDetachWaitsForTheCallInsideAndHoldsTheNextOne1577(t *testing.T) {
 	}
 
 	second := make(chan error, 1)
-	go func() { second <- state.rw.WriteHeader(nil, 200, nil) }()
+	// A chunk, not a second head (a second final head sends nothing, celeris#1770):
+	// any write that reaches the hook shows the same hold.
+	go func() { second <- state.rw.Write(nil, []byte("x")) }()
 	select {
 	case err := <-second:
 		t.Fatalf("a call that began while the swap waited was not held (it returned %v)", err)

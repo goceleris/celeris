@@ -369,8 +369,9 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				answer = true
 			} else if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
 				// A writer was taken on an unwritten response and used only in ways
-				// that put nothing on the wire (a Flush: streamUsed is set, so the
-				// reclaim above does not take it): the native HTTP/1 writer's own
+				// that put nothing on the wire (a Flush on an upgraded connection
+				// that was not detached: streamUsed is set, so the reclaim above
+				// does not take it): the native HTTP/1 writer's own
 				// state says whether the response began, and a response that did
 				// not is answered like one the handler never touched. A begun
 				// response is ended as before; a Close already answered (it holds a
@@ -585,6 +586,7 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 	if c.detached {
 		go func() {
 			<-c.detachDone
+			c.completeDetached()
 			if a.server.collector != nil {
 				// Read the snapshot captured by Detach's done() callback
 				// to avoid racing late writes from a handler that touched
@@ -617,7 +619,9 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 	releaseContext(c)
 }
 
-// handlePanic logs the panic and writes a 500 response. Separated from
+// handlePanic logs the panic and, when nothing was sent and the request is not
+// detached, writes a 500 response (a detached request's response is its
+// taker's, celeris#852). Separated from
 // recoverAndRelease so debug.Stack() only runs when a panic actually occurs.
 //
 //go:noinline
@@ -673,6 +677,7 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 func failResponse(c *Context, s *stream.Stream) {
 	s.FailResponse()
 	if c.detached {
+		c.handlerFailed = true // completeDetached then does not end it (celeris#1770)
 		return
 	}
 	if f, ok := s.ResponseWriter.(interface{ FailResponse() }); ok {

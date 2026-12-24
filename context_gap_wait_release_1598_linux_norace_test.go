@@ -9,8 +9,8 @@ package celeris_test
 // call from another goroutine that races the handler's return is the call the
 // godoc leaves uncovered (celeris#1575). The goroutine therefore waits until the
 // Context reads as released before it calls: kw1598WaitReleased. The linger test
-// forces the window (the handler lingers after it reported) and shows the row
-// returns the engine's error once the wait is in.
+// forces the window (the handler lingers until the goroutine has read the Context
+// as live) and shows the row returns the engine's error once the wait is in.
 
 import (
 	"fmt"
@@ -24,13 +24,16 @@ import (
 	"github.com/goceleris/celeris"
 )
 
-// kw1598WaitReleased waits (at most 5 s) until the Context reads as released: its
-// request values are the read-only stand-in's, so Host, which request 1 sent as a
-// non-empty value, is empty. Until then the Context is live and the handler has not
-// finished returning.
+// kw1598WaitReleased waits (at most 5 s) until the Context reads as released, then
+// a moment more for the release to finish. Until the first the Context is live and
+// the handler has not finished returning. The wait reads one word, the stream
+// pointer, and dereferences nothing: the release writes the other fields at the
+// same time, and a build without the race detector can tear a string or a slice
+// read from them (a request accessor such as Host) and crash the test binary.
 func kw1598WaitReleased(c *celeris.Context) {
-	for deadline := time.Now().Add(5 * time.Second); c.Host() != "" && time.Now().Before(deadline); time.Sleep(20 * time.Microsecond) {
+	for deadline := time.Now().Add(5 * time.Second); !celeris.ReleasedForTest1598(c) && time.Now().Before(deadline); time.Sleep(20 * time.Microsecond) {
 	}
+	time.Sleep(10 * time.Millisecond)
 }
 
 // gapRow1598 is the StreamWriter row of the gap test, reporting what it returned.
@@ -52,6 +55,10 @@ func TestGapLingerWaitsForRelease1598(t *testing.T) {
 	fire := make(chan struct{})
 	late := make(chan string, 1)
 	reported := make(chan struct{}, 1)
+	// inWindow reports whether the goroutine found the Context still live when it
+	// was fired: the window the test is about.
+	inWindow := make(chan bool, 1)
+	saw := make(chan struct{})
 	s.GET("/r1", func(c *celeris.Context) error {
 		if err := c.Blob(200, "text/plain", []byte("r1-body")); err != nil {
 			late <- "Blob: " + err.Error()
@@ -59,11 +66,19 @@ func TestGapLingerWaitsForRelease1598(t *testing.T) {
 		}
 		go func(c *celeris.Context) {
 			<-fire
+			inWindow <- !celeris.ReleasedForTest1598(c)
+			close(saw)
 			kw1598WaitReleased(c)
 			late <- gapRow1598(c, "@@LATE@@")
 		}(c)
 		reported <- struct{}{}
-		time.Sleep(30 * time.Millisecond) // the window: the handler has not returned
+		// The window: the handler does not return before the goroutine has read the
+		// Context, and lingers after that.
+		select {
+		case <-saw:
+		case <-time.After(5 * time.Second):
+		}
+		time.Sleep(30 * time.Millisecond)
 		return nil
 	})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -91,6 +106,14 @@ func TestGapLingerWaitsForRelease1598(t *testing.T) {
 	_ = resp.Body.Close()
 	<-reported
 	close(fire)
+	select {
+	case live := <-inWindow:
+		if !live {
+			t.Error("the window was not hit: the Context read as released when the goroutine was fired")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the goroutine did not report the window")
+	}
 	select {
 	case o := <-late:
 		if !strings.HasPrefix(o, "WriteHeader ") || strings.HasSuffix(o, "Write <nil>") || o == "WriteHeader nil" {

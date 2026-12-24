@@ -534,6 +534,7 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 	if w.over {
 		return stream.ErrStreamEnded
 	}
+	headers = StreamHeadFields(status, headers)
 	h := w.ResponseWriter.Header()
 	if s.ProtoMajor() == 2 {
 		AddH2ResponseFields(h, headers)

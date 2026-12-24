@@ -1394,6 +1394,12 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	if a.gate.Load()&gateSwapped == 0 {
 		return a.countedHeader(status, headers)
 	}
+	// A final head was already sent (a 1xx may still be followed by the final
+	// head; nothing may follow the final one): a second head would land in the
+	// chunked body. std sends nothing and returns nil, so do we (celeris#1770).
+	if a.streamBegun && !a.streamInterim {
+		return nil
+	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
@@ -1412,6 +1418,13 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
 	for _, h := range headers {
+		// A chunked head carries no content-length (RFC 9112 section 6.2: a
+		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
+		// section 8.6); a 304 may keep one. The declared length is still held to
+		// at the handler's return (streamDeclared). celeris#1770.
+		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+			continue
+		}
 		// Same invariant as WriteResponse: headers reach this path
 		// pre-validated by celeris.Context's Set methods.
 		buf = append(buf, h[0]...)
@@ -1439,6 +1452,10 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	if a.enterStream() {
 		defer a.leaveStream()
 	}
+	// As WriteHeader: a second head after the final one sends nothing.
+	if a.streamBegun && !a.streamInterim {
+		return nil
+	}
 	a.werr = nil
 	noContent := status < 200 || status == 204 || status == 304
 	a.streamBegun, a.streamNoBody = true, a.isHEAD || noContent
@@ -1457,6 +1474,13 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
 	for _, h := range headers {
+		// A chunked head carries no content-length (RFC 9112 section 6.2: a
+		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
+		// section 8.6); a 304 may keep one. The declared length is still held to
+		// at the handler's return (streamDeclared). celeris#1770.
+		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+			continue
+		}
 		// Same invariant as WriteResponse: headers reach this path
 		// pre-validated by celeris.Context's Set methods.
 		buf = append(buf, h[0]...)
@@ -2120,6 +2144,35 @@ func emptyAnswerBound(headers [][2]string) int {
 	return n
 }
 
+// CompleteDetached implements stream.DoneCompleter (celeris#1770): the rule
+// handleH1Request applies at the return of a handler that is not detached, for a
+// detached one, once its handler has returned and done was called. The final
+// answer owed after interim ones, the last chunk, or, for a response that is
+// cut, nothing and false. A response that was ended, or has no body, is whole.
+// Only on the detached side of the connection: before the swap the handler's
+// return ends the response. Cold.
+func (a *h1ResponseAdapter) CompleteDetached(s *stream.Stream, failed bool) bool {
+	if a.gate.Load()&gateSwapped == 0 || !a.streamBegun {
+		return true
+	}
+	if a.streamInterim {
+		if failed || a.streamBroken {
+			return false
+		}
+		a.keepAlive = false // a detached connection serves one response
+		a.streamInterim = false
+		return a.WriteResponse(s, 200, [][2]string{{"content-length", "0"}}, nil) == nil && a.askWriteErr(0) == nil
+	}
+	if !a.streamOpen {
+		return true
+	}
+	if failed || a.streamBroken || !a.streamComplete() {
+		a.streamOpen = false
+		return false
+	}
+	return a.Close(s) == nil
+}
+
 // NeedsEmptyAnswer marks this writer as the native HTTP/1 engines': they send
 // nothing for a handler that returns without answering, so the router answers
 // for it (an empty 200); net/http's and HTTP/2's own writers do not have it.
@@ -2144,6 +2197,67 @@ func (a *h2ResponseAdapter) WriteHeader(s *stream.Stream, status int, headers []
 	return a.WriteHeaderUse(s, s.Gen(), status, headers)
 }
 
+// hasUpperASCII reports whether s has an upper-case ASCII letter ('A' to 'Z'). It
+// reads the name a word at a time (celeris#1777): a name of 8 bytes or more as 8-byte
+// words, the last one overlapping the one before it; of 4 to 7 bytes as two
+// overlapping 4-byte words; shorter ones byte by byte. The loads are the
+// little-endian byte pattern the compiler merges into one load. Exact for every byte
+// value (see the table test): see upperWord64.
+func hasUpperASCII(s string) bool {
+	n := len(s)
+	if n >= 8 {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			if upperWord64(load64LE(s, i)) {
+				return true
+			}
+		}
+		if i < n {
+			return upperWord64(load64LE(s, n-8))
+		}
+		return false
+	}
+	if n >= 4 {
+		return upperWord32(load32LE(s, 0)) || upperWord32(load32LE(s, n-4))
+	}
+	for i := 0; i < n; i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+// load64LE and load32LE slice first, so that the compiler knows the length of what
+// it indexes and drops the per-byte bounds checks.
+func load64LE(s string, i int) uint64 {
+	b := s[i : i+8]
+	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+}
+
+func load32LE(s string, i int) uint32 {
+	b := s[i : i+4]
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+
+// upperWord64 reports whether any byte of w is in 'A'..'Z' (0x41..0x5A). Each lane:
+// a = b&0x7f (so the additions below never carry into the next lane); a+0x3f has its
+// high bit set iff a >= 0x41; a+0x25 iff a >= 0x5b; a byte is upper-case iff the
+// first is set, the second is not, and b itself had no high bit (a non-ASCII byte is
+// not upper-case).
+func upperWord64(w uint64) bool {
+	const ones = 0x0101010101010101
+	a := w & (0x7f * ones)
+	return (a+0x3f*ones)&^(a+0x25*ones)&^w&(0x80*ones) != 0
+}
+
+func upperWord32(w uint32) bool {
+	const ones = 0x01010101
+	a := w & (0x7f * ones)
+	return (a+0x3f*ones)&^(a+0x25*ones)&^w&(0x80*ones) != 0
+}
+
 // WriteHeaderUse is WriteHeader for a StreamWriter: it is refused, queueing
 // nothing and marking nothing on the stream, once gen is no longer the
 // stream's use (celeris#904).
@@ -2152,6 +2266,13 @@ func (a *h2ResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status 
 		return err
 	}
 	defer s.UseUnlock()
+	// A final head was already sent (a 1xx may still be followed by the final
+	// head; nothing may follow it): a second HEADERS would be read as trailers
+	// without END_STREAM. std sends nothing and returns nil, so do we
+	// (celeris#1770).
+	if s.FinalHeadSent() {
+		return nil
+	}
 	enc := getH2StreamEncoder()
 
 	var hdrBuf [16][2]string
@@ -2160,7 +2281,33 @@ func (a *h2ResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status 
 		responseHeaders = make([][2]string, 0, len(headers)+1)
 	}
 	responseHeaders = append(responseHeaders, [2]string{":status", statusCodeString(status)})
-	responseHeaders = append(responseHeaders, headers...)
+	// Field names on HTTP/2 are lowercase (RFC 9113 section 8.2.1): a StreamWriter's
+	// caller gives them as it likes, so a name with an upper-case byte is lowercased
+	// (celeris#1777). The scan costs a few instructions per name byte, once per stream,
+	// and allocates nothing for a name that is already lowercase.
+	lower := false
+	for i := range headers {
+		if hasUpperASCII(headers[i][0]) {
+			lower = true
+			break
+		}
+	}
+	noLength := status < 200 || status == 204
+	if noLength || lower {
+		// A 1xx or 204 head never carries a content-length (RFC 9110 section 8.6);
+		// a 304 may keep one (celeris#1770).
+		for _, h := range headers {
+			if noLength && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+				continue
+			}
+			if lower && hasUpperASCII(h[0]) {
+				h[0] = strings.ToLower(h[0])
+			}
+			responseHeaders = append(responseHeaders, h)
+		}
+	} else {
+		responseHeaders = append(responseHeaders, headers...)
+	}
 
 	headerBlock, err := enc.encodeHeaders(responseHeaders)
 	if err != nil {
@@ -2360,6 +2507,7 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
 var _ stream.EmptyAnswerCloser = (*h1ResponseAdapter)(nil)
+var _ stream.DoneCompleter = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2InlineResponseAdapter)(nil)

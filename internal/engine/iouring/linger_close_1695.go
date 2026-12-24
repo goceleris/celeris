@@ -9,6 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
 // The lingering close of an HTTP/1 connection that the server ends after a
@@ -20,7 +21,8 @@ import (
 // which destroys what the send queue still holds of the response. Only the
 // server's own close after a response it queued lingers
 // (conn.H1State.EndedByServer); a client's close, a close with no response, a
-// lost response, a truly detached stream and HTTP/2 do not.
+// lost response, a truly detached stream (except one marked to close once
+// sent, closeWhenSent, celeris#1768) and HTTP/2 do not.
 //
 // The conn keeps its table slot, the live set, connCount and its
 // Config.MaxConns slot until the real close (endLinger, then finishClose's
@@ -78,8 +80,15 @@ func (w *Worker) beginLinger(fd int, cs *connState) bool {
 	if !lingerOn || cs.forceRSTClose || cs.sending || cs.zcNotifPending || len(cs.heldSends) > 0 {
 		return false
 	}
-	if engine.Protocol(cs.protocol.Load()) != engine.HTTP1 || cs.h1State == nil || cs.h1State.Detached.Load() {
+	if engine.Protocol(cs.protocol.Load()) != engine.HTTP1 || cs.h1State == nil {
 		return false
+	}
+	// A detached conn is its middleware's, unless it is marked to close once
+	// sent (celeris#1768).
+	if cs.h1State.Detached.Load() {
+		if cs.h1State.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent {
+			return false
+		}
 	}
 	if cs.recvPaused || cs.recvCancelPending > 0 || cs.transplantReap > 0 {
 		return false
@@ -248,6 +257,27 @@ func (w *Worker) endLinger(fd int, cs *connState) {
 	w.finishCloseAny(fd, cs)
 }
 
+// closeWhenSent closes a detached conn marked
+// stream.IdleDeadlineCloseWhenSent (celeris#1768) as after a response that said
+// Connection: close: closeConn defers itself behind what is still to be sent,
+// under the closing drain's bound, and the close after a delivered response
+// lingers (celeris#1695). Worker thread, from the sweep; a conn whose lock is
+// held is met again at the next one.
+//
+//go:noinline
+func (w *Worker) closeWhenSent(cs *connState, fd int) {
+	mu := cs.detachMu
+	if !mu.TryLock() {
+		return
+	}
+	if !cs.writeRefused {
+		cs.linger = lingerOwed
+	}
+	mu.Unlock()
+	cs.stallSince = 0 // the stream's stall clock ends here
+	w.closeConn(fd)
+}
+
 // lingerAtShutdown is the shutdown's linger stage (celeris#1695), run by the
 // worker's loop once its send drain is done, while the ring still serves:
 // every plain HTTP/1 conn that still holds output in the kernel (a fixed file,
@@ -275,7 +305,8 @@ func (w *Worker) lingerAtShutdown() (over bool) {
 		if cs.closing || cs.linger == lingerDone || !cs.detected || cs.writeEnded.Load() {
 			continue
 		}
-		if engine.Protocol(cs.protocol.Load()) != engine.HTTP1 || cs.h1State == nil || cs.h1State.Detached.Load() {
+		if engine.Protocol(cs.protocol.Load()) != engine.HTTP1 || cs.h1State == nil || (cs.h1State.Detached.Load() &&
+			cs.h1State.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent) {
 			continue
 		}
 		if !cs.fixedFile && !socketOwesOutput(fd) {
