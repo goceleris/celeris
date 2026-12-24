@@ -47,16 +47,16 @@
 // one CPU split its weight, and an adaptive switch, which has both engines'
 // loops in the group for its overlap, shares each CPU among them.
 //
-// A listener that has begun a pause (Pause: its loop took TCP_DEFER_ACCEPT off
-// and keeps accepting for the linger, then closes) weighs 0 in the program for
-// as long as it is paused, while at least one member of the group is not: new
-// connections go to the members that stay, and what the paused listener has
-// accepted or queued is served as before. With every member paused (a pause of
-// the whole server, or the incoming engine of an adaptive switch not yet
-// listening) the weights are the normal ones. A CPU's capacity is shared among
-// its members that are not paused. Resume ends a pause withdrawn before its
-// deadline; a pause that ends in the listener's close takes the member out of
-// the model, and its mark with it.
+// A listener that has begun a pause (Pause: its loop keeps accepting for the
+// pause's linger, or for a hand-over's wait, then closes) weighs 0 in the
+// program for as long as it is paused, while at least one member of the group
+// is not: new connections go to the members that stay, and what the paused
+// listener has accepted or queued is served as before. With every member
+// paused (a pause of the whole server, or the incoming engine of an adaptive
+// switch not yet listening) the weights are the normal ones. A CPU's capacity
+// is shared among its members that are not paused. Resume ends a pause
+// withdrawn before its deadline; a pause that ends in the listener's close
+// takes the member out of the model, and its mark with it.
 //
 // On a host whose CPUs do not differ in capacity (Register with no
 // CapacityDiffer) nothing is weighted by capacity: the group is modelled from
@@ -404,14 +404,14 @@ func Leave(fd int) {
 	}
 }
 
-// Pause records that the loop owning listen socket fd has begun a pause
-// linger (its deferlinger.Enter returned a deadline): from now, while another
-// member of the group is not paused, no new connection goes to it (weight 0),
-// and the CPU's capacity is shared among the members that are not paused. The
-// socket stays in the group and keeps accepting; the linger's close takes it
-// out (Leave). Under the mutex, from any thread; a socket that is not a member
-// is left alone. It attaches the program again, which is one setsockopt: a
-// pause is cold.
+// Pause records that the loop owning listen socket fd has begun a pause linger
+// (its deferlinger.Enter returned a deadline) or a hand-over's wait
+// (celeris#1794): from now, while another member of the group is not paused,
+// no new connection goes to it (weight 0), and the CPU's capacity is shared
+// among the members that are not paused. The socket stays in the group and
+// keeps accepting; the linger's close takes it out (Leave). Under the mutex,
+// from any thread; a socket that is not a member is left alone. It attaches
+// the program again, which is one setsockopt: a pause is cold.
 func Pause(fd int) { setPaused(fd, true) }
 
 // Resume undoes Pause for a pause withdrawn before its deadline (the same
@@ -549,7 +549,10 @@ func (g *group) remove(i int) {
 // attachLive). A set that cannot be weighted (a member whose thread is not
 // pinned to one CPU, or whose CPU has no capacity; more than MaxMembers) gets
 // the program that sends everything to the hash, so that no program of an
-// earlier set stays. A pause-only group gets a program only while it has a
+// earlier set stays; while such a set has a paused member and a member that is
+// not, and no more than MaxMembers, it gets the program of the pause instead
+// (pauseWeights), so that the paused listener still takes no new connection
+// (celeris#1794). A pause-only group gets a program only while it has a
 // paused member and a member that is not, and none (releaseProgram)
 // otherwise. Under state.mu.
 func (g *group) attach(target int) {
@@ -576,9 +579,12 @@ func (g *group) attach(target int) {
 	weights, why := g.weightsOf()
 	var prog []unix.SockFilter
 	kind := ProgramWeighted
-	if why == "" {
+	switch w := g.pauseWeights(); {
+	case why == "":
 		prog = weightedProgram(weights)
-	} else {
+	case w != nil && len(w) <= MaxMembers:
+		prog = weightedProgram(w)
+	default:
 		prog = hashProgram()
 		kind = ProgramHash
 	}
@@ -715,10 +721,13 @@ func (g *group) bridge(ino uint64) {
 		return
 	}
 	var w []float64
-	if g.pauseOnly {
-		w = g.pauseWeights()
-	} else if weights, why := g.weightsOf(); why == "" {
-		w = weights
+	if !g.pauseOnly {
+		if weights, why := g.weightsOf(); why == "" {
+			w = weights
+		}
+	}
+	if w == nil {
+		w = g.pauseWeights() // a pause-only group, or a set that cannot be weighted
 	}
 	last := len(g.members) - 1
 	if w == nil || (!swept && !(w[i] > 0 || w[last] > 0)) {

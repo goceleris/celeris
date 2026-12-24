@@ -1092,11 +1092,30 @@ func (e *Engine) AsyncCancelFlags() bool { return e.asyncCancelFlags }
 //
 // It reads net.ipv4.tcp_synack_retries once, here. When that reads 0, the
 // pausing listeners also get TCP_SYNCNT=1, without which the kernel would
-// drop the connections it deferred instead of promoting them. The adaptive
-// engine calls BeginPauseAccept for the sub-engine a switch leaves, so a
-// switch does not wait for the linger.
+// drop the connections it deferred instead of promoting them. PauseAccept
+// starts its pause here; the adaptive engine starts the pause of the
+// sub-engine a switch leaves with BeginHandOver.
 func (e *Engine) BeginPauseAccept() {
 	e.pause.Begin(e.cfg.Logger, "io_uring")
+	e.signalPause()
+}
+
+// BeginHandOver is BeginPauseAccept for the sub-engine an adaptive switch
+// leaves, while the other one takes the port over (celeris#1794). A listener
+// with nothing to linger for (resource.Config.DisableDeferAccept) takes itself
+// out of the draw for new connections (internal/capweight) and keeps accepting
+// for deferlinger.HandOverGrace before it closes, instead of closing at once,
+// and a listener the close gate held open waits that long once more after the
+// gate opens. A BeginPauseAccept or PauseAccept that follows makes the pause an
+// ordinary one again. It returns without waiting.
+func (e *Engine) BeginHandOver() {
+	e.pause.BeginHandOver(e.cfg.Logger, "io_uring")
+	e.signalPause()
+}
+
+// signalPause sets the flag the workers read and wakes them: the common end of
+// BeginPauseAccept and BeginHandOver, after their pause.Begin.
+func (e *Engine) signalPause() {
 	e.acceptPaused.Store(true)
 	// After the store, as ResumeAccept signals after its own: a worker woken
 	// here reads the flag set. A leaf lock and one write(2) per worker.
