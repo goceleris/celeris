@@ -160,12 +160,11 @@ type controller struct {
 
 	// loadDownRevert gates the LOAD-driven io_uring→epoll switch back
 	// (evaluateDown). It is ON in production, within connSwitchEnabled's scope.
-	// The switch is accept-only: it moves where NEW connections land, and the
-	// connections the paused engine holds stay on it and keep being served
-	// (HTTP/2, h2c, WebSocket, SSE and other detached connections, and driver
-	// FDs, which freeze the controller instead, see evaluate). The always-on
-	// error-revert is independent of this flag. The switch back is also held
-	// while the active io_uring engine got no async-cancel answer
+	// The switch moves where NEW connections land. Idle HTTP/1.1 keep-alive
+	// connections are handed to epoll. The others stay on io_uring and are
+	// served there. Driver FDs freeze the controller instead, see evaluate. The
+	// always-on error-revert is independent of this flag. The switch back is
+	// also held while the active io_uring engine got no async-cancel answer
 	// (asyncCancelBlocksSwitchBack). newController defaults it true and New()
 	// leaves it so.
 	loadDownRevert bool
