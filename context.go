@@ -199,17 +199,29 @@ type Context struct {
 	buffered     bool
 	bytesWritten int
 	// streamWriter is the latest StreamWriter taken on this request (its prev
-	// chain holds the earlier ones). A plain field, as it always was: the take
-	// and the release write it, and StreamWriter.Close reads it (to refuse the
-	// request's other writers, celeris#1766) from whichever goroutine closes. In
-	// the supported orders those accesses are ordered: the take happens before the
-	// goroutine that uses the writer starts (Detach before the goroutine; or the
-	// goroutine started after the take), that goroutine's Close happens before its
-	// done and before the release (the waiter reads detachDone), and the release
-	// happens after. A take or a Close that runs concurrently with another take or
-	// Close of the same request is the documented misuse (calls on the writers of
-	// one request count as one for the concurrency rule), and -race reports it
-	// (celeris#1575, #1618).
+	// chain holds the earlier ones). The take and the release write it, and
+	// StreamWriter.Close reads it (to refuse the request's other writers,
+	// celeris#1766) from whichever goroutine closes. In the supported orders
+	// those accesses are ordered: the take happens before the goroutine that uses
+	// the writer starts (Detach before the goroutine; or the goroutine started
+	// after the take), that goroutine's Close happens before its done and before
+	// the release (the waiter reads detachDone), and the release happens after.
+	//
+	// One unsupported order must still stay harmless: a handler that returns
+	// without Detach while a goroutine of its is inside Close. Close's load then
+	// runs beside the release's store of nil, so those two are atomic
+	// (headBesideRelease, clearStreamWriter). The Close finds its own writer or
+	// not, and neither does harm: the release refuses every writer of the chain
+	// (endStreamWriters) before it stores nil, so the Close's CompareAndSwap
+	// from nil fails after it, and an errClosed stored just before it is
+	// replaced.
+	//
+	// The take and every other access are plain, and must stay so. A take or a
+	// Close that runs concurrently with another take or Close of the same request
+	// is the documented misuse (calls on the writers of one request count as one
+	// for the concurrency rule), and -race reports it (celeris#1575, #1618). An
+	// atomic store in the take would order the second take after the first, and
+	// the detector would then report nothing.
 	streamWriter *StreamWriter
 	// streamTakenOnly: StreamWriter was taken while nothing was written, so
 	// the response is marked written by the take alone. streamUsed: a
@@ -963,8 +975,12 @@ func (c *Context) resetExtended() {
 	c.buffered = false
 	// After the onRelease hooks (they run first, in reset), which may
 	// still end a stream through its writer.
-	c.endStreamWriters()
-	c.streamWriter = nil
+	// The nil is stored only over a writer: a request that took none costs a
+	// test here and no atomic store.
+	if c.streamWriter != nil {
+		c.endStreamWriters()
+		c.clearStreamWriter()
+	}
 	c.streamTakenOnly = false
 	c.streamUsed.Store(false)
 	c.detached = false
