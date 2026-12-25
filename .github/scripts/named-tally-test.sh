@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-test of named-tally.sh and of the ci.yml step that calls it (celeris#890
+# Self-test of named-tally.sh and of the ci.yml steps that call it (celeris#890
 # items 18, 19, 61). Run from the repository root; the Lint job runs it, so a
 # change to the helper that makes it miscount, a name in the step that matches
 # no test, or a step that stops failing on a missing or skipped test is a red
@@ -32,14 +32,27 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 fail=0
 
-# The step's script, with the logs under $dir and the helper as given.
-awk '
-  /^      - name: celeris#890 by-name tally/ { s = 1; next }
+# The steps' scripts, with the logs under $dir and the helper as given: one step
+# in each job that writes a log (`unit-root` and `unit-iouring`).
+awk -v d="$dir" '
+  /^      - name: celeris#890 by-name tally/ { s = 1; n++; next }
   s == 1 && /^        run: \|$/ { s = 2; next }
-  s == 2 { if ($0 ~ /^          / || $0 ~ /^$/) { sub(/^          /, ""); print } else exit }
-' "$ci" | sed -e "s#/tmp/#$dir/#g" -e "s#\"\$GITHUB_WORKSPACE\"/.github/scripts/named-tally.sh#$helper#" >"$dir/step.sh"
-if ! grep -q 'tally=' "$dir/step.sh" || ! grep -q "$helper" "$dir/step.sh"; then
-  echo "FAIL could not read the step 'celeris#890 by-name tally' out of $ci"
+  s == 2 { if ($0 ~ /^          / || $0 ~ /^$/) { line = $0; sub(/^          /, "", line); print line > (d "/step" n ".raw") } else s = 0 }
+' "$ci"
+: >"$dir/step.sh"
+steps=()
+for raw in "$dir"/step*.raw; do
+  one=${raw%.raw}.one
+  sed -e "s#/tmp/#$dir/#g" -e "s#\"\$GITHUB_WORKSPACE\"/.github/scripts/named-tally.sh#$helper#" "$raw" >"$one"
+  if ! grep -q 'tally=' "$one" || ! grep -q "$helper" "$one"; then
+    echo "FAIL could not read a step 'celeris#890 by-name tally' out of $ci"
+    exit 1
+  fi
+  steps+=("$one")
+  cat "$one" >>"$dir/step.sh"
+done
+if [ "${#steps[@]}" -ne 2 ]; then
+  echo "FAIL $ci has ${#steps[@]} steps 'celeris#890 by-name tally', want 2"
   exit 1
 fi
 
@@ -49,7 +62,13 @@ step() {
   shift 4
   [ "$iou" = - ] || cp "$iou" "$dir/iouring-pkg.log"
   [ "$root" = - ] || cp "$root" "$dir/root.log"
-  out=$(GITHUB_WORKSPACE=$PWD bash -eo pipefail "$dir/step.sh" 2>&1) || status=$?
+  # Each step runs, as each does in its own job; either one failing fails.
+  local one part
+  out=""
+  for one in "${steps[@]}"; do
+    part=$(GITHUB_WORKSPACE=$PWD bash -eo pipefail "$one" 2>&1) || status=$?
+    out+=$part$'\n'
+  done
   if { [ "$want" = 0 ] && [ "$status" -ne 0 ]; } || { [ "$want" != 0 ] && [ "$status" -eq 0 ]; }; then
     echo "FAIL $name: step exit $status (want ${want/#[^0]/non-zero})"
     printf '%s\n' "$out" | sed 's/^/     /'

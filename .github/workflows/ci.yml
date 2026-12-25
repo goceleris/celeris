@@ -214,7 +214,8 @@ jobs:
           "$RUNNER_TEMP/zizmor-venv/bin/zizmor" --color always .github/workflows
 
   # The required check "Unit (root + middleware sub-modules)" is the `unit-gate`
-  # job below: it passes only when this job AND every root-package shard passed.
+  # job below: it passes only when this job, `unit-root`, `unit-iouring` AND every
+  # root-package shard passed.
   # This job keeps its id (`unit`) and its steps; only its display name changed,
   # so the steps in-flight pull requests edit still apply. celeris#890.
   unit:
@@ -227,453 +228,6 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
-      # celeris#1178 (internal/mono): the SKEW CANARY. The package's clock reads one
-      # hour away from the wall (and from the process's start) when the test binary is
-      # built with -tags celeris_monoskew and run with CELERIS_MONO_SKEW, so a site
-      # that was not routed through internal/mono compares a wall stamp with a skewed
-      # one and fails at once; the seam cannot see such a site, only this can.
-      # The tag exists for these runs only: the default build has no skew code.
-      #
-      # It runs the package's own test and the tests of the packages routed so far.
-      # Each routing PR of celeris#1178 adds its packages here, in a non-race run of
-      # the tests that read or write the clock, after migrating their fixtures:
-      # io_uring (step 2), epoll (3), conn and the root package (4), the HTTP/2 stream
-      # code (5). Cost: about 2.5 s for internal/mono (both signs, compile included,
-      # on the runner); each engine's subset is measured in its PR.
-      - name: internal/mono - skew canary (celeris#1178), clock +1 h and -1 h
-        shell: bash
-        run: |
-          set -euo pipefail
-          for skew in 3600s -3600s; do
-            echo "== CELERIS_MONO_SKEW=$skew"
-            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=120s -tags celeris_monoskew -v ./internal/mono/ 2>&1 | tee "/tmp/mono-skew.log"
-            grep -q -- '--- PASS: TestSkewMovesEveryForm' /tmp/mono-skew.log || { echo "the canary's own test did not run and pass"; exit 1; }
-          done
-          # Step 2 (celeris#1178): the io_uring engine's own stamps. The tests whose
-          # fixtures write the engine's clock (internal/mono) run with it skewed; the
-          # tests that start an engine joined with step 4 (conn's header deadline).
-          for skew in 3600s -3600s; do
-            echo "== io_uring, CELERIS_MONO_SKEW=$skew"
-            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=300s -tags celeris_monoskew -run '^(TestAdoptionIsStampedWithTheTimeItWasAdopted|TestBackstopHoldsAConnStateWhoseCancelWasNeverPlaced|TestBackstopKeepsTheDescriptorOfARecvWhoseCancelWasNeverPlacedBesideASendZC|TestBackstopStillHoldsAZCNotificationWhoseSendCancelWasNeverPlaced|TestCheckTimeoutsClosesFDZero|TestCheckTimeoutsGivesClosingConnItsWriteTimeout|TestCheckTimeoutsReapsWedgedClosingConn|TestCheckTimeoutsSwapRemoveNoSkip|TestCloseReleasesDescriptorWithOnlyAZCNotificationOwed|TestClosedOpsCollisionHoldsAllConns|TestClosingDrainFirstMetAfterItsBoundIsGivenOneMoreBound884|TestClosingDrainIsSampledBeforeItIsReapedWhateverTheSampleRate884|TestClosingDrainOfAFixedFileConnIsNotSampled884|TestClosingDrainOfAReadingPeerIsNotCutAtTheBound884|TestClosingDrainOfAStalledPeerIsStillReapedAtTheBound884|TestClosingSweepAppliesAHeldSendNotification|TestClosingSweepDoesNotWaitForARunningAsyncHandler|TestCompleteSendRestampsClosingDrain|TestDetachedConnWithASendInTheSQRingIsNotCutByAStall1173|TestDetachedPeerThatTakesBytesIsNotClosed888|TestDetachedPeerThatTakesNothingIsClosed888|TestDetachedSparseSweepsGiveAReadingPeerABound888|TestDetachedStallClockEndsWithTheQueue888|TestDetachedStallIsBoundedWhateverTheIdleDeadlineSays888|TestDirtyConnWithBytesTheKernelNeverHadIsNotCutByAStall1173|TestFdOpsBothSendZCCompletionsHeldByTheKernel|TestFinishCloseKeepsDescriptorWhileRecvOwed|TestHeaderTimerEarlyFireRearms762|TestHeldSendZCFirstCompletionDoesNotKeepTheDescriptor|TestIouringCheckTimeoutsJudgesAFailedFirstZCCompletionByWriteTimeout811|TestIouringCloseAppliesAHeldSendCompletion|TestIouringDirtyPassGiveUpKeepsTheRecvStallEpisode811|TestIouringDirtyPassGiveUpSetsTheSendWatch811|TestIouringDirtyPassGivesUpAConnWithAnOutstandingSend811|TestIouringHeldCompletionIsNotAppliedToANewOwner884|TestIouringHeldSendCompletionDoesNotKeepTheRingPolling|TestIouringLongSendCompletionEndsRemainderWatchAtOnce884|TestIouringPeerCloseDoesNotWaitForARunningAsyncHandler|TestIouringRemainderSendSetsTheWatches884|TestIouringSendCompletionDoesNotWaitForARunningAsyncHandler|TestIouringSendCompletionStillWaitsForABoundedHolder|TestIouringSendCompletionsAreAppliedInOrder|TestIouringSweepKeepsAMarkItsDeferredCloseMade884|TestIouringSweepKeepsAMarkItsOwnReplayMade884|TestMissedCancelDoesNotRetireASecondOutstandingCancel|TestMissedPauseCancelClearsCancelPending|TestPeerCloseSurfacesEOF|TestPendingReleaseBackstopIsWallClock|TestPendingReleaseDrainsWhenNoKernelOps|TestPendingReleaseHeldWhileKernelOpsInflight|TestPendingReleaseStragglerDoesNotBlockQueue|TestReadClockAfterWaitIsFreshWithNoCompletion1173|TestReapOnTheRunningKernel|TestRefusedCloseIsNotRescuedByAStragglerAck889|TestRemainderHeldInTheSQRingGetsBackOnlyTheStall1173|TestRestampFindsASendAcrossAWrappedRing1173|TestRestampIgnoresASendOfAnEarlierOwner1173|TestResumeBeforeCancelLandsPlacesNoSecondRecv|TestSendHeldInTheSQRingIsNotCutByWriteTimeout1173|TestShutdownRetainsSendBuffersAZCMayStillRead|TestStaleTerminalOpIgnoresIntermediateCQEs|TestStalledCloseSkipsTheClosingDrain888|TestStalledPeerIsStillCutByWriteTimeout1173|TestStalledWorkerDoesNotCutAConnWithAStagedSend1173|TestTransplantNeverHandsOffArmedRecv|TestWriteClockStampAfterAnEmptyWaitIsFreshDeterministic1173)$' ./internal/engine/iouring/
-          done
-          # Step 3 (celeris#1178): the same for the epoll engine.
-          for skew in 3600s -3600s; do
-            echo "== epoll, CELERIS_MONO_SKEW=$skew"
-            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=300s -tags celeris_monoskew -run '^(TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits|TestATransplantWaitsForARelink|TestAbortAfterPeerCloseHandsTheConnBack844|TestAcceptAllDrainsBacklogNoStrand|TestAttachAdoptedFDCountsAnOccupiedSlot|TestAttachAdoptedFDCountsTheAdopt|TestCheckTimeoutsClosesAllExpired|TestCloseConnLeavesAReissuedSlotAloneAfterWaitingOnDetachMu|TestClosingConnFirstMetAfterItsBoundIsGivenOneMoreBound|TestClosingConnIsNotReapedFromItsLastRead|TestClosingConnIsSampledBeforeItIsReapedWhateverTheSampleRate|TestDetachedIdleDeadlineIsReapedPromptlyUnderLoad885|TestDetachedIdleReapDrainIsBounded|TestDetachedPeerThatTakesNothingIsClosed888|TestDetachedReadingPeerIsNotClosed888|TestDetachedStallIsBoundedWhateverTheIdleDeadlineSays888|TestDrainReadBudgetAfterADirectBody885|TestDrainReadBudgetGivesTheConnAnotherTurn885|TestDrainReadBudgetKeepsEPOLLOUT885|TestDrainReadBudgetSparesAClosingConn885|TestDrainReadIsBoundedUnderAFlood885|TestDrainReadsInlineFlushHandsADetachedConnToEPOLLOUT885|TestFlushBeforeHijackKeepsTheWriteClock936|TestFlushDirtyRestartsTheWriteClockOnlyWhenItTakesBytes885|TestGateClosesAPromotedConnOnlyWhenItIsIdle1165|TestGateHoldsAPromotedConnWithAnUnreadRequest1165|TestGoroutineFlushThatTakesBytesRestartsTheWriteClock885|TestGoroutineFlushThatTakesNothingDoesNotRestartTheWriteClock885|TestHTTPEventsCarryAGeneration885|TestHijackedEntryDoesNotAliasTheNextOwnerOfItsDescriptor|TestParkedConnWithNothingParkedIsStillReapedByReadTimeout885|TestPartialFlushAfterADrainThatLeftEPOLLOUTArmedStartsTheClock885|TestPartialFlushAfterTheSweepEndedTheClockStartsTheClock885|TestPeerCloseDoesNotWaitForARunningAsyncHandler|TestPeerHalfClosedConnIsNotReapedFromItsLastRead|TestPoolWaitGateDoesNotCloseAConnWithAnUnreadRequest1104|TestReadTimeoutOfAParkedConnRunsFromTheWriteClock885|TestReclaimTransplantDoesNotCountTheCarriedRecvTwice886|TestRepeatedCloseRequestsDoNotRestartTheDrainClock|TestShutdownIdlePassTearsAConnThatServedARequestDownOnce1104|TestStaleHTTPEventDoesNotReachConnOnReusedNumber885|TestWriteClockEndsAtTheDrainAndFoldsIntoLastActivity885|TestWriteClockIsNotInheritedByTheNextPark885)$' ./internal/engine/epoll/
-          done
-          # Step 4 (celeris#1178): conn's HTTP/1 header deadline and the root package's
-          # request start and elapsed time.
-          for skew in 3600s -3600s; do
-            echo "== conn and root, CELERIS_MONO_SKEW=$skew"
-            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=120s -tags celeris_monoskew -run '^(TestArmHeaderDeadlineAt|TestHeaderDeadline_ClearArmCycle)$' ./internal/conn/
-            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=120s -tags celeris_monoskew -run '^(TestDetachSnapshotElapsedFromStartTimeNs889|TestStartTimeIsTheTrueWallTimeOfTheRequestsStamp1178|TestCollectorLatencyIgnoresAStepOfTheWallClock1178)$' .
-          done
-          # celeris#1190: the stepped-clock tests of the HTTP/2 deadlines the engines' test
-          # does not reach (idle clock and ack cap, write window and ExpiredWrites,
-          # header block, tombstone), on a clock that moves only when the test moves it
-          # (mono.Manual), skewed by +1 h like the rest. Under a second (the waiter's test is
-          # 0.7 s: a real timer); the whole of
-          # internal/conn runs skewed below as well, this line names them so that a
-          # rename or a removal fails the step instead of passing as "no tests".
-          echo "== h2 stepped-clock tests (celeris#1190), CELERIS_MONO_SKEW=3600s"
-          CELERIS_MONO_SKEW=3600s go test -count=1 -p 1 -timeout=120s -tags celeris_monoskew -v -run '1190$' ./internal/conn/ ./internal/protocol/h2/stream/ 2>&1 | tee /tmp/mono-1190.log
-          n=$(grep -cE '^--- PASS: Test[A-Za-z]+1190 ' /tmp/mono-1190.log || true)
-          if [ "$n" -ne 7 ]; then echo "want 7 passing 1190 tests (6 in conn, 1 in h2 stream), got $n"; exit 1; fi
-          # The engines' stepped-clock test (celeris#1178), without -race, with the clock
-          # skewed by +1 h: it moves the wall reading of the clock by 75 s every 50 ms,
-          # and under the skew it is also the strongest check that the loops' own clock
-          # reads (cachedNow of a batch, the sweep's now) go through internal/mono. About
-          # 75 s per engine. -p 1: the bounds it asserts are timing, one engine at a time.
-          echo "== stepped-clock tests of both engines, CELERIS_MONO_SKEW=3600s"
-          CELERIS_MONO_SKEW=3600s go test -count=1 -p 1 -timeout=400s -tags celeris_monoskew -run '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' ./internal/engine/iouring/ ./internal/engine/epoll/
-          # Step 5 (celeris#1178): the HTTP/2 deadlines and waits, whole packages: conn
-          # (the H2 sweep against the stream stamps) and the stream code itself. With
-          # steps 2 to 5 the whole stamp component is routed, and both pass skewed.
-          for skew in 3600s -3600s; do
-            echo "== conn and h2 stream, whole, CELERIS_MONO_SKEW=$skew"
-            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=300s -tags celeris_monoskew ./internal/conn/ ./internal/protocol/h2/stream/
-          done
-      # Excludes ./test/... to keep this job deterministic — those
-      # suites (integration, spec, sustainedload) are timing-sensitive
-      # on shared GitHub Actions runners and run locally / in the
-      # goceleris/probatorium cluster matrix instead. The one exception is
-      # ./test/server, added back right below the exclusion: it holds the root
-      # package's own tests that need only the exported API (they used to sit
-      # in the repository root), so it is part of the root package's test set,
-      # sharded and skipped by name with it.
-      #
-      # Excludes ./internal/adaptive/... because it runs in its own job, `adaptive`
-      # below, which raises memlock so the up-switch tests execute
-      # (celeris#641).
-      #
-      # Excludes ./internal/engine/iouring, which runs in the next step on its own,
-      # with -v and every skip accounted for (celeris#662 r6).
-      #
-      # Excludes ./middleware/websocket because TestNativeEngineClose
-      # FrameEcho/io_uring drives 13 close-handshake round trips on a
-      # native io_uring engine and intermittently overruns its 30s
-      # sub-test budget on Azure runners under -race (each handshake is
-      # ~2-3s on a cold instance). The same suite is race-clean on
-      # msr1 + Multipass and is exercised end-to-end by the
-      # autobahn-fuzzingclient test under `mage testAutobahn`.
-      # The named-test step at the end of this job is what covers the
-      # parts of that package which CAN run here.
-      #
-      # celeris#684: the step runs with -v, and a tally fails it on any
-      # `--- SKIP` line (subtests included) that is not in the allow-list below.
-      # Without -v a skip prints nothing and the package still reports `ok`: four
-      # epoll sendfile tests and three of the celeris#592 rig's subtests skipped
-      # on every run for months, and nothing showed it. Every allow-list entry is
-      # a full test or subtest name and says why it may skip here. The tally
-      # also needs the four sendfile tests to run and PASS by name, so a rename
-      # or removal fails it too (a missing test is absent, not a pass).
-      - name: Root module — race tests (excluding test/ + internal/adaptive/ + websocket + internal/engine/iouring)
-        shell: bash
-        run: |
-          set -o pipefail
-          echo "memlock (KiB): $(ulimit -l)"
-          pkgs=$(go list ./... | grep -vE '/test/|/adaptive($|/)|/middleware/websocket($|/)|/engine/iouring$')
-          pkgs="$pkgs $(go list ./test/server)"
-          # celeris#890: the 41 slowest root-package tests (.github/root-test-shards.txt)
-          # run in the `unit-root-shard` jobs, one runner per shard. The guard fails
-          # when a listed name is not a test of the root package, is listed twice or
-          # is defined in another package too (-skip applies to every package below),
-          # or when a `shard:` matrix is not exactly the file's shards. Every root test NOT listed runs here.
-          .github/scripts/root-shards.sh check
-          skip=$(.github/scripts/root-shards.sh skip-regex)
-          # celeris#1178: the engines' stepped-clock test (80 s under -race, per engine)
-          # is not run here: with it this set and the iouring step beside it sat at 99 per
-          # cent of their timeouts. It runs under -race in the base-tier engine job and
-          # without -race, with the clock skewed by +1 h, in the canary
-          # step of the unit job.
-          skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
-          # celeris#1589: the address-check tests (root package and
-          # internal/portcheck) run two io_uring servers at once, which the
-          # runner's 8 MiB memlock may not fund; they run in the step
-          # "celeris#1589 address check" below, memlock raised, skipping forbidden.
-          skip="$skip|1589$"
-          # -timeout=600s: the tests that stay here took 179.5 s on the runner with the
-          # other packages running beside them (run 38348908017; 596.4 s for the whole
-          # package before the shards, run 38344043158). The longest binary of this step
-          # is no longer the root package's but internal/engine/epoll: 361.9 to 398.1 s
-          # (median 382.3 s, 90th percentile 392.9 s) in the fourteen CI runs on main from 1002dcb (2026-10-30) to
-          # 64fe9e5 (2026-11-01; 398.1 s in run 41262675961), of the 540 s that were here
-          # before: 36% over the longest. -timeout applies to each test binary, so it is
-          # that package that sets it. 600 s is 51% over 398.1 s. A new root test that
-          # is in no shard lands here: the margin is what absorbs it until it is listed
-          # in .github/root-test-shards.txt. timeout-headroom.sh below prints the longest
-          # package's share of the timeout and warns above 75% (450 s). Refs #890.
-          # ./test/server in this step: 430.7 s on main a8e8de0f (run 47959794093), 560.0 s with #1573's shutdown
-          # tests (run 47941407258, 7 % headroom), and an integration draft with #1573 timed out at 600.2 s
-          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix, and it is done:
-          # shards d, e and f of .github/root-test-shards.txt took its 58 slowest tests out of this step (it ran 653 to 667 s here
-          # in runs 49186237447, 49205475294 and 49276841314, 75 to 77 % of 870 s). The limit stays at 870 s until three runs on main
-          # show the step's new time (timeout-headroom.sh below prints it; about 150 s of test time was left in it), then it can be lowered.
-          root_timeout=870
-          # shellcheck disable=SC2086  # word-splitting is intentional — `go test` wants one package per arg
-          # CELERIS_REQUIRE_ZONED_PEER=1: the zoned-peer test of ./test/server fails rather
-          # than skips when no up interface has an fe80:: address (a hosted runner's eth0 has one).
-          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -race -count=1 -timeout="${root_timeout}s" -skip "$skip" -v $pkgs 2>&1 | tee /tmp/root.log
-          # The shards' tests must not have run here (-skip applied), and the other
-          # tallies below still see every test this step is responsible for.
-          .github/scripts/root-shards.sh tally-rest /tmp/root.log
-          .github/scripts/timeout-headroom.sh /tmp/root.log "$root_timeout"
-          # Allowed to skip in this step, each by its full name:
-          #   * TestAdaptiveSettledRouteRetime592/iouring/*: the rig needs two io_uring
-          #     workers and the runner's 8 MiB funds one; the step "celeris#592
-          #     settled-route retime rig" below runs them with memlock raised and
-          #     CELERIS_REQUIRE_IOURING_WORKERS=1, where a skip is a failure.
-          #   * TestRouteAdaptive_SettleReopenCost,
-          #     TestWriteBufBackpressureClosesSlowConsumer and
-          #     TestProbeDrainReadFloodLatency885: opt-in measurements
-          #     (CELERIS_592_COST=1, GOTEST_BACKPRESSURE=1, CELERIS_PROBE_885=1), not checks.
-          #   * the four alloc-count tests in middleware/sse: they skip
-          #     under -race and every step of this job is -race (celeris#684);
-          #     the step "celeris#890 allocation guards and alloc-count tests,
-          #     without -race" below runs them without it and forbids the skip.
-          #   * the two TestPauseAccept...SynackRetriesZero tests in internal/engine/epoll:
-          #     they need net.ipv4.tcp_synack_retries=0 and the runner has 5; the step
-          #     "celeris#662 tcp_synack_retries=0 guard" sets it and forbids the skip.
-          #   * TestProbeNonLinux and TestValidateEngineRequiresLinux: they check
-          #     the behaviour on other operating systems, so they skip on Linux.
-          #   * the six native subtests of TestDetachAfterTakingTheWriterWhileAWriteIsParked
-          #     (epoll, iouring, adaptive; WriteTimeout -1ns and 1s): under -race the
-          #     native engines report their own write hook against the goroutine's
-          #     write in that order (celeris#1577), so they skip here; the step
-          #     "celeris#1577 native Detach-after-writer order, without -race" below runs
-          #     them and forbids the skip. Whichever of #1571 and #1583 merges second
-          #     removes this entry (with #1583 the order is safe under -race).
-          #   * TestShutdownTimeoutLateWriteRoutes/io_uring and /adaptive (celeris#1573):
-          #     their inline cells need three io_uring workers and the runner's 8 MiB
-          #     funds one; the step "celeris#1573 late writes with io_uring's workers"
-          #     below runs them with memlock raised and forbids the skip.
-          #   * TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener
-          #     (internal/capweight): it copies SYNs through a raw socket and skips
-          #     ("PREMISE: no raw socket (CAP_NET_RAW)") where the user has no CAP_NET_RAW,
-          #     which is this runner's user; the step "capacity weighting, every engine"
-          #     below runs it as root, counts it and forbids the skip.
-          # The entries are matched by name, not by package: two of them
-          # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
-          # too. That is safe only while this step excludes /engine/iouring$ (the
-          # pkgs line above; the step after it runs that package with its own list).
-          # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener'
-          required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
-          want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
-          ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
-          passed=$(grep -cE "^--- PASS: (${required}) \(" /tmp/root.log || true)
-          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/root.log)
-          unlisted=$(grep -E '^[[:space:]]*--- SKIP: ' /tmp/root.log | grep -cvE "^[[:space:]]*--- SKIP: (${allowed}) \(" || true)
-          # A test that starts an io_uring engine skips when the start fails, and at the
-          # runner's 8 MiB memlock a start made while another package's test binary holds
-          # rings fails with ENOMEM although nothing is wrong (the kernel charges ring
-          # memory per UID and gives it back some milliseconds after a ring closes). That
-          # skip comes and goes: the three TestClientDisconnectCancelsStream/default/io_uring
-          # subtests in middleware/sse hit it in one run of six on one head, with the
-          # ctx-only arms of the same test passing in the same run. So a skip outside the
-          # allow-list is not final: its top-level test is run again ALONE, in its own
-          # package, and must RUN and PASS by name with no SKIP line outside the allow-list.
-          # A skip that is permanent (a planted t.Skip, a renamed gate) skips again
-          # alone, and so does a test whose package cannot be found. The sse and session
-          # start helpers now retry that ENOMEM for 10 s with a new server and listener,
-          # as startSSE732 does, and fail rather than skip where io_uring works (checklist
-          # #888 item 31; classifyStart in each package has a table test). The re-run
-          # stays for the skips that remain, such as a start that fails where io_uring
-          # does not work at all, which the re-run then confirms as permanent.
-          retried=0
-          retry_failed=0
-          if [ "$unlisted" -ne 0 ]; then
-            echo "root step: skip lines outside the allow-list, listed with the test's own reason where it gave one:"
-            grep -E '^[[:space:]]*--- SKIP: ' /tmp/root.log | grep -vE "^[[:space:]]*--- SKIP: (${allowed}) \(" || true
-            grep -E '_test\.go:[0-9]+: .*(unavailable|not available|cannot allocate)' /tmp/root.log | cut -c1-240 | sort | uniq -c | head -5 || true
-            tops=$(grep -E '^[[:space:]]*--- SKIP: ' /tmp/root.log | grep -vE "^[[:space:]]*--- SKIP: (${allowed}) \(" | sed -E 's/^[[:space:]]*--- SKIP: ([^/ ]+).*/\1/' | sort -u)
-            # shellcheck disable=SC2086  # as above: one package per arg
-            pkgdirs=$(go list -f '{{.Dir}}' $pkgs)
-            for top in $tops; do
-              retried=$((retried + 1))
-              found=""
-              n=0
-              for d in $pkgdirs; do
-                if grep -qE "^func ${top}\(" "$d"/*_test.go 2>/dev/null; then found=$d; n=$((n + 1)); fi
-              done
-              if [ "$n" -ne 1 ]; then
-                echo "root step: ${top} is defined in $n of this step's packages (want 1); not re-run"
-                retry_failed=$((retry_failed + 1))
-                continue
-              fi
-              (cd "$found" && go test -race -count=1 -timeout=120s -v -run "^${top}\$" . 2>&1 | tee "/tmp/root-rerun-${top}.log") || true
-              r_ran=$(grep -cE "^=== RUN   ${top}\$" "/tmp/root-rerun-${top}.log" || true)
-              r_pass=$(grep -cE "^--- PASS: ${top} \(" "/tmp/root-rerun-${top}.log" || true)
-              r_skip=$(grep -E '^[[:space:]]*--- SKIP: ' "/tmp/root-rerun-${top}.log" | grep -cvE "^[[:space:]]*--- SKIP: (${allowed}) \(" || true)
-              rel=${found#"$PWD"}
-              rel=${rel#/}
-              echo "root step: ${top} skipped in the full run; run alone in ${rel:-.}: RUN $r_ran PASS $r_pass, SKIP lines outside the allow-list $r_skip (want 1, 1, 0)"
-              if [ "$r_ran" -ne 1 ] || [ "$r_pass" -ne 1 ] || [ "$r_skip" -ne 0 ]; then retry_failed=$((retry_failed + 1)); fi
-            done
-          fi
-          echo "root step: SKIP lines $skipped, not in the allow-list $unlisted (tests re-run alone $retried, not clean $retry_failed); epoll sendfile tests want $want, ran $ran, passed $passed"
-          if [ "$retry_failed" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
-            echo "expected every SKIP line outside the allow-list (listed above if any) to come from a test that"
-            echo "runs and PASSES when run alone, and the four epoll sendfile tests to run and PASS --"
-            echo "did a test skip here (a skip is not coverage), or was one renamed, removed or failed?"
-            echo "Add a name to the allow-list only with the reason it may skip on a runner."
-            exit 1
-          fi
-      # celeris#662 r6: ./internal/engine/iouring, on its own, at the runner's own 8 MiB
-      # memlock, with -v, where no skip goes unseen.
-      #
-      # It used to run inside the step above, without -v, so a skip printed
-      # nothing and the package still reported `ok`. That lost two tests.
-      # TestListenWithCancelledContextPublishesTheBoundAddress and
-      # TestListenRefusesToStartWhenNoWorkerReportsItsAddress (celeris#639)
-      # start engines back to back, and the kernel charges ring memory to
-      # RLIMIT_MEMLOCK and gives it back asynchronously, 12-23 ms after a ring
-      # closes. At 8 MiB a start made inside that window got ENOMEM, which the
-      # two read as "io_uring unavailable" and skipped: the first in every
-      # 8 MiB run on record, the second in most. They now retry that ENOMEM
-      # (ring_budget_linux_test.go) and fail rather than skip when io_uring
-      # works.
-      #
-      # Two things keep a loss like that from happening quietly again:
-      #   * the package runs alone. The kernel's count is per UID, so in the
-      #     step above every package that starts io_uring engines drew on the
-      #     same 8 MiB as this one, at the same time;
-      #   * the tally fails the step on ANY `--- SKIP` line, subtests
-      #     included, except the skips another step runs with the environment
-      #     they need and skipping forbidden: the three celeris#656
-      #     init-failure tests (they need two io_uring workers; job `iouring`
-      #     raises memlock), the four celeris#895/#896 tests that need two
-      #     to four workers (the same job runs them by name), the
-      #     celeris#662 synack=0 pair (they need
-      #     net.ipv4.tcp_synack_retries=0; the synack step below sets it) and
-      #     the celeris#1794 close-gate test (it needs two io_uring workers per
-      #     engine; the step "celeris#1794 close gate" below raises memlock).
-      #     The two celeris#639 tests must also each run and PASS by name, so
-      #     a rename or a removal fails it too.
-      #
-      # 8 MiB funds one io_uring worker through the Listen path (12 MiB per
-      # worker, internal/engine/iouring/ring.go minMemlockPerWorker), the shape the
-      # celeris#657 step below also needs. It runs even when the step above
-      # failed: the two share no package.
-      #
-      # -timeout=780s. Headroom below is the timeout as a percentage over the run's
-      # duration. The package's race run took 269.5 to 270.7 s on main (runs
-      # 38054122900, 38060237412 and 38062783373; 279.0 s on celeris#987's first
-      # run, 38064776993) when #987 gave this step 300 s. The tests added since
-      # (celeris#959/#866, #895/#896 and #811 among them) grew it to 401.7 to 415.8 s
-      # on this step in the eight CI runs on main from 13fa176 (2026-10-18) to 6ab5c28
-      # (2026-10-20), and celeris#994 gave it 480 s (15% over 415.8 s) and then 600 s
-      # (44% over). Since then: 497.5 to 520.3 s (median 512.2 s, 90th percentile
-      # 520.3 s) in the fourteen CI runs on main from 1002dcb (2026-10-30) to 64fe9e5
-      # (2026-11-01; 520.3 s in run 41262675961), after celeris#1178's stepped-clock test
-      # (80 s under -race) was moved out of this step: 600 s was 15% over the longest, and
-      # PR #1198 took 528 s. A slower runner or the next test added would end in a
-      # timeout panic instead of a result (celeris#1188 saw 594.96 s of 600 s). 780 s is
-      # 50% over 520.3 s. The 622 top-level tests add up to 517.9 s in run 41262675961 and
-      # no handful of them dominates: the longest four are 167 s (32%) and the longest fifteen
-      # 300 s (58%), so a split by -run/-skip lists would have to name hundreds of tests
-      # (each shard builds the race binary again) for the same total; the step raises
-      # its timeout and warns instead (timeout-headroom.sh, below the tally: above 75%
-      # of the timeout, 585 s, the run carries a warning annotation), and a split is
-      # the next step if the package passes that (celeris#890 item 66). The Coverage
-      # workflow's own step for the same package has the same limit and its figures.
-      # celeris#1178: the stepped-clock test (80 s under -race) is skipped here by name; it runs
-      # under -race in the base-tier engine job and without it in the canary step. With it this
-      # step took 592.7 s of 600 s.
-      #
-      # celeris#1762: the split announced above. By 24 Dec 2026 the package took 588 to
-      # 592 s here (75 to 76 % of 780 s; runs 51505396806, 51517826811, 51551596462),
-      # about 590 s of test time in 751 top-level tests. It runs as two `go test` calls,
-      # one after the other (one memlock budget, celeris#662 r6 and #938), each with the
-      # 780 s of before: half 1 is the tests that `half1` matches, about 265 s; half 2 is
-      # every other one, about 325 s. `-run half1` and `-skip half1` are complements, so
-      # a new test runs in one of the two whatever its name. The two logs are joined into
-      # /tmp/iouring-pkg.log, which the tallies below and the by-name tally step read as
-      # before; timeout-headroom.sh reads each half's own log.
-      - name: internal/engine/iouring — race tests at the runner's memlock (every skip accounted for)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -o pipefail
-          echo "memlock (KiB): $(ulimit -l)"
-          iouring_timeout=780
-          half1='^Test[A-H]'
-          skips='^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$'
-          # Both halves run even when the first fails, so that one run reports every test.
-          rc=0
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -run "$half1" -skip "$skips" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg-1.log || rc=1
-          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip "$half1|$skips" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg-2.log || rc=1
-          cat /tmp/iouring-pkg-1.log /tmp/iouring-pkg-2.log >/tmp/iouring-pkg.log
-          [ "$rc" -eq 0 ] || exit 1
-          # The TestCapWeightIOUring tests need one worker per CPU that is not little
-          # and skip when the runner's memlock does not fund them; the step "capacity
-          # weighting, every engine" runs them with memlock raised and forbids the skip.
-          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestCapWeightIOUringPausedWorkersWeighZeroAndResumeBeforeTheDeadline|TestCapWeightIOUringCancelDuringTheLingerLeavesNothing98|TestCapWeightIOUringShutdownDuringTheLingerLeavesNothing98|TestCapWeightIOUringWorkerExitWhileWeightZero98|TestCapWeightIOUringLingerDeadlineClosesAndTheResumeRecreates98|TestCapWeightIOUringFailedRecreateLeavesNoMemberAndRecovers98|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
-          required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
-          # Two tests skip by design on a host that cannot make the condition they test, and no
-          # other step enforces them (they are not in the twenty above):
-          #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
-          #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
-          #     rings fit at that soft limit. All five jobs observed on the runner kernel
-          #     7.0.0-1020-azure (ubuntu-26.04 image 20261116.202.1: the base-tier job of runs
-          #     44727244397, 44732627322 and 44836576779, the unit job's iouring step of runs
-          #     44836534678 and 44836576779) skipped it for this reason; the jobs observed on
-          #     7.0.0-1019-azure and 7.0.0-1016-aws ran and passed it. Why that kernel lets the
-          #     rings in is not established.
-          #   * TestDialWatchDescribesTheSocketsOfAPort1229 skips when the host does not leave a
-          #     dial to the reserved 10.255.255.1 unanswered: run 43528508636 (7.0.0-1014-aws).
-          # A skip of either test is forgiven only with its own reason in the log
-          # (.github/scripts/host-skip-reason.sh): the same tests also skip for other causes
-          # (no io_uring, a failed setrlimit, no loopback listener, no ring created at all), and
-          # those still fail the step. Add a name there only with the reason it may skip on a host.
-          host_skips='TestStartFDLEngineRidesOutRingENOMEM|TestDialWatchDescribesTheSocketsOfAPort1229'
-          want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
-          ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/iouring-pkg.log || true)
-          passed=$(grep -cE "^--- PASS: (${required}) \(" /tmp/iouring-pkg.log || true)
-          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/iouring-pkg.log)
-          unlisted=$(grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -cvE "^--- SKIP: (${allowed}|${host_skips}) \(" || true)
-          host_status=0
-          host_out=$(.github/scripts/host-skip-reason.sh /tmp/iouring-pkg.log 2>&1) || host_status=$?
-          echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
-          if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
-            grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
-            echo "expected no SKIP line other than the twenty that other steps enforce and the two host-dependent ones named above (listed above if any),"
-            echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
-            echo "removed or failed?"
-            exit 1
-          fi
-          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg-1.log "$iouring_timeout"
-          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg-2.log "$iouring_timeout"
-      # celeris#890 items 18, 19, 61 and 4: six groups of tests that the two steps
-      # above run (-v, so their logs are /tmp/root.log and /tmp/iouring-pkg.log)
-      # and count only as part of a skip tally, never by name. A tally of skips
-      # is blind to a test that is renamed or removed (nothing runs, nothing
-      # skips) and so are the root step's allow-list and the package step's.
-      # Each test below must run once and PASS, with no SKIP line of its own at
-      # any level, in the log of the step that runs its package:
-      #   * the six park_close_fin tests of internal/engine/iouring (celeris#767,
-      #     celeris#793): a parked or running worker sends the FIN of a timeout
-      #     close;
-      #   * the ten park_stale_clock tests of internal/engine/iouring (celeris#713)
-      #     and their two epoll twins, which t.Skip when the engine cannot be
-      #     built or does not bind (in the root step an unlisted skip is re-run
-      #     alone and forgiven when it passes there; here it fails the step);
-      #   * the three epoll tests of celeris#909 (loops pin inside the process's
-      #     CPU set) and TestInlineHandlerChildKeepsTheProcessMask919 of
-      #     ./test/server (they run in a process of their own and skip when it may
-      #     use fewer than 3 CPUs for the unpinned-loops test and fewer than 2 for
-      #     the 919 test, which a runner with 4 CPUs does not);
-      #   * TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits of
-      #     internal/engine/epoll (celeris#727, #890 item 4), which the Unit job
-      #     also runs, without -v, in the mono-skew canary step.
-      # .github/scripts/named-tally.sh prints "want N, ran N, passed N, SKIP lines
-      # K, FAIL lines F" per group and lists each test that is not exactly one
-      # RUN and one PASS; its self-test (a captured log, a missing, a skipped and
-      # a failed test) is a Lint step. The step runs after the two it reads and
-      # fails when either log is missing.
-      - name: celeris#890 by-name tally (park_close_fin, park_stale_clock, 909, 919, 727)
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          tally="$GITHUB_WORKSPACE"/.github/scripts/named-tally.sh
-          bad=0
-          {
-            "$tally" 'iouring park_close_fin (celeris#767/#793)' /tmp/iouring-pkg.log \
-              TestParkedWorkerSendsFINForAHeaderTimeoutClose \
-              TestParkedWorkerSendsFINForAReadTimeoutClose \
-              TestRunningWorkerSendsFINForAHeaderTimeoutClose \
-              TestParkedAsyncWorkerSendsFINForAHeaderTimeoutClose \
-              TestParkedWorkerSendsFINToManyReadTimeoutCloses \
-              TestParkedWorkerSendsFINToManyHeaderTimeoutCloses || bad=1
-            "$tally" 'iouring park_stale_clock (celeris#713)' /tmp/iouring-pkg.log \
-              TestAcceptAfterALongParkIsNotTimedOut \
-              TestAdoptAfterALongParkIsNotTimedOut \
-              TestAcceptAfterAShortParkIsNotTimedOut \
-              TestAdoptAfterAShortParkIsNotTimedOut \
-              TestIdleWorkerWithoutAHeaderTimeoutIsNotTimedOut \
-              TestIdleWorkerWithAHeaderTimeoutIsNotTimedOut \
-              TestPausedWorkerWithALiveConnectionIsNotTimedOut \
-              TestPausedWorkerWithABusyConnectionIsNotTimedOut \
-              TestAdoptOntoADrainingWorkerIsNotTimedOut \
-              TestAdoptionIsStampedWithTheTimeItWasAdopted || bad=1
-            "$tally" 'epoll park_stale_clock twins (celeris#713)' /tmp/root.log \
-              TestAcceptAfterALongParkIsNotTimedOutEpoll \
-              TestAdoptAfterALongParkIsNotTimedOutEpoll || bad=1
-            "$tally" 'epoll pin tests (celeris#909)' /tmp/root.log \
-              TestLoopsPinInsideTheAllowedSet909 \
-              TestUnpinnedLoopsStayUnpinned909 \
-              TestFailedPinIsLoggedOnceAndNotPretended909 || bad=1
-            "$tally" 'inline handler child mask (celeris#919)' /tmp/root.log \
-              TestInlineHandlerChildKeepsTheProcessMask919 || bad=1
-            "$tally" 'epoll deferred transplant (celeris#727)' /tmp/root.log \
-              TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits || bad=1
-          }
-          if [ "$bad" -ne 0 ]; then
-            echo "expected every test listed above to run once and PASS with no SKIP line -- was one renamed,"
-            echo "removed, skipped or failed? (a skip is not coverage; a log that is missing means the step"
-            echo "that writes it did not run)"
-            exit 1
-          fi
       # celeris#709, #684: the root step above runs the celeris#592 settled-route
       # retime rig (TestAdaptiveSettledRouteRetime592) at the runner's 8 MiB,
       # where its three io_uring subtests need two workers, get one, and skip: the
@@ -1921,6 +1475,521 @@ jobs:
             exit 1
           fi
 
+  # The two longest steps of the job above, each in a job of its own so that they run beside it.
+  # `unit-gate` needs all three.
+  unit-root:
+    name: Unit root module (race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      # Excludes ./test/... to keep this job deterministic — those
+      # suites (integration, spec, sustainedload) are timing-sensitive
+      # on shared GitHub Actions runners and run locally / in the
+      # goceleris/probatorium cluster matrix instead. The one exception is
+      # ./test/server, added back right below the exclusion: it holds the root
+      # package's own tests that need only the exported API (they used to sit
+      # in the repository root), so it is part of the root package's test set,
+      # sharded and skipped by name with it.
+      #
+      # Excludes ./internal/adaptive/... because it runs in its own job, `adaptive`
+      # below, which raises memlock so the up-switch tests execute
+      # (celeris#641).
+      #
+      # Excludes ./internal/engine/iouring, which runs in the next step on its own,
+      # with -v and every skip accounted for (celeris#662 r6).
+      #
+      # Excludes ./middleware/websocket because TestNativeEngineClose
+      # FrameEcho/io_uring drives 13 close-handshake round trips on a
+      # native io_uring engine and intermittently overruns its 30s
+      # sub-test budget on Azure runners under -race (each handshake is
+      # ~2-3s on a cold instance). The same suite is race-clean on
+      # msr1 + Multipass and is exercised end-to-end by the
+      # autobahn-fuzzingclient test under `mage testAutobahn`.
+      # The named-test step at the end of this job is what covers the
+      # parts of that package which CAN run here.
+      #
+      # celeris#684: the step runs with -v, and a tally fails it on any
+      # `--- SKIP` line (subtests included) that is not in the allow-list below.
+      # Without -v a skip prints nothing and the package still reports `ok`: four
+      # epoll sendfile tests and three of the celeris#592 rig's subtests skipped
+      # on every run for months, and nothing showed it. Every allow-list entry is
+      # a full test or subtest name and says why it may skip here. The tally
+      # also needs the four sendfile tests to run and PASS by name, so a rename
+      # or removal fails it too (a missing test is absent, not a pass).
+      - name: Root module — race tests (excluding test/ + internal/adaptive/ + websocket + internal/engine/iouring)
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "memlock (KiB): $(ulimit -l)"
+          pkgs=$(go list ./... | grep -vE '/test/|/adaptive($|/)|/middleware/websocket($|/)|/engine/iouring$')
+          pkgs="$pkgs $(go list ./test/server)"
+          # celeris#890: the 41 slowest root-package tests (.github/root-test-shards.txt)
+          # run in the `unit-root-shard` jobs, one runner per shard. The guard fails
+          # when a listed name is not a test of the root package, is listed twice or
+          # is defined in another package too (-skip applies to every package below),
+          # or when a `shard:` matrix is not exactly the file's shards. Every root test NOT listed runs here.
+          .github/scripts/root-shards.sh check
+          skip=$(.github/scripts/root-shards.sh skip-regex)
+          # celeris#1178: the engines' stepped-clock test (80 s under -race, per engine)
+          # is not run here: with it this set and the iouring step beside it sat at 99 per
+          # cent of their timeouts. It runs under -race in the base-tier engine job and
+          # without -race, with the clock skewed by +1 h, in the canary
+          # step of the unit job.
+          skip="$skip|^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$"
+          # celeris#1589: the address-check tests (root package and
+          # internal/portcheck) run two io_uring servers at once, which the
+          # runner's 8 MiB memlock may not fund; they run in the step
+          # "celeris#1589 address check" below, memlock raised, skipping forbidden.
+          skip="$skip|1589$"
+          # -timeout=600s: the tests that stay here took 179.5 s on the runner with the
+          # other packages running beside them (run 38348908017; 596.4 s for the whole
+          # package before the shards, run 38344043158). The longest binary of this step
+          # is no longer the root package's but internal/engine/epoll: 361.9 to 398.1 s
+          # (median 382.3 s, 90th percentile 392.9 s) in the fourteen CI runs on main from 1002dcb (2026-10-30) to
+          # 64fe9e5 (2026-11-01; 398.1 s in run 41262675961), of the 540 s that were here
+          # before: 36% over the longest. -timeout applies to each test binary, so it is
+          # that package that sets it. 600 s is 51% over 398.1 s. A new root test that
+          # is in no shard lands here: the margin is what absorbs it until it is listed
+          # in .github/root-test-shards.txt. timeout-headroom.sh below prints the longest
+          # package's share of the timeout and warns above 75% (450 s). Refs #890.
+          # ./test/server in this step: 430.7 s on main a8e8de0f (run 47959794093), 560.0 s with #1573's shutdown
+          # tests (run 47941407258, 7 % headroom), and an integration draft with #1573 timed out at 600.2 s
+          # (run 47965963110). 870 s is about 1.45 times that 600 s. Sharding ./test/server (#1605) is the lasting fix, and it is done:
+          # shards d, e and f of .github/root-test-shards.txt took its 58 slowest tests out of this step (it ran 653 to 667 s here
+          # in runs 49186237447, 49205475294 and 49276841314, 75 to 77 % of 870 s). The limit stays at 870 s until three runs on main
+          # show the step's new time (timeout-headroom.sh below prints it; about 150 s of test time was left in it), then it can be lowered.
+          root_timeout=870
+          # shellcheck disable=SC2086  # word-splitting is intentional — `go test` wants one package per arg
+          # CELERIS_REQUIRE_ZONED_PEER=1: the zoned-peer test of ./test/server fails rather
+          # than skips when no up interface has an fe80:: address (a hosted runner's eth0 has one).
+          CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -race -count=1 -timeout="${root_timeout}s" -skip "$skip" -v $pkgs 2>&1 | tee /tmp/root.log
+          # The shards' tests must not have run here (-skip applied), and the other
+          # tallies below still see every test this step is responsible for.
+          .github/scripts/root-shards.sh tally-rest /tmp/root.log
+          .github/scripts/timeout-headroom.sh /tmp/root.log "$root_timeout"
+          # Allowed to skip in this step, each by its full name:
+          #   * TestAdaptiveSettledRouteRetime592/iouring/*: the rig needs two io_uring
+          #     workers and the runner's 8 MiB funds one; the step "celeris#592
+          #     settled-route retime rig" below runs them with memlock raised and
+          #     CELERIS_REQUIRE_IOURING_WORKERS=1, where a skip is a failure.
+          #   * TestRouteAdaptive_SettleReopenCost,
+          #     TestWriteBufBackpressureClosesSlowConsumer and
+          #     TestProbeDrainReadFloodLatency885: opt-in measurements
+          #     (CELERIS_592_COST=1, GOTEST_BACKPRESSURE=1, CELERIS_PROBE_885=1), not checks.
+          #   * the four alloc-count tests in middleware/sse: they skip
+          #     under -race and every step of this job is -race (celeris#684);
+          #     the step "celeris#890 allocation guards and alloc-count tests,
+          #     without -race" below runs them without it and forbids the skip.
+          #   * the two TestPauseAccept...SynackRetriesZero tests in internal/engine/epoll:
+          #     they need net.ipv4.tcp_synack_retries=0 and the runner has 5; the step
+          #     "celeris#662 tcp_synack_retries=0 guard" sets it and forbids the skip.
+          #   * TestProbeNonLinux and TestValidateEngineRequiresLinux: they check
+          #     the behaviour on other operating systems, so they skip on Linux.
+          #   * the six native subtests of TestDetachAfterTakingTheWriterWhileAWriteIsParked
+          #     (epoll, iouring, adaptive; WriteTimeout -1ns and 1s): under -race the
+          #     native engines report their own write hook against the goroutine's
+          #     write in that order (celeris#1577), so they skip here; the step
+          #     "celeris#1577 native Detach-after-writer order, without -race" below runs
+          #     them and forbids the skip. Whichever of #1571 and #1583 merges second
+          #     removes this entry (with #1583 the order is safe under -race).
+          #   * TestShutdownTimeoutLateWriteRoutes/io_uring and /adaptive (celeris#1573):
+          #     their inline cells need three io_uring workers and the runner's 8 MiB
+          #     funds one; the step "celeris#1573 late writes with io_uring's workers"
+          #     below runs them with memlock raised and forbids the skip.
+          #   * TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener
+          #     (internal/capweight): it copies SYNs through a raw socket and skips
+          #     ("PREMISE: no raw socket (CAP_NET_RAW)") where the user has no CAP_NET_RAW,
+          #     which is this runner's user; the step "capacity weighting, every engine"
+          #     below runs it as root, counts it and forbids the skip.
+          # The entries are matched by name, not by package: two of them
+          # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
+          # too. That is safe only while this step excludes /engine/iouring$ (the
+          # pkgs line above; the step after it runs that package with its own list).
+          # A name added here allows that name in every package this step runs.
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener'
+          required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
+          want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
+          ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
+          passed=$(grep -cE "^--- PASS: (${required}) \(" /tmp/root.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/root.log)
+          unlisted=$(grep -E '^[[:space:]]*--- SKIP: ' /tmp/root.log | grep -cvE "^[[:space:]]*--- SKIP: (${allowed}) \(" || true)
+          # A test that starts an io_uring engine skips when the start fails, and at the
+          # runner's 8 MiB memlock a start made while another package's test binary holds
+          # rings fails with ENOMEM although nothing is wrong (the kernel charges ring
+          # memory per UID and gives it back some milliseconds after a ring closes). That
+          # skip comes and goes: the three TestClientDisconnectCancelsStream/default/io_uring
+          # subtests in middleware/sse hit it in one run of six on one head, with the
+          # ctx-only arms of the same test passing in the same run. So a skip outside the
+          # allow-list is not final: its top-level test is run again ALONE, in its own
+          # package, and must RUN and PASS by name with no SKIP line outside the allow-list.
+          # A skip that is permanent (a planted t.Skip, a renamed gate) skips again
+          # alone, and so does a test whose package cannot be found. The sse and session
+          # start helpers now retry that ENOMEM for 10 s with a new server and listener,
+          # as startSSE732 does, and fail rather than skip where io_uring works (checklist
+          # #888 item 31; classifyStart in each package has a table test). The re-run
+          # stays for the skips that remain, such as a start that fails where io_uring
+          # does not work at all, which the re-run then confirms as permanent.
+          retried=0
+          retry_failed=0
+          if [ "$unlisted" -ne 0 ]; then
+            echo "root step: skip lines outside the allow-list, listed with the test's own reason where it gave one:"
+            grep -E '^[[:space:]]*--- SKIP: ' /tmp/root.log | grep -vE "^[[:space:]]*--- SKIP: (${allowed}) \(" || true
+            grep -E '_test\.go:[0-9]+: .*(unavailable|not available|cannot allocate)' /tmp/root.log | cut -c1-240 | sort | uniq -c | head -5 || true
+            tops=$(grep -E '^[[:space:]]*--- SKIP: ' /tmp/root.log | grep -vE "^[[:space:]]*--- SKIP: (${allowed}) \(" | sed -E 's/^[[:space:]]*--- SKIP: ([^/ ]+).*/\1/' | sort -u)
+            # shellcheck disable=SC2086  # as above: one package per arg
+            pkgdirs=$(go list -f '{{.Dir}}' $pkgs)
+            for top in $tops; do
+              retried=$((retried + 1))
+              found=""
+              n=0
+              for d in $pkgdirs; do
+                if grep -qE "^func ${top}\(" "$d"/*_test.go 2>/dev/null; then found=$d; n=$((n + 1)); fi
+              done
+              if [ "$n" -ne 1 ]; then
+                echo "root step: ${top} is defined in $n of this step's packages (want 1); not re-run"
+                retry_failed=$((retry_failed + 1))
+                continue
+              fi
+              (cd "$found" && go test -race -count=1 -timeout=120s -v -run "^${top}\$" . 2>&1 | tee "/tmp/root-rerun-${top}.log") || true
+              r_ran=$(grep -cE "^=== RUN   ${top}\$" "/tmp/root-rerun-${top}.log" || true)
+              r_pass=$(grep -cE "^--- PASS: ${top} \(" "/tmp/root-rerun-${top}.log" || true)
+              r_skip=$(grep -E '^[[:space:]]*--- SKIP: ' "/tmp/root-rerun-${top}.log" | grep -cvE "^[[:space:]]*--- SKIP: (${allowed}) \(" || true)
+              rel=${found#"$PWD"}
+              rel=${rel#/}
+              echo "root step: ${top} skipped in the full run; run alone in ${rel:-.}: RUN $r_ran PASS $r_pass, SKIP lines outside the allow-list $r_skip (want 1, 1, 0)"
+              if [ "$r_ran" -ne 1 ] || [ "$r_pass" -ne 1 ] || [ "$r_skip" -ne 0 ]; then retry_failed=$((retry_failed + 1)); fi
+            done
+          fi
+          echo "root step: SKIP lines $skipped, not in the allow-list $unlisted (tests re-run alone $retried, not clean $retry_failed); epoll sendfile tests want $want, ran $ran, passed $passed"
+          if [ "$retry_failed" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
+            echo "expected every SKIP line outside the allow-list (listed above if any) to come from a test that"
+            echo "runs and PASSES when run alone, and the four epoll sendfile tests to run and PASS --"
+            echo "did a test skip here (a skip is not coverage), or was one renamed, removed or failed?"
+            echo "Add a name to the allow-list only with the reason it may skip on a runner."
+            exit 1
+          fi
+      # Split with the job (each half runs after the one step whose log it reads):
+      # celeris#890 items 18, 19, 61 and 4: six groups of tests that the two steps
+      # above run (-v, so their logs are /tmp/root.log and /tmp/iouring-pkg.log)
+      # and count only as part of a skip tally, never by name. A tally of skips
+      # is blind to a test that is renamed or removed (nothing runs, nothing
+      # skips) and so are the root step's allow-list and the package step's.
+      # Each test below must run once and PASS, with no SKIP line of its own at
+      # any level, in the log of the step that runs its package:
+      #   * the six park_close_fin tests of internal/engine/iouring (celeris#767,
+      #     celeris#793): a parked or running worker sends the FIN of a timeout
+      #     close;
+      #   * the ten park_stale_clock tests of internal/engine/iouring (celeris#713)
+      #     and their two epoll twins, which t.Skip when the engine cannot be
+      #     built or does not bind (in the root step an unlisted skip is re-run
+      #     alone and forgiven when it passes there; here it fails the step);
+      #   * the three epoll tests of celeris#909 (loops pin inside the process's
+      #     CPU set) and TestInlineHandlerChildKeepsTheProcessMask919 of
+      #     ./test/server (they run in a process of their own and skip when it may
+      #     use fewer than 3 CPUs for the unpinned-loops test and fewer than 2 for
+      #     the 919 test, which a runner with 4 CPUs does not);
+      #   * TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits of
+      #     internal/engine/epoll (celeris#727, #890 item 4), which the Unit job
+      #     also runs, without -v, in the mono-skew canary step.
+      # .github/scripts/named-tally.sh prints "want N, ran N, passed N, SKIP lines
+      # K, FAIL lines F" per group and lists each test that is not exactly one
+      # RUN and one PASS; its self-test (a captured log, a missing, a skipped and
+      # a failed test) is a Lint step. The step runs after the two it reads and
+      # fails when either log is missing.
+      - name: celeris#890 by-name tally, root module (park_stale_clock twins, 909, 919, 727)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          tally="$GITHUB_WORKSPACE"/.github/scripts/named-tally.sh
+          bad=0
+          {
+            "$tally" 'epoll park_stale_clock twins (celeris#713)' /tmp/root.log \
+              TestAcceptAfterALongParkIsNotTimedOutEpoll \
+              TestAdoptAfterALongParkIsNotTimedOutEpoll || bad=1
+            "$tally" 'epoll pin tests (celeris#909)' /tmp/root.log \
+              TestLoopsPinInsideTheAllowedSet909 \
+              TestUnpinnedLoopsStayUnpinned909 \
+              TestFailedPinIsLoggedOnceAndNotPretended909 || bad=1
+            "$tally" 'inline handler child mask (celeris#919)' /tmp/root.log \
+              TestInlineHandlerChildKeepsTheProcessMask919 || bad=1
+            "$tally" 'epoll deferred transplant (celeris#727)' /tmp/root.log \
+              TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits || bad=1
+          }
+          if [ "$bad" -ne 0 ]; then
+            echo "expected every test listed above to run once and PASS with no SKIP line -- was one renamed,"
+            echo "removed, skipped or failed? (a skip is not coverage; a log that is missing means the step"
+            echo "that writes it did not run)"
+            exit 1
+          fi
+
+  unit-iouring:
+    name: Unit io_uring (race, skew canary)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      # celeris#1178 (internal/mono): the SKEW CANARY. The package's clock reads one
+      # hour away from the wall (and from the process's start) when the test binary is
+      # built with -tags celeris_monoskew and run with CELERIS_MONO_SKEW, so a site
+      # that was not routed through internal/mono compares a wall stamp with a skewed
+      # one and fails at once; the seam cannot see such a site, only this can.
+      # The tag exists for these runs only: the default build has no skew code.
+      #
+      # It runs the package's own test and the tests of the packages routed so far.
+      # Each routing PR of celeris#1178 adds its packages here, in a non-race run of
+      # the tests that read or write the clock, after migrating their fixtures:
+      # io_uring (step 2), epoll (3), conn and the root package (4), the HTTP/2 stream
+      # code (5). Cost: about 2.5 s for internal/mono (both signs, compile included,
+      # on the runner); each engine's subset is measured in its PR.
+      - name: internal/mono - skew canary (celeris#1178), clock +1 h and -1 h
+        shell: bash
+        run: |
+          set -euo pipefail
+          for skew in 3600s -3600s; do
+            echo "== CELERIS_MONO_SKEW=$skew"
+            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=120s -tags celeris_monoskew -v ./internal/mono/ 2>&1 | tee "/tmp/mono-skew.log"
+            grep -q -- '--- PASS: TestSkewMovesEveryForm' /tmp/mono-skew.log || { echo "the canary's own test did not run and pass"; exit 1; }
+          done
+          # Step 2 (celeris#1178): the io_uring engine's own stamps. The tests whose
+          # fixtures write the engine's clock (internal/mono) run with it skewed; the
+          # tests that start an engine joined with step 4 (conn's header deadline).
+          for skew in 3600s -3600s; do
+            echo "== io_uring, CELERIS_MONO_SKEW=$skew"
+            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=300s -tags celeris_monoskew -run '^(TestAdoptionIsStampedWithTheTimeItWasAdopted|TestBackstopHoldsAConnStateWhoseCancelWasNeverPlaced|TestBackstopKeepsTheDescriptorOfARecvWhoseCancelWasNeverPlacedBesideASendZC|TestBackstopStillHoldsAZCNotificationWhoseSendCancelWasNeverPlaced|TestCheckTimeoutsClosesFDZero|TestCheckTimeoutsGivesClosingConnItsWriteTimeout|TestCheckTimeoutsReapsWedgedClosingConn|TestCheckTimeoutsSwapRemoveNoSkip|TestCloseReleasesDescriptorWithOnlyAZCNotificationOwed|TestClosedOpsCollisionHoldsAllConns|TestClosingDrainFirstMetAfterItsBoundIsGivenOneMoreBound884|TestClosingDrainIsSampledBeforeItIsReapedWhateverTheSampleRate884|TestClosingDrainOfAFixedFileConnIsNotSampled884|TestClosingDrainOfAReadingPeerIsNotCutAtTheBound884|TestClosingDrainOfAStalledPeerIsStillReapedAtTheBound884|TestClosingSweepAppliesAHeldSendNotification|TestClosingSweepDoesNotWaitForARunningAsyncHandler|TestCompleteSendRestampsClosingDrain|TestDetachedConnWithASendInTheSQRingIsNotCutByAStall1173|TestDetachedPeerThatTakesBytesIsNotClosed888|TestDetachedPeerThatTakesNothingIsClosed888|TestDetachedSparseSweepsGiveAReadingPeerABound888|TestDetachedStallClockEndsWithTheQueue888|TestDetachedStallIsBoundedWhateverTheIdleDeadlineSays888|TestDirtyConnWithBytesTheKernelNeverHadIsNotCutByAStall1173|TestFdOpsBothSendZCCompletionsHeldByTheKernel|TestFinishCloseKeepsDescriptorWhileRecvOwed|TestHeaderTimerEarlyFireRearms762|TestHeldSendZCFirstCompletionDoesNotKeepTheDescriptor|TestIouringCheckTimeoutsJudgesAFailedFirstZCCompletionByWriteTimeout811|TestIouringCloseAppliesAHeldSendCompletion|TestIouringDirtyPassGiveUpKeepsTheRecvStallEpisode811|TestIouringDirtyPassGiveUpSetsTheSendWatch811|TestIouringDirtyPassGivesUpAConnWithAnOutstandingSend811|TestIouringHeldCompletionIsNotAppliedToANewOwner884|TestIouringHeldSendCompletionDoesNotKeepTheRingPolling|TestIouringLongSendCompletionEndsRemainderWatchAtOnce884|TestIouringPeerCloseDoesNotWaitForARunningAsyncHandler|TestIouringRemainderSendSetsTheWatches884|TestIouringSendCompletionDoesNotWaitForARunningAsyncHandler|TestIouringSendCompletionStillWaitsForABoundedHolder|TestIouringSendCompletionsAreAppliedInOrder|TestIouringSweepKeepsAMarkItsDeferredCloseMade884|TestIouringSweepKeepsAMarkItsOwnReplayMade884|TestMissedCancelDoesNotRetireASecondOutstandingCancel|TestMissedPauseCancelClearsCancelPending|TestPeerCloseSurfacesEOF|TestPendingReleaseBackstopIsWallClock|TestPendingReleaseDrainsWhenNoKernelOps|TestPendingReleaseHeldWhileKernelOpsInflight|TestPendingReleaseStragglerDoesNotBlockQueue|TestReadClockAfterWaitIsFreshWithNoCompletion1173|TestReapOnTheRunningKernel|TestRefusedCloseIsNotRescuedByAStragglerAck889|TestRemainderHeldInTheSQRingGetsBackOnlyTheStall1173|TestRestampFindsASendAcrossAWrappedRing1173|TestRestampIgnoresASendOfAnEarlierOwner1173|TestResumeBeforeCancelLandsPlacesNoSecondRecv|TestSendHeldInTheSQRingIsNotCutByWriteTimeout1173|TestShutdownRetainsSendBuffersAZCMayStillRead|TestStaleTerminalOpIgnoresIntermediateCQEs|TestStalledCloseSkipsTheClosingDrain888|TestStalledPeerIsStillCutByWriteTimeout1173|TestStalledWorkerDoesNotCutAConnWithAStagedSend1173|TestTransplantNeverHandsOffArmedRecv|TestWriteClockStampAfterAnEmptyWaitIsFreshDeterministic1173)$' ./internal/engine/iouring/
+          done
+          # Step 3 (celeris#1178): the same for the epoll engine.
+          for skew in 3600s -3600s; do
+            echo "== epoll, CELERIS_MONO_SKEW=$skew"
+            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=300s -tags celeris_monoskew -run '^(TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits|TestATransplantWaitsForARelink|TestAbortAfterPeerCloseHandsTheConnBack844|TestAcceptAllDrainsBacklogNoStrand|TestAttachAdoptedFDCountsAnOccupiedSlot|TestAttachAdoptedFDCountsTheAdopt|TestCheckTimeoutsClosesAllExpired|TestCloseConnLeavesAReissuedSlotAloneAfterWaitingOnDetachMu|TestClosingConnFirstMetAfterItsBoundIsGivenOneMoreBound|TestClosingConnIsNotReapedFromItsLastRead|TestClosingConnIsSampledBeforeItIsReapedWhateverTheSampleRate|TestDetachedIdleDeadlineIsReapedPromptlyUnderLoad885|TestDetachedIdleReapDrainIsBounded|TestDetachedPeerThatTakesNothingIsClosed888|TestDetachedReadingPeerIsNotClosed888|TestDetachedStallIsBoundedWhateverTheIdleDeadlineSays888|TestDrainReadBudgetAfterADirectBody885|TestDrainReadBudgetGivesTheConnAnotherTurn885|TestDrainReadBudgetKeepsEPOLLOUT885|TestDrainReadBudgetSparesAClosingConn885|TestDrainReadIsBoundedUnderAFlood885|TestDrainReadsInlineFlushHandsADetachedConnToEPOLLOUT885|TestFlushBeforeHijackKeepsTheWriteClock936|TestFlushDirtyRestartsTheWriteClockOnlyWhenItTakesBytes885|TestGateClosesAPromotedConnOnlyWhenItIsIdle1165|TestGateHoldsAPromotedConnWithAnUnreadRequest1165|TestGoroutineFlushThatTakesBytesRestartsTheWriteClock885|TestGoroutineFlushThatTakesNothingDoesNotRestartTheWriteClock885|TestHTTPEventsCarryAGeneration885|TestHijackedEntryDoesNotAliasTheNextOwnerOfItsDescriptor|TestParkedConnWithNothingParkedIsStillReapedByReadTimeout885|TestPartialFlushAfterADrainThatLeftEPOLLOUTArmedStartsTheClock885|TestPartialFlushAfterTheSweepEndedTheClockStartsTheClock885|TestPeerCloseDoesNotWaitForARunningAsyncHandler|TestPeerHalfClosedConnIsNotReapedFromItsLastRead|TestPoolWaitGateDoesNotCloseAConnWithAnUnreadRequest1104|TestReadTimeoutOfAParkedConnRunsFromTheWriteClock885|TestReclaimTransplantDoesNotCountTheCarriedRecvTwice886|TestRepeatedCloseRequestsDoNotRestartTheDrainClock|TestShutdownIdlePassTearsAConnThatServedARequestDownOnce1104|TestStaleHTTPEventDoesNotReachConnOnReusedNumber885|TestWriteClockEndsAtTheDrainAndFoldsIntoLastActivity885|TestWriteClockIsNotInheritedByTheNextPark885)$' ./internal/engine/epoll/
+          done
+          # Step 4 (celeris#1178): conn's HTTP/1 header deadline and the root package's
+          # request start and elapsed time.
+          for skew in 3600s -3600s; do
+            echo "== conn and root, CELERIS_MONO_SKEW=$skew"
+            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=120s -tags celeris_monoskew -run '^(TestArmHeaderDeadlineAt|TestHeaderDeadline_ClearArmCycle)$' ./internal/conn/
+            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=120s -tags celeris_monoskew -run '^(TestDetachSnapshotElapsedFromStartTimeNs889|TestStartTimeIsTheTrueWallTimeOfTheRequestsStamp1178|TestCollectorLatencyIgnoresAStepOfTheWallClock1178)$' .
+          done
+          # celeris#1190: the stepped-clock tests of the HTTP/2 deadlines the engines' test
+          # does not reach (idle clock and ack cap, write window and ExpiredWrites,
+          # header block, tombstone), on a clock that moves only when the test moves it
+          # (mono.Manual), skewed by +1 h like the rest. Under a second (the waiter's test is
+          # 0.7 s: a real timer); the whole of
+          # internal/conn runs skewed below as well, this line names them so that a
+          # rename or a removal fails the step instead of passing as "no tests".
+          echo "== h2 stepped-clock tests (celeris#1190), CELERIS_MONO_SKEW=3600s"
+          CELERIS_MONO_SKEW=3600s go test -count=1 -p 1 -timeout=120s -tags celeris_monoskew -v -run '1190$' ./internal/conn/ ./internal/protocol/h2/stream/ 2>&1 | tee /tmp/mono-1190.log
+          n=$(grep -cE '^--- PASS: Test[A-Za-z]+1190 ' /tmp/mono-1190.log || true)
+          if [ "$n" -ne 7 ]; then echo "want 7 passing 1190 tests (6 in conn, 1 in h2 stream), got $n"; exit 1; fi
+          # The engines' stepped-clock test (celeris#1178), without -race, with the clock
+          # skewed by +1 h: it moves the wall reading of the clock by 75 s every 50 ms,
+          # and under the skew it is also the strongest check that the loops' own clock
+          # reads (cachedNow of a batch, the sweep's now) go through internal/mono. About
+          # 75 s per engine. -p 1: the bounds it asserts are timing, one engine at a time.
+          echo "== stepped-clock tests of both engines, CELERIS_MONO_SKEW=3600s"
+          CELERIS_MONO_SKEW=3600s go test -count=1 -p 1 -timeout=400s -tags celeris_monoskew -run '^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$' ./internal/engine/iouring/ ./internal/engine/epoll/
+          # Step 5 (celeris#1178): the HTTP/2 deadlines and waits, whole packages: conn
+          # (the H2 sweep against the stream stamps) and the stream code itself. With
+          # steps 2 to 5 the whole stamp component is routed, and both pass skewed.
+          for skew in 3600s -3600s; do
+            echo "== conn and h2 stream, whole, CELERIS_MONO_SKEW=$skew"
+            CELERIS_MONO_SKEW=$skew go test -count=1 -timeout=300s -tags celeris_monoskew ./internal/conn/ ./internal/protocol/h2/stream/
+          done
+      # celeris#662 r6: ./internal/engine/iouring, on its own, at the runner's own 8 MiB
+      # memlock, with -v, where no skip goes unseen.
+      #
+      # It used to run inside the step above, without -v, so a skip printed
+      # nothing and the package still reported `ok`. That lost two tests.
+      # TestListenWithCancelledContextPublishesTheBoundAddress and
+      # TestListenRefusesToStartWhenNoWorkerReportsItsAddress (celeris#639)
+      # start engines back to back, and the kernel charges ring memory to
+      # RLIMIT_MEMLOCK and gives it back asynchronously, 12-23 ms after a ring
+      # closes. At 8 MiB a start made inside that window got ENOMEM, which the
+      # two read as "io_uring unavailable" and skipped: the first in every
+      # 8 MiB run on record, the second in most. They now retry that ENOMEM
+      # (ring_budget_linux_test.go) and fail rather than skip when io_uring
+      # works.
+      #
+      # Two things keep a loss like that from happening quietly again:
+      #   * the package runs alone. The kernel's count is per UID, so in the
+      #     step above every package that starts io_uring engines drew on the
+      #     same 8 MiB as this one, at the same time;
+      #   * the tally fails the step on ANY `--- SKIP` line, subtests
+      #     included, except the skips another step runs with the environment
+      #     they need and skipping forbidden: the three celeris#656
+      #     init-failure tests (they need two io_uring workers; job `iouring`
+      #     raises memlock), the four celeris#895/#896 tests that need two
+      #     to four workers (the same job runs them by name), the
+      #     celeris#662 synack=0 pair (they need
+      #     net.ipv4.tcp_synack_retries=0; the synack step below sets it) and
+      #     the celeris#1794 close-gate test (it needs two io_uring workers per
+      #     engine; the step "celeris#1794 close gate" below raises memlock).
+      #     The two celeris#639 tests must also each run and PASS by name, so
+      #     a rename or a removal fails it too.
+      #
+      # 8 MiB funds one io_uring worker through the Listen path (12 MiB per
+      # worker, internal/engine/iouring/ring.go minMemlockPerWorker), the shape the
+      # celeris#657 step below also needs. It runs even when the step above
+      # failed: the two share no package.
+      #
+      # -timeout=780s. Headroom below is the timeout as a percentage over the run's
+      # duration. The package's race run took 269.5 to 270.7 s on main (runs
+      # 38054122900, 38060237412 and 38062783373; 279.0 s on celeris#987's first
+      # run, 38064776993) when #987 gave this step 300 s. The tests added since
+      # (celeris#959/#866, #895/#896 and #811 among them) grew it to 401.7 to 415.8 s
+      # on this step in the eight CI runs on main from 13fa176 (2026-10-18) to 6ab5c28
+      # (2026-10-20), and celeris#994 gave it 480 s (15% over 415.8 s) and then 600 s
+      # (44% over). Since then: 497.5 to 520.3 s (median 512.2 s, 90th percentile
+      # 520.3 s) in the fourteen CI runs on main from 1002dcb (2026-10-30) to 64fe9e5
+      # (2026-11-01; 520.3 s in run 41262675961), after celeris#1178's stepped-clock test
+      # (80 s under -race) was moved out of this step: 600 s was 15% over the longest, and
+      # PR #1198 took 528 s. A slower runner or the next test added would end in a
+      # timeout panic instead of a result (celeris#1188 saw 594.96 s of 600 s). 780 s is
+      # 50% over 520.3 s. The 622 top-level tests add up to 517.9 s in run 41262675961 and
+      # no handful of them dominates: the longest four are 167 s (32%) and the longest fifteen
+      # 300 s (58%), so a split by -run/-skip lists would have to name hundreds of tests
+      # (each shard builds the race binary again) for the same total; the step raises
+      # its timeout and warns instead (timeout-headroom.sh, below the tally: above 75%
+      # of the timeout, 585 s, the run carries a warning annotation), and a split is
+      # the next step if the package passes that (celeris#890 item 66). The Coverage
+      # workflow's own step for the same package has the same limit and its figures.
+      # celeris#1178: the stepped-clock test (80 s under -race) is skipped here by name; it runs
+      # under -race in the base-tier engine job and without it in the canary step. With it this
+      # step took 592.7 s of 600 s.
+      #
+      # celeris#1762: the split announced above. By 24 Dec 2026 the package took 588 to
+      # 592 s here (75 to 76 % of 780 s; runs 51505396806, 51517826811, 51551596462),
+      # about 590 s of test time in 751 top-level tests. It runs as two `go test` calls,
+      # one after the other (one memlock budget, celeris#662 r6 and #938), each with the
+      # 780 s of before: half 1 is the tests that `half1` matches, about 265 s; half 2 is
+      # every other one, about 325 s. `-run half1` and `-skip half1` are complements, so
+      # a new test runs in one of the two whatever its name. The two logs are joined into
+      # /tmp/iouring-pkg.log, which the tallies below and the by-name tally step read as
+      # before; timeout-headroom.sh reads each half's own log.
+      - name: internal/engine/iouring — race tests at the runner's memlock (every skip accounted for)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "memlock (KiB): $(ulimit -l)"
+          iouring_timeout=780
+          half1='^Test[A-H]'
+          skips='^TestEngineTimeoutsIgnoreAStepOfTheWallClock1178$|^TestShutdownAnswersAConnTheDrainAcceptsWhileALingerHolds1589$'
+          # Both halves run even when the first fails, so that one run reports every test.
+          rc=0
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -run "$half1" -skip "$skips" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg-1.log || rc=1
+          CELERIS_REQUIRE_DUALSTACK=1 go test -race -count=1 -timeout="${iouring_timeout}s" -skip "$half1|$skips" -v ./internal/engine/iouring/ 2>&1 | tee /tmp/iouring-pkg-2.log || rc=1
+          cat /tmp/iouring-pkg-1.log /tmp/iouring-pkg-2.log >/tmp/iouring-pkg.log
+          [ "$rc" -eq 0 ] || exit 1
+          # The TestCapWeightIOUring tests need one worker per CPU that is not little
+          # and skip when the runner's memlock does not fund them; the step "capacity
+          # weighting, every engine" runs them with memlock raised and forbids the skip.
+          allowed='TestCapWeightIOUringFollowsEveryChange|TestCapWeightIOUringOff|TestCapWeightIOUringPausedWorkersWeighZeroAndResumeBeforeTheDeadline|TestCapWeightIOUringCancelDuringTheLingerLeavesNothing98|TestCapWeightIOUringShutdownDuringTheLingerLeavesNothing98|TestCapWeightIOUringWorkerExitWhileWeightZero98|TestCapWeightIOUringLingerDeadlineClosesAndTheResumeRecreates98|TestCapWeightIOUringFailedRecreateLeavesNoMemberAndRecovers98|TestListenClosesListenSocketsWhenEveryWorkerRingSetupFails|TestListenClosesListenSocketWhenOneWorkerRingSetupFails|TestListenClosesListenSocketRingAndEventfdWhenInitialSubmitFails|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestCloseGateKeepsThePortServedUntilTheIncomingEngineListens|TestPort0EveryWorkerBindsTheSamePort895|TestListenReleasesThePortWithManyWorkers896|TestFailedStartReleasesThePort896|TestPort0PauseResumeWithManyWorkers895|TestLimiterGiveBack1573Drain|TestLimiterGiveBack1573Pause'
+          required='TestListenWithCancelledContextPublishesTheBoundAddress|TestListenRefusesToStartWhenNoWorkerReportsItsAddress'
+          # Two tests skip by design on a host that cannot make the condition they test, and no
+          # other step enforces them (they are not in the twenty above):
+          #   * TestStartFDLEngineRidesOutRingENOMEM fills the 8 MiB RLIMIT_MEMLOCK budget with
+          #     rings and skips ("could not fill the memlock budget (512 rings held)") when 512
+          #     rings fit at that soft limit. All five jobs observed on the runner kernel
+          #     7.0.0-1020-azure (ubuntu-26.04 image 20261116.202.1: the base-tier job of runs
+          #     44727244397, 44732627322 and 44836576779, the unit job's iouring step of runs
+          #     44836534678 and 44836576779) skipped it for this reason; the jobs observed on
+          #     7.0.0-1019-azure and 7.0.0-1016-aws ran and passed it. Why that kernel lets the
+          #     rings in is not established.
+          #   * TestDialWatchDescribesTheSocketsOfAPort1229 skips when the host does not leave a
+          #     dial to the reserved 10.255.255.1 unanswered: run 43528508636 (7.0.0-1014-aws).
+          # A skip of either test is forgiven only with its own reason in the log
+          # (.github/scripts/host-skip-reason.sh): the same tests also skip for other causes
+          # (no io_uring, a failed setrlimit, no loopback listener, no ring created at all), and
+          # those still fail the step. Add a name there only with the reason it may skip on a host.
+          host_skips='TestStartFDLEngineRidesOutRingENOMEM|TestDialWatchDescribesTheSocketsOfAPort1229'
+          want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
+          ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/iouring-pkg.log || true)
+          passed=$(grep -cE "^--- PASS: (${required}) \(" /tmp/iouring-pkg.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/iouring-pkg.log)
+          unlisted=$(grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -cvE "^--- SKIP: (${allowed}|${host_skips}) \(" || true)
+          host_status=0
+          host_out=$(.github/scripts/host-skip-reason.sh /tmp/iouring-pkg.log 2>&1) || host_status=$?
+          echo "internal/engine/iouring: SKIP lines $skipped, not enforced by another step $unlisted; celeris#639 tests want $want, ran $ran, passed $passed; $host_out"
+          if [ "$unlisted" -ne 0 ] || [ "$host_status" -ne 0 ] || [ "$ran" -ne "$want" ] || [ "$passed" -ne "$want" ]; then
+            grep -E '^[[:space:]]*--- SKIP: ' /tmp/iouring-pkg.log | grep -vE "^--- SKIP: (${allowed}|${host_skips}) \(" || true
+            echo "expected no SKIP line other than the twenty that other steps enforce and the two host-dependent ones named above (listed above if any),"
+            echo "and the two celeris#639 tests to run and PASS -- did a test skip here, or was one renamed,"
+            echo "removed or failed?"
+            exit 1
+          fi
+          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg-1.log "$iouring_timeout"
+          .github/scripts/timeout-headroom.sh /tmp/iouring-pkg-2.log "$iouring_timeout"
+      # Split with the job (each half runs after the one step whose log it reads):
+      # celeris#890 items 18, 19, 61 and 4: six groups of tests that the two steps
+      # above run (-v, so their logs are /tmp/root.log and /tmp/iouring-pkg.log)
+      # and count only as part of a skip tally, never by name. A tally of skips
+      # is blind to a test that is renamed or removed (nothing runs, nothing
+      # skips) and so are the root step's allow-list and the package step's.
+      # Each test below must run once and PASS, with no SKIP line of its own at
+      # any level, in the log of the step that runs its package:
+      #   * the six park_close_fin tests of internal/engine/iouring (celeris#767,
+      #     celeris#793): a parked or running worker sends the FIN of a timeout
+      #     close;
+      #   * the ten park_stale_clock tests of internal/engine/iouring (celeris#713)
+      #     and their two epoll twins, which t.Skip when the engine cannot be
+      #     built or does not bind (in the root step an unlisted skip is re-run
+      #     alone and forgiven when it passes there; here it fails the step);
+      #   * the three epoll tests of celeris#909 (loops pin inside the process's
+      #     CPU set) and TestInlineHandlerChildKeepsTheProcessMask919 of
+      #     ./test/server (they run in a process of their own and skip when it may
+      #     use fewer than 3 CPUs for the unpinned-loops test and fewer than 2 for
+      #     the 919 test, which a runner with 4 CPUs does not);
+      #   * TestADeferredTransplantFinishesOnlyAfterItsGoroutineExits of
+      #     internal/engine/epoll (celeris#727, #890 item 4), which the Unit job
+      #     also runs, without -v, in the mono-skew canary step.
+      # .github/scripts/named-tally.sh prints "want N, ran N, passed N, SKIP lines
+      # K, FAIL lines F" per group and lists each test that is not exactly one
+      # RUN and one PASS; its self-test (a captured log, a missing, a skipped and
+      # a failed test) is a Lint step. The step runs after the two it reads and
+      # fails when either log is missing.
+      - name: celeris#890 by-name tally, io_uring (park_close_fin, park_stale_clock)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          tally="$GITHUB_WORKSPACE"/.github/scripts/named-tally.sh
+          bad=0
+          {
+            "$tally" 'iouring park_close_fin (celeris#767/#793)' /tmp/iouring-pkg.log \
+              TestParkedWorkerSendsFINForAHeaderTimeoutClose \
+              TestParkedWorkerSendsFINForAReadTimeoutClose \
+              TestRunningWorkerSendsFINForAHeaderTimeoutClose \
+              TestParkedAsyncWorkerSendsFINForAHeaderTimeoutClose \
+              TestParkedWorkerSendsFINToManyReadTimeoutCloses \
+              TestParkedWorkerSendsFINToManyHeaderTimeoutCloses || bad=1
+            "$tally" 'iouring park_stale_clock (celeris#713)' /tmp/iouring-pkg.log \
+              TestAcceptAfterALongParkIsNotTimedOut \
+              TestAdoptAfterALongParkIsNotTimedOut \
+              TestAcceptAfterAShortParkIsNotTimedOut \
+              TestAdoptAfterAShortParkIsNotTimedOut \
+              TestIdleWorkerWithoutAHeaderTimeoutIsNotTimedOut \
+              TestIdleWorkerWithAHeaderTimeoutIsNotTimedOut \
+              TestPausedWorkerWithALiveConnectionIsNotTimedOut \
+              TestPausedWorkerWithABusyConnectionIsNotTimedOut \
+              TestAdoptOntoADrainingWorkerIsNotTimedOut \
+              TestAdoptionIsStampedWithTheTimeItWasAdopted || bad=1
+          }
+          if [ "$bad" -ne 0 ]; then
+            echo "expected every test listed above to run once and PASS with no SKIP line -- was one renamed,"
+            echo "removed, skipped or failed? (a skip is not coverage; a log that is missing means the step"
+            echo "that writes it did not run)"
+            exit 1
+          fi
+
+
   # celeris#890: the root package's tests run one after another and took about
   # 590 s of the Unit job's 21 minutes. The 41 slowest are listed in
   # .github/root-test-shards.txt and run here, one shard per runner: a runner has
@@ -1988,17 +2057,19 @@ jobs:
   unit-gate:
     name: Unit (root + middleware sub-modules)
     if: ${{ always() }}
-    needs: [unit, unit-root-shard]
+    needs: [unit, unit-root, unit-iouring, unit-root-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       UNIT_RESULT: ${{ needs.unit.result }}
+      ROOT_RESULT: ${{ needs.unit-root.result }}
+      IOURING_RESULT: ${{ needs.unit-iouring.result }}
       SHARDS_RESULT: ${{ needs.unit-root-shard.result }}
     steps:
       - name: Every unit job passed
         run: |
-          echo "unit steps: $UNIT_RESULT; root shards: $SHARDS_RESULT"
-          [ "$UNIT_RESULT" = success ] && [ "$SHARDS_RESULT" = success ]
+          echo "unit steps: $UNIT_RESULT; root module: $ROOT_RESULT; io_uring: $IOURING_RESULT; root shards: $SHARDS_RESULT"
+          [ "$UNIT_RESULT" = success ] && [ "$ROOT_RESULT" = success ] && [ "$IOURING_RESULT" = success ] && [ "$SHARDS_RESULT" = success ]
 
   adaptive:
     name: Adaptive engine (./internal/adaptive/...)
