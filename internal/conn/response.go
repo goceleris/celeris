@@ -1690,15 +1690,15 @@ func (a *h1ResponseAdapter) WaitDrainUse(ctx context.Context, _ *stream.Stream, 
 // (H1State.SetWriteErrQuery) about to stage n bytes (0: after the write hook
 // ran, or to ask the state only), kept for the rest of the response. With no
 // query installed it is nil, as the hook alone always was.
-func (a *h1ResponseAdapter) askWriteErr(n int) error {
-	if a.writeErr == nil {
-		return nil
+func (a *h1ResponseAdapter) askWriteErr(n int) (err error) {
+	// One result and one return: the form the compiler inlines (a streamed
+	// response asks six times).
+	if a.writeErr != nil {
+		if err = a.writeErr.StreamWriteErr(n); err != nil {
+			a.werr = err
+		}
 	}
-	if err := a.writeErr.StreamWriteErr(n); err != nil {
-		a.werr = err
-		return err
-	}
-	return nil
+	return
 }
 
 // The stream gate: what lets a call on the StreamWriter that is inside WriteHeader,
