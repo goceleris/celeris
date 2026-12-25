@@ -100,6 +100,9 @@ func TestTakenOverRequestNotWrittenUnder(t *testing.T) {
 					})
 					for _, proto := range protocols {
 						t.Run(mode+"/sse/"+proto+"/"+kind, func(t *testing.T) {
+							if mode == "inline" && proto == "h2c" && cl.engine != celeris.Std {
+								t.Skip("middleware/sse refuses an HTTP/2 stream on an event loop thread")
+							}
 							a := fetch(t, proto, "GET", "http://"+addr+"/"+mode+"/sse/"+kind)
 							if a.resp == nil || a.resp.StatusCode != http.StatusOK ||
 								!strings.Contains(a.body, "data: hello-event") ||
