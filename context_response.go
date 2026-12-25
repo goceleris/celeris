@@ -2126,8 +2126,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // After Detach, the Context will not be released when the handler returns.
 // The caller MUST call the returned done function when finished with the Context —
 // failure to do so permanently leaks the Context from the pool.
-// On the native engines it can also leave an HTTP/1.1 connection open until the
-// server shuts down.
+// Call it on every path, also when the handler returns an error. On epoll,
+// io_uring and Adaptive, an HTTP/1.1 client whose request never gets its done
+// waits for an answer until the server shuts down.
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
@@ -3970,13 +3971,14 @@ func chainClosed(sw *StreamWriter) bool {
 // had never been taken: the error handler or the default error response
 // writes it (celeris#835). This is what lets a handler such as sse.New take
 // the writer, then reject the request (authentication in OnConnect) with a
-// proper status. Once the writer has been used, or the Context detached, the
-// response belongs to the stream and an error is not written.
+// proper status. Once the writer has been used, the response belongs to the
+// stream and an error is not written. On a detached Context with nothing
+// sent, the error is answered when the response ends.
 // A handler that takes the writer, sends nothing and returns nil is answered
 // with an empty 200, as a handler that answers nothing is. So is one that
 // sent only an interim (1xx) head. A handler that fails after only an
-// interim head, and has not detached, is answered 500. On HTTP/2 under
-// epoll, io_uring and Adaptive its stream is reset instead.
+// interim head is answered 500. On HTTP/2 under epoll, io_uring and Adaptive
+// its stream is reset instead.
 //
 // On native engines (epoll, io_uring), the caller must call [Context.Detach]
 // before spawning a goroutine that uses the StreamWriter. Call Close() when done.
