@@ -14,13 +14,15 @@ codecov:
   require_ci_to_pass: false
   notify:
     wait_for_ci: false
-    # Eleven uploads per commit: root (the coverage job's), the six root-package
+    # Fourteen uploads per commit: root (the coverage job's), the three package
+    # jobs of coverage-package-halves (iouring, epoll, sse, also flagged root;
+    # celeris#1762), the six root-package
     # shards (coverage-root-shard jobs, also flagged root; celeris#890, and
-    # d, e, f of celeris#1605), compress, metrics, otel, protobuf. Waiting for all eleven keeps Codecov
+    # d, e, f of celeris#1605), compress, metrics, otel, protobuf. Waiting for all fourteen keeps Codecov
     # from posting a partial, misleading number. The root upload carries two
     # profile files (the root step's and ./test/server's, which run with
     # -coverpkg on the root package); that is still one upload.
-    after_n_builds: 11
+    after_n_builds: 14
 
 coverage:
   precision: 2
@@ -143,9 +145,9 @@ comment:
   # One comment per pull request, edited in place on every push.
   behavior: default
   require_changes: false
-  # The same eleven uploads as codecov.notify.after_n_builds above: a comment
+  # The same fourteen uploads as codecov.notify.after_n_builds above: a comment
   # posted after five would show a partial number.
-  after_n_builds: 11
+  after_n_builds: 14
 
 github_checks:
   # No per-line "not covered" annotations in the Files tab. Many io_uring and
