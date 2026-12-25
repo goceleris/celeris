@@ -83,6 +83,10 @@ updates:
         dependency-type: all
       - dependency-name: github.com/rhysd/actionlint
         dependency-type: all
+    ignore:
+      # No tagged release: its pin moves by hand (.github/tools/go.mod), and
+      # looking it up failed the daily job (14 to 18 December 2026).
+      - dependency-name: golang.org/x/perf
     schedule:
       interval: daily
     groups:
