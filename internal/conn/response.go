@@ -2187,7 +2187,7 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 	}
 	// Begun by a final head (or one that a failure broke off); after interim
 	// heads only, the answer is still owed (AnswerPending).
-	if a.streamBegun && !(a.streamInterim && !a.streamBroken) || a.streamWritten != 0 {
+	if a.streamBegun && (!a.streamInterim || a.streamBroken) || a.streamWritten != 0 {
 		return false, nil
 	}
 	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false

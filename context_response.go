@@ -3761,7 +3761,7 @@ func (c *Context) completeDetached() {
 	// Close, finding done called, writes nothing: answer it here.
 	// A failed handler that sent only interim heads is not answered: its
 	// response is cut (CompleteDetached).
-	if sw.bytesWritten.Load() == 0 && !((c.handlerFailed || c.donePanicked) && c.interimOnly.Load()) {
+	if sw.bytesWritten.Load() == 0 && (!c.handlerFailed && !c.donePanicked || !c.interimOnly.Load()) {
 		if answered, _ := c.answerEmpty(sw, true); answered && c.detachSnap != nil {
 			// What the collector records; read after this, on this goroutine.
 			c.detachSnap.status = 200
