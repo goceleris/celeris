@@ -164,6 +164,12 @@ type router struct {
 	// more. The std engine and a synthetic stream carry none either and share
 	// that slot too. Touched on a slow unmatched run only.
 	unmatchedBudget [unmatchedBudgetSlots + 1]unmatchedBudgetSlot
+	// streamRoutes holds the routes whose own handler runs a long-lived
+	// stream, and streamPrefixes the literal starts of their patterns (see
+	// noteStreamRoute). Built at registration; read-only while serving. Read
+	// for HTTP/2 streams only.
+	streamRoutes   map[streamRouteKey]struct{}
+	streamPrefixes []string
 }
 
 // Route is an opaque handle to a registered route. Use the Name method to
@@ -248,19 +254,26 @@ func (r *Route) Use(middleware ...HandlerFunc) *Route {
 // Async marks this route for the per-conn dispatch goroutine, overriding
 // any group-level or server-level (Config.AsyncHandlers) default.
 //
-// A route needs this mark for a stream that is served over HTTP/2 on the
-// native engines (epoll, io_uring, adaptive). On HTTP/2 there is no hook that
-// hands a detached stream to a goroutine, so the handler of such a stream runs
-// for as long as the stream does, on the event loop thread unless the route is
-// async, and holds that loop: every other connection of the loop waits.
-// Server-Sent Events over HTTP/2 on the native engines need .Async() on their
-// route: the SSE middleware refuses the stream with a 500 and logs one warning
-// for the route when it is not marked (middleware/sse). A handler of your own
-// that calls [Context.Detach] on an HTTP/2 stream and keeps writing needs
-// .Async() as well, or it holds the loop until it returns. On HTTP/1.1 the SSE
-// and WebSocket middleware hand the connection to a goroutine and return at
-// once, as before, and the std engine has no event loop; neither needs the
-// mark. WebSocket is not served over HTTP/2 (the middleware answers 426).
+// A route needs this mark for a stream of your own that is served over HTTP/2
+// on the native engines (epoll, io_uring, adaptive). On HTTP/2 there is no hook
+// that hands a detached stream to a goroutine, so the handler of such a stream
+// runs for as long as the stream does, on the event loop thread unless the
+// route is async, and holds that loop: every other connection of the loop
+// waits. A handler of your own that calls [Context.Detach] on an HTTP/2 stream
+// and keeps writing needs .Async(), or it holds the loop until it returns.
+//
+// A route whose handler is the one sse.New returned (middleware/sse) needs no
+// mark: its HTTP/2 streams run on the h2 worker pool, and nothing else about
+// the route or the server changes (HTTP/1.1 requests are dispatched as before,
+// and Metrics.AsyncRoutes does not count it). The handler is the last one
+// passed to the registration, and the route or group must not be marked
+// .Sync(). Where the SSE handler is called from a function of your own, is
+// mounted with Use, or its route or group is marked .Sync(), the stream would
+// run on the loop: the middleware refuses it with a 500 and logs one warning
+// for the route. On HTTP/1.1 the SSE and WebSocket middleware hand the
+// connection to a goroutine and return at once, as before, and the std engine
+// has no event loop; neither needs the mark. WebSocket is not served over
+// HTTP/2 (the middleware answers 426).
 //
 // An async route's handler does not run on the event loop, so a
 // [runtime.Goexit] in it (t.FailNow, t.Fatal and t.SkipNow in a test's
@@ -296,9 +309,8 @@ func (r *Route) Async() *Route {
 //
 // SAFETY: .Sync() on a route that streams over HTTP/2 on the native engines
 // holds the event loop for as long as the stream lasts (see [Route.Async]).
-// An SSE route marked Sync is refused over HTTP/2 on those engines, as one
-// that is not marked is; a handler of your own that detaches on HTTP/2 and keeps
-// writing holds the loop. On HTTP/1.1 the SSE and WebSocket middleware hand the
+// An SSE route marked Sync is refused over HTTP/2 on those engines; a handler
+// of your own that detaches on HTTP/2 and keeps writing holds the loop. On HTTP/1.1 the SSE and WebSocket middleware hand the
 // connection to a goroutine of their own and return at once, so the flag does
 // not hold anything there, and the std engine has no event loop.
 //
@@ -383,6 +395,11 @@ func (r *Route) setAsync(want bool) *Route {
 		}
 	}
 	r.node.async = want
+	// The explicit choice replaces the mark of a stream route (celeris#1505):
+	// Sync puts its HTTP/2 streams back on the loop, and Async covers them.
+	if r.router != nil {
+		delete(r.router.streamRoutes, streamRouteKey{r.method, r.node.fullPath})
+	}
 	// Keep the static fast-path map in sync.
 	if r.router != nil {
 		if m := r.router.getStaticMap(r.method); m != nil {

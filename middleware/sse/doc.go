@@ -106,32 +106,38 @@
 //     apply to it: what ends one whose client reads nothing is described
 //     below.
 //
-// Over HTTP/2 (h2c) on epoll, io_uring and Adaptive, register the SSE route with
-// [celeris.Route.Async]. HTTP/2 has no hook that hands a stream to a goroutine,
-// so the stream runs in the goroutine that runs the handler, for as long as it
-// lasts, and on a route that is not async that goroutine is the event loop: the
-// loop would hold every other connection it owns until the stream ended, and the
-// client would see neither the response headers nor any event before then. The
-// middleware therefore refuses such a stream before anything of it is written:
-// the client gets a 500 whose body says to mark the route .Async(), and the
-// server logs one warning per route (not per request) with the same sentence.
-// The server's AsyncHandlers setting does not make a route work for HTTP/2: a
-// route that is not marked is refused every time, with AsyncHandlers on or off,
-// except while the adaptive classifier has promoted it (only with AsyncHandlers
-// on; a promotion lasts a few seconds, and a refusal that takes over 2 ms is
-// itself a slow run that promotes the route) or while the connection is over its
-// outbound budget; in both cases the stream runs on the worker pool and works.
-// The first stream after a promotion has expired is refused again. On an async
-// route the stream runs on the worker pool, the headers and each event go out
-// as the handler writes them, and the loop is free. HTTP/1.1 and the std engine
-// are not affected and need no mark. A hand-over of an HTTP/2 stream to a goroutine, so
-// that no mark is needed, is planned (celeris#1505). (Measured on epoll and
-// Adaptive with a 3 s stream: the first event reached the client after 1 ms on
-// an async route and, before the refusal existed, after 3.06 s on an inline
-// one; std streams either way.)
-// [celeris.StreamWriter.Flush] is no delivery guarantee on HTTP/2, and an
-// async route does not need one: its headers and events are not waiting for a
-// flush.
+// Over HTTP/2 (h2c) on epoll, io_uring and Adaptive the stream runs on the h2
+// worker pool, on a route whose handler is the one [New] returned: the headers
+// and each event go out as the handler writes them, and the event loop is free.
+// The route needs no mark, with AsyncHandlers on or off. HTTP/2 has no hook
+// that hands a stream to a goroutine, so the stream runs in the goroutine that
+// runs the handler for as long as it lasts, and the router gives such a route a
+// pool goroutine for its HTTP/2 requests only: its HTTP/1.1 requests and every
+// other route are dispatched as before. The router sees the last handler passed
+// to the registration, so keep [New]'s handler there:
+//
+//	s.GET("/events", auth, sse.New(cfg))          // streams over HTTP/2
+//	events := sse.New(cfg)
+//	s.GET("/events", func(c *celeris.Context) error { return events(c) }) // refused
+//
+// Where the stream would run on the event loop instead (the handler is called
+// from a function of your own, the middleware is mounted with Use, or the route
+// or its group is marked Sync), the loop would hold every other connection it
+// owns until the stream ended, and the client would see neither the response
+// headers nor any event before then. The middleware therefore refuses such a
+// stream before anything of it is written: the client gets a 500 whose body
+// says to mark the route .Async(), and the server logs one warning per route
+// (not per request) with the same sentence. [celeris.Route.Async] on the route
+// makes a wrapped or Use-mounted handler stream. With AsyncHandlers on, a
+// refused route that is not marked Sync may be promoted by the adaptive
+// classifier (a refusal that takes over 2 ms is a slow run), and then streams
+// until the promotion expires. A Pre middleware that rewrites the path or the
+// method does so after the dispatch was decided, so it is the path the client
+// sent that has to name the SSE route, or the route that has to be marked
+// .Async() under that path. HTTP/1.1 and the std engine are not affected.
+// [celeris.StreamWriter.Flush] is no delivery guarantee on HTTP/2, and a
+// stream on the worker pool does not need one: its headers and events are not
+// waiting for a flush.
 //
 // The native engines do not end an HTTP/2 stream at ReadTimeout or IdleTimeout
 // while the stream's request is whole, as an SSE GET is (celeris#889, #1134;

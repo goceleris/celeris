@@ -179,7 +179,9 @@ func (s *Server) handle(method, path string, handlers ...HandlerFunc) *Route {
 	chain := make([]HandlerFunc, 0, len(s.middleware)+len(handlers))
 	chain = append(chain, s.middleware...)
 	chain = append(chain, handlers...)
-	return s.router.addRoute(method, path, chain)
+	route := s.router.addRoute(method, path, chain)
+	s.router.noteStreamRoute(method, path, asyncDefault, handlers)
+	return route
 }
 
 // loadEngine returns the active engine, or nil if Start has not yet
@@ -672,7 +674,8 @@ func (s *Server) cancelListen() {
 // writes of its detached streams (Server-Sent Events, WebSocket: epoll ends
 // them at the cancel) and only finishes the responses it has queued. An HTTP/2
 // stream on an async route (marked Async, or promoted to async under
-// [Config.AsyncHandlers]) runs on the shared HTTP/2 worker pool: epoll,
+// [Config.AsyncHandlers]) or on an SSE route (see [Route.Async]) runs on the
+// shared HTTP/2 worker pool: epoll,
 // io_uring and adaptive send each HTTP/2 connection GOAWAY, refuse
 // (REFUSED_STREAM) a stream its client opens after it, and serve the connection
 // until those handlers have returned and their responses have gone out,

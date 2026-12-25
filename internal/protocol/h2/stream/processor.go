@@ -749,7 +749,11 @@ func NewProcessor(handler Handler, writer FrameWriter, conn h2Conn) *Processor {
 
 		headerListMax: maxHeaderListSize,
 	}
-	if r, ok := handler.(AsyncRouteResolver); ok {
+	r, ok := handler.(AsyncRouteResolver)
+	if h2, has := handler.(H2RouteResolverProvider); has {
+		r, ok = h2.H2RouteResolver(), true
+	}
+	if ok {
 		p.asyncResolver = r
 		p.perRouteAsync = r.HasAsyncRoutes()
 	}

@@ -106,6 +106,13 @@ type AsyncRouteResolver interface {
 	HasAsyncRoutes() bool
 }
 
+// H2RouteResolverProvider is an optional interface of a Handler whose HTTP/2
+// streams are dispatched by other rules than its HTTP/1 requests. The HTTP/2
+// processor then asks the resolver returned here, and not the handler itself.
+type H2RouteResolverProvider interface {
+	H2RouteResolver() AsyncRouteResolver
+}
+
 // HandlerFunc is an adapter to use functions as stream handlers.
 type HandlerFunc func(ctx context.Context, stream *Stream) error
 
