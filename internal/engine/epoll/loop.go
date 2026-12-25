@@ -676,8 +676,8 @@ func (l *Loop) runLoop(ctx context.Context) {
 	if tfdErr == nil {
 		// sweepFloor periodic (25 ms); first fire at the same.
 		spec := unix.ItimerSpec{
-			Interval: unix.Timespec{Sec: 0, Nsec: int64(sweepFloor)},
-			Value:    unix.Timespec{Sec: 0, Nsec: int64(sweepFloor)},
+			Interval: unix.NsecToTimespec(int64(sweepFloor)),
+			Value:    unix.NsecToTimespec(int64(sweepFloor)),
 		}
 		if err := unix.TimerfdSettime(tfd, 0, &spec, nil); err != nil {
 			_ = unix.Close(tfd)

@@ -42,8 +42,10 @@ func setUnsent(cs *connState, mu *sync.Mutex, n int) {
 // of the engine call nothing for it (there is no wake). Unsent allocates
 // nothing, and a WaitDrain that finds the conn drained allocates nothing.
 func TestDrainCostsNothingUntilAsked(t *testing.T) {
-	if got := unsafe.Sizeof(detachedStreamErr{}); got != 16 {
-		t.Errorf("detachedStreamErr is %d bytes, want 16: Detach allocates one per conn, and must not allocate more for a drain it may never use", got)
+	// Two pointers, so 16 bytes on amd64 and arm64 and 8 on 32-bit (celeris#1541).
+	const size = 2 * unsafe.Sizeof(uintptr(0))
+	if got := unsafe.Sizeof(detachedStreamErr{}); got != size {
+		t.Errorf("detachedStreamErr is %d bytes, want %d: Detach allocates one per conn, and must not allocate more for a drain it may never use", got, size)
 	}
 	cs, q, mu := drainRig()
 	setUnsent(cs, mu, 1000)
