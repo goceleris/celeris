@@ -31,6 +31,8 @@ import (
 const (
 	body1855    = 8 << 20
 	sendBuf1855 = 256 << 10
+	// heldPieces1855 is how many 64 KiB pieces /held-stream writes.
+	heldPieces1855 = 16
 	// wait1855 is how long a FIN is given to reach the server, and how long a
 	// handler that must still be running when it does is held.
 	wait1855 = 300 * time.Millisecond
@@ -45,11 +47,12 @@ type rig1855 struct {
 	marked       chan (<-chan struct{}) // of a detached request: its close mark
 	disconnected atomic.Int32
 	release      chan struct{}
+	goOn         chan struct{} // closed once a held stream may write on
 }
 
 func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 	t.Helper()
-	r := &rig1855{entered: make(chan string, 64), finished: make(chan struct{}, 64), release: make(chan struct{}), marked: make(chan (<-chan struct{}), 8)}
+	r := &rig1855{entered: make(chan string, 64), finished: make(chan struct{}, 64), release: make(chan struct{}), marked: make(chan (<-chan struct{}), 8), goOn: make(chan struct{})}
 	free := sync.OnceFunc(func() { close(r.release) })
 	note := func(path string) {
 		select {
@@ -127,6 +130,23 @@ func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 			sw := cx.StreamWriter()
 			note("/stream")
 			stream(sw, body1855)
+			return sw.Close()
+		})
+		g.GET("/held-stream", func(cx *celeris.Context) error {
+			sw := cx.StreamWriter()
+			if err := sw.WriteHeader(200, nil); err != nil {
+				return err
+			}
+			piece := make([]byte, 64<<10)
+			for i := range heldPieces1855 {
+				if i == 1 {
+					note("/held-stream")
+					<-r.goOn
+				}
+				if _, err := sw.Write(piece); err != nil {
+					return err
+				}
+			}
 			return sw.Close()
 		})
 		g.GET("/detached", func(cx *celeris.Context) error { return detached(cx, false) })
@@ -422,6 +442,22 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			halfClose1855(t, conn)
 			endsWithin1855(t, conn, 2*time.Second)
 			r.disconnectsOnce(t, 5*time.Second)
+		})
+		// The known limit: an async handler that streams without Detach and is
+		// still running when the FIN arrives has its response cut, as before
+		// (epoll, io_uring and Adaptive; celeris#1800). One that has returned,
+		// and any handler run inline, is covered above.
+		run("limit-async-handler-still-streaming", native && c.async, func(t *testing.T) {
+			r := start1855(t, c, 0)
+			conn := r.dial(t, "/held-stream")
+			r.await(t)
+			halfClose1855(t, conn)
+			time.Sleep(wait1855)
+			close(r.goOn)
+			_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+			if n, err := read1855(bufio.NewReader(conn), 0); err == nil {
+				t.Errorf("the response arrived whole, %d bytes: the limit is gone, so say so in the release note", n)
+			}
 		})
 		// A request that has arrived is answered, however small and whether
 		// its handler has started or not: the FIN with the request, or while
