@@ -8,10 +8,12 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
@@ -232,10 +234,19 @@ func (rw *stdResponseWriter) WriteResponse(s *stream.Stream, status int, headers
 		}
 	}
 
+	// Two headers are the writer's own; only more can name one of them twice.
+	if len(headers) > 2 && (len(h["Content-Type"]) > 1 || len(h["Content-Length"]) > 1) {
+		SetOneOfEach(h, s, headers)
+	}
+
 	if len(body) > 0 && h.Get("Content-Length") == "" {
 		h.Set("Content-Length", strconv.Itoa(len(body)))
 	}
 
+	// net/http panics on a status outside 100 to 999. A 200 needs no test.
+	if status != http.StatusOK {
+		status = ctxkit.WireStatus(status)
+	}
 	rw.w.WriteHeader(status)
 	s.SetHeadersSent()
 
@@ -265,6 +276,9 @@ func (rw *stdResponseWriter) WriteHeader(s *stream.Stream, status int, headers [
 		for _, hdr := range headers {
 			h.Add(hdr[0], hdr[1])
 		}
+	}
+	if status != http.StatusOK {
+		status = ctxkit.WireStatus(status)
 	}
 	rw.w.WriteHeader(status)
 	s.SetHeadersSent()
@@ -583,6 +597,20 @@ func StreamHeadFields(status int, headers [][2]string) [][2]string {
 		}
 	}
 	return headers
+}
+
+// SetOneOfEach leaves h one content-type and one content-length line where the
+// header list of a response named either more than once: those
+// stream.OneOfEach picks from headers (celeris#1811). ToHandler uses it too.
+func SetOneOfEach(h http.Header, s *stream.Stream, headers [][2]string) {
+	// Only the native HTTP/1 parser sets Stream.Method: here the method is the
+	// request's :method field.
+	head := slices.Contains(s.Headers, [2]string{":method", "HEAD"})
+	for _, hdr := range stream.OneOfEach(headers, head) {
+		if strings.EqualFold(hdr[0], "content-type") || strings.EqualFold(hdr[0], "content-length") {
+			h.Set(hdr[0], hdr[1])
+		}
+	}
 }
 
 // AddH2ResponseFields copies the handler's response fields into h for an

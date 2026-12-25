@@ -24,8 +24,25 @@ func init() {
 	ctxkit.ReleaseContext = func(c any) {
 		releaseContext(c.(*Context))
 	}
+	ctxkit.ResponseOutcome = func(c any) ctxkit.Outcome {
+		return c.(*Context).responseOutcome()
+	}
+	ctxkit.KeepSent = func(c any) {
+		c.(*Context).sent = sentWanted
+	}
+	ctxkit.SentResponse = func(c any) (int, string, [][2]string, []byte) {
+		x := c.(*Context)
+		return x.capturedStatus, x.capturedType, x.blobHdrScratch, x.capturedBody
+	}
+	ctxkit.PreRouting = func(c any) bool {
+		return c.(*Context).preRouting
+	}
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
+	}
+	ctxkit.Answerable = func(c any) bool {
+		ctx, ok := c.(*Context)
+		return ok && ctx.answerable()
 	}
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
@@ -206,9 +223,16 @@ type Context struct {
 	maxFormSize   int64
 
 	captureBody bool
+	// preRouting is set while the Server.Pre chain runs (HandleStream). It
+	// sits in the padding after captureBody.
+	preRouting bool
+	// sent is sentWanted once a middleware has asked for what FlushResponse
+	// sends to be held, and sentHeld while it is (ctxkit.KeepSent). Same
+	// padding.
+	sent uint8
 	// recordedStatus is the status of the error answer a middleware has
 	// recorded before it was sent (ctxkit.RecordedStatus), 0 otherwise. It
-	// sits in the padding after captureBody (celeris#1837).
+	// sits in the same padding (celeris#1837).
 	recordedStatus uint16
 	capturedBody   []byte
 	capturedStatus int
@@ -1015,6 +1039,7 @@ func (c *Context) resetExtended() {
 	c.formErr = nil
 	c.formValues = nil
 	c.captureBody = false
+	c.sent = 0
 	c.recordedStatus = 0
 	// Retain the capturedBody backing array across pool cycles so the
 	// next Buffer/Capture request's append doesn't start from nil.

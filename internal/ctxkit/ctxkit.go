@@ -8,6 +8,58 @@ import (
 	"time"
 )
 
+// WireStatus is the status that goes on the wire for the one a handler gave: a
+// status outside 100 to 999 (a 0, say) goes out as 500, which keeps the status
+// line three digits.
+func WireStatus(status int) int {
+	if uint(status-100) > 899 {
+		return 500
+	}
+	return status
+}
+
+// Outcome is where a Context's response is when the chain below a buffering
+// middleware has returned (singleflight, idempotency, cache). The five are
+// exhaustive: ResponseOutcome tests for them in the order Taken, then Sent or
+// Gone (written), then Held (buffered), and what is left is Unwritten.
+type Outcome uint8
+
+const (
+	// Unwritten means nothing was written, buffered or taken over.
+	Unwritten Outcome = iota
+	// Held means the response is buffered and not sent; the capture is what goes out.
+	Held
+	// Sent means the handler flushed the buffered response, and what went out
+	// (status, type, headers, body) is still held (KeepSent, SentResponse).
+	Sent
+	// Gone means it was written past the capture (a StreamWriter, a write after the buffer
+	// was discarded), or flushed and no longer held in full.
+	Gone
+	// Taken means the connection or the response was taken over (Hijack, Detach, a
+	// WebSocket upgrade). No other field of the Context may be read.
+	Taken
+)
+
+// ResponseOutcome is registered by the celeris package at init time: the
+// Outcome of c, a *celeris.Context.
+var ResponseOutcome func(c any) Outcome
+
+// KeepSent is registered by the celeris package at init time: it asks c to hold
+// what a later FlushResponse sends, so that the outcome is Sent and not Gone.
+// Call it after BufferResponse.
+var KeepSent func(c any)
+
+// SentResponse is registered by the celeris package at init time: the response
+// of a c whose outcome is Sent. The slices are the Context's own and are used
+// again after the request: copy what outlives it.
+var SentResponse func(c any) (status int, contentType string, headers [][2]string, body []byte)
+
+// PreRouting is registered by the celeris package at init time: it reports
+// whether c, a *celeris.Context, is running the Server.Pre chain. The route's
+// handler runs after that chain has returned, so a middleware in it cannot see
+// the response.
+var PreRouting func(c any) bool
+
 // ReleaseContext is registered by the celeris package at init time.
 // internal/conn/h1.go uses it to release cached contexts on connection close.
 var ReleaseContext func(c any)
@@ -22,6 +74,13 @@ var ReleaseContext func(c any)
 // Context.IsWritten stays what it was (true for such a Context) so that a
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
+
+// Answerable is registered by the celeris package at init time: it reports
+// whether a response method of c (the *celeris.Context) would still write,
+// which it does not after Detach, Hijack or a write. A middleware that prepares
+// the response headers for an answer of its own asks first: the headers of a
+// detached Context belong to its goroutine (celeris#1811).
+var Answerable func(c any) bool
 
 // BeforeSend is registered by the celeris package at init time: it is
 // Context.setBeforeSend for the middleware whose work must be complete before

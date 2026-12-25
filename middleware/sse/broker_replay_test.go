@@ -857,53 +857,55 @@ func TestBrokerReplaySlowAppendSerialisesPublishers(t *testing.T) {
 	close(release)
 }
 
-// A subscriber's reads of the store are made outside the publish lock: with a
-// Since that takes 60 ms (the first one, in Subscribe, and one more in the
-// catch-up), 8 publishers publish as fast as without it. A publisher waits for a
-// store call only if it is an Append (see the slow Append test).
+// A subscriber's reads of the store are made outside the publish lock: while a
+// Since is held open (the first, in Subscribe, and then one in the catch-up), 8
+// publishers finish a fixed number of events. Only then is it let go, so no
+// clock decides the result. A publisher waits for a store call only if it is an
+// Append (see the slow Append test).
 func TestBrokerReplaySlowSinceDoesNotHoldPublishers(t *testing.T) {
-	const delay = 60 * time.Millisecond
-	const publishers = 8
+	const publishers, each, held = 8, 100, 2
+	// Ends a failing run; a passing one never waits for it.
+	const failsafe = 30 * time.Second
 	st := &spyStore{ReplayStore: NewRingBuffer(100000)}
 	b := NewBroker(BrokerConfig{ReplayStore: st})
 	defer b.Close()
 	b.Publish(Event{Data: "old"})
 
-	// publishFor runs the publishers for d and returns how many events they published.
-	publishFor := func(d time.Duration) int64 {
-		var n atomic.Int64
-		stop := time.Now().Add(d)
-		var wg sync.WaitGroup
-		for range publishers {
-			wg.Go(func() {
-				for time.Now().Before(stop) {
-					b.Publish(Event{Data: "x"})
-					n.Add(1)
-				}
-			})
-		}
-		wg.Wait()
-		return n.Load()
-	}
-	inSince := make(chan struct{})
-	var inSinceOnce sync.Once
+	var calls atomic.Int32
+	entered := make(chan struct{}, held)
+	release := make(chan struct{}, held)
+	defer close(release) // before Close: let every Since go, whatever happens
 	st.sinceHook = func(string) ([]Event, error, bool) {
-		inSinceOnce.Do(func() { close(inSince) })
-		time.Sleep(delay)
+		if calls.Add(1) <= held {
+			entered <- struct{}{}
+			<-release
+		}
 		return nil, nil, false
 	}
 	joined := make(chan *joiner, 1)
-	// The publishers run for 3 windows of the same length: one in the middle
-	// of the Since, the others around it as the control (the machine is shared,
-	// so the control is taken on both sides).
-	before := publishFor(delay)
 	go func() { joined <- join(t, b, "0") }()
-	<-inSince
-	during := publishFor(delay)
-	after := publishFor(delay)
-	t.Logf("SLOWSINCE %d publishers, windows of %v: %d events before, %d during a Since of %v, %d after", publishers, delay, before, during, delay, after)
-	if during < min(before, after)/2 {
-		t.Fatalf("publishers did less than half as much during a slow Since: %d against %d and %d", during, before, after)
+	for i := 1; i <= held; i++ {
+		select {
+		case <-entered:
+		case <-time.After(failsafe):
+			t.Fatalf("no Since number %d", i)
+		}
+		var wg sync.WaitGroup
+		for range publishers {
+			wg.Go(func() {
+				for range each {
+					b.Publish(Event{Data: "x"})
+				}
+			})
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(failsafe):
+			t.Fatalf("%d publishers did not finish %d events each while Since number %d was held", publishers, each, i)
+		}
+		release <- struct{}{}
 	}
 	(<-joined).finish()
 }

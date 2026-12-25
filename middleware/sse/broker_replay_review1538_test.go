@@ -374,10 +374,14 @@ func TestReview1538ResubscribeReplaysAgainIsDocumented(t *testing.T) {
 // points with random cursors (including 0, the tail, past the tail), a small
 // ring that wraps; every subscriber must see a consecutive run that ends at the
 // last id, starting at cursor+1 (or a fresh start when the cursor aged out).
+//
+// A client that falls more than the ring behind the publishers gets a gap by
+// design (Broker.Subscribe), so the events go out in bursts smaller than the
+// ring and every subscriber catches up before the next burst (celeris#1832).
 func TestReview1538OrderingStress(t *testing.T) {
 	for _, kind := range []string{"ring", "kv"} {
 		t.Run(kind, func(t *testing.T) {
-			const pubs, each, joiners = 6, 400, 12
+			const pubs, each, joiners, bursts = 6, 400, 12, 4
 			var st ReplayStore
 			ringSize := 1500
 			if kind == "ring" {
@@ -410,48 +414,63 @@ func TestReview1538OrderingStress(t *testing.T) {
 			b := NewBroker(BrokerConfig{ReplayStore: hp, SubscriberBuffer: 100000})
 			defer b.Close()
 			var published atomic.Int64
-			start := make(chan struct{})
-			var wg sync.WaitGroup
-			for range pubs {
-				wg.Go(func() {
-					<-start
-					for range each {
-						b.Publish(Event{Data: "x"})
-						published.Add(1)
-					}
-				})
-			}
-			close(start)
 			type jn struct {
 				j      *joiner
 				cursor int
 				p      int
 			}
 			var js []jn
-			for range joiners {
-				time.Sleep(time.Duration(rand.IntN(300)) * time.Microsecond)
-				p := int(published.Load())
-				cur := rand.IntN(p + 20) // may be past the tail
-				js = append(js, jn{join(t, b, strconv.Itoa(cur)), cur, p})
-			}
-			wg.Wait()
-			b.Publish(Event{Data: "end"}) // every joiner, also a fresh start after the last publish, gets this one
-			total := pubs*each + 1
-			for _, x := range js {
-				// wait for the end
+			waitFor := func(x jn, last int) {
 				deadline := time.Now().Add(10 * time.Second)
 				for {
 					g := rvIDs(x.j.wire())
-					if len(g) > 0 && g[len(g)-1] == total {
-						break
+					if len(g) > 0 && g[len(g)-1] == last {
+						return
 					}
 					if time.Now().After(deadline) {
 						buf := make([]byte, 1<<20)
 						n := runtime.Stack(buf, true)
-						t.Fatalf("cursor %d (p %d): never got id %d; got %d events; wire %d bytes %q; replayErrors %d subs %d\n%s", x.cursor, x.p, total, len(g), len(x.j.wire()), x.j.wire()[:min(200, len(x.j.wire()))], b.ReplayErrors(), b.SubscriberCount(), buf[:n])
+						t.Fatalf("cursor %d (p %d): never got id %d; got %d events; wire %d bytes %q; replayErrors %d subs %d\n%s", x.cursor, x.p, last, len(g), len(x.j.wire()), x.j.wire()[:min(200, len(x.j.wire()))], b.ReplayErrors(), b.SubscriberCount(), buf[:n])
 					}
 					time.Sleep(time.Millisecond)
 				}
+			}
+			total := 0 // the last id published
+			for range bursts {
+				total += pubs*each/bursts + 1 // with the "end" of this burst
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for range pubs {
+					wg.Go(func() {
+						<-start
+						for range each / bursts {
+							b.Publish(Event{Data: "x"})
+							published.Add(1)
+						}
+					})
+				}
+				close(start)
+				for range joiners / bursts {
+					time.Sleep(time.Duration(rand.IntN(300)) * time.Microsecond)
+					p := int(published.Load())
+					cur := rand.IntN(p + 20) // may be past the tail
+					// A cursor that the ring may still keep now and will not keep
+					// at the end of this burst can be overtaken in the middle of
+					// its catch-up, which is the gap by design: move it to the
+					// oldest cursor that stays.
+					if stays := total - ringSize; kind == "ring" && cur < stays && cur >= p-ringSize {
+						cur = stays
+					}
+					js = append(js, jn{join(t, b, strconv.Itoa(cur)), cur, p})
+				}
+				wg.Wait()
+				b.Publish(Event{Data: "end"}) // every joiner, also a fresh start after the last publish, gets this one
+				published.Add(1)
+				for _, x := range js {
+					waitFor(x, total)
+				}
+			}
+			for _, x := range js {
 				got := rvIDs(x.j.finish())
 				for i := 1; i < len(got); i++ {
 					if got[i] != got[i-1]+1 {

@@ -689,10 +689,75 @@ func (c *Context) NoContent(code int) error {
 	c.statusCode = code
 	c.written = true
 	c.bytesWritten = 0
+	// No body goes out, so a length set on the Context is not this
+	// response's (celeris#1811). A HEAD keeps it, as it declares the GET's,
+	// and so do 1xx, 204 and 304.
+	if len(c.respHeaders) > 0 && code >= 200 && code != 204 && code != 304 {
+		c.zeroDeclaredLength()
+	}
 	if c.stream.ResponseWriter != nil {
-		return c.stream.ResponseWriter.WriteResponse(c.stream, code, c.respHeaders, nil)
+		headers := c.respHeaders
+		if len(headers) > 1 {
+			headers = bodylessHeaders(headers, headRequest(c.stream))
+		}
+		return c.stream.ResponseWriter.WriteResponse(c.stream, code, headers, nil)
 	}
 	return nil
+}
+
+// bodylessHeaders returns a list the handler built alone, for a response with
+// no body, as the writers can take it (celeris#1811): one content-type and one
+// content-length at most, and no handler header that the native HTTP/1 writer
+// would send as content-type. That writer takes two fields ending in
+// content-length for a writer's own content-type and content-length, and
+// writes the first value without its name when it is one it knows by heart. It
+// drops Connection fields from a closing response before it looks, so wherever
+// such a value sits, the length goes first. headers is not written to.
+func bodylessHeaders(headers [][2]string, head bool) [][2]string {
+	if stream.NamesTwice(headers) {
+		headers = stream.OneOfEach(headers, head)
+	}
+	length, known := -1, false
+	for i, h := range headers {
+		switch {
+		case h[0] == "content-length":
+			length = i
+		case h[0] != "content-type" && writerKnowsByHeart(h[1]):
+			known = true
+		}
+	}
+	if length <= 0 || !known {
+		return headers
+	}
+	out := make([][2]string, 0, len(headers))
+	out = append(out, headers[length])
+	out = append(out, headers[:length]...)
+	return append(out, headers[length+1:]...)
+}
+
+// writerKnowsByHeart reports whether v is a content type the native HTTP/1
+// writer has a whole field line for (internal/conn, WriteResponse).
+func writerKnowsByHeart(v string) bool {
+	switch v {
+	case "application/json", "text/plain", "text/html; charset=utf-8", "application/xml", "application/octet-stream":
+		return true
+	}
+	return false
+}
+
+// zeroDeclaredLength makes a content-length set on c say 0, unless the request
+// on the wire is a HEAD. The wire, not c.method: a middleware may have changed
+// that one (SetMethod), and the client still asked for a HEAD or did not. The
+// native parsers set Stream.IsHEAD; std and ToHandler keep the :method field.
+func (c *Context) zeroDeclaredLength() {
+	for _, h := range c.respHeaders {
+		if h[0] == "content-length" {
+			if !c.stream.IsHEAD && !slices.Contains(c.stream.Headers, [2]string{":method", "HEAD"}) {
+				c.SetHeader("content-length", "0")
+			}
+			return
+		}
+	}
 }
 
 // SetHeader sets a response header, replacing any existing value for the key:
@@ -1223,6 +1288,7 @@ func (c *Context) serveOpened(f *os.File, filePath, contentType string, onOpen f
 		switch out {
 		case httprange.Unsatisfiable:
 			var crBuf [32]byte
+			c.dropContentFields()
 			c.SetHeader("content-range", string(httprange.AppendUnsatisfied(crBuf[:0], size)))
 			// The empty body of a 416 is not an encoded stream.
 			c.delRespHeader("content-encoding")
@@ -1531,6 +1597,21 @@ func (c *Context) delRespHeader(key string) {
 	}
 }
 
+// answerable reports whether a response method of c would still write.
+func (c *Context) answerable() bool { return !c.detached && !c.written }
+
+// dropContentFields removes the content-type and content-length set on c, before
+// celeris writes an error answer of its own in place of the response they
+// described (celeris#1811). Where no answer can follow, the headers are left
+// alone: those of a detached Context belong to its goroutine.
+func (c *Context) dropContentFields() {
+	if !c.answerable() {
+		return
+	}
+	c.delRespHeader("content-type")
+	c.delRespHeader("content-length")
+}
+
 // respHeader returns the value of the response header key (lowercase, as
 // SetHeader stores it) set so far, or "".
 func (c *Context) respHeader(key string) string {
@@ -1698,10 +1779,61 @@ func (c *Context) FlushResponse() error {
 	// net/http handler that sets no Content-Type) is a Blob and keeps its
 	// body: the empty type alone does not say which of the two was buffered
 	// (celeris#1155).
-	if c.capturedType == "" && len(c.capturedBody) == 0 {
-		return c.NoContent(c.capturedStatus)
+	noContent := c.capturedType == "" && len(c.capturedBody) == 0
+	var err error
+	if noContent {
+		err = c.NoContent(c.capturedStatus)
+	} else {
+		err = c.Blob(c.capturedStatus, c.capturedType, c.capturedBody)
 	}
-	return c.Blob(c.capturedStatus, c.capturedType, c.capturedBody)
+	if c.sent == sentWanted && c.written {
+		c.holdSent(noContent)
+	}
+	return err
+}
+
+// The states of Context.sent after zero, which is "not asked for".
+const (
+	sentWanted uint8 = iota + 1
+	sentHeld
+)
+
+// holdSent keeps the headers FlushResponse's write carried, in blobHdrScratch,
+// out of reach of a later SetHeader. ResponseHeaders no longer lists them after
+// a Blob: it builds the wire's list in respHdrBuf, over the response's own,
+// which then start two entries further on. The status, type and body are the
+// captured ones.
+func (c *Context) holdSent(noContent bool) {
+	hs := c.respHeaders
+	if n := len(hs); !noContent && n > 0 && n+2 <= len(c.respHdrBuf) && &hs[0] == &c.respHdrBuf[0] {
+		hs = c.respHdrBuf[2 : 2+n]
+	}
+	c.blobHdrScratch = append(c.blobHdrScratch[:0], hs...)
+	c.sent = sentHeld
+}
+
+// dropSent forgets that the capture is what was sent: it is about to change.
+func (c *Context) dropSent() {
+	if c.sent == sentHeld {
+		c.sent = sentWanted
+	}
+}
+
+// responseOutcome is ctxkit.ResponseOutcome. The order matters: Hijack and
+// Detach leave a buffered response buffered, and a detached Context's other
+// fields belong to whoever took it over.
+func (c *Context) responseOutcome() ctxkit.Outcome {
+	switch {
+	case c.detached || c.hijacked:
+		return ctxkit.Taken
+	case c.written && c.sent == sentHeld:
+		return ctxkit.Sent
+	case c.written:
+		return ctxkit.Gone
+	case c.buffered:
+		return ctxkit.Held
+	}
+	return ctxkit.Unwritten
 }
 
 // DiscardBufferedResponse decrements the buffer depth and clears any captured
@@ -1715,6 +1847,7 @@ func (c *Context) DiscardBufferedResponse() {
 		c.bufferDepth--
 	}
 	c.buffered = false
+	c.dropSent()
 	c.capturedBody = c.capturedBody[:0]
 	c.capturedStatus = 0
 	c.capturedType = ""
@@ -1732,6 +1865,7 @@ func (c *Context) SetResponseBody(body []byte) {
 		c.panicIfKept("SetResponseBody")
 	}
 	c.extended = true
+	c.dropSent()
 	c.capturedBody = append(c.capturedBody[:0], body...)
 }
 
@@ -2126,9 +2260,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // After Detach, the Context will not be released when the handler returns.
 // The caller MUST call the returned done function when finished with the Context —
 // failure to do so permanently leaks the Context from the pool.
-// Call it on every path, also when the handler returns an error. On epoll,
-// io_uring and Adaptive, an HTTP/1.1 client whose request never gets its done
-// waits for an answer until the server shuts down.
+// Call it on every path, also when the handler returns an error. Without it,
+// an HTTP/1.1 client on epoll, io_uring or Adaptive that has not got its whole
+// response waits until the server shuts down.
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
@@ -3585,7 +3719,7 @@ func (c *Context) answerEmpty(sw *StreamWriter, force bool) (bool, error) {
 	if !pending || ((force || detached) && c.ownsConn()) {
 		return false, nil
 	}
-	done, err := ea.AnswerEmptyOnClose(sw.stream, 200, emptyAnswerHeadersOf(c.headHeaders(), c.method == "HEAD"), force || detached)
+	done, err := ea.AnswerEmptyOnClose(sw.stream, 200, emptyAnswerHeadersOf(c.headHeaders(), headRequest(sw.stream)), force || detached)
 	if done && !force && !detached {
 		c.statusCode = 200
 	}
@@ -3913,7 +4047,7 @@ func (c *Context) closeDetached() {
 			ea.ResponseTaken()
 			// The headers set before Detach, as every head of a detached
 			// request reads them (headHeaders).
-			_, _ = ea.AnswerEmptyOnClose(s, 200, emptyAnswerHeadersOf(c.headHeaders(), c.method == "HEAD"), true)
+			_, _ = ea.AnswerEmptyOnClose(s, 200, emptyAnswerHeadersOf(c.headHeaders(), headRequest(s)), true)
 		}
 	}
 	s.CloseWhenSent()

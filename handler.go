@@ -143,10 +143,12 @@ func answerUnlessAnswered(h HandlerFunc) HandlerFunc {
 // through the Context, as a route handler does, so buffering middleware sees
 // the response; the end of a 405 chain sets its Allow header (withAllow).
 func builtinNotFound(c *Context) error {
+	c.dropContentFields()
 	return c.Blob(404, "text/plain", []byte("404 Not Found"))
 }
 
 func builtinMethodNotAllowed(c *Context) error {
+	c.dropContentFields()
 	return c.Blob(405, "text/plain", []byte("405 Method Not Allowed"))
 }
 
@@ -203,7 +205,12 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		c.index = -1
 		// Error AND abort: error wins — handleError still runs, then we
 		// flush any buffered body.
-		if err := c.Next(); err != nil {
+		// Marked for the middleware that must know it is under Server.Pre. A
+		// panic clears the mark in recoverAndRelease.
+		c.preRouting = true
+		err := c.Next()
+		c.preRouting = false
+		if err != nil {
 			a.handleError(c, s, err)
 			if c.buffered && !c.written {
 				c.bufferDepth = 1
@@ -490,6 +497,10 @@ func emptyAnswerHeaders(c *Context, head bool) [][2]string {
 	if !declared {
 		hdrs = append(hdrs, [2]string{"content-length", "0"})
 	}
+	if len(c.respHeaders) > 0 {
+		// A handler header keeps its name beside the length (celeris#1811).
+		hdrs = bodylessHeaders(hdrs, head)
+	}
 	return hdrs
 }
 
@@ -660,6 +671,7 @@ const adaptiveSettleTTL = 5 * time.Second
 //go:noinline
 func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 	if r := recover(); r != nil {
+		c.preRouting = false
 		a.handlePanic(c, s, r)
 	}
 	if c.detached {
@@ -750,8 +762,7 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 	// goes out (celeris#835). A detached request's response is its taker's
 	// (celeris#852).
 	if !c.detached && (!c.written || c.reclaimUnusedStreamWriter()) && s.ResponseWriter != nil {
-		hdrs := make([][2]string, 0, len(c.respHeaders)+2)
-		hdrs = append(hdrs, c.respHeaders...)
+		hdrs := ownAnswerHeaders(c, 2)
 		hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
 		hdrs = append(hdrs, [2]string{"cache-control", "no-store"})
 		_ = s.ResponseWriter.WriteResponse(s, 500, hdrs, []byte("Internal Server Error"))
@@ -820,8 +831,7 @@ func (a *routerAdapter) handleUnmatched(c *Context, s *stream.Stream) {
 		if !c.written && !c.detached && s.ResponseWriter != nil {
 			// Nothing answered: a middleware aborted without writing, or
 			// the custom handler wrote nothing.
-			hdrs := make([][2]string, 0, len(c.respHeaders)+2)
-			hdrs = append(hdrs, c.respHeaders...)
+			hdrs := ownAnswerHeaders(c, 2)
 			hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
 			if !slices.ContainsFunc(c.respHeaders, func(h [2]string) bool { return h[0] == "allow" }) {
 				hdrs = append(hdrs, [2]string{"allow", allowVal})
@@ -840,8 +850,7 @@ func (a *routerAdapter) handleUnmatched(c *Context, s *stream.Stream) {
 		if !c.written && !c.detached && s.ResponseWriter != nil {
 			// Nothing answered: a middleware aborted without writing, or
 			// the custom handler wrote nothing.
-			hdrs := make([][2]string, 0, len(c.respHeaders)+1)
-			hdrs = append(hdrs, c.respHeaders...)
+			hdrs := ownAnswerHeaders(c, 1)
 			hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
 			_ = s.ResponseWriter.WriteResponse(s, 404, hdrs, []byte("404 Not Found"))
 			c.written = true
@@ -947,11 +956,11 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 }
 
 // writeErrorResponse answers err as the default error handling does: the
-// headers the handler set before returning it, text/plain, no-store, and the
-// status and body of errorAnswer. ToHandler uses it too.
+// headers the handler set before returning it (ownAnswerHeaders: all but
+// content-type and content-length), text/plain, no-store, and the status and
+// body of errorAnswer. ToHandler uses it too.
 func writeErrorResponse(c *Context, s *stream.Stream, err error) {
-	hdrs := make([][2]string, 0, len(c.respHeaders)+2)
-	hdrs = append(hdrs, c.respHeaders...)
+	hdrs := ownAnswerHeaders(c, 2)
 	hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
 	hdrs = append(hdrs, [2]string{"cache-control", "no-store"})
 	code, msg := errorAnswer(err)
@@ -979,8 +988,7 @@ func (c *Context) detachFailed(code int, msg string) {
 // answer: writeErrorResponse's, from the response headers set before Detach.
 func (c *Context) detachedErrorHeaders() [][2]string {
 	set := c.headHeaders()
-	hdrs := make([][2]string, 0, len(set)+2)
-	hdrs = append(hdrs, set...)
+	hdrs := appendOwnAnswerHeaders(make([][2]string, 0, len(set)+2), set)
 	hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
 	return append(hdrs, [2]string{"cache-control", "no-store"})
 }
@@ -1003,6 +1011,28 @@ func (c *Context) answerFailureAtReturn(s *stream.Stream, f *detachFailure) {
 		return
 	}
 	f.sent = sent
+}
+
+// ownAnswerHeaders is the headers set on c, for an answer celeris writes
+// itself (an error, a panic, the 404 or 405 nothing else answered), with room
+// for extra more. A content-type and a content-length among them are left out:
+// they described the response the handler meant to send, not this one, and a
+// length longer than this body is a response that never completes
+// (celeris#1811).
+func ownAnswerHeaders(c *Context, extra int) [][2]string {
+	return appendOwnAnswerHeaders(make([][2]string, 0, len(c.respHeaders)+extra), c.respHeaders)
+}
+
+// appendOwnAnswerHeaders appends set to hdrs without its content-type and
+// content-length (see ownAnswerHeaders).
+func appendOwnAnswerHeaders(hdrs, set [][2]string) [][2]string {
+	for _, h := range set {
+		if strings.EqualFold(h[0], "content-type") || strings.EqualFold(h[0], "content-length") {
+			continue
+		}
+		hdrs = append(hdrs, h)
+	}
+	return hdrs
 }
 
 // errorAnswer is the status and body the default error handling gives an error

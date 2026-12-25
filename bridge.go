@@ -58,6 +58,7 @@ func Adapt(h http.Handler) HandlerFunc {
 
 		req, err := buildHTTPRequest(c)
 		if err != nil {
+			c.dropContentFields()
 			return c.AbortWithStatus(http.StatusInternalServerError)
 		}
 

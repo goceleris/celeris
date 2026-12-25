@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/protocol/h2/frame"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 
@@ -314,8 +315,12 @@ func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if !a.keepAlive {
 		return true
 	}
+	// A status below 100 goes out as 500 (wireStatus): it is final too. Nested,
+	// so that a final status still costs the one compare.
 	if status < 200 {
-		return false
+		if wireStatus(status) == status {
+			return false
+		}
 	}
 	if sd := a.shutdown; (sd != nil && sd.Load()) || (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
 		a.keepAlive = false
@@ -375,7 +380,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	// across requests on the same keep-alive connection.
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 
@@ -463,12 +468,22 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 		buf = append(buf, crlf...)
 	} else {
 		// General path: merged loop checks for content-length while appending.
-		hasContentLength := false
+		// At a second content-length or content-type (the handler set one next
+		// to the writer's) the response is written over from a list with one of
+		// each (celeris#1811). Nothing of it has left buf by then.
+		hasContentLength, hasContentType := false, false
 		for _, h := range headers {
 			if h[0] == "content-length" {
+				if hasContentLength {
+					return a.WriteResponse(nil, status, stream.OneOfEach(headers, a.isHEAD), body)
+				}
 				hasContentLength = true
 			}
 			if h[0] == "content-type" {
+				if hasContentType {
+					return a.WriteResponse(nil, status, stream.OneOfEach(headers, a.isHEAD), body)
+				}
+				hasContentType = true
 				switch h[1] {
 				case "application/json":
 					buf = append(buf, ctJSON...)
@@ -537,14 +552,14 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 
 // appendFileResponseHead builds the H1 response header block for a
 // sendfile body: status line + date, the caller's headers (with cached
-// content-type lines reused), an injected content-length of bodyLen
-// unless the caller already supplied one, the connection-close line when
+// content-type lines reused), a content-length of bodyLen (one among the
+// caller's headers is not sent), the connection-close line when
 // not keep-alive, and the terminating blank CRLF. It mirrors the general
 // (non-fast) path of WriteResponse so a sendfile response is byte-for-byte
 // equivalent to the buffered response that would otherwise be emitted.
 func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, headers [][2]string, bodyLen int64) []byte {
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	if status == 200 {
@@ -553,42 +568,55 @@ func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, heade
 		buf = appendStatusLine(buf, status)
 		buf = appendCachedDate(buf)
 	}
-	hasContentLength := false
-	for _, h := range headers {
-		if h[0] == "content-length" {
-			hasContentLength = true
-		}
-		if h[0] == "content-type" {
-			switch h[1] {
-			case "application/json":
-				buf = append(buf, ctJSON...)
-				continue
-			case "text/plain":
-				buf = append(buf, ctPlain...)
-				continue
-			case "text/html; charset=utf-8":
-				buf = append(buf, ctHTML...)
-				continue
-			case "application/xml":
-				buf = append(buf, ctXML...)
-				continue
-			case "application/octet-stream":
-				buf = append(buf, ctOctet...)
+	// The body's length is known here, so a content-length among the headers
+	// is not sent. A second content-type starts the header lines again, once,
+	// from a list with one (celeris#1811), as in WriteResponse.
+	start := len(buf)
+	for {
+		hasContentType, twice := false, false
+		for _, h := range headers {
+			if h[0] == "content-length" {
 				continue
 			}
+			if h[0] == "content-type" {
+				if hasContentType {
+					twice = true
+					break
+				}
+				hasContentType = true
+				switch h[1] {
+				case "application/json":
+					buf = append(buf, ctJSON...)
+					continue
+				case "text/plain":
+					buf = append(buf, ctPlain...)
+					continue
+				case "text/html; charset=utf-8":
+					buf = append(buf, ctHTML...)
+					continue
+				case "application/xml":
+					buf = append(buf, ctXML...)
+					continue
+				case "application/octet-stream":
+					buf = append(buf, ctOctet...)
+					continue
+				}
+			}
+			// Headers reach this path pre-validated CRLF-free (same invariant
+			// as WriteResponse — Context.Set* sanitize at set time).
+			buf = append(buf, h[0]...)
+			buf = append(buf, ": "...)
+			buf = append(buf, h[1]...)
+			buf = append(buf, crlf...)
 		}
-		// Headers reach this path pre-validated CRLF-free (same invariant
-		// as WriteResponse — Context.Set* sanitize at set time).
-		buf = append(buf, h[0]...)
-		buf = append(buf, ": "...)
-		buf = append(buf, h[1]...)
-		buf = append(buf, crlf...)
+		if !twice {
+			break
+		}
+		buf, headers = buf[:start], stream.OneOfEach(headers, a.isHEAD)
 	}
-	if !hasContentLength {
-		buf = append(buf, clPrefix...)
-		buf = strconv.AppendInt(buf, bodyLen, 10)
-		buf = append(buf, crlf...)
-	}
+	buf = append(buf, clPrefix...)
+	buf = strconv.AppendInt(buf, bodyLen, 10)
+	buf = append(buf, crlf...)
 	if closing {
 		buf = append(buf, "connection: close\r\n"...)
 	}
@@ -707,6 +735,41 @@ func (a *h2InlineResponseAdapter) peerMaxFrame() uint32 {
 	return a.maxFrameSize
 }
 
+// oneFraming returns headers with one content-type and one content-length
+// (celeris#1811), for a list of more than two fields. Context.Blob's list
+// begins with its own two, lower case: only the fields after them can name
+// either again. Any other list is looked at whole. Not inlined: a response
+// without a handler header does not reach it.
+//
+//go:noinline
+func oneFraming(headers [][2]string, head bool) [][2]string {
+	if headers[0][0] == "content-type" && headers[1][0] == "content-length" {
+		for _, h := range headers[2:] {
+			if framingName(h[0]) {
+				return stream.OneOfEach(headers, head)
+			}
+		}
+		return headers
+	}
+	if stream.NamesTwice(headers) {
+		return stream.OneOfEach(headers, head)
+	}
+	return headers
+}
+
+// framingName reports whether name is content-type or content-length in any
+// case. The first letter is looked at before EqualFold, which x-request-id,
+// as long as content-type, would otherwise pay for.
+func framingName(name string) bool {
+	switch len(name) {
+	case len("content-type"):
+		return name == "content-type" || name[0]|0x20 == 'c' && strings.EqualFold(name, "content-type")
+	case len("content-length"):
+		return name == "content-length" || name[0]|0x20 == 'c' && strings.EqualFold(name, "content-length")
+	}
+	return false
+}
+
 func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, headers [][2]string, body []byte) error {
 	if len(body) > 0 && s.IsHEAD {
 		body = nil
@@ -741,6 +804,11 @@ func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, he
 		// Slow path: construct the response-header slice (status pseudo-
 		// header prepended) only when the standard encoder is actually
 		// needed.
+		// A framing field of the handler's beside the writer's goes out once
+		// (celeris#1811). A response without one has two fields here at most.
+		if len(headers) > 2 {
+			headers = oneFraming(headers, s.IsHEAD)
+		}
 		var hdrBuf [16][2]string
 		responseHeaders := hdrBuf[:0:16]
 		if len(headers)+1 > 16 {
@@ -827,6 +895,7 @@ func (a *h2InlineResponseAdapter) Close(s *stream.Stream) error {
 }
 
 func (a *h2InlineResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status int, headers [][2]string) error {
+	status = wireStatus(status)
 	return a.queue.WriteHeaderUse(s, gen, status, headers)
 }
 
@@ -1035,6 +1104,11 @@ func (a *h2ResponseAdapter) WriteResponse(s *stream.Stream, status int, headers 
 	enc := getH2StreamEncoder()
 
 	// Stack-allocated header buffer for common case (≤7 response headers).
+	// A framing field of the handler's beside the writer's goes out once
+	// (celeris#1811). A response without one has two fields here at most.
+	if len(headers) > 2 {
+		headers = oneFraming(headers, s.IsHEAD)
+	}
 	var hdrBuf [16][2]string
 	responseHeaders := hdrBuf[:0:16]
 	if len(headers)+1 > 16 {
@@ -1398,6 +1472,7 @@ func appendStatusLine(buf []byte, status int) []byte {
 	case 503:
 		return append(buf, statusLine503...)
 	default:
+		status = wireStatus(status)
 		buf = append(buf, "HTTP/1.1 "...)
 		buf = strconv.AppendInt(buf, int64(status), 10)
 		buf = append(buf, ' ')
@@ -1435,9 +1510,13 @@ func statusCodeString(code int) string {
 	case 503:
 		return "503"
 	default:
-		return strconv.Itoa(code)
+		return strconv.Itoa(wireStatus(code))
 	}
 }
+
+// wireStatus keeps the status on the wire three digits: a status outside 100
+// to 999 (a 0, say) goes out as 500.
+func wireStatus(status int) int { return ctxkit.WireStatus(status) }
 
 // statusText is the reason phrase of a status line: net/http's
 // http.StatusText for every code it names, so the native engines answer with
@@ -1474,6 +1553,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		return nil
 	}
 	a.werr = nil
+	status = wireStatus(status)
 	noContent := status < 200 || status == 204 || status == 304
 	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
 		if !noContent && declaredLength(headers) >= 0 {
@@ -1487,7 +1567,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	buf = appendStatusLine(buf, status)
@@ -1535,6 +1615,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		return nil
 	}
 	a.werr = nil
+	status = wireStatus(status)
 	noContent := status < 200 || status == 204 || status == 304
 	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
 		if !noContent && declaredLength(headers) >= 0 {
@@ -1548,7 +1629,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	buf = appendStatusLine(buf, status)
@@ -2404,6 +2485,7 @@ func upperWord32(w uint32) bool {
 // nothing and marking nothing on the stream, once gen is no longer the
 // stream's use (celeris#904).
 func (a *h2ResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status int, headers [][2]string) error {
+	status = wireStatus(status)
 	if err := s.UseLock(gen); err != nil {
 		return err
 	}

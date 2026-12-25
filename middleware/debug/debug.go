@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/middleware/internal/errheader"
 	"github.com/goceleris/celeris/observe"
 )
 
@@ -127,62 +128,62 @@ func New(config ...Config) celeris.HandlerFunc {
 
 		if path == prefix || path == prefixSlash {
 			if cfg.AuthFunc != nil && !cfg.AuthFunc(c) {
-				return c.NoContent(403)
+				return refuse(c, 403)
 			}
 			method := c.Method()
 			if method != "GET" && method != "HEAD" {
-				return c.NoContent(405)
+				return refuse(c, 405)
 			}
 			return c.JSON(200, available)
 		}
 
 		if cfg.AuthFunc != nil && !cfg.AuthFunc(c) {
-			return c.NoContent(403)
+			return refuse(c, 403)
 		}
 
 		method := c.Method()
 		if method != "GET" && method != "HEAD" {
-			return c.NoContent(405)
+			return refuse(c, 405)
 		}
 
 		switch path {
 		case statusPath:
 			if !isEndpointEnabled(endpoints, "status") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleStatus(c, startTime)
 		case metricsPath:
 			if !isEndpointEnabled(endpoints, "metrics") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleMetrics(c, cfg.Collector)
 		case configPath:
 			if !isEndpointEnabled(endpoints, "config") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleConfig(c)
 		case routesPath:
 			if !isEndpointEnabled(endpoints, "routes") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleRoutes(c, cfg.Server)
 		case memoryPath:
 			if !isEndpointEnabled(endpoints, "memory") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleMemory(c, msCache)
 		case buildPath:
 			if !isEndpointEnabled(endpoints, "build") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleBuild(c)
 		case runtimePath:
 			if !isEndpointEnabled(endpoints, "runtime") {
-				return c.NoContent(404)
+				return refuse(c, 404)
 			}
 			return handleRuntime(c)
 		default:
-			return c.NoContent(404)
+			return refuse(c, 404)
 		}
 	}
 }
@@ -196,7 +197,7 @@ func handleStatus(c *celeris.Context, startTime time.Time) error {
 
 func handleMetrics(c *celeris.Context, collector *observe.Collector) error {
 	if collector == nil {
-		return c.NoContent(501)
+		return refuse(c, 501)
 	}
 	return c.JSON(200, collector.Snapshot())
 }
@@ -297,4 +298,10 @@ var cachedBuild = func() buildResponse {
 
 func handleBuild(c *celeris.Context) error {
 	return c.JSON(200, cachedBuild)
+}
+
+// refuse answers a request no endpoint serves, with status and no body.
+func refuse(c *celeris.Context, status int) error {
+	errheader.Drop(c)
+	return c.NoContent(status)
 }

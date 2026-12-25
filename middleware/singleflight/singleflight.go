@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/middleware/internal/handoff"
 )
 
@@ -24,17 +25,21 @@ type call struct {
 	// waiter that will ever read from this entry. A zero count lets
 	// the leader skip body/header deep-copies — the work only matters
 	// if someone else is going to read it back.
-	waiters  atomic.Int32
-	status   int
-	headers  [][2]string
-	body     []byte
-	ct       string
-	err      error
-	panicVal any
-	// rerun is set when the leader's handler failed because the leader's own
-	// request context ended (its client went away, its deadline passed): that
-	// error is not the waiters', and each waiter runs its own handler
-	// instead of taking the leader's response (celeris#888 item 26).
+	waiters atomic.Int32
+	status  int
+	// unwritten is set when the leader's chain wrote nothing. It is not read
+	// from status: a handler can write status 0.
+	unwritten bool
+	headers   [][2]string
+	body      []byte
+	ct        string
+	err       error
+	panicVal  any
+	// rerun is set when the waiters have nothing to copy and each runs its own
+	// handler: the leader's own request context ended and its handler said so
+	// (that error is not the waiters', celeris#888 item 26), its response was
+	// written past the capture or its connection taken over, or, before
+	// routing, there is no response yet.
 	rerun bool
 	// vary holds, for each request header the leader's response names in
 	// Vary, the header and the leader's value for it (a copy); varyAll is
@@ -65,6 +70,7 @@ var testHookWaiterJoined func()
 func acquireCall() *call {
 	c := callPool.Get().(*call)
 	c.status = 0
+	c.unwritten = false
 	c.headers = c.headers[:0]
 	c.body = c.body[:0]
 	c.ct = ""
@@ -164,9 +170,8 @@ func New(config ...Config) celeris.HandlerFunc {
 				panic(entry.panicVal)
 			}
 
-			// The leader's own context ended and its handler said so: that
-			// error is the leader's client's, and this request's client may
-			// be there still. Run this request's own handler.
+			// There is nothing of the leader's to copy (see call.rerun): run
+			// this request's own handler.
 			if entry.rerun {
 				return c.Next()
 			}
@@ -182,6 +187,13 @@ func New(config ...Config) celeris.HandlerFunc {
 			c.Abort()
 			c.SetResponseHeaders(entry.headers)
 			c.AddHeader("x-singleflight", "HIT")
+			// A leader that wrote nothing has no response to copy: what
+			// answered it is the error handler, or the server's empty 200. This
+			// request is answered the same way, by writing nothing here.
+			// (A leader that answered some other way has set rerun.)
+			if entry.unwritten {
+				return entry.err
+			}
 			// A NoContent response has no type and no body; a body with no type
 			// (c.Blob(code, "", data)) is a Blob and keeps its body
 			// (celeris#1155).
@@ -231,10 +243,30 @@ func New(config ...Config) celeris.HandlerFunc {
 			}
 		}
 
+		// What the chain left behind decides what a waiter can have: the
+		// buffered response, or nothing having been written. Whatever was
+		// flushed, streamed or taken over is the leader's alone, a panic
+		// after it included.
+		outcome := ctxkit.Unwritten
+		if numWaiters > 0 && !entry.rerun {
+			switch outcome = ctxkit.ResponseOutcome(c); outcome {
+			case ctxkit.Held:
+			case ctxkit.Unwritten:
+				// As pre-routing middleware this returns before the route's
+				// handler has run: there is no response yet.
+				if handlerErr == nil && panicVal == nil && ctxkit.PreRouting(c) {
+					entry.rerun = true
+				}
+			case ctxkit.Sent, ctxkit.Gone, ctxkit.Taken:
+				entry.rerun = true
+			}
+		}
+
 		if numWaiters > 0 && !entry.rerun {
 			// Capture response state (deep copy) only when a waiter will
 			// consume it.
 			entry.status = c.ResponseStatus()
+			entry.unwritten = outcome == ctxkit.Unwritten
 			body := c.ResponseBody()
 			if len(body) > 0 {
 				entry.body = append([]byte(nil), body...)
