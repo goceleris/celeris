@@ -1092,18 +1092,11 @@ type Worker struct {
 	handOver deferlinger.HandOver
 	gate     *engine.CloseGate
 
-	// The wait for detached requests (detachedWait, celeris#1801):
-	// detachWaiting while it holds the send drain, detachGated once its first
-	// turn has been done, detachRestamped once shutdownDrainStart has been
-	// restamped, and detachWaitNext (drainclock.Now) before which the conns are
-	// not looked at again. Worker thread. Declared last, cold, so that no other
-	// field moves.
-	detachWaiting   bool
-	detachGated     bool
-	detachRestamped bool
-	detachWaitNext  int64
-	// detachStopNext paces stopDetachedProducers while detachWaiting.
-	detachStopNext int64
+	// detach is the state of the wait for detached requests (detachedWait,
+	// celeris#1801), nil until a shutdown first waits for one. A pointer, so
+	// that Worker stays in its size class (TestWorkerFieldOffsetsAreMains).
+	// Worker thread. Declared last, cold, so that no other field moves.
+	detach *detachState
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -8958,7 +8951,7 @@ func (w *Worker) drainEnd(start, floor int64) (end int64, bounded bool) {
 	ext := drainclock.At(d)
 	// Not while a detached request is waited for: that wait is bounded by the
 	// budget alone (celeris#1801).
-	if wt := int64(w.cfg.WriteTimeout); wt > 0 && !w.detachWaiting && (!hasDeadline || start+wt < ext) {
+	if wt := int64(w.cfg.WriteTimeout); wt > 0 && !w.waitingDetached() && (!hasDeadline || start+wt < ext) {
 		ext, hasDeadline = start+wt, true
 	}
 	if !hasDeadline {
@@ -9117,12 +9110,12 @@ func (w *Worker) stopDetachedProducers() {
 	// While detached requests are waited for, the drain asks on every pass of a
 	// loop that serves their writes: the walk over every conn is paced
 	// (celeris#1801).
-	if w.detachWaiting {
+	if w.waitingDetached() {
 		now := drainclock.Now()
-		if now < w.detachStopNext {
+		if now < w.detach.stopNext {
 			return
 		}
-		w.detachStopNext = now + int64(h2PoolDrainPoll)
+		w.detach.stopNext = now + int64(h2PoolDrainPoll)
 	}
 	for _, fd := range w.liveConns {
 		cs := w.conns[fd]

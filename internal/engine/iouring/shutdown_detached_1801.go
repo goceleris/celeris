@@ -24,6 +24,20 @@ import (
 // the response done has just queued. None of this runs until the loop's context
 // is cancelled, but for one test in gateReadsOn past the gate.
 
+// detachState is a worker's wait for detached requests, made at its first turn.
+type detachState struct {
+	// waiting while the wait holds the send drain.
+	waiting bool
+	// restamped once shutdownDrainStart has been restamped.
+	restamped bool
+	// waitNext (drainclock.Now) is when the conns are looked at again, and
+	// stopNext when stopDetachedProducers next walks them while waiting.
+	waitNext, stopNext int64
+}
+
+// waitingDetached reports whether a detached request holds the send drain.
+func (w *Worker) waitingDetached() bool { return w.detach != nil && w.detach.waiting }
+
 // waitedDetached reports whether cs holds a detached request that a shutdown
 // with a budget waits for (conn.H1State.ShutdownWaits), and is not closing or
 // closed. The state is read under detachMu, with TryLock: a dispatch goroutine
@@ -75,11 +89,14 @@ func (w *Worker) waitsFor(cs *connState) bool {
 // done it is not, and the drain's end, past already, stops the worker as
 // before. Worker thread.
 func (w *Worker) detachedWait(now int64) bool {
+	d := w.detach
 	if !w.budgetLive() {
-		w.detachWaiting = false
+		if d != nil {
+			d.waiting = false
+		}
 		return false
 	}
-	if w.detachWaiting && now < w.detachWaitNext {
+	if w.waitingDetached() && now < d.waitNext {
 		return true
 	}
 	waited := false
@@ -90,21 +107,25 @@ func (w *Worker) detachedWait(now int64) bool {
 		}
 	}
 	if !waited {
-		if w.detachWaiting {
-			w.detachWaiting = false
-			if !w.detachRestamped {
-				w.detachRestamped = true
+		if w.waitingDetached() {
+			d.waiting = false
+			if !d.restamped {
+				d.restamped = true
 				w.shutdownDrainStart = now
 			}
 		}
 		return false
 	}
-	w.detachWaiting = true
-	w.detachWaitNext = now + int64(h2PoolDrainPoll)
-	if w.detachGated {
+	first := d == nil
+	if first {
+		d = &detachState{}
+		w.detach = d
+	}
+	d.waiting = true
+	d.waitNext = now + int64(h2PoolDrainPoll)
+	if !first {
 		return true
 	}
-	w.detachGated = true
 	// The listener closes first, with the refusal still down: what stopAccepting
 	// accepts (the queue it drains) is read on and answered (celeris#1589).
 	open := w.listenFD >= 0

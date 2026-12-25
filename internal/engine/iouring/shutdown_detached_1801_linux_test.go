@@ -238,12 +238,12 @@ func TestShutdownWaitTurnCost1801(t *testing.T) {
 			t.Fatal("not waiting")
 		}
 		// The caller's paced gate.
-		w.detachStopNext = 0
+		w.detach.stopNext = 0
 		w.stopDetachedProducers()
 		w.closeIdleH1()
 	}
 	look := time.Since(began) / turns
-	w.detachWaitNext = 1 << 62
+	w.detach.waitNext = 1 << 62
 	began = time.Now()
 	for range turns {
 		if !w.detachedWait(1) {
@@ -266,7 +266,7 @@ func waitWorker1801(t *testing.T) *Worker {
 	budget := new(atomic.Pointer[context.Context])
 	budget.Store(&ctx)
 	return &Worker{drainBudget: budget, conns: make([]*connState, 2048), listenFD: -1,
-		detachGated: true, gateSwept: true, refuseRecv: true}
+		detach: &detachState{}, gateSwept: true, refuseRecv: true}
 }
 
 // TestShutdownDrainIsRestampedOnce1801: the drain's clock is restamped when the
