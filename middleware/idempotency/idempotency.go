@@ -21,11 +21,13 @@ package idempotency
 import (
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/middleware/store"
 )
 
@@ -112,7 +114,7 @@ func New(config ...Config) celeris.HandlerFunc {
 				rep, derr := store.DecodeResponse(payload)
 				if derr == nil {
 					c.Abort()
-					return replay(c, rep)
+					return replay(c, rep, onConflict)
 				}
 				// Corrupt entry — best-effort cleanup and fall through
 				// so the handler runs.
@@ -149,7 +151,7 @@ func New(config ...Config) celeris.HandlerFunc {
 				rep, derr := store.DecodeResponse(payload)
 				if derr == nil {
 					c.Abort()
-					return replay(c, rep)
+					return replay(c, rep, onConflict)
 				}
 			}
 			return onConflict(c)
@@ -169,7 +171,12 @@ func New(config ...Config) celeris.HandlerFunc {
 		}()
 		chainErr := c.Next()
 		ran = true
-		status := c.ResponseStatus()
+		// The stored status is the one the client gets, and 0, which no
+		// response goes out with, marks a handler that wrote nothing.
+		status := 0
+		if ctxkit.BufferedResponse(c) {
+			status = ctxkit.WireStatus(c.ResponseStatus())
+		}
 		body := c.ResponseBody()
 		if len(body) > cfg.MaxBodyBytes {
 			// Body too large to replay — release lock and pass through
@@ -272,30 +279,45 @@ func storedHeaders(hs [][2]string, ct string, hasBody bool) [][2]string {
 // type and no body is a response that had neither (a NoContent, a 204): it is
 // replayed as a NoContent, not as an empty application/octet-stream Blob
 // (celeris#1280).
-func replay(c *celeris.Context, rep store.EncodedResponse) error {
+func replay(c *celeris.Context, rep store.EncodedResponse, onConflict celeris.HandlerFunc) error {
+	// Status 0 with no body is a handler that wrote nothing. With a body it is
+	// an entry an earlier version stored for a response that was written.
+	unwritten := rep.Status == 0 && len(rep.Body) == 0
+	// As pre-routing middleware this never holds the route handler's response,
+	// and writing nothing would leave the client with no response at all. The
+	// key has been used and there is nothing to replay: a conflict.
+	if unwritten && ctxkit.PreRouting(c) {
+		return onConflict(c)
+	}
 	ct, typed := "", false
-	for _, h := range rep.Headers {
+	for i, h := range rep.Headers {
 		// Keys stored via c.SetHeader were already lowercased at capture
 		// time (see cache.go's same optimization); skip EqualFold.
 		if h[0] == "content-type" {
 			ct, typed = h[1], true
 			continue
 		}
-		c.SetHeader(h[0], h[1])
+		// A header the response carried more than once is replayed as often.
+		if slices.ContainsFunc(rep.Headers[:i], func(p [2]string) bool { return p[0] == h[0] }) {
+			c.AddHeader(h[0], h[1])
+		} else {
+			c.SetHeader(h[0], h[1])
+		}
 	}
 	if !typed && len(rep.Body) > 0 {
 		ct = "application/octet-stream"
 	}
-	// Status 0 is a handler that wrote nothing: the replay writes nothing
-	// too, and the server answers it as it answered the first request.
-	if rep.Status == 0 {
+	// The replay of a handler that wrote nothing writes nothing too, and the
+	// server answers it as it answered the first request.
+	if unwritten {
 		if typed {
 			c.SetHeader("content-type", ct)
 		}
 		return nil
 	}
+	status := ctxkit.WireStatus(rep.Status)
 	if ct == "" && len(rep.Body) == 0 {
-		return c.NoContent(rep.Status)
+		return c.NoContent(status)
 	}
-	return c.Blob(rep.Status, ct, rep.Body)
+	return c.Blob(status, ct, rep.Body)
 }

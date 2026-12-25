@@ -24,6 +24,12 @@ func init() {
 	ctxkit.ReleaseContext = func(c any) {
 		releaseContext(c.(*Context))
 	}
+	ctxkit.BufferedResponse = func(c any) bool {
+		return c.(*Context).buffered
+	}
+	ctxkit.PreRouting = func(c any) bool {
+		return c.(*Context).preRouting
+	}
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
 	}
@@ -202,7 +208,10 @@ type Context struct {
 	multipartForm *multipart.Form
 	maxFormSize   int64
 
-	captureBody    bool
+	captureBody bool
+	// preRouting is set while the Server.Pre chain runs (runPreRouting). It
+	// sits in the padding after captureBody.
+	preRouting     bool
 	capturedBody   []byte
 	capturedStatus int
 	capturedType   string

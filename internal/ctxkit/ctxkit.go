@@ -18,6 +18,19 @@ func WireStatus(status int) int {
 	return status
 }
 
+// BufferedResponse is registered by the celeris package at init time: it
+// reports whether c, a *celeris.Context, holds a buffered response that has not
+// been written. It is the mark that a response method ran under BufferResponse,
+// whatever status it was given: a handler that wrote nothing leaves it false
+// (singleflight, idempotency, cache).
+var BufferedResponse func(c any) bool
+
+// PreRouting is registered by the celeris package at init time: it reports
+// whether c, a *celeris.Context, is running the Server.Pre chain. The route's
+// handler runs after that chain has returned, so a middleware in it cannot see
+// the response.
+var PreRouting func(c any) bool
+
 // ReleaseContext is registered by the celeris package at init time.
 // internal/conn/h1.go uses it to release cached contexts on connection close.
 var ReleaseContext func(c any)

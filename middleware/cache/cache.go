@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/safefmt"
 	"github.com/goceleris/celeris/middleware/internal/sf"
 	"github.com/goceleris/celeris/middleware/store"
@@ -212,6 +214,11 @@ func New(config ...Config) celeris.HandlerFunc {
 		// Attempt hit.
 		if raw, err := cfg.Store.Get(ctx, key); err == nil {
 			if rep, derr := store.DecodeResponse(raw); derr == nil {
+				// An entry with nothing to write, as pre-routing middleware,
+				// would leave the client with no response: the request goes on.
+				if rep.Status == 0 && len(rep.Body) == 0 && ctxkit.PreRouting(c) {
+					return c.Next()
+				}
 				// Skip remaining handlers; cached response is authoritative.
 				c.Abort()
 				return replay(c, cfg, rep)
@@ -351,6 +358,12 @@ func capture(c *celeris.Context, cfg Config, include, exclude map[string]struct{
 
 	cacheBytes := dst
 	effectiveTTL := cfg.TTL
+	written := ctxkit.BufferedResponse(c)
+	// As pre-routing middleware this returns before the route's handler has
+	// run: with nothing buffered there is no response yet to store.
+	if !written && ctxkit.PreRouting(c) {
+		return nil, effectiveTTL, chainErr
+	}
 	if chainErr == nil && !answersRange(status) && cfg.StatusFilter(status) && len(body) <= cfg.MaxBodyBytes {
 		cacheable := true
 		if !cfg.IgnoreCacheControl {
@@ -374,7 +387,13 @@ func capture(c *celeris.Context, cfg Config, include, exclude map[string]struct{
 		}
 		if cacheable {
 			filtered := filterHeaders(respHeaders, include, exclude, c.ResponseContentType(), len(body) > 0)
-			enc := store.EncodedResponse{Status: status, Headers: filtered, Body: body}
+			// The stored status is the one the client gets, and 0, which no
+			// response goes out with, marks a handler that wrote nothing.
+			stored := 0
+			if written {
+				stored = ctxkit.WireStatus(status)
+			}
+			enc := store.EncodedResponse{Status: stored, Headers: filtered, Body: body}
 			cacheBytes = enc.AppendTo(cacheBytes[:0])
 		} else {
 			cacheBytes = nil
@@ -419,7 +438,7 @@ func replay(c *celeris.Context, cfg Config, rep store.EncodedResponse) error {
 	// ExcludeHeaders names content-type) replays as application/octet-stream,
 	// and one with neither a type nor a body is a NoContent (celeris#1156).
 	ct, typed := "", false
-	for _, h := range rep.Headers {
+	for i, h := range rep.Headers {
 		// Stored headers come from c.ResponseHeaders() which is already
 		// lowercased by celeris.Context.SetHeader (HTTP/2 RFC 7540 §8.1.2),
 		// so a plain string compare is correct and ~10x faster than
@@ -428,7 +447,12 @@ func replay(c *celeris.Context, cfg Config, rep store.EncodedResponse) error {
 			ct, typed = h[1], true
 			continue
 		}
-		c.SetHeader(h[0], h[1])
+		// A header the response carried more than once is replayed as often.
+		if slices.ContainsFunc(rep.Headers[:i], func(p [2]string) bool { return p[0] == h[0] }) {
+			c.AddHeader(h[0], h[1])
+		} else {
+			c.SetHeader(h[0], h[1])
+		}
 	}
 	// A body stored with no content-type entry at all comes from an entry
 	// written before celeris#1156 (or ExcludeHeaders names content-type):
@@ -439,18 +463,20 @@ func replay(c *celeris.Context, cfg Config, rep store.EncodedResponse) error {
 	if cfg.HeaderName != "" {
 		c.SetHeader(cfg.HeaderName, "HIT")
 	}
-	// Status 0 is a handler that wrote nothing (stored only when
-	// StatusFilter accepts it): the replay writes nothing too.
-	if rep.Status == 0 {
+	// Status 0 with no body is a handler that wrote nothing (stored only when
+	// StatusFilter accepts 0): the replay writes nothing too. With a body it
+	// is an entry an earlier version stored for a response that was written.
+	if rep.Status == 0 && len(rep.Body) == 0 {
 		if typed {
 			c.SetHeader("content-type", ct)
 		}
 		return nil
 	}
+	status := ctxkit.WireStatus(rep.Status)
 	if ct == "" && len(rep.Body) == 0 {
-		return c.NoContent(rep.Status)
+		return c.NoContent(status)
 	}
-	return c.Blob(rep.Status, ct, rep.Body)
+	return c.Blob(status, ct, rep.Body)
 }
 
 // filterHeaders returns the headers to store: hs as include and exclude

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/middleware/internal/handoff"
 )
 
@@ -24,13 +25,16 @@ type call struct {
 	// waiter that will ever read from this entry. A zero count lets
 	// the leader skip body/header deep-copies — the work only matters
 	// if someone else is going to read it back.
-	waiters  atomic.Int32
-	status   int
-	headers  [][2]string
-	body     []byte
-	ct       string
-	err      error
-	panicVal any
+	waiters atomic.Int32
+	status  int
+	// unwritten is set when the leader's handler left no response to copy. It
+	// is not read from status: a handler can write status 0.
+	unwritten bool
+	headers   [][2]string
+	body      []byte
+	ct        string
+	err       error
+	panicVal  any
 	// rerun is set when the leader's handler failed because the leader's own
 	// request context ended (its client went away, its deadline passed): that
 	// error is not the waiters', and each waiter runs its own handler
@@ -65,6 +69,7 @@ var testHookWaiterJoined func()
 func acquireCall() *call {
 	c := callPool.Get().(*call)
 	c.status = 0
+	c.unwritten = false
 	c.headers = c.headers[:0]
 	c.body = c.body[:0]
 	c.ct = ""
@@ -185,7 +190,7 @@ func New(config ...Config) celeris.HandlerFunc {
 			// A leader that wrote nothing has no response to copy: what
 			// answered it is the error handler, or the server's empty 200. This
 			// request is answered the same way, by writing nothing here.
-			if entry.status == 0 {
+			if entry.unwritten {
 				return entry.err
 			}
 			// A NoContent response has no type and no body; a body with no type
@@ -237,10 +242,19 @@ func New(config ...Config) celeris.HandlerFunc {
 			}
 		}
 
+		// As pre-routing middleware this returns before the route's handler
+		// has run, so a leader with nothing buffered has no response yet: each
+		// waiter runs its own chain.
+		if numWaiters > 0 && handlerErr == nil && panicVal == nil &&
+			!ctxkit.BufferedResponse(c) && ctxkit.PreRouting(c) {
+			entry.rerun = true
+		}
+
 		if numWaiters > 0 && !entry.rerun {
 			// Capture response state (deep copy) only when a waiter will
 			// consume it.
 			entry.status = c.ResponseStatus()
+			entry.unwritten = !ctxkit.BufferedResponse(c)
 			body := c.ResponseBody()
 			if len(body) > 0 {
 				entry.body = append([]byte(nil), body...)
