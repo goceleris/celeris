@@ -238,7 +238,7 @@ api.GET("/products", productHandler)     // async (inherited)
 api.GET("/cached", cachedHandler).Sync() // opt back to sync
 ```
 
-A route whose handler is the one `sse.New` returned needs no `.Async()` for HTTP/2: its HTTP/2 streams run on the h2 worker pool, and the rest of the server is unchanged. A route that calls the SSE handler from a function of its own, or is marked `.Sync()`, is refused over HTTP/2 on the native engines.
+A route whose handler is the one `sse.New` returned needs no `.Async()` for HTTP/2: its HTTP/2 streams run on the h2 worker pool, and the rest of the server is unchanged. Over HTTP/2 on the native engines, an SSE handler that is wrapped in a function of your own or mounted with `Use` is refused unless its route is marked `.Async()`, and so is `sse.New`'s own handler on a route or group marked `.Sync()`.
 
 Precedence is **route > group > server default** (`Config.AsyncHandlers`). It works identically across io_uring, epoll, and adaptive — both sub-engines honor the per-route flag, and async promotions survive sub-engine swaps: a conn is promoted **once** via the `ErrAsyncDispatch` sentinel (sticky — subsequent requests skip the inline check entirely). h2 routes the choice **per stream** between inline-on-event-loop and the shared h2 worker pool. The `Async` / `Sync` distinction is a no-op on the std engine, where net/http already does goroutine-per-request.
 

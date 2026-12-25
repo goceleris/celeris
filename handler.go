@@ -1052,12 +1052,21 @@ func (a *routerAdapter) HasAsyncRoutes() bool {
 	return a.server.router.hasAsyncRoutes()
 }
 
-// h2Routes is the routerAdapter as the HTTP/2 processor asks it: the same
-// routes, and a stream route (sse.New, see noteStreamRoute) is async too.
+// h2Routes is the routerAdapter as the HTTP/2 processor asks it on a server
+// with a stream route (sse.New, see noteStreamRoute): the same routes, and a
+// stream route is async too.
 type h2Routes routerAdapter
 
-// H2RouteResolver implements stream.H2RouteResolverProvider.
-func (a *routerAdapter) H2RouteResolver() stream.AsyncRouteResolver { return (*h2Routes)(a) }
+// H2RouteResolver implements stream.H2RouteResolverProvider. A server with no
+// stream route gives the processor the adapter itself, so its HTTP/2 streams
+// cost what they would without stream routes. The processor asks as it is made,
+// once for a connection: the routes are all registered by then (before Start).
+func (a *routerAdapter) H2RouteResolver() stream.AsyncRouteResolver {
+	if len(a.server.router.streamRoutes) == 0 {
+		return a
+	}
+	return (*h2Routes)(a)
+}
 
 // RouteAsync reports whether an HTTP/2 stream for method+path runs on the h2
 // worker pool. The processor passes the path without its query string.
@@ -1065,11 +1074,8 @@ func (h *h2Routes) RouteAsync(method, path string) bool {
 	return h.server.router.h2RouteAsync(method, path)
 }
 
-// HasAsyncRoutes reports whether any HTTP/2 stream can.
-func (h *h2Routes) HasAsyncRoutes() bool {
-	rt := h.server.router
-	return rt.hasAsyncRoutes() || len(rt.streamRoutes) > 0
-}
+// HasAsyncRoutes is true: there is a stream route to resolve.
+func (h *h2Routes) HasAsyncRoutes() bool { return true }
 
 // AsyncRouteCount returns the number of routes registered with .Async() or .UsesDriver().
 // Engines expose this through Metrics().AsyncRoutes for diagnostics.

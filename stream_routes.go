@@ -63,9 +63,6 @@ func (r *router) h2RouteAsync(method, path string) bool {
 // A request whose path begins no stream route's pattern costs a string compare
 // for each distinct pattern start, and no route lookup.
 func (r *router) matchesStreamRoute(method, path string) bool {
-	if len(r.streamRoutes) == 0 {
-		return false
-	}
 	clean := cleanPath(path)
 	if !slices.ContainsFunc(r.streamPrefixes, func(p string) bool { return strings.HasPrefix(clean, p) }) {
 		return false

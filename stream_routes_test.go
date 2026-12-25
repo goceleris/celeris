@@ -131,13 +131,27 @@ func TestStreamRouteExplicitAsync1505(t *testing.T) {
 	}
 }
 
-// A server with no stream route answers the HTTP/2 processor as before, and one
-// with a stream route looks nothing up, and allocates nothing, for a request
-// whose path does not begin like the stream route's.
+// A server with no stream route gives the HTTP/2 processor the adapter itself,
+// whatever else it has, and one with a stream route looks nothing up, and
+// allocates nothing, for a request whose path does not begin like the stream
+// route's.
 func TestStreamRouteCostsOtherRoutesNoLookup1505(t *testing.T) {
-	none := New(Config{})
-	none.GET("/users/:id", plain1505(0))
-	if h2View1505(t, none).HasAsyncRoutes() {
+	sync := New(Config{})
+	sync.GET("/users/:id", plain1505(0))
+	async := New(Config{})
+	async.GET("/users/:id", plain1505(0)).Async()
+	async.GET("/x", plain1505(0))
+	adaptive := New(Config{AsyncHandlers: true})
+	adaptive.GET("/users/:id", plain1505(0))
+	unmarked := New(Config{}) // had a stream route, and has none now
+	unmarked.GET("/events", markedStream1505(0)).Sync()
+	for name, srv := range map[string]*Server{"sync": sync, "async": async, "adaptive": adaptive, "unmarked": unmarked} {
+		view := h2View1505(t, srv)
+		if a, ok := view.(*routerAdapter); !ok || a.server != srv {
+			t.Errorf("%s server with no stream route: the HTTP/2 processor is given a %T, want the *routerAdapter itself", name, view)
+		}
+	}
+	if h2View1505(t, sync).HasAsyncRoutes() {
 		t.Error("HasAsyncRoutes is true on a sync server with no stream route: the processor would resolve every stream")
 	}
 
