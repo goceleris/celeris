@@ -202,11 +202,18 @@ func preemptiveHandler(
 		}
 
 		childCtx, cancel := context.WithTimeout(c.Context(), d)
-		defer cancel()
 
 		origCtx := c.Context()
 		c.SetContext(childCtx)
-		defer c.SetContext(origCtx)
+		// As in cooperative mode: a request detached below keeps its context
+		// and its timer. The goroutine that owns c may be reading it; the
+		// timer ends at its deadline.
+		defer func() {
+			if ctxkit.DetachedHeaders(c) == nil {
+				c.SetContext(origCtx)
+				cancel()
+			}
+		}()
 
 		c.BufferResponse()
 
