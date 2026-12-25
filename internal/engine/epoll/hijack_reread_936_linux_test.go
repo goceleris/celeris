@@ -57,10 +57,12 @@ type reread936Handler struct {
 	hijacked chan struct{} // closed when the first Hijack has returned
 	gate     chan struct{} // nil: /hj hijacks at once
 	once     atomic.Bool
+	entered  chan struct{} // closed when /hj's handler has started
+	enter    atomic.Bool
 }
 
 func newReread936Handler(gated bool) *reread936Handler {
-	h := &reread936Handler{hijacked: make(chan struct{})}
+	h := &reread936Handler{hijacked: make(chan struct{}), entered: make(chan struct{})}
 	if gated {
 		h.gate = make(chan struct{})
 	}
@@ -75,6 +77,9 @@ func (h *reread936Handler) HandleStream(ctx context.Context, s *stream.Stream) e
 		hj, ok := s.ResponseWriter.(stream.Hijacker)
 		if !ok {
 			return fmt.Errorf("response writer %T cannot hijack", s.ResponseWriter)
+		}
+		if h.enter.CompareAndSwap(false, true) {
+			close(h.entered)
 		}
 		if h.gate != nil {
 			select {
@@ -471,9 +476,16 @@ func TestHijackedDescriptorIsNotWrittenAfterReadEnd936(t *testing.T) {
 	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	// /ok is answered inline and its reply stays in writeBuf; /hj promotes the
-	// conn. The FIN follows at once.
+	// conn. The FIN follows once /hj's handler runs, so under detachMu: a FIN
+	// read before the handler has the lock leaves the close to the dispatch
+	// goroutine, and closeOnReadEnd never runs (celeris#1855).
 	if _, err := io.WriteString(c, "GET /ok HTTP/1.1\r\nHost: x\r\n\r\nGET /hj HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case <-h.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("/hj's handler never started")
 	}
 	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
 		t.Fatal(err)
