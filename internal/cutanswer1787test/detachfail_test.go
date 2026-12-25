@@ -422,3 +422,68 @@ func TestDetachedFailureLeavesBegunAndSuccess(t *testing.T) {
 		})
 	}
 }
+
+// TestDetachedFailureNativeH1NothingWritten: the cells where the client got no
+// response at all: epoll, io_uring and Adaptive over HTTP/1.1, Detach, no
+// StreamWriter and nothing written, then a failure, done deferred or called
+// 300 ms later, with and without OnError. The request answered nothing and its
+// detached connection was under no timeout, so fetch ran out of time.
+func TestDetachedFailureNativeH1NothingWritten(t *testing.T) {
+	kinds := []string{"err", "http503", "panic", "panic+recovery"}
+	failing := func(kind string, later bool) celeris.HandlerFunc {
+		return func(c *celeris.Context) error {
+			setAnswerHeaders(c)
+			done := c.Detach()
+			if later {
+				go func() {
+					time.Sleep(300 * time.Millisecond)
+					done()
+				}()
+			} else {
+				defer done()
+			}
+			return failWith(kind)
+		}
+	}
+	for _, cl := range cells(t) {
+		if cl.engine == celeris.Std {
+			continue
+		}
+		for _, onError := range []bool{false, true} {
+			name := cl.name
+			if onError {
+				name += "/onerror"
+			}
+			t.Run(name, func(t *testing.T) {
+				addr := startServer(t, cl, func(_ func(string, celeris.HandlerFunc), s *celeris.Server) {
+					if onError {
+						s.OnError(func(c *celeris.Context, _ error) { _ = c.String(418, "custom") })
+					}
+					for _, kind := range kinds {
+						for _, shape := range []string{"deferred", "later"} {
+							hs := []celeris.HandlerFunc{failing(kind, shape == "later")}
+							if kind == "panic+recovery" {
+								hs = []celeris.HandlerFunc{recovery.New(), hs[0]}
+							}
+							s.Any("/inline/"+kind+"/"+shape, hs...)
+							for _, route := range s.Any("/async/"+kind+"/"+shape, hs...) {
+								route.Async()
+							}
+						}
+					}
+				})
+				for _, mode := range modes {
+					for _, kind := range kinds {
+						for _, shape := range []string{"deferred", "later"} {
+							path := "/" + mode + "/" + kind + "/" + shape
+							t.Run(path[1:], func(t *testing.T) {
+								t.Parallel()
+								checkFailed(t, fetch(t, "h1", "GET", "http://"+addr+path), "GET", kind)
+							})
+						}
+					}
+				}
+			})
+		}
+	}
+}
