@@ -62,6 +62,9 @@ func TestShutdownGateDoneClosesWhenSent1768(t *testing.T) {
 				// is not the order the server happens to accept them in.
 				bulkRoute := s.GET("/bulk/:i", func(c *celeris.Context) error {
 					i, convErr := strconv.Atoi(c.Param("i"))
+					// A close function: the engines end this stream, and Shutdown does
+					// not wait for it (celeris#1801).
+					c.SetWSDetachClose(func() {})
 					done := c.Detach()
 					sw := c.StreamWriter()
 					if sw == nil || convErr != nil || i < 0 || i >= nBulk {

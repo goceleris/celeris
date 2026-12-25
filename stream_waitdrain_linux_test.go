@@ -644,7 +644,10 @@ func TestWaitDrainNativePeerCloses(t *testing.T) {
 	}
 }
 
-// Ends of a wait: the server shuts down. The waiter returns and the server stops.
+// Ends of a wait: the server shuts down. Shutdown waits for the detached
+// request, which has no close function and has not called done, until its
+// budget (celeris#1801); then the connection is closed, the waiter returns and
+// the server stops.
 func TestWaitDrainNativeShutdown(t *testing.T) {
 	wdForEachEngine(t, func(t *testing.T, e EngineType) {
 		res := make(chan wdStall, 1)
@@ -653,12 +656,19 @@ func TestWaitDrainNativeShutdown(t *testing.T) {
 		})
 		wdHold(t, addr, "/x")
 		time.Sleep(500 * time.Millisecond)
-		sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		const budget = 2 * time.Second
+		sctx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
+		began := time.Now()
 		go func() { _ = s.Shutdown(sctx) }()
 		out := wdWait(t, res, 20*time.Second, "the wait after Shutdown")
 		if !errors.Is(out.err, net.ErrClosed) {
 			t.Errorf("WaitDrain at Shutdown = %v, want an error wrapping net.ErrClosed", out.err)
+		}
+		if took := time.Since(began); took < budget-100*time.Millisecond {
+			t.Errorf("WaitDrain ended %v into a Shutdown with a budget of %v: the request was not waited for", took, budget)
+		} else if took > budget+time.Second {
+			t.Errorf("WaitDrain ended %v into a Shutdown with a budget of %v: past the deadline", took, budget)
 		}
 	})
 }

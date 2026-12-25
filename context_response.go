@@ -2251,6 +2251,19 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // [Context.WSRawWriteFn] returned a function. [Context.SetWSIdleDeadline]
 // closes the last two.
 //
+// On epoll, io_uring and Adaptive, Shutdown tells a detached HTTP/1.1 request
+// that has a close function to end, and sends what it has queued. One without a
+// close function is waited for until done is called and its response has been
+// sent, but only when ctx has a deadline. Without a deadline, it is closed once
+// what it has queued has been sent. A stream that only stops when a write fails
+// holds Shutdown until the deadline, so give it a close function.
+//
+// Shutdown does not wait for a request that was hijacked or upgraded, or that
+// took [Context.WSRawWriteFn]. On std, a detached response ends when its
+// handler returns.
+//
+// [Context.SetWSDetachClose] sets a close function.
+//
 // On the native engines a client that closes its sending side is taken to have
 // left. Its detached connection can be closed before the response is written.
 //
@@ -3265,7 +3278,8 @@ func (sw *StreamWriter) abortedByUs() bool {
 // WriteTimeout (60 s unless set) closes a detached connection whose peer takes
 // nothing for that long, which ends the wait. With WriteTimeout -1 that check
 // is off, and a peer that stays connected and never reads holds the goroutine
-// until the connection ends (the peer closes it, or the server shuts down) or
+// until the connection ends (the peer closes it, or a Shutdown stops waiting
+// for it, at the latest at the deadline of its ctx) or
 // ctx is done. Pass a ctx with a deadline, or keep a WriteTimeout, for any wait
 // on a client you do not control. A sleeping wait holds no lock of the
 // connection: the engine keeps sending to the client and other connections are

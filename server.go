@@ -663,17 +663,31 @@ func (s *Server) cancelListen() {
 // call it from another goroutine (celeris#703). The Start* call that the
 // server was started with returns only after Shutdown has returned.
 //
+// On epoll, io_uring and Adaptive, Shutdown tells a detached HTTP/1.1 request
+// that has a close function to end, and sends what it has queued. One without a
+// close function is waited for until done is called and its response has been
+// sent, but only when ctx has a deadline. Without a deadline, it is closed once
+// what it has queued has been sent. A stream that only stops when a write fails
+// holds Shutdown until the deadline, so give it a close function.
+//
+// Shutdown does not wait for a request that was hijacked or upgraded, or that
+// took [Context.WSRawWriteFn]. On std, a detached response ends when its
+// handler returns.
+//
+// [Context.SetWSDetachClose] sets a close function.
+//
 // The drain waits for every HTTP/1.1 request and every HTTP/2 stream. std and
 // epoll accept no new connection once the shutdown has begun, and io_uring none
 // while it waits for HTTP/2 handlers or, past the first 250 ms of its send
 // drain, for that drain (it keeps accepting, and serving the requests of its
 // keep-alive connections, for at most those 250 ms, celeris#595, celeris#806);
 // past them it reads no more request from an HTTP/1.1 connection, ends the
-// writes of its detached streams (Server-Sent Events, WebSocket: epoll ends
-// them at the cancel) and only finishes the responses it has queued. An HTTP/2
-// stream on an async route (marked Async, or promoted to async under
-// [Config.AsyncHandlers]) runs on the shared HTTP/2 worker pool: epoll,
-// io_uring and adaptive send each HTTP/2 connection GOAWAY, refuse
+// writes of its detached streams (those with a close function, see
+// [Context.Detach]) and only finishes the responses it has queued.
+// Server-Sent Events and WebSocket are such streams, and epoll ends them at the
+// cancel. An HTTP/2 stream on an async route (marked Async, or promoted to
+// async under [Config.AsyncHandlers]) runs on the shared HTTP/2 worker pool:
+// epoll, io_uring and adaptive send each HTTP/2 connection GOAWAY, refuse
 // (REFUSED_STREAM) a stream its client opens after it, and serve the connection
 // until those handlers have returned and their responses have gone out,
 // response DATA waiting for the client's WINDOW_UPDATE included, while ctx is
@@ -734,9 +748,10 @@ func (s *Server) cancelListen() {
 // that can still reset it, as it can net/http's). Not changed: a response whose
 // head went out before Shutdown began (a stream under way keeps the head it
 // sent; its connection is closed by the shutdown, at once or when the gate looks
-// at it, 250 ms into a wait), a
-// detached stream (Server-Sent Events, a WebSocket), which the engines end
-// themselves, and a hijacked connection, which is the application's. HTTP/2
+// at it, 250 ms into a wait), the
+// detached streams (those with a close function, see [Context.Detach]), such as
+// Server-Sent Events and a WebSocket, which the engines end themselves, and a
+// hijacked connection, which is the application's. HTTP/2
 // connections get GOAWAY instead.
 //
 // What a connection gets depends on what it has sent when Shutdown begins
@@ -821,7 +836,9 @@ func (s *Server) cancelListen() {
 //     close until then). An io_uring worker that has a response going out keeps accepting
 //     for its first 250 ms: it closes an accepted silent connection at 250 ms and
 //     answers, with Connection: close, a first request that arrives before then,
-//     on an accepted connection or a held-back one. std keeps the connection
+//     on an accepted connection or a held-back one. While it waits for a
+//     detached request, it stops accepting and closes those silent connections
+//     at once. std keeps the connection
 //     open until its first request is read, which is then dropped as above, or
 //     until net/http closes it for being five seconds old, so a client that
 //     connects and sends nothing can hold Shutdown on std for about five seconds,
