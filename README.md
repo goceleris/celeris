@@ -55,6 +55,8 @@ func main() {
 
 Requires Go 1.27.4 or newer. On Linux, celeris runs pinned per-core event loops on epoll (kernel 5.10 or later) or io_uring (5.19 or later); the default `Adaptive` engine starts on epoll and moves to io_uring under sustained load where the kernel allows it. On other systems, or when you choose `Std`, it runs on `net/http`. Handlers run inline on an event loop, so mount a route that blocks on I/O (a database or network call) with `.Async()`. [Engines](https://goceleris.dev/docs/engines) has the details.
 
+Celeris is tested on linux/amd64 and linux/arm64. It also builds for linux/386 and linux/arm, which are not tested regularly.
+
 Use `StartWithContext` for production; when the context is cancelled the server drains in-flight requests up to `ShutdownTimeout` (default 30s). [Graceful shutdown](https://goceleris.dev/docs/graceful-shutdown) describes what a connection gets.
 
 ```go
