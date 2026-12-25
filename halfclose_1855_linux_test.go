@@ -42,13 +42,14 @@ type rig1855 struct {
 	addr         string
 	entered      chan string // a handler that has started to write, or to wait
 	finished     chan struct{}
+	marked       chan (<-chan struct{}) // of a detached request: its close mark
 	disconnected atomic.Int32
 	release      chan struct{}
 }
 
 func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 	t.Helper()
-	r := &rig1855{entered: make(chan string, 64), finished: make(chan struct{}, 64), release: make(chan struct{})}
+	r := &rig1855{entered: make(chan string, 64), finished: make(chan struct{}, 64), release: make(chan struct{}), marked: make(chan (<-chan struct{}), 8)}
 	free := sync.OnceFunc(func() { close(r.release) })
 	note := func(path string) {
 		select {
@@ -73,6 +74,10 @@ func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 	detached := func(cx *celeris.Context, open bool) error {
 		done := cx.Detach()
 		sw := cx.StreamWriter()
+		select {
+		case r.marked <- celeris.CloseMarkedForTest1855(cx):
+		default:
+		}
 		over := make(chan struct{})
 		go func() {
 			defer close(over)
@@ -296,9 +301,18 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 					t.Fatal("done was not called")
 				}
 				// done only signals: the engine learns of it from the
-				// goroutine that waits for it, a moment later. A FIN read in
-				// that moment meets a request not yet done, and closes.
-				time.Sleep(5 * time.Millisecond)
+				// goroutine that waits for it, a moment later, and a FIN read
+				// in that moment meets a request not yet done, and closes (a
+				// known window). Wait for the mark itself.
+				if marked := <-r.marked; marked != nil {
+					select {
+					case <-marked:
+					case <-time.After(10 * time.Second):
+						t.Fatal("the request was not marked close-when-sent")
+					}
+				} else {
+					time.Sleep(5 * time.Millisecond)
+				}
 			}
 			halfClose1855(t, conn)
 			time.Sleep(wait1855)
