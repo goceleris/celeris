@@ -4,6 +4,12 @@
 // "leader") executes the handler chain; the rest (the "waiters") block until
 // the leader finishes and then receive a copy of its response. This absorbs
 // thundering-herd bursts on hot endpoints so they hit the backend once.
+// When the leader flushed, streamed or took over the connection, there
+// is no response to copy, and each waiter runs the handler itself.
+//
+// Install it with Server.Use, or on a group or route: under Server.Pre
+// it cannot see the handler's response, and each request runs its own
+// handler.
 //
 // Install it with [New], optionally passing a [Config]. The zero-value
 // configuration deduplicates on method + path + sorted query string +

@@ -1698,10 +1698,61 @@ func (c *Context) FlushResponse() error {
 	// net/http handler that sets no Content-Type) is a Blob and keeps its
 	// body: the empty type alone does not say which of the two was buffered
 	// (celeris#1155).
-	if c.capturedType == "" && len(c.capturedBody) == 0 {
-		return c.NoContent(c.capturedStatus)
+	noContent := c.capturedType == "" && len(c.capturedBody) == 0
+	var err error
+	if noContent {
+		err = c.NoContent(c.capturedStatus)
+	} else {
+		err = c.Blob(c.capturedStatus, c.capturedType, c.capturedBody)
 	}
-	return c.Blob(c.capturedStatus, c.capturedType, c.capturedBody)
+	if c.sent == sentWanted && c.written {
+		c.holdSent(noContent)
+	}
+	return err
+}
+
+// The states of Context.sent after zero, which is "not asked for".
+const (
+	sentWanted uint8 = iota + 1
+	sentHeld
+)
+
+// holdSent keeps the headers FlushResponse's write carried, in blobHdrScratch,
+// out of reach of a later SetHeader. ResponseHeaders no longer lists them after
+// a Blob: it builds the wire's list in respHdrBuf, over the response's own,
+// which then start two entries further on. The status, type and body are the
+// captured ones.
+func (c *Context) holdSent(noContent bool) {
+	hs := c.respHeaders
+	if n := len(hs); !noContent && n > 0 && n+2 <= len(c.respHdrBuf) && &hs[0] == &c.respHdrBuf[0] {
+		hs = c.respHdrBuf[2 : 2+n]
+	}
+	c.blobHdrScratch = append(c.blobHdrScratch[:0], hs...)
+	c.sent = sentHeld
+}
+
+// dropSent forgets that the capture is what was sent: it is about to change.
+func (c *Context) dropSent() {
+	if c.sent == sentHeld {
+		c.sent = sentWanted
+	}
+}
+
+// responseOutcome is ctxkit.ResponseOutcome. The order matters: Hijack and
+// Detach leave a buffered response buffered, and a detached Context's other
+// fields belong to whoever took it over.
+func (c *Context) responseOutcome() ctxkit.Outcome {
+	switch {
+	case c.detached || c.hijacked:
+		return ctxkit.Taken
+	case c.written && c.sent == sentHeld:
+		return ctxkit.Sent
+	case c.written:
+		return ctxkit.Gone
+	case c.buffered:
+		return ctxkit.Held
+	}
+	return ctxkit.Unwritten
 }
 
 // DiscardBufferedResponse decrements the buffer depth and clears any captured
@@ -1715,6 +1766,7 @@ func (c *Context) DiscardBufferedResponse() {
 		c.bufferDepth--
 	}
 	c.buffered = false
+	c.dropSent()
 	c.capturedBody = c.capturedBody[:0]
 	c.capturedStatus = 0
 	c.capturedType = ""
@@ -1732,6 +1784,7 @@ func (c *Context) SetResponseBody(body []byte) {
 		c.panicIfKept("SetResponseBody")
 	}
 	c.extended = true
+	c.dropSent()
 	c.capturedBody = append(c.capturedBody[:0], body...)
 }
 
