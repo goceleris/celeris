@@ -63,7 +63,8 @@ func New(config ...Config) celeris.HandlerFunc {
 		// explicitly, before the reads below, and clears the flag.
 		unwinding := true
 		defer func() {
-			if unwinding {
+			// Not for a detached request: see below.
+			if unwinding && ctxkit.DetachedHeaders(c) == nil {
 				c.SetContext(origCtx)
 				lazy.release()
 			}
@@ -72,21 +73,41 @@ func New(config ...Config) celeris.HandlerFunc {
 		err := c.Next()
 
 		unwinding = false
-		c.SetContext(origCtx)
-		lazy.release()
+		// A detached request (DetachedHeaders is not nil) has handed its
+		// Context, and the request context on it, to a goroutine that may
+		// still be running: neither is written here. Releasing the context
+		// would end an SSE stream the moment its handler returned. The
+		// context is not pooled, and a timer it armed ends by itself at the
+		// deadline, which ends what still runs on it.
+		detached := ctxkit.DetachedHeaders(c) != nil
+		if !detached {
+			c.SetContext(origCtx)
+			lazy.release()
+		}
+
+		// A request detached or taken over below, with nothing buffered, is
+		// no longer this middleware's to answer, past the deadline or not:
+		// an error of its own marks a detached request failed and cuts its
+		// stream.
+		if ctxkit.TakenUnbuffered(c) {
+			return err
+		}
 
 		// Done() may have promoted lazy.realCtx; trust its Err first.
 		// Otherwise fall back to wall-clock check so a handler that
 		// merely overran the deadline (without observing Done()) still
 		// reports as a timeout.
-		if lazy.realCtx != nil {
-			if lazy.realCtx.Err() == context.DeadlineExceeded {
-				if committed(c) {
-					return ErrServiceUnavailable
-				}
-				return safeErrHandler(c, context.DeadlineExceeded, errHandler)
-			}
-		} else if lazy.expired() {
+		var late bool
+		switch {
+		case detached:
+			// Under the lock: the goroutine may be arming the timer.
+			late = lazy.Err() == context.DeadlineExceeded
+		case lazy.realCtx != nil:
+			late = lazy.realCtx.Err() == context.DeadlineExceeded
+		default:
+			late = lazy.expired()
+		}
+		if late {
 			if committed(c) {
 				return ErrServiceUnavailable
 			}
@@ -181,11 +202,18 @@ func preemptiveHandler(
 		}
 
 		childCtx, cancel := context.WithTimeout(c.Context(), d)
-		defer cancel()
 
 		origCtx := c.Context()
 		c.SetContext(childCtx)
-		defer c.SetContext(origCtx)
+		// As in cooperative mode: a request detached below keeps its context
+		// and its timer. The goroutine that owns c may be reading it; the
+		// timer ends at its deadline.
+		defer func() {
+			if ctxkit.DetachedHeaders(c) == nil {
+				c.SetContext(origCtx)
+				cancel()
+			}
+		}()
 
 		c.BufferResponse()
 
@@ -208,6 +236,11 @@ func preemptiveHandler(
 		select {
 		case err := <-done:
 			chanPool.Put(done)
+			// Detached or taken over below with nothing buffered: nothing to
+			// flush or to answer.
+			if ctxkit.TakenUnbuffered(c) {
+				return err
+			}
 			if err != nil && isTimeoutError(err, timeoutErrors) {
 				return flushOrReturn(c, safeErrHandler(c, err, errHandler))
 			}
@@ -218,8 +251,13 @@ func preemptiveHandler(
 		case <-childCtx.Done():
 			// See concurrency invariant above: <-done serializes access
 			// to c. The handler goroutine has exited once <-done returns.
-			<-done
+			err := <-done
 			chanPool.Put(done)
+			// Detached or taken over below with nothing buffered: the
+			// deadline is not answered.
+			if ctxkit.TakenUnbuffered(c) {
+				return err
+			}
 			// The handler may have buffered a stale response. We do NOT
 			// need to explicitly discard it: errHandler's response methods
 			// (JSON, String, etc.) overwrite the captured fields while

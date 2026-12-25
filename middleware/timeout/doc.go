@@ -25,6 +25,9 @@
 // gets it and not the error response, and the middleware cannot replace it.
 // Use Preemptive mode when a handler may not watch the context.
 //
+// A server-sent events stream, or any stream that watches its request context,
+// ends at the timeout. Use Config.Skip or Config.SkipPaths for such routes.
+//
 // Preemptive mode (Preemptive: true): the handler runs in a spawned goroutine
 // with the response buffered. When the deadline expires the middleware waits
 // for the goroutine to exit, discards the buffered response, and invokes the

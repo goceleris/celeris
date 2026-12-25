@@ -10,6 +10,9 @@
 // Concurrent duplicates return 409 Conflict (overridable via
 // [Config.OnConflict]). Requests without the key header pass through unchanged.
 //
+// It buffers the response of a request it acts on, so such a request cannot
+// stream. Skip the routes that stream.
+//
 // Install it with Server.Use, or on a group or route. Server.Pre runs
 // before the handler is chosen, so the middleware cannot store the
 // handler's response there. A retry then gets the OnConflict answer

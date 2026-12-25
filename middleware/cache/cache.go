@@ -416,6 +416,13 @@ func capture(c *celeris.Context, cfg Config, include, exclude map[string]struct{
 // It returns the write's error, or else chainErr: the handler's error,
 // which the router answers.
 func writeMiss(c *celeris.Context, cfg Config, chainErr error) error {
+	// A request detached or taken over below, with nothing buffered, is not
+	// this middleware's to flush: FlushResponse would give
+	// ErrResponseWritten, which marks a detached request failed and cuts its
+	// stream.
+	if ctxkit.TakenUnbuffered(c) {
+		return chainErr
+	}
 	// Set MISS header before flushing so it makes it to the wire.
 	if cfg.HeaderName != "" {
 		c.SetHeader(cfg.HeaderName, "MISS")

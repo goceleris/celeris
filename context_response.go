@@ -2266,6 +2266,11 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
+// On epoll, io_uring and Adaptive, Shutdown does not wait for a detached
+// HTTP/1.1 request. It sends what is queued and closes the connection, so a
+// response still being written is cut. Finish such work before you call
+// Shutdown.
+//
 // Detach is the way to keep writing the response after the handler returns: a
 // Context is valid until its handler returns, unless it was detached before
 // that, and then until done is called. Over HTTP/1.1 on epoll, io_uring and

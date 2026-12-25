@@ -223,6 +223,12 @@ func New(config ...Config) celeris.HandlerFunc {
 			// Whatever the handler returned: the client has had its answer
 			// some other way, and running it again would act twice.
 			keep()
+			// With nothing buffered there is nothing to flush, and
+			// FlushResponse's ErrResponseWritten would mark a detached
+			// request failed and cut its stream.
+			if ctxkit.TakenUnbuffered(c) {
+				return chainErr
+			}
 		case chainErr != nil:
 			// Handler errored — release the lock so the client can retry.
 			_ = cfg.Store.Delete(ctx, key)

@@ -24,6 +24,10 @@ func init() {
 	ctxkit.ReleaseContext = func(c any) {
 		releaseContext(c.(*Context))
 	}
+	ctxkit.TakenUnbuffered = func(c any) bool {
+		ctx := c.(*Context)
+		return (ctx.detached || ctx.hijacked) && !ctx.buffered
+	}
 	ctxkit.ResponseOutcome = func(c any) ctxkit.Outcome {
 		return c.(*Context).responseOutcome()
 	}

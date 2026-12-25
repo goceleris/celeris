@@ -44,6 +44,14 @@ const (
 // Outcome of c, a *celeris.Context.
 var ResponseOutcome func(c any) Outcome
 
+// TakenUnbuffered is registered by the celeris package at init time: it reports
+// that the response of c, a *celeris.Context, was taken over (the Taken
+// outcome) with nothing captured and unsent. A buffering middleware then has
+// nothing to flush or to answer: it leaves the request alone and returns the
+// chain's error. With something captured (a handler that answered and then
+// detached) it reports false: the flush is refused, and the refusal reported.
+var TakenUnbuffered func(c any) bool
+
 // KeepSent is registered by the celeris package at init time: it asks c to hold
 // what a later FlushResponse sends, so that the outcome is Sent and not Gone.
 // Call it after BufferResponse.

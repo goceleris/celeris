@@ -12,6 +12,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // addVary adds Vary: Accept-Encoding to c's response unless a Vary line
@@ -236,6 +237,14 @@ func New(config ...Config) celeris.HandlerFunc {
 		c.Set(compressActiveKey, true)
 		c.BufferResponse()
 		err := c.Next()
+
+		// A request detached or taken over below, with nothing buffered, is
+		// not this middleware's to flush: FlushResponse would give
+		// ErrResponseWritten, which marks a detached request failed and cuts
+		// its stream.
+		if ctxkit.TakenUnbuffered(c) {
+			return err
+		}
 
 		// flushWithVary makes sure Vary names Accept-Encoding (a handler can
 		// have replaced the line AcceptsEncodings added) and flushes the
