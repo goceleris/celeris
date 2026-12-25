@@ -2926,14 +2926,21 @@ func (l *Loop) readEnd(fd int, cs *connState) {
 	l.closeOnReadEnd(fd, cs, errPeerClosed)
 }
 
-// responseQueued reports whether cs, with no handler running or to run, has
-// bytes of an HTTP/1.1 response still to send that a half-close does not end: a
-// response of a request that is not detached, or of a detached one that is
-// done. Read under detachMu, which only a short write can hold here. Loop
-// thread.
+// responseQueued reports whether cs, with no handler running, has bytes of an
+// HTTP/1.1 response still to send that a half-close does not end: a response of
+// a request that is not detached, or of a detached one that is done. Read under
+// detachMu, taken as closeOnReadEnd takes it: a running handler holds it, and
+// waiting for it would park the loop, and every conn on it, until the handler
+// returned (celeris#669); closeOnReadEnd leaves that close to closeConn's
+// deferral, so the answer is no. Loop thread.
 func (l *Loop) responseQueued(cs *connState) bool {
 	if mu := cs.detachMu; mu != nil {
-		mu.Lock()
+		if !mu.TryLock() {
+			if dispatchBusy(cs, nil) {
+				return false
+			}
+			mu.Lock()
+		}
 		defer mu.Unlock()
 	}
 	h := cs.h1State

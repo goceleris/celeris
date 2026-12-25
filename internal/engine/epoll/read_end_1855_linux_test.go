@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestLeaveReadEndToDispatch1855: which states of a conn's dispatch goroutine
@@ -70,5 +71,26 @@ func TestReadEndLeavesADecidedClose1855(t *testing.T) {
 	(&Loop{}).readEnd(-1, cs)
 	if closed.Load() {
 		t.Error("the read end closed the conn itself")
+	}
+}
+
+// TestReadEndDoesNotWaitForARunningHandler1855: a read end met while a handler
+// runs under detachMu returns at once. Waiting for the lock parked the loop, and
+// every conn on it, until the handler returned (celeris#669).
+func TestReadEndDoesNotWaitForARunningHandler1855(t *testing.T) {
+	cs := acquireConnState(context.Background(), -1, 4096, true)
+	cs.asyncRun = true
+	cs.detachMu.Lock()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		(&Loop{}).readEnd(-1, cs) // no conn table: closeConn finds nothing
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Error("the read end waits for detachMu")
+		cs.detachMu.Unlock()
+		<-returned
 	}
 }
