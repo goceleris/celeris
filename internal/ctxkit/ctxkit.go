@@ -18,12 +18,41 @@ func WireStatus(status int) int {
 	return status
 }
 
-// BufferedResponse is registered by the celeris package at init time: it
-// reports whether c, a *celeris.Context, holds a buffered response that has not
-// been written. It is the mark that a response method ran under BufferResponse,
-// whatever status it was given: a handler that wrote nothing leaves it false
-// (singleflight, idempotency, cache).
-var BufferedResponse func(c any) bool
+// Outcome is where a Context's response is when the chain below a buffering
+// middleware has returned (singleflight, idempotency, cache). The five are
+// exhaustive: ResponseOutcome tests for them in the order Taken, then Sent or
+// Gone (written), then Held (buffered), and what is left is Unwritten.
+type Outcome uint8
+
+const (
+	// Unwritten: nothing was written, buffered or taken over.
+	Unwritten Outcome = iota
+	// Held: the response is buffered and not sent; the capture is what goes out.
+	Held
+	// Sent: the handler flushed the buffered response, and what went out
+	// (status, type, headers, body) is still held (KeepSent, SentResponse).
+	Sent
+	// Gone: written past the capture (a StreamWriter, a write after the buffer
+	// was discarded), or flushed and no longer held in full.
+	Gone
+	// Taken: the connection or the response was taken over (Hijack, Detach, a
+	// WebSocket upgrade). No other field of the Context may be read.
+	Taken
+)
+
+// ResponseOutcome is registered by the celeris package at init time: the
+// Outcome of c, a *celeris.Context.
+var ResponseOutcome func(c any) Outcome
+
+// KeepSent is registered by the celeris package at init time: it asks c to hold
+// what a later FlushResponse sends, so that the outcome is Sent and not Gone.
+// Call it after BufferResponse.
+var KeepSent func(c any)
+
+// SentResponse is registered by the celeris package at init time: the response
+// of a c whose outcome is Sent. The slices are the Context's own and are used
+// again after the request: copy what outlives it.
+var SentResponse func(c any) (status int, contentType string, headers [][2]string, body []byte)
 
 // PreRouting is registered by the celeris package at init time: it reports
 // whether c, a *celeris.Context, is running the Server.Pre chain. The route's

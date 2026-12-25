@@ -352,18 +352,26 @@ var cacheBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 512); return
 func capture(c *celeris.Context, cfg Config, include, exclude map[string]struct{}, dst []byte) ([]byte, time.Duration, error) {
 	c.BufferResponse()
 	chainErr := c.Next()
+	effectiveTTL := cfg.TTL
+	// Only a response still buffered, or none at all, is stored. One that was
+	// flushed, streamed or taken over is not held here in full, and before
+	// routing (Server.Pre) "none" means the handler has not run.
+	var held bool
+	switch ctxkit.ResponseOutcome(c) {
+	case ctxkit.Held:
+		held = true
+	case ctxkit.Unwritten:
+		if ctxkit.PreRouting(c) {
+			return nil, effectiveTTL, chainErr
+		}
+	case ctxkit.Sent, ctxkit.Gone, ctxkit.Taken:
+		return nil, effectiveTTL, chainErr
+	}
 	status := c.ResponseStatus()
 	body := c.ResponseBody()
 	respHeaders := c.ResponseHeaders()
 
 	cacheBytes := dst
-	effectiveTTL := cfg.TTL
-	written := ctxkit.BufferedResponse(c)
-	// As pre-routing middleware this returns before the route's handler has
-	// run: with nothing buffered there is no response yet to store.
-	if !written && ctxkit.PreRouting(c) {
-		return nil, effectiveTTL, chainErr
-	}
 	if chainErr == nil && !answersRange(status) && cfg.StatusFilter(status) && len(body) <= cfg.MaxBodyBytes {
 		cacheable := true
 		if !cfg.IgnoreCacheControl {
@@ -390,7 +398,7 @@ func capture(c *celeris.Context, cfg Config, include, exclude map[string]struct{
 			// The stored status is the one the client gets, and 0, which no
 			// response goes out with, marks a handler that wrote nothing.
 			stored := 0
-			if written {
+			if held {
 				stored = ctxkit.WireStatus(status)
 			}
 			enc := store.EncodedResponse{Status: stored, Headers: filtered, Body: body}

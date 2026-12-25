@@ -159,57 +159,92 @@ func New(config ...Config) celeris.HandlerFunc {
 
 		// Leader path — run the handler and capture its response.
 		c.BufferResponse()
+		// A handler that flushes its own answer is replayed too.
+		ctxkit.KeepSent(c)
+		// keep leaves the key taken for as long as a response would be
+		// stored: a retry gets OnConflict and the handler does not run again.
+		// It is the lock entry, which every version answers that way.
+		keep := func() { _ = cfg.Store.Set(ctx, key, lockPayload, cfg.TTL) }
 		// A handler that panics releases the lock as one that returns an
 		// error does, so the client can retry at once instead of getting
 		// 409 until LockTimeout; the panic continues unchanged
-		// (celeris#921).
+		// (celeris#921). Not one that had taken the connection over.
 		ran := false
 		defer func() {
-			if !ran {
+			if ran {
+				return
+			}
+			if ctxkit.ResponseOutcome(c) == ctxkit.Taken {
+				keep()
+			} else {
 				_ = cfg.Store.Delete(ctx, key)
 			}
 		}()
 		chainErr := c.Next()
 		ran = true
-		// The stored status is the one the client gets, and 0, which no
-		// response goes out with, marks a handler that wrote nothing.
-		status := 0
-		if ctxkit.BufferedResponse(c) {
+
+		// What a retry can be given. The stored status is the one the client
+		// gets, and 0, which no response goes out with, marks a handler that
+		// wrote nothing.
+		var (
+			status  int
+			ct      string
+			hs      [][2]string
+			body    []byte
+			noReply bool // there is no whole response to give again
+		)
+		outcome := ctxkit.ResponseOutcome(c)
+		switch outcome {
+		case ctxkit.Held:
 			status = ctxkit.WireStatus(c.ResponseStatus())
+			ct, hs, body = c.ResponseContentType(), c.ResponseHeaders(), c.ResponseBody()
+		case ctxkit.Sent:
+			// Make this case noReply's to answer a flushed response with
+			// OnConflict instead of replaying it.
+			status, ct, hs, body = ctxkit.SentResponse(c)
+			status = ctxkit.WireStatus(status)
+		case ctxkit.Unwritten:
+			// As pre-routing middleware this returns before the route's
+			// handler has run.
+			noReply = ctxkit.PreRouting(c)
+			hs = c.ResponseHeaders()
+			ct, body = c.ResponseContentType(), c.ResponseBody()
+		case ctxkit.Gone, ctxkit.Taken:
+			noReply = true
 		}
-		body := c.ResponseBody()
-		if len(body) > cfg.MaxBodyBytes {
+
+		switch {
+		case outcome == ctxkit.Taken:
+			// Whatever the handler returned: the client has had its answer
+			// some other way, and running it again would act twice.
+			keep()
+		case chainErr != nil:
+			// Handler errored — release the lock so the client can retry.
+			_ = cfg.Store.Delete(ctx, key)
+		case noReply:
+			keep()
+		case len(body) > cfg.MaxBodyBytes:
 			// Body too large to replay — release lock and pass through
 			// without caching the response.
 			_ = cfg.Store.Delete(ctx, key)
-			if ferr := c.FlushResponse(); ferr != nil && chainErr == nil {
-				return ferr
+		default:
+			enc := store.EncodedResponse{Status: status, Headers: storedHeaders(hs, ct, len(body) > 0), Body: body}
+			encoded := enc.Encode()
+
+			var payload []byte
+			if cfg.BodyHash {
+				payload = make([]byte, 1+32+len(encoded))
+				payload[0] = entryCompleted
+				copy(payload[1:], bodyHash[:])
+				copy(payload[1+32:], encoded)
+			} else {
+				payload = make([]byte, 1+len(encoded))
+				payload[0] = entryCompleted
+				copy(payload[1:], encoded)
 			}
-			return chainErr
-		}
-
-		headers := storedHeaders(c.ResponseHeaders(), c.ResponseContentType(), len(body) > 0)
-		enc := store.EncodedResponse{Status: status, Headers: headers, Body: body}
-		encoded := enc.Encode()
-
-		var payload []byte
-		if cfg.BodyHash {
-			payload = make([]byte, 1+32+len(encoded))
-			payload[0] = entryCompleted
-			copy(payload[1:], bodyHash[:])
-			copy(payload[1+32:], encoded)
-		} else {
-			payload = make([]byte, 1+len(encoded))
-			payload[0] = entryCompleted
-			copy(payload[1:], encoded)
-		}
-		// Persist completed entry before flushing the wire so a concurrent
-		// follower that wakes mid-flight sees the completed state.
-		if chainErr == nil {
+			// Persist completed entry before flushing the wire so a concurrent
+			// follower that wakes mid-flight sees the completed state.
 			_ = cfg.Store.Set(ctx, key, payload, cfg.TTL)
-		} else {
-			// Handler errored — release the lock so the client can retry.
-			_ = cfg.Store.Delete(ctx, key)
 		}
 
 		if ferr := c.FlushResponse(); ferr != nil && chainErr == nil {
