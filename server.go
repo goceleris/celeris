@@ -827,6 +827,11 @@ func (s *Server) cancelListen() {
 //     connects and sends nothing can hold Shutdown on std for about five seconds,
 //     within ctx.
 //
+// On epoll, io_uring and Adaptive, Shutdown does not wait for a detached
+// HTTP/1.1 request. It sends what is queued and closes the connection, so a
+// response still being written is cut. Finish such work before you call
+// Shutdown.
+//
 // A Shutdown that arrives before the server ever started still latches the
 // shut-down state, so a Start racing it returns instead of parking on a context
 // nothing will ever cancel (celeris#595).

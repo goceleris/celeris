@@ -180,6 +180,11 @@ func detachedKeepsItsContext(t *testing.T, preemptive bool) {
 					return err
 				}, timeout.New(timeout.Config{Timeout: 20 * time.Second, Preemptive: preemptive}))
 				s.GET("/own", func(c *celeris.Context) error {
+					if preemptive {
+						// Preemptive mode buffers: no writer until the
+						// buffer is given up.
+						c.DiscardBufferedResponse()
+					}
 					sw := c.StreamWriter()
 					done := c.Detach()
 					respond := func() {
