@@ -32,6 +32,7 @@ import (
 
 	"github.com/goceleris/celeris"
 	"github.com/goceleris/celeris/internal/ctxkit"
+	"github.com/goceleris/celeris/middleware/internal/errheader"
 	"github.com/goceleris/celeris/middleware/store"
 )
 
@@ -66,7 +67,7 @@ func New(config ...Config) celeris.HandlerFunc {
 	onConflict := cfg.OnConflict
 	if onConflict == nil {
 		onConflict = func(c *celeris.Context) error {
-			return c.AbortWithStatus(409)
+			return refuse(c, 409)
 		}
 	}
 
@@ -86,7 +87,7 @@ func New(config ...Config) celeris.HandlerFunc {
 			return c.Next()
 		}
 		if !validKey(key, cfg.MaxKeyLength) {
-			return c.AbortWithStatus(400)
+			return refuse(c, 400)
 		}
 
 		ctx := c.Context()
@@ -96,7 +97,7 @@ func New(config ...Config) celeris.HandlerFunc {
 		if cfg.BodyHash {
 			body := c.Body()
 			if len(body) > cfg.MaxBodyBytes {
-				return c.AbortWithStatus(413)
+				return refuse(c, 413)
 			}
 			bodyHash = sha256.Sum256(body)
 		}
@@ -111,7 +112,7 @@ func New(config ...Config) celeris.HandlerFunc {
 				if cfg.BodyHash && len(payload) >= 32 {
 					storedHash := payload[:32]
 					if string(storedHash) != string(bodyHash[:]) {
-						return c.AbortWithStatus(422)
+						return refuse(c, 422)
 					}
 					payload = payload[32:]
 				}
@@ -148,7 +149,7 @@ func New(config ...Config) celeris.HandlerFunc {
 				payload := raw[1:]
 				if cfg.BodyHash && len(payload) >= 32 {
 					if string(payload[:32]) != string(bodyHash[:]) {
-						return c.AbortWithStatus(422)
+						return refuse(c, 422)
 					}
 					payload = payload[32:]
 				}
@@ -359,4 +360,10 @@ func replay(c *celeris.Context, rep store.EncodedResponse, onConflict celeris.Ha
 		return c.NoContent(status)
 	}
 	return c.Blob(status, ct, rep.Body)
+}
+
+// refuse answers a request the middleware does not run, with status and no body.
+func refuse(c *celeris.Context, status int) error {
+	errheader.Drop(c)
+	return c.AbortWithStatus(status)
 }

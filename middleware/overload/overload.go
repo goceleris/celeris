@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/middleware/internal/errheader"
 )
 
 // Controller exposes runtime introspection and control of a running
@@ -161,15 +162,18 @@ func NewWithController(config ...Config) (celeris.HandlerFunc, *Controller) {
 		case StageReorder:
 			if priorityFn != nil && priorityFn(c) < priorityThreshold {
 				c.SetHeader("retry-after", retryAfter)
+				errheader.Drop(c)
 				return c.AbortWithStatus(rejectStatus)
 			}
 		case StageBackpressure:
 			if priorityFn != nil && priorityFn(c) < priorityThreshold {
 				c.SetHeader("retry-after", retryAfter)
+				errheader.Drop(c)
 				return c.AbortWithStatus(backpressureStatus)
 			}
 		case StageReject:
 			c.SetHeader("retry-after", retryAfter)
+			errheader.Drop(c)
 			return c.AbortWithStatus(rejectStatus)
 		}
 
