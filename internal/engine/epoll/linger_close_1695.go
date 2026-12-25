@@ -220,15 +220,16 @@ func (l *Loop) endLinger(cs *connState) {
 }
 
 // lingerAtShutdown is the shutdown's linger stage (phase 2c, celeris#1695),
-// after the send drain and before phase 3 closes every conn: each HTTP/2 conn
-// (celeris#1796), and each HTTP/1 conn that is not hijacked and not truly
-// detached (its middleware owns it), is half-closed now, if it was not
-// lingering already, and all of them linger together, in one poll loop on
-// POLLIN|POLLRDHUP, each until its own end (lingerStep) or until what is left
-// of the shutdown's budget is spent (lingerShutdownEnd), whichever comes first. One wait for all conns, never one
-// per conn, so the stage adds nothing past the budget. Phase 3 then closes
-// them, after one more discard. Loop thread, after phase 2: no dispatch
-// goroutine is left.
+// after the send drain and before phase 3 closes every conn: each HTTP/2
+// conn (celeris#1796), and each HTTP/1 conn that is not hijacked and not
+// truly detached (its middleware owns it; one marked to close once sent is
+// not, celeris#1768), is half-closed now, if it was not lingering already,
+// and all of them linger together, in one poll loop on POLLIN|POLLRDHUP,
+// each until its own end (lingerStep) or until what is left of the
+// shutdown's budget is spent (lingerShutdownEnd), whichever comes first.
+// One wait for all conns, never one per conn, so the stage adds nothing
+// past the budget. Phase 3 then closes them, after one more discard. Loop
+// thread, after phase 2: no dispatch goroutine is left.
 func (l *Loop) lingerAtShutdown(drainStart time.Time) {
 	if !lingerOn {
 		return

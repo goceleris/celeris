@@ -72,12 +72,12 @@ func prepShutdown(sqePtr unsafe.Pointer, fd int, how int, fixed bool) {
 
 // beginLinger starts the lingering close of cs at its close (finishClose,
 // finishCloseDetached), once its protocol state is torn down and no send is
-// in flight: SHUT_WR (by syscall, or by IORING_OP_SHUTDOWN for a fixed file,
-// which has no descriptor of its own), the conn marked closing (so it is read
-// no more as HTTP, takes no hand-off and is skipped by the shutdown's gate),
-// one recv armed. It reports false, and the caller closes as before, when the
-// linger is off, the conn is neither an HTTP/2 one nor a plain HTTP/1 one, or
-// the half-close cannot be placed. Worker thread.
+// in flight: SHUT_WR (by syscall, or by IORING_OP_SHUTDOWN for a fixed
+// file, which has no descriptor of its own), the conn marked closing (so it
+// is read no more as HTTP, takes no hand-off and is skipped by the
+// shutdown's gate), one recv armed. It reports false, and the caller closes
+// as before, when the linger is off, the conn is not lingerable
+// (lingerableProtocol), or the half-close cannot be placed. Worker thread.
 func (w *Worker) beginLinger(fd int, cs *connState) bool {
 	if !lingerOn || cs.forceRSTClose || cs.sending || cs.zcNotifPending || len(cs.heldSends) > 0 {
 		return false
@@ -288,15 +288,17 @@ func (w *Worker) closeWhenSent(cs *connState, fd int) {
 	w.closeConn(fd)
 }
 
-// lingerAtShutdown is the shutdown's linger stage (celeris#1695), run by the
-// worker's loop once its send drain is done, while the ring still serves:
-// every plain HTTP/1 and every HTTP/2 conn that still holds output in the
+// lingerAtShutdown is the shutdown's linger stage (celeris#1695), run by
+// the worker's loop once its send drain is done, while the ring still
+// serves: every conn lingerableProtocol admits (plain HTTP/1, a detached
+// one marked to close once sent, and HTTP/2) that still holds output in the
 // kernel (a fixed file, which cannot be asked, always) is closed the way a
-// server close is, so it lingers (beginLinger, at its close). The loop goes on
-// serving the lingering conns' recvs, and its sweep their bounds; the stage is
-// over when none is left (true), and the drain's end (drainEnd, what is left of
-// the budget) ends it first: the caller then shuts the worker down. The other
-// conns are closed by shutdown as before. Worker thread.
+// server close is, so it lingers (beginLinger, at its close). The loop goes
+// on serving the lingering conns' recvs, and its sweep their bounds; the
+// stage is over when none is left (true), and the drain's end (drainEnd,
+// what is left of the budget) ends it first: the caller then shuts the
+// worker down. The other conns are closed by shutdown as before. Worker
+// thread.
 func (w *Worker) lingerAtShutdown() (over bool) {
 	if !lingerOn {
 		return true
