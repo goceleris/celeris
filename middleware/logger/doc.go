@@ -22,6 +22,9 @@
 // log entry. When running behind a reverse proxy, install the proxy middleware
 // via Server.Pre() before logger.New() so the real client IP is recorded.
 //
+// When a custom error handler sends another status than the error names, the
+// status recorded here is the error's.
+//
 // # Documentation
 //
 // Full guides and examples: https://goceleris.dev/docs/observability

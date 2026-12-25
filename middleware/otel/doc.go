@@ -34,6 +34,9 @@
 // Use [Config].Skip, [Config].SkipPaths, or [Config].Filter to exclude
 // endpoints from tracing.
 //
+// When a custom error handler sends another status than the error names, the
+// status recorded here is the error's.
+//
 // # Documentation
 //
 // Full guides and examples: https://goceleris.dev/docs/observability

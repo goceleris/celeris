@@ -51,6 +51,9 @@ func init() {
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}
+	ctxkit.RecordedStatus = func(c any, err error) int {
+		return c.(*Context).recorded(err)
+	}
 	ctxkit.DetachedHeaders = func(c any) *[][2]string {
 		if s := c.(*Context).detachSnap; s != nil {
 			return &s.headers
@@ -230,7 +233,11 @@ type Context struct {
 	// sent is sentWanted once a middleware has asked for what FlushResponse
 	// sends to be held, and sentHeld while it is (ctxkit.KeepSent). Same
 	// padding.
-	sent           uint8
+	sent uint8
+	// recordedStatus is the status of the error answer a middleware has
+	// recorded before it was sent (ctxkit.RecordedStatus), 0 otherwise. It
+	// sits in the same padding (celeris#1837).
+	recordedStatus uint16
 	capturedBody   []byte
 	capturedStatus int
 	capturedType   string
@@ -1037,6 +1044,7 @@ func (c *Context) resetExtended() {
 	c.formValues = nil
 	c.captureBody = false
 	c.sent = 0
+	c.recordedStatus = 0
 	// Retain the capturedBody backing array across pool cycles so the
 	// next Buffer/Capture request's append doesn't start from nil.
 	// Cap retention at 64 KiB so an outlier response doesn't bloat
@@ -1217,4 +1225,30 @@ type detachFailure struct {
 	code int
 	msg  string
 	sent int
+}
+
+// recorded is the status a middleware records for a request: for one whose
+// chain returned err with no response of its own yet, the status the default
+// error handling answers it with (errorAnswer), kept for the request's other
+// records; otherwise the Context's own. A StreamWriter that has been used is
+// read through streamUsed only: on a detached request the writer is its
+// goroutine's.
+func (c *Context) recorded(err error) int {
+	// A response of its own, written, buffered or taken over, is what the
+	// client gets, whatever an inner middleware recorded. A StreamWriter taken
+	// and not used is not one: the error is still answered (celeris#835).
+	// detached first, as in reclaimUnusedStreamWriter.
+	if c.buffered || c.hijacked || c.upgraded || c.streamUsed.Load() ||
+		c.written && (c.detached || !c.streamTakenOnly || c.interimOnly.Load()) {
+		return ctxkit.WireStatus(c.statusCode)
+	}
+	if err != nil {
+		code, _ := errorAnswer(err)
+		// What goes on the wire: a status outside 100 to 999 is sent as 500.
+		c.recordedStatus, c.extended = uint16(ctxkit.WireStatus(code)), true
+	}
+	if c.recordedStatus != 0 {
+		return int(c.recordedStatus)
+	}
+	return ctxkit.WireStatus(c.statusCode)
 }
