@@ -7,6 +7,11 @@
 // key. Concurrent duplicates return 409 Conflict (overridable via
 // [Config.OnConflict]). Requests without the key header pass through unchanged.
 //
+// Install it with Server.Use, or on a group or route. Server.Pre runs
+// before the handler is chosen, so the middleware cannot store the
+// handler's response there. A retry then gets the OnConflict answer
+// until the entry expires, also when the first request failed.
+//
 // A replay is the response the handler sent, Content-Type included: the type
 // written with c.String, c.JSON or c.Blob is stored with the headers (as a
 // content-type header) and a replay carries it. A response written with no

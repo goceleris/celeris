@@ -40,6 +40,8 @@ type Config struct {
 
 	// OnConflict runs when a duplicate request arrives while the
 	// original is still in-flight (lock held, no completed entry yet).
+	// It also runs for a retry of a request whose handler response was
+	// not seen, because the middleware was installed with Server.Pre.
 	// Default: respond with 409 Conflict.
 	OnConflict func(*celeris.Context) error
 

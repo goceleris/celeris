@@ -5,6 +5,7 @@ package idempotency_test
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -206,11 +207,12 @@ func TestReplayOfAnOldEntry(t *testing.T) {
 func TestRetryUnderPreIsAnswered(t *testing.T) {
 	for _, a := range mw719Arms(t) {
 		t.Run(a.name, func(t *testing.T) {
-			var runs atomic.Int32
+			var runs, fails atomic.Int32
 			addr, stop := mw719Start(t, func() *celeris.Server {
 				srv := celeris.New(celeris.Config{Engine: a.engine, AsyncHandlers: a.async})
 				srv.Pre(idempotency.New())
 				srv.POST("/pay", func(c *celeris.Context) error { runs.Add(1); return c.String(201, "paid") })
+				srv.POST("/fail", func(*celeris.Context) error { fails.Add(1); return errors.New("failed") })
 				srv.GET("/next", func(c *celeris.Context) error { return c.String(200, "next") })
 				return srv
 			})
@@ -225,6 +227,17 @@ func TestRetryUnderPreIsAnswered(t *testing.T) {
 			}
 			if n, err := whole(conn, br, "GET", "/next", ""); err != nil || n.body != "next" {
 				t.Errorf("next request on the connection: %d %q err=%v", n.status, n.body, err)
+			}
+			// A first request that failed: the retry gets the same answer,
+			// and the handler does not run again.
+			if got, err := whole(conn, br, "POST", "/fail", "key-fail"); err != nil || got.status != 500 {
+				t.Fatalf("failing request: %d %q err=%v, want 500", got.status, got.body, err)
+			}
+			if got, err := whole(conn, br, "POST", "/fail", "key-fail"); err != nil || got.status != 409 {
+				t.Fatalf("retry of the failed request: %d %q err=%v, want 409", got.status, got.body, err)
+			}
+			if fails.Load() != 1 {
+				t.Errorf("the failing handler ran %d times, want 1", fails.Load())
 			}
 			if runs.Load() != 1 {
 				t.Errorf("the handler ran %d times, want 1", runs.Load())

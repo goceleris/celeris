@@ -3,6 +3,7 @@
 package singleflight
 
 import (
+	"sync/atomic"
 	"testing"
 
 	"github.com/goceleris/celeris"
@@ -88,6 +89,7 @@ func TestWaiterUnderPreRunsItsOwnChain(t *testing.T) {
 				t.Cleanup(func() { testHookWaiterJoined = prev })
 				preIn := make(chan struct{}, 1)
 				gate, release := sfGate()
+				var runs atomic.Int32
 
 				addr, stop := sfStartServer(t, func() *celeris.Server {
 					srv := celeris.New(celeris.Config{Engine: a.engine, AsyncHandlers: a.async})
@@ -101,7 +103,7 @@ func TestWaiterUnderPreRunsItsOwnChain(t *testing.T) {
 						}
 						return nil
 					})
-					srv.GET("/x", func(c *celeris.Context) error { return c.String(201, "handled") }).Async()
+					srv.GET("/x", func(c *celeris.Context) error { runs.Add(1); return c.String(201, "handled") }).Async()
 					srv.GET("/next", func(c *celeris.Context) error { return c.String(200, "next") })
 					return srv
 				})
@@ -125,6 +127,9 @@ func TestWaiterUnderPreRunsItsOwnChain(t *testing.T) {
 				}
 				if w.err != nil || w.status != 201 || w.body != "handled" {
 					t.Fatalf("waiter: %d %q err=%v, want 201 handled", w.status, w.body, w.err)
+				}
+				if got := runs.Load(); got != 2 {
+					t.Errorf("the handler ran %d times for the two requests, want 2", got)
 				}
 				if n := waiter("/next"); n.err != nil || n.status != 200 || n.body != "next" {
 					t.Errorf("next request on the waiter's connection: %d %q err=%v", n.status, n.body, n.err)

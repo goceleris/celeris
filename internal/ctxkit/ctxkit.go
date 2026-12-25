@@ -12,7 +12,7 @@ import (
 // status outside 100 to 999 (a 0, say) goes out as 500, which keeps the status
 // line three digits.
 func WireStatus(status int) int {
-	if status < 100 || status > 999 {
+	if uint(status-100) > 899 {
 		return 500
 	}
 	return status

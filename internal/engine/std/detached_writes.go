@@ -544,7 +544,10 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 			h.Add(hdr[0], hdr[1])
 		}
 	}
-	w.ResponseWriter.WriteHeader(ctxkit.WireStatus(status))
+	if status != http.StatusOK {
+		status = ctxkit.WireStatus(status)
+	}
+	w.ResponseWriter.WriteHeader(status)
 	s.SetHeadersSent()
 	return nil
 }

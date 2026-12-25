@@ -18,6 +18,9 @@
 // include, and even under a key that includes it a replay would skip the
 // handler's If-Range check.
 //
+// Install it with Server.Use, or on a group or route: under Server.Pre
+// it cannot see the handler's response, and nothing is stored.
+//
 // # Backends
 //
 // Any [store.KV] implementation works. The default [NewMemoryStore]
