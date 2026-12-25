@@ -1481,10 +1481,11 @@ func tryUpgradeH2C(state *H1State, body, remaining []byte, write func([]byte)) e
 	// Write 101 response. Connection/Upgrade headers per RFC 7540 §3.2.
 	write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"))
 
-	// Acquire a pooled UpgradeInfo. Body and Remaining alias state.buffer's
-	// internal storage — that buffer is NOT modified between our return
+	// Acquire a pooled UpgradeInfo. Method, URI, Body and Remaining alias the
+	// read buffer. That buffer is NOT modified between our return
 	// (with ErrUpgradeH2C) and the engine's switchToH2 call that consumes
-	// the info, so aliasing is safe. ReleaseUpgradeInfo nils these fields
+	// the info, so aliasing is safe until then. What stream 1 keeps of them is
+	// copied there (NewH2StateFromUpgrade). ReleaseUpgradeInfo nils these fields
 	// before returning the struct to the pool so we don't pin buffers
 	// beyond the upgrade's lifetime.
 	info := acquireUpgradeInfo()
