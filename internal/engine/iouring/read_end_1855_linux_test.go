@@ -47,3 +47,15 @@ func TestReleaseConnStateClearsReadEnded1855(t *testing.T) {
 		t.Error("readEnded is still set on a released connState")
 	}
 }
+
+// TestReadEndLeavesADecidedClose1855: a read end met after the close of the
+// conn was decided (the dispatch goroutine's, queued and not yet run) closes
+// nothing itself: that close sends what is queued first.
+func TestReadEndLeavesADecidedClose1855(t *testing.T) {
+	cs := acquireConnState(context.Background(), -1, 4096, true)
+	cs.asyncClosed.Store(true)
+	(&Worker{}).readEnd(-1, cs) // no conn table: a close here would panic
+	if cs.readEnded {
+		t.Error("readEnded set on a conn already closing")
+	}
+}

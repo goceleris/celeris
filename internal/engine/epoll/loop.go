@@ -2905,19 +2905,24 @@ func (l *Loop) closingDrainBound() time.Duration {
 //
 //go:noinline
 func (l *Loop) readEnd(fd int, cs *connState) {
-	if !cs.asyncClosed.Load() {
-		if cs.leaveReadEndToDispatch() {
-			// For a handler that detaches after this, as closeOnReadEnd
-			// parks it for one that holds detachMu.
-			if cs.closeErr == nil {
-				cs.closeErr = errPeerClosed
-			}
-			return
+	// A close already decided goes its own way: queued for drainDetachQueue,
+	// which sends what is queued first, or owed to a running handler. Every
+	// later wakeup of the edge-triggered socket (EPOLLOUT too) reports the end
+	// of reading again, and must not close ahead of it.
+	if cs.asyncClosed.Load() {
+		return
+	}
+	if cs.leaveReadEndToDispatch() {
+		// For a handler that detaches after this, as closeOnReadEnd parks it
+		// for one that holds detachMu.
+		if cs.closeErr == nil {
+			cs.closeErr = errPeerClosed
 		}
-		if l.responseQueued(cs) {
-			l.closeWhenFlushed(cs)
-			return
-		}
+		return
+	}
+	if l.responseQueued(cs) {
+		l.closeWhenFlushed(cs)
+		return
 	}
 	l.closeOnReadEnd(fd, cs, errPeerClosed)
 }

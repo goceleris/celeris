@@ -4355,7 +4355,11 @@ func (w *Worker) switchToH2Local(cs *connState) error {
 //
 //go:noinline
 func (w *Worker) readEnd(fd int, cs *connState) {
-	if !cs.asyncClosed.Load() && cs.leaveReadEndToDispatch() {
+	// A close already decided goes its own way, as on epoll.
+	if cs.asyncClosed.Load() {
+		return
+	}
+	if cs.leaveReadEndToDispatch() {
 		// For a handler that detaches after this, as closeOnRecvEnd parks it
 		// for one that holds detachMu.
 		if cs.closeErr == nil {

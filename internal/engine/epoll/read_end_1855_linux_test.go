@@ -4,6 +4,7 @@ package epoll
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 )
 
@@ -45,5 +46,21 @@ func TestReleaseConnStateClearsReadEnded1855(t *testing.T) {
 	releaseConnState(cs)
 	if cs.readEnded {
 		t.Error("readEnded is still set on a released connState")
+	}
+}
+
+// TestReadEndLeavesADecidedClose1855: a read end met after the close of the
+// conn was decided (the dispatch goroutine's, queued and not yet run) closes
+// nothing itself: that close sends what is queued first.
+func TestReadEndLeavesADecidedClose1855(t *testing.T) {
+	var closed atomic.Bool
+	hook := func(int, *connState) { closed.Store(true) }
+	testHookCloseOnReadEnd.Store(&hook)
+	t.Cleanup(func() { testHookCloseOnReadEnd.Store(nil) })
+	cs := acquireConnState(context.Background(), -1, 4096, true)
+	cs.asyncClosed.Store(true)
+	(&Loop{}).readEnd(-1, cs)
+	if closed.Load() {
+		t.Error("the read end closed the conn itself")
 	}
 }
