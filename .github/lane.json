@@ -1,0 +1,1 @@
+[{"name":"g2-proof","runner":"ubuntu-latest","packages":".","run":"TestStreamRouteCostsOtherRoutesNoLookup1505","flags":"","count":"1","memlock":"unlimited","dir":".","timeout":"10m"},{"name":"g2-proof","runner":"ubuntu-24.04-arm","packages":".","run":"TestStreamRouteCostsOtherRoutesNoLookup1505","flags":"","count":"1","memlock":"unlimited","dir":".","timeout":"10m"}]
