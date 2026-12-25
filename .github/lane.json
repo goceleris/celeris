@@ -1,0 +1,1 @@
+[{"name":"instr","runner":"ubuntu-24.04-arm","packages":".","run":"^TestProbeInstr1505$","flags":"","count":"1","memlock":"unlimited","dir":".","timeout":"30m"}]
