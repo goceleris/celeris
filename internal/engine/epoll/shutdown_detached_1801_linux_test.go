@@ -224,7 +224,7 @@ func TestWaitedDetached1801(t *testing.T) {
 		{"h2", func(cs *connState) { cs.protocol = engine.H2C }, false},
 		{"closed", func(cs *connState) { cs.detachClosed = true }, false},
 		{"closing behind a response", func(cs *connState) { cs.peerClosed = true }, false},
-		{"close owed", func(cs *connState) { cs.asyncClosed.Store(true) }, false},
+		{"close asked, not run", func(cs *connState) { cs.asyncClosed.Store(true) }, true},
 		{"lingering", func(cs *connState) { cs.linger = lingerActive }, false},
 		{"hijacked", func(cs *connState) { cs.hijacked.Store(true) }, false},
 	} {

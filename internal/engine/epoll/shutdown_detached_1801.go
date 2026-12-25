@@ -29,7 +29,10 @@ import (
 
 // waitedDetached reports whether cs holds a detached request that a shutdown
 // with a budget waits for (conn.H1State.ShutdownWaits), and is not closing,
-// closed or hijacked. The state is read under detachMu, with TryLock: a
+// closed or hijacked. A close that a dispatch goroutine has asked for
+// (asyncClosed) and the loop has not run yet is still waited: the loop runs it
+// from its detach queue, at the end of a turn, and shutdown() does not, so a
+// wait that ended before it would lose its OnDisconnect. The state is read under detachMu, with TryLock: a
 // dispatch goroutine holds it across its handler and may rewrite h1State and
 // protocol (an h2c upgrade), and a Lock would park the loop behind it
 // (celeris#669). A held lock counts as waited. The loop asks only past its wait
@@ -38,8 +41,7 @@ import (
 // once that wait has given it up, and one that calls Detach then is waited for.
 // Loop thread.
 func waitedDetached(cs *connState) bool {
-	if cs.hijacked.Load() || cs.detachClosed || cs.peerClosed || cs.linger >= lingerActive ||
-		cs.asyncClosed.Load() {
+	if cs.hijacked.Load() || cs.detachClosed || cs.peerClosed || cs.linger >= lingerActive {
 		return false
 	}
 	mu := cs.detachMu

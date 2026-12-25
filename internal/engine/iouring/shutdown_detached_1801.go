@@ -47,7 +47,11 @@ func (w *Worker) waitingDetached() bool { return w.detach != nil && w.detach.wai
 // lock counts as waited, but see detachedWait for the drain's first 250 ms.
 // Worker thread.
 func waitedDetached(cs *connState) bool {
-	if cs.closing || cs.linger >= lingerActive || cs.writeEnded.Load() || cs.asyncClosed.Load() {
+	// Not excluded: a close that a dispatch goroutine has asked for
+	// (asyncClosed) and the worker has not run yet. The worker runs it from its
+	// detach queue, at the end of a turn, and shutdown() does not, so a wait
+	// that ended before it would lose its OnDisconnect.
+	if cs.closing || cs.linger >= lingerActive || cs.writeEnded.Load() {
 		return false
 	}
 	mu := cs.detachMu
