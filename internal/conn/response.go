@@ -1826,17 +1826,10 @@ func (a *h1ResponseAdapter) Write(_ *stream.Stream, data []byte) error {
 		}
 		chunk = append(chunk, data...)
 	} else {
-		// Framed in a buffer of its own, grown from the prefix by append, which
-		// does not zero the bytes the copy overwrites (make would).
-		if cap(a.chunkBuf) < 32 {
-			a.chunkBuf = make([]byte, 0, 32)
-		}
-		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
-		prefix = append(prefix, '\r', '\n')
-		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+		var err error
+		if chunk, err = a.frameLargeChunk(data); err != nil {
 			return err
 		}
-		chunk = append(prefix[:len(prefix):len(prefix)], data...)
 	}
 	chunk = append(chunk, crlf...)
 	a.write(chunk)
@@ -1898,17 +1891,10 @@ func (a *h1ResponseAdapter) countedChunk(data []byte) error {
 		}
 		chunk = append(chunk, data...)
 	} else {
-		// Framed in a buffer of its own, grown from the prefix by append, which
-		// does not zero the bytes the copy overwrites (make would).
-		if cap(a.chunkBuf) < 32 {
-			a.chunkBuf = make([]byte, 0, 32)
-		}
-		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
-		prefix = append(prefix, '\r', '\n')
-		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+		var err error
+		if chunk, err = a.frameLargeChunk(data); err != nil {
 			return err
 		}
-		chunk = append(prefix[:len(prefix):len(prefix)], data...)
 	}
 	chunk = append(chunk, crlf...)
 	a.write(chunk)
@@ -1969,17 +1955,10 @@ func (a *h1ResponseAdapter) streamChunk(data []byte) error {
 		}
 		chunk = append(chunk, data...)
 	} else {
-		// Framed in a buffer of its own, grown from the prefix by append, which
-		// does not zero the bytes the copy overwrites (make would).
-		if cap(a.chunkBuf) < 32 {
-			a.chunkBuf = make([]byte, 0, 32)
-		}
-		prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
-		prefix = append(prefix, '\r', '\n')
-		if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+		var err error
+		if chunk, err = a.frameLargeChunk(data); err != nil {
 			return err
 		}
-		chunk = append(prefix[:len(prefix):len(prefix)], data...)
 	}
 	chunk = append(chunk, crlf...)
 	a.write(chunk)
@@ -1987,6 +1966,26 @@ func (a *h1ResponseAdapter) streamChunk(data []byte) error {
 	// And again after the hook: a detached conn's hook refuses a write whose
 	// backlog is over the limit, and drops it.
 	return a.askWriteErr(0)
+}
+
+// frameLargeChunk is Write's framing of a chunk the scratch does not keep, in a
+// buffer of its own, grown from the prefix by append, which does not zero the
+// bytes the copy overwrites (make would). As for the scratch, the engine is
+// asked with the framed size before the data is copied. Out of line: the common
+// chunk fits the scratch.
+//
+//go:noinline
+func (a *h1ResponseAdapter) frameLargeChunk(data []byte) ([]byte, error) {
+	if cap(a.chunkBuf) < 32 {
+		a.chunkBuf = make([]byte, 0, 32)
+	}
+	n := len(data)
+	prefix := strconv.AppendInt(a.chunkBuf[:0], int64(n), 16)
+	prefix = append(prefix, '\r', '\n')
+	if err := a.askWriteErr(len(prefix) + n + len(crlf)); err != nil {
+		return nil, err
+	}
+	return append(prefix[:len(prefix):len(prefix)], data...), nil
 }
 
 // declaredInvalid is the declared length of a response whose content-length
