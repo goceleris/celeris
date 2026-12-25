@@ -32,6 +32,8 @@ type Config struct {
 
 	// LockTimeout is the maximum duration a lock is held before it
 	// expires (recovers after a process that died holding it). Default: 30s.
+	// The entry of a request whose response cannot be given again is kept for
+	// TTL instead.
 	LockTimeout time.Duration
 
 	// Methods lists HTTP methods the middleware applies to. Default:
@@ -40,6 +42,10 @@ type Config struct {
 
 	// OnConflict runs when a duplicate request arrives while the
 	// original is still in-flight (lock held, no completed entry yet).
+	// It also runs for a retry of a request whose handler response was
+	// not seen, because the middleware was installed with Server.Pre.
+	// It also runs for a retry of a finished request whose response cannot be
+	// given again.
 	// Default: respond with 409 Conflict.
 	OnConflict func(*celeris.Context) error
 
@@ -53,7 +59,8 @@ type Config struct {
 	BodyHash bool
 
 	// MaxBodyBytes caps the bytes hashed for BodyHash and the bytes
-	// stored in a completed response. Default: 1 MiB.
+	// stored in a completed response. A larger response is sent but not
+	// stored, so a retry runs the handler again. Default: 1 MiB.
 	MaxBodyBytes int
 
 	// Skip defines a function to skip this middleware for certain

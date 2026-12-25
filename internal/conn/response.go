@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/protocol/h2/frame"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 
@@ -314,8 +315,12 @@ func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if !a.keepAlive {
 		return true
 	}
+	// A status below 100 goes out as 500 (wireStatus): it is final too. Nested,
+	// so that a final status still costs the one compare.
 	if status < 200 {
-		return false
+		if wireStatus(status) == status {
+			return false
+		}
 	}
 	if sd := a.shutdown; (sd != nil && sd.Load()) || (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
 		a.keepAlive = false
@@ -375,7 +380,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	// across requests on the same keep-alive connection.
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 
@@ -544,7 +549,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 // equivalent to the buffered response that would otherwise be emitted.
 func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, headers [][2]string, bodyLen int64) []byte {
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	if status == 200 {
@@ -827,6 +832,7 @@ func (a *h2InlineResponseAdapter) Close(s *stream.Stream) error {
 }
 
 func (a *h2InlineResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status int, headers [][2]string) error {
+	status = wireStatus(status)
 	return a.queue.WriteHeaderUse(s, gen, status, headers)
 }
 
@@ -1398,6 +1404,7 @@ func appendStatusLine(buf []byte, status int) []byte {
 	case 503:
 		return append(buf, statusLine503...)
 	default:
+		status = wireStatus(status)
 		buf = append(buf, "HTTP/1.1 "...)
 		buf = strconv.AppendInt(buf, int64(status), 10)
 		buf = append(buf, ' ')
@@ -1435,9 +1442,13 @@ func statusCodeString(code int) string {
 	case 503:
 		return "503"
 	default:
-		return strconv.Itoa(code)
+		return strconv.Itoa(wireStatus(code))
 	}
 }
+
+// wireStatus keeps the status on the wire three digits: a status outside 100
+// to 999 (a 0, say) goes out as 500.
+func wireStatus(status int) int { return ctxkit.WireStatus(status) }
 
 // statusText is the reason phrase of a status line: net/http's
 // http.StatusText for every code it names, so the native engines answer with
@@ -1474,6 +1485,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		return nil
 	}
 	a.werr = nil
+	status = wireStatus(status)
 	noContent := status < 200 || status == 204 || status == 304
 	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
 		if !noContent && declaredLength(headers) >= 0 {
@@ -1487,7 +1499,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	buf = appendStatusLine(buf, status)
@@ -1535,6 +1547,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		return nil
 	}
 	a.werr = nil
+	status = wireStatus(status)
 	noContent := status < 200 || status == 204 || status == 304
 	if a.isHEAD { // two ifs: as one, the counted writer runs two more on every head
 		if !noContent && declaredLength(headers) >= 0 {
@@ -1548,7 +1561,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	buf = appendStatusLine(buf, status)
@@ -2404,6 +2417,7 @@ func upperWord32(w uint32) bool {
 // nothing and marking nothing on the stream, once gen is no longer the
 // stream's use (celeris#904).
 func (a *h2ResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status int, headers [][2]string) error {
+	status = wireStatus(status)
 	if err := s.UseLock(gen); err != nil {
 		return err
 	}

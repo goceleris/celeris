@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
@@ -236,6 +237,10 @@ func (rw *stdResponseWriter) WriteResponse(s *stream.Stream, status int, headers
 		h.Set("Content-Length", strconv.Itoa(len(body)))
 	}
 
+	// net/http panics on a status outside 100 to 999. A 200 needs no test.
+	if status != http.StatusOK {
+		status = ctxkit.WireStatus(status)
+	}
 	rw.w.WriteHeader(status)
 	s.SetHeadersSent()
 
@@ -265,6 +270,9 @@ func (rw *stdResponseWriter) WriteHeader(s *stream.Stream, status int, headers [
 		for _, hdr := range headers {
 			h.Add(hdr[0], hdr[1])
 		}
+	}
+	if status != http.StatusOK {
+		status = ctxkit.WireStatus(status)
 	}
 	rw.w.WriteHeader(status)
 	s.SetHeadersSent()

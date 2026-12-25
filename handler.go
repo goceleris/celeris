@@ -203,7 +203,12 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		c.index = -1
 		// Error AND abort: error wins — handleError still runs, then we
 		// flush any buffered body.
-		if err := c.Next(); err != nil {
+		// Marked for the middleware that must know it is under Server.Pre. A
+		// panic clears the mark in recoverAndRelease.
+		c.preRouting = true
+		err := c.Next()
+		c.preRouting = false
+		if err != nil {
 			a.handleError(c, s, err)
 			if c.buffered && !c.written {
 				c.bufferDepth = 1
@@ -660,6 +665,7 @@ const adaptiveSettleTTL = 5 * time.Second
 //go:noinline
 func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 	if r := recover(); r != nil {
+		c.preRouting = false
 		a.handlePanic(c, s, r)
 	}
 	if c.detached {
