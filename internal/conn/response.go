@@ -305,9 +305,11 @@ func mustFrameEmptyBody(status int) bool {
 // after it. An interim response (1xx, which includes 101 Switching Protocols of
 // an upgrade) is not final: it neither says close nor ends the connection.
 //
-// A response that closes clears keepAlive, which handleH1Request turns into the
-// end of the connection once the response has gone out. It does not read the
-// adapter of a handler that detached: that connection is closed by its owner.
+// A response that closes clears keepAlive, which handleH1Request turns into
+// the end of the connection once the response has gone out. It does not read
+// the adapter of a handler that detached: the engine closes that connection
+// once done has been called and the handler has returned (celeris#1768),
+// unless it was hijacked, upgraded to a WebSocket or taken for raw writes.
 func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if !a.keepAlive {
 		return true

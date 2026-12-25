@@ -3539,12 +3539,13 @@ func (c *Context) closeWritersWalk(sw, head *StreamWriter) {
 // definition; a writer on the detached side of its connection says so itself, so
 // the Close path never reads c.detached.
 //
-// The status is recorded (c.statusCode = 200, for the logger and the metrics) only
-// on the handler's own goroutine: a detached request's goroutine does not write
-// Context fields the handler goroutine's middleware reads after Next (the done
-// path records the 200 in the done snapshot instead; a detached Close records
-// nothing, and the field's default is 200). c.written is already true here (the
-// take marks it). Cold.
+// The status is recorded (c.statusCode = 200, for the logger and the
+// metrics) only on the handler's own goroutine: a detached request's
+// goroutine does not write Context fields the handler goroutine's middleware
+// reads after Next (the done path records the 200 in the done snapshot
+// instead; a detached Close records nothing, and the field's default is
+// 200). The take has already made the response count as written (isWritten).
+// Cold.
 //
 // The stream comes from the writer: the object c.stream holds for as long as
 // the request lasts, and a field nothing writes after the take. What is left
