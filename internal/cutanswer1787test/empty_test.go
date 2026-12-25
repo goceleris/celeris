@@ -440,8 +440,8 @@ func check200(t *testing.T, a answer) {
 // TestInterimThenError1788: a handler that fails, with an error or a panic,
 // after only a 1xx head is answered 500 on std, through ToHandler and on native
 // HTTP/1; native HTTP/2 resets the stream. One that Closed first has answered.
-// A detached one gets the empty 200 on std and through ToHandler, and no final
-// response on the native engines, over either protocol.
+// A detached one is answered 500 as well on std and through ToHandler, and gets
+// no final response on the native engines, over either protocol.
 func TestInterimThenError1788(t *testing.T) {
 	for _, cl := range cells(t) {
 		t.Run(cl.name, func(t *testing.T) {
@@ -470,8 +470,6 @@ func TestInterimThenError1788(t *testing.T) {
 							switch {
 							case k.whole:
 								check200(t, a)
-							case k.detached && cl.engine == celeris.Std:
-								checkEmpty(t, a, "GET", "0", false)
 							case cl.engine == celeris.Std || proto == "h1" && !k.detached:
 								check500(t, a)
 							default:
@@ -502,8 +500,6 @@ func TestInterimThenError1788(t *testing.T) {
 				switch {
 				case k.whole:
 					check200(t, a)
-				case k.detached:
-					checkEmpty(t, a, "GET", "0", false)
 				default:
 					check500(t, a)
 				}

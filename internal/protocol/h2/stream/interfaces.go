@@ -261,6 +261,13 @@ type TakeNotifier interface {
 // went out meanwhile (celeris#1788).
 type ReturnAnswerer interface {
 	AnswerEmptyAtReturn(stream *Stream, headers [][2]string)
+	// AnswerFailureAtReturn is the same for a detached request whose handler
+	// failed: the answer has the given status, headers and body. sent is the
+	// status the client gets for it from the engine, zero if it gets none
+	// (a final head went out, or an HTTP/2 stream with only interim heads,
+	// which is reset). closed reports a writer closed with nothing sent:
+	// nothing was written, and the caller gives the empty answer.
+	AnswerFailureAtReturn(stream *Stream, status int, headers [][2]string, body []byte) (sent int, closed bool)
 }
 
 // ReturnFailer is a ResponseWriter that has to know that its handler failed

@@ -147,7 +147,8 @@ func ToHandler(h HandlerFunc) http.Handler {
 		defer func() {
 			if rv := recover(); rv != nil {
 				rw.failed = true
-				// A detached Context's response is its goroutine's.
+				// A detached Context's response is its goroutine's: the
+				// failure is answered below, if nothing was sent.
 				if !c.detached {
 					// The handler is over: a writer it left to a goroutine
 					// is refused before the 500 is written (toStdlibGuarded.end).
@@ -160,6 +161,8 @@ func ToHandler(h HandlerFunc) http.Handler {
 						_, _ = w.Write([]byte("Internal Server Error"))
 						rw.flushed = true
 					}
+				} else {
+					c.detachFailed(500, "Internal Server Error")
 				}
 			}
 			// A detached Context is its goroutine's until done is called, as
@@ -175,17 +178,20 @@ func ToHandler(h HandlerFunc) http.Handler {
 				// (celeris#1770).
 				c.handlerReturned()
 				<-c.detachDone
+				if snap := c.detachSnap; snap != nil && snap.fail != nil {
+					rw.answerDetachedFailure(c, snap.fail)
+				}
 			}
 			// Before ServeHTTP returns, every later StreamWriter call is
 			// refused, and one in progress is cut (toStdlibGuarded.end): net/http's
 			// writer must not be used once ServeHTTP has returned.
 			if g, ok := rw.w.(*toStdlibGuarded); ok { // a plain request: one type test, no call
 				g.end(true)
-				// Only interim (1xx) heads went out: a handler that failed without
-				// detaching is answered 500, and otherwise the final 200 net/http
-				// sends at the return carries the headers (celeris#1788).
+				// Only interim (1xx) heads went out: a handler that failed,
+				// detached or not, is answered 500, and otherwise the final 200
+				// net/http sends at the return carries the headers (celeris#1788).
 				if c.finalHeadOwed() {
-					if rw.failed && !c.detached {
+					if rw.failed {
 						w.WriteHeader(http.StatusInternalServerError)
 						_, _ = w.Write([]byte("Internal Server Error"))
 					} else {
@@ -222,9 +228,12 @@ func ToHandler(h HandlerFunc) http.Handler {
 		if err != nil {
 			rw.failed = true
 			// A detached Context's response is its goroutine's: it may be
-			// writing it now. One a Close ended is whole, and no error is
-			// written over it.
-			if !c.detached && !rw.flushed && !chainClosed(c.streamWriter) {
+			// writing it now, so the failure is only recorded, and answered
+			// after done if nothing was sent. One a Close ended is whole, and
+			// no error is written over it.
+			if c.detached {
+				c.detachFailed(errorAnswer(err))
+			} else if !rw.flushed && !chainClosed(c.streamWriter) {
 				// ToHandler has no Server, so no custom error handler: the
 				// error is answered as the default error handling answers it,
 				// headers set before the error included.
@@ -261,6 +270,8 @@ type toStdlibGuarded struct {
 	// open: a StreamWriter began the response (a final head, or body bytes)
 	// and no Close ended it (celeris#1787). Under mu.
 	open bool
+	// closed: a Close came with nothing sent. Under mu.
+	closed bool
 }
 
 // Unwrap lets http.NewResponseController reach net/http's writer.
@@ -467,8 +478,29 @@ func (rw *toStdlibResponseWriter) Close(_ *stream.Stream) error {
 	g.open = false
 	if rw.flushed {
 		g.flush()
+	} else {
+		g.closed = true
 	}
 	return nil
+}
+
+// answerDetachedFailure answers a detached request whose handler failed and
+// which has sent nothing, once done was called: the default error answer, as
+// without Detach. A request a Close ended keeps the empty 200, and one with only
+// interim heads is left to the caller's 500. It refuses the later StreamWriter
+// calls first.
+//
+//go:noinline
+func (rw *toStdlibResponseWriter) answerDetachedFailure(c *Context, f *detachFailure) {
+	g, ok := rw.w.(*toStdlibGuarded)
+	if !ok || c.hijacked || c.upgraded {
+		return
+	}
+	g.end(true)
+	if rw.flushed || g.closed || c.finalHeadOwed() {
+		return
+	}
+	_ = rw.writeResponseGuarded(g, c.stream, f.code, c.detachedErrorHeaders(), []byte(f.msg))
 }
 
 // answerNothingSent puts the headers of a handler that sent nothing into

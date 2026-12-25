@@ -457,6 +457,37 @@ func (rw *stdResponseWriter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]
 	s.SetHeadersSent()
 }
 
+// AnswerFailureAtReturn implements stream.ReturnAnswerer. As
+// AnswerEmptyAtReturn, the later calls of a detached handler's goroutine are
+// refused first. A failure behind interim heads only is answered by returned
+// (failedInterim).
+func (rw *stdResponseWriter) AnswerFailureAtReturn(s *stream.Stream, status int, headers [][2]string, body []byte) (int, bool) {
+	dw, ok := rw.w.(*detachedWriter)
+	if !ok {
+		if s.GetHeadersSent() {
+			return 0, false
+		}
+		_ = rw.WriteResponse(s, status, headers, body)
+		return status, false
+	}
+	dw.markOver(true)
+	dw.early = true
+	switch {
+	case dw.failedInterim():
+		return http.StatusInternalServerError, false
+	case dw.final:
+		return 0, false
+	case dw.ended:
+		return 0, true
+	}
+	// Bounded as every write of a detached stream is (the watchdog): its own
+	// write deadline is cleared.
+	d := dw.begin()
+	_ = (&stdResponseWriter{w: dw.ResponseWriter}).WriteResponse(s, status, headers, body)
+	dw.done(d)
+	return status, false
+}
+
 // streamEnded is called as the request's ServeHTTP returns (see
 // detachedWrites.end): after a panic the handler's return has not run
 // handlerReturned.

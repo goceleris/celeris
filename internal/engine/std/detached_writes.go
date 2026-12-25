@@ -563,7 +563,7 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 
 // returned is the handler's return for a guarded writer: every later call is
 // refused (markOver). A handler that failed after only interim (1xx) heads,
-// without detaching, is answered 500, as native HTTP/1 answers it. If it failed after its
+// detached or not, is answered 500, as native HTTP/1 answers it. If it failed after its
 // response began and did not Close, it then panics with http.ErrAbortHandler,
 // on which net/http closes
 // an HTTP/1.1 connection without the last chunk and resets an HTTP/2 stream, so
@@ -596,10 +596,9 @@ func (w *detachedWriter) returned() {
 }
 
 // failedInterim reports a handler that failed with only interim (1xx) heads on
-// the wire, so that the 500 is still owed. A detached request gets the empty 200
-// instead, as after any failure with nothing sent.
+// the wire, detached or not, so that the 500 is still owed.
 func (w *detachedWriter) failedInterim() bool {
-	return w.failed && w.interim && !w.final && !w.wrote && !w.ended && !w.hijacked.Load() && w.d.Load() == nil
+	return w.failed && w.interim && !w.final && !w.wrote && !w.ended && !w.hijacked.Load()
 }
 
 // flush is Flush with the error: stream.ErrStreamEnded once the request is

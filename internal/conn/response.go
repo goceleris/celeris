@@ -862,6 +862,20 @@ func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCo
 	a.queue.ResetStream(s, code)
 }
 
+// AnswerFailureAtReturn implements stream.ReturnAnswerer. A stream with only
+// interim heads is left to be reset (FailResponse).
+func (a *h2InlineResponseAdapter) AnswerFailureAtReturn(s *stream.Stream, status int, headers [][2]string, body []byte) (int, bool) {
+	s.EndUseAndWait()
+	switch {
+	case s.GetHeadersSent():
+		return 0, false
+	case s.ClosedUnsent():
+		return 0, true
+	}
+	_ = a.WriteResponse(s, status, headers, body)
+	return status, false
+}
+
 // AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
 func (a *h2InlineResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
 	s.EndUseAndWait()
@@ -870,6 +884,20 @@ func (a *h2InlineResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers 
 		return
 	}
 	a.queue.answerAfterInterim(s, headers)
+}
+
+// AnswerFailureAtReturn implements stream.ReturnAnswerer. A stream with only
+// interim heads is left to be reset (FailResponse).
+func (a *h2ResponseAdapter) AnswerFailureAtReturn(s *stream.Stream, status int, headers [][2]string, body []byte) (int, bool) {
+	s.EndUseAndWait()
+	switch {
+	case s.GetHeadersSent():
+		return 0, false
+	case s.ClosedUnsent():
+		return 0, true
+	}
+	_ = a.WriteResponse(s, status, headers, body)
+	return status, false
 }
 
 // AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
@@ -2564,6 +2592,7 @@ func (a *h2ResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 		return m.EndOutbound(s, gen, a.sendData)
 	}
 	if !s.Streamed() { // no HEADERS yet, or a whole response: nothing to end (celeris#1766)
+		s.NoteClosedUnsent()
 		return nil
 	}
 	a.sendData(s.ID, true, nil)

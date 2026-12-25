@@ -597,6 +597,7 @@ func (m *Manager) EndOutbound(s *Stream, gen uint64, send OutboundSend) error {
 	// headers of a StreamWriter's response (NoteStreamHeader), under the stream's
 	// lock for reading, as the check is under it for writing.
 	if s.flags.Load()&flagStreamed == 0 {
+		s.NoteClosedUnsent()
 		return nil
 	}
 	s.flags.Or(flagRespEnded)
@@ -704,6 +705,18 @@ func (s *Stream) FailResponse() {
 		s.flags.Or(flagRespFailed)
 	}
 }
+
+// NoteClosedUnsent records, on a detached use, that a StreamWriter was closed
+// with no head sent: the response was ended by its handler, and a failure after
+// Detach does not answer it with an error.
+func (s *Stream) NoteClosedUnsent() {
+	if s.flags.Load()&flagDetached != 0 {
+		s.flags.Or(flagClosedUnsent)
+	}
+}
+
+// ClosedUnsent reports whether NoteClosedUnsent marked this use.
+func (s *Stream) ClosedUnsent() bool { return s.flags.Load()&flagClosedUnsent != 0 }
 
 // responseOutcome is how a handler that is over left its stream's response.
 type responseOutcome uint8

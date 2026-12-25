@@ -1174,4 +1174,18 @@ type detachSnapshot struct {
 	// writer is the request's StreamWriter as the handler's goroutine may
 	// read it while a detached goroutine takes one (Context.takenWriter).
 	writer atomic.Pointer[StreamWriter]
+	// fail is set when the handler returned an error or panicked after Detach:
+	// the answer the request gets if no final response has been sent when the
+	// response ends.
+	fail *detachFailure
+}
+
+// detachFailure is the failure of a detached request. code and msg are written
+// on the handler's goroutine before the handler returns. sent is the status of
+// the answer the server gave for it, zero if it gave none, written by whoever
+// answers and read by the goroutine that records the request.
+type detachFailure struct {
+	code int
+	msg  string
+	sent int
 }

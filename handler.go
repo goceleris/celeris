@@ -667,7 +667,11 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 		// return: with nothing sent, it is answered here (celeris#1788). Before
 		// the return is marked, so that a done on another goroutine cannot
 		// answer first, without the headers.
-		c.answerAtReturn(s)
+		if snap := c.detachSnap; snap != nil && snap.fail != nil {
+			c.answerFailureAtReturn(s, snap.fail)
+		} else {
+			c.answerAtReturn(s)
+		}
 		c.handlerReturned()
 		go func() {
 			<-c.detachDone
@@ -684,6 +688,10 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 						status = snap.status
 					}
 					elapsed = snap.elapsed
+					// The answer the server gave for a failure.
+					if f := snap.fail; f != nil && f.sent != 0 {
+						status = f.sent
+					}
 				}
 				a.server.collector.RecordRequestSharded(uint32(c.workerID), elapsed, status)
 			}
@@ -707,7 +715,8 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 
 // handlePanic logs the panic and, when nothing was sent and the request is not
 // detached, writes a 500 response (a detached request's response is its
-// taker's, celeris#852). Separated from
+// taker's, celeris#852: the failure is recorded, and answered when the response
+// ends with nothing sent). Separated from
 // recoverAndRelease so debug.Stack() only runs when a panic actually occurs.
 //
 //go:noinline
@@ -734,6 +743,8 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 	// the collector records: the status the taker set, or 200 if it set none.
 	if !c.detached {
 		c.statusCode = 500
+	} else {
+		c.detachFailed(500, "Internal Server Error")
 	}
 	// A StreamWriter taken but not used yet has sent nothing: the 500 still
 	// goes out (celeris#835). A detached request's response is its taker's
@@ -898,6 +909,9 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// processor, which ends a response its handler did not close
 		// (celeris#889): tell it the response is broken off.
 		failResponse(c, s)
+		if c.detached {
+			c.detachFailed(errorAnswer(err))
+		}
 		return
 	}
 	if a.errorHandler != nil {
@@ -908,6 +922,10 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// What was buffered stays: the handler may send or read it.
 		if !c.detached {
 			c.bufferDepth = 0
+		} else {
+			// Its writes are refused (ErrDetached), so the request still gets
+			// the default answer: recorded before it runs.
+			c.detachFailed(errorAnswer(err))
 		}
 		a.errorHandler(c, err)
 		if c.written {
@@ -920,7 +938,9 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// returns ends the chain (celeris#927), but one that detaches and
 		// calls Next lets a later handler's error reach here. The Context's
 		// writers refuse a detached request (ErrDetached); the writes below
-		// would not.
+		// would not. If nothing has been sent when the response ends, the
+		// error recorded here is the answer.
+		c.detachFailed(errorAnswer(err))
 		return
 	}
 	writeErrorResponse(c, s, err)
@@ -940,6 +960,49 @@ func writeErrorResponse(c *Context, s *stream.Stream, err error) {
 		_ = s.ResponseWriter.WriteResponse(s, code, hdrs, []byte(msg))
 		c.written = true
 	}
+}
+
+// detachFailed records the failure of a detached request: the status and the
+// body of the default error answer, given if no final response has been sent
+// when the response ends. A later one (a panic in the error handler) replaces
+// it. msg is copied: it may be a view of the request. Only a detached request
+// comes here.
+//
+//go:noinline
+func (c *Context) detachFailed(code int, msg string) {
+	if s := c.detachSnap; s != nil {
+		s.fail = &detachFailure{code: code, msg: strings.Clone(msg)}
+	}
+}
+
+// detachedErrorHeaders are the headers of a detached request's default error
+// answer: writeErrorResponse's, from the response headers set before Detach.
+func (c *Context) detachedErrorHeaders() [][2]string {
+	set := c.headHeaders()
+	hdrs := make([][2]string, 0, len(set)+2)
+	hdrs = append(hdrs, set...)
+	hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
+	return append(hdrs, [2]string{"cache-control", "no-store"})
+}
+
+// answerFailureAtReturn is answerAtReturn for a detached request whose handler
+// failed: on std and HTTP/2, where the response ends at the handler's return,
+// one with no final response gets the default error answer. A response closed
+// with nothing sent is answered with the empty 200, as without Detach. It runs
+// on the handler's goroutine and writes no field of the Context. Cold.
+//
+//go:noinline
+func (c *Context) answerFailureAtReturn(s *stream.Stream, f *detachFailure) {
+	ra, ok := s.ResponseWriter.(stream.ReturnAnswerer)
+	if !ok || s.GetHeadersSent() && !c.finalHeadOwed() || c.hijacked || c.upgraded {
+		return
+	}
+	sent, closed := ra.AnswerFailureAtReturn(s, f.code, c.detachedErrorHeaders(), []byte(f.msg))
+	if closed {
+		c.answerAtReturn(s)
+		return
+	}
+	f.sent = sent
 }
 
 // errorAnswer is the status and body the default error handling gives an error
