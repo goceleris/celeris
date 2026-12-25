@@ -663,13 +663,17 @@ func (s *Server) cancelListen() {
 // call it from another goroutine (celeris#703). The Start* call that the
 // server was started with returns only after Shutdown has returned.
 //
-// Shutdown tells a detached HTTP/1.1 request that has a close function to end,
-// and sends what it has queued. One without a close function is waited for
-// until done is called and its response has been sent, but only when ctx has a
-// deadline. A stream that only stops when a write fails holds Shutdown until
-// that deadline, so give it a close function. Without a deadline, a request
-// without a close function is closed without being waited for, after what it
-// has queued has been sent.
+// On epoll, io_uring and Adaptive, Shutdown tells a detached HTTP/1.1 request
+// that has a close function to end, and sends what it has queued. One without a
+// close function is waited for until done is called and its response has been
+// sent, but only when ctx has a deadline. Without a deadline, it is closed once
+// what it has queued has been sent. A stream that only stops when a write fails
+// holds Shutdown until the deadline, so give it a close function.
+//
+// Shutdown does not wait for a request that was hijacked or upgraded, or that
+// took [Context.WSRawWriteFn]. On std, a detached response ends when its
+// handler returns.
+//
 // [Context.SetWSDetachClose] sets a close function.
 //
 // The drain waits for every HTTP/1.1 request and every HTTP/2 stream. std and

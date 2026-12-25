@@ -667,6 +667,8 @@ func TestWaitDrainNativeShutdown(t *testing.T) {
 		}
 		if took := time.Since(began); took < budget-100*time.Millisecond {
 			t.Errorf("WaitDrain ended %v into a Shutdown with a budget of %v: the request was not waited for", took, budget)
+		} else if took > budget+time.Second {
+			t.Errorf("WaitDrain ended %v into a Shutdown with a budget of %v: past the deadline", took, budget)
 		}
 	})
 }
