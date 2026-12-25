@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/middleware/internal/errheader"
 )
 
 // Pre-serialized JSON responses avoid per-request encoding overhead.
@@ -166,6 +167,8 @@ func respond(c *celeris.Context, ok bool, head bool) error {
 	if ok {
 		status = 200
 		body = jsonOK
+	} else {
+		errheader.Drop(c)
 	}
 	if head {
 		return c.NoContent(status)

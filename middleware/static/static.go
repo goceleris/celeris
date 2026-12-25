@@ -24,6 +24,7 @@ import (
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/httprange"
 	"github.com/goceleris/celeris/internal/rootfs"
+	"github.com/goceleris/celeris/middleware/internal/errheader"
 )
 
 // cachedFile stores the immutable content and content-type of an fs.FS file,
@@ -866,6 +867,7 @@ func serveFSCached(c *celeris.Context, data []byte, contentType, etag, lastModif
 		case httprange.Unsatisfiable:
 			var rngBuf [32]byte
 			c.SetHeader("content-range", string(httprange.AppendUnsatisfied(rngBuf[:0], size)))
+			errheader.Drop(c)
 			return c.NoContent(http.StatusRequestedRangeNotSatisfiable)
 		case httprange.Partial:
 			var rngBuf [64]byte

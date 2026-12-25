@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -71,8 +72,14 @@ type recorderWriter struct {
 	combo *recorderCombo
 }
 
-func (w *recorderWriter) WriteResponse(_ *stream.Stream, status int, headers [][2]string, body []byte) error {
+func (w *recorderWriter) WriteResponse(s *stream.Stream, status int, headers [][2]string, body []byte) error {
 	w.rec.StatusCode = status
+	// A server sends one content-type and one content-length where the list
+	// names either twice (celeris#1811): record what it sends.
+	if namesAFieldTwice(headers) {
+		head := s.Method == "HEAD" || slices.Contains(s.Headers, [2]string{":method", "HEAD"})
+		headers = stream.OneOfEach(headers, head)
+	}
 	// Snapshot the headers instead of retaining the slice: headers aliases
 	// the Context's inline header buffer, which keeps being mutated after
 	// the write (a middleware calling SetCookie/SetHeader post-chain lands
@@ -84,6 +91,22 @@ func (w *recorderWriter) WriteResponse(_ *stream.Stream, status int, headers [][
 }
 
 var _ stream.ResponseWriter = (*recorderWriter)(nil)
+
+// namesAFieldTwice reports whether headers name content-type or content-length
+// more than once. It does not allocate, so a test that counts allocations
+// reads the same count.
+func namesAFieldTwice(headers [][2]string) bool {
+	var types, lengths int
+	for _, h := range headers {
+		switch {
+		case strings.EqualFold(h[0], "content-type"):
+			types++
+		case strings.EqualFold(h[0], "content-length"):
+			lengths++
+		}
+	}
+	return types > 1 || lengths > 1
+}
 
 // Option configures a test context.
 type Option func(*config)

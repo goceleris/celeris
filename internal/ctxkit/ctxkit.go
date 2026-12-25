@@ -75,6 +75,13 @@ var ReleaseContext func(c any)
 // handler that still holds its StreamWriter is not made to answer twice.
 var ReclaimUnusedStreamWriter func(c any) bool
 
+// Answerable is registered by the celeris package at init time: it reports
+// whether a response method of c (the *celeris.Context) would still write,
+// which it does not after Detach, Hijack or a write. A middleware that prepares
+// the response headers for an answer of its own asks first: the headers of a
+// detached Context belong to its goroutine (celeris#1811).
+var Answerable func(c any) bool
+
 // BeforeSend is registered by the celeris package at init time: it is
 // Context.setBeforeSend for the middleware whose work must be complete before
 // the response can reach the client (middleware/session: the store holds the

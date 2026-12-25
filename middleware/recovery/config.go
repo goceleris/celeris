@@ -4,6 +4,7 @@ import (
 	"log/slog"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/middleware/internal/errheader"
 )
 
 // Config defines the recovery middleware configuration.
@@ -89,5 +90,6 @@ func applyDefaults(cfg Config) Config {
 var defaultErrorBody = []byte(`{"error":"Internal Server Error"}`)
 
 func defaultErrorHandler(c *celeris.Context, _ any) error {
+	errheader.Drop(c)
 	return c.Blob(500, "application/json", defaultErrorBody)
 }
