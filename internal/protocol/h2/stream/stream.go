@@ -84,6 +84,9 @@ const (
 	// status of 200 and up; NoteStreamHeader): a second head sends nothing
 	// (celeris#1770). A 1xx sets flagStreamed only, so 103 then 200 stays legal.
 	flagFinalHead uint32 = 1 << 11
+	// flagClosedUnsent marks a detached use whose StreamWriter was closed with
+	// no head sent (NoteClosedUnsent).
+	flagClosedUnsent uint32 = 1 << 12
 )
 
 // Stream represents an HTTP/2 stream with its associated state and data.
@@ -420,6 +423,10 @@ func (s *Stream) BindParentContext(parent context.Context) {
 	s.parent = parent
 }
 
+// ParentContext is the context BindParentContext bound this use to, nil if
+// none. celeris.ToHandler reads the request's own context here.
+func (s *Stream) ParentContext() context.Context { return s.parent }
+
 // bindTo binds c, a context no one has seen yet, to the parent if there is
 // one.
 func (s *Stream) bindTo(c *streamCtx) {
@@ -605,6 +612,16 @@ func (s *Stream) Gen() uint64 { return s.gen.Load() }
 // add to what the stream keeps. Not for HTTP/1, where Detach keeps the
 // stream for the detached goroutines.
 func (s *Stream) EndUse() { s.gen.Add(1) }
+
+// EndUseAndWait is EndUse under s.mu held for writing: a call that holds the
+// use (UseLock) has finished when it returns, so what that call sent can be
+// seen, and every later one is refused. For an answer given on the handler's
+// goroutine while a detached one may still hold the writer (celeris#1788).
+func (s *Stream) EndUseAndWait() {
+	s.mu.Lock()
+	s.gen.Add(1)
+	s.mu.Unlock()
+}
 
 // MarkDetached records that Context.Detach gave this use to a goroutine that
 // may outlive the handler. When the use ends the stream is reset but not

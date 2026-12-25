@@ -597,6 +597,7 @@ func (m *Manager) EndOutbound(s *Stream, gen uint64, send OutboundSend) error {
 	// headers of a StreamWriter's response (NoteStreamHeader), under the stream's
 	// lock for reading, as the check is under it for writing.
 	if s.flags.Load()&flagStreamed == 0 {
+		s.NoteClosedUnsent()
 		return nil
 	}
 	s.flags.Or(flagRespEnded)
@@ -687,6 +688,9 @@ func (s *Stream) NoteStreamHeader(status int, headers [][2]string) {
 // (NoteStreamHeader with a status of 200 and up). A 1xx does not count.
 func (s *Stream) FinalHeadSent() bool { return s.flags.Load()&flagFinalHead != 0 }
 
+// ResponseFailed reports whether FailResponse marked this use.
+func (s *Stream) ResponseFailed() bool { return s.flags.Load()&flagRespFailed != 0 }
+
 // FailResponse records that the handler failed after the response was under
 // way, with the failure swallowed above the processor: the router recovers a
 // panic and answers a handler's error with a 500 only when nothing was sent, so
@@ -701,6 +705,18 @@ func (s *Stream) FailResponse() {
 		s.flags.Or(flagRespFailed)
 	}
 }
+
+// NoteClosedUnsent records, on a detached use, that a StreamWriter was closed
+// with no head sent: the response was ended by its handler, and a failure after
+// Detach does not answer it with an error.
+func (s *Stream) NoteClosedUnsent() {
+	if s.flags.Load()&flagDetached != 0 {
+		s.flags.Or(flagClosedUnsent)
+	}
+}
+
+// ClosedUnsent reports whether NoteClosedUnsent marked this use.
+func (s *Stream) ClosedUnsent() bool { return s.flags.Load()&flagClosedUnsent != 0 }
 
 // responseOutcome is how a handler that is over left its stream's response.
 type responseOutcome uint8

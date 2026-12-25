@@ -219,6 +219,13 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				c.bufferDepth = 1
 				_ = c.FlushResponse()
 			}
+			// A pre-middleware that stopped the request and sent nothing is
+			// answered as a handler that sent nothing is, with the headers it set
+			// (celeris#1788; a detached one: recoverAndRelease on std and
+			// HTTP/2). A writer it only took marks the response written too.
+			if (!c.written || c.streamTakenOnly) && !c.detached {
+				c.answerStopped(s)
+			}
 			return nil
 		}
 		// Reset for the actual handler chain.
@@ -354,9 +361,11 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 	// took a StreamWriter and never used it (celeris#889). The native HTTP/1
 	// engines would otherwise send nothing, and the next response on the
 	// connection would be read as this request's. Only their writer asks for it
-	// (the std engine's net/http answers by itself, HTTP/2's processor answers a
-	// stream that sent no headers). A detached or hijacked request answers for
-	// itself (hijack marks the response written).
+	// (the std engine's net/http and HTTP/2's processor answer by themselves, but
+	// without the Context's headers, so their writers are given them here,
+	// answerAtReturn, celeris#1788). A detached or hijacked request answers for
+	// itself (hijack marks the response written); on std and HTTP/2 a detached one
+	// is answered at its return all the same (recoverAndRelease).
 	if !c.detached && s.ResponseWriter != nil {
 		// One test per branch a request takes: a response written whole (c.written
 		// set, no writer taken: nearly every request) tests !c.written (as before)
@@ -385,10 +394,80 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 				c.statusCode = 200
 				_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, s.Method == "HEAD"), nil)
 				c.written = true
+			} else {
+				c.answerAtReturn(s)
 			}
 		}
 	}
 	return nil
+}
+
+// answerStopped is the end of HandleStream's answer for a request a
+// pre-middleware stopped: the empty 200 for one that put nothing on the wire,
+// on every engine (celeris#1788). The route path writes the same rules in line,
+// where a plain request runs them. Cold.
+//
+//go:noinline
+func (c *Context) answerStopped(s *stream.Stream) {
+	if s.ResponseWriter == nil {
+		return
+	}
+	if c.written && !c.reclaimUnusedStreamWriter() {
+		// A writer was taken on an unwritten response and used.
+		if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
+			c.answerUnbegunWriter(sw)
+		}
+		return
+	}
+	if _, ok := s.ResponseWriter.(interface{ NeedsEmptyAnswer() }); !ok {
+		c.answerAtReturn(s)
+		return
+	}
+	c.statusCode = 200
+	_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, s.Method == "HEAD"), nil)
+	c.written = true
+}
+
+// answerAtReturn gives the std engine's and HTTP/2's writers (stream.ReturnAnswerer)
+// the empty 200 of a handler that sent nothing, or only interim (1xx) heads, with
+// the headers it set, as the native HTTP/1 engines answer it (celeris#1788). A
+// detached request's are those set before Detach, as on every head it sends. It
+// does nothing for any other writer, once a final head went out, or on a
+// hijacked or upgraded connection. It runs on the handler's goroutine at its
+// return; for a detached request it writes no field of the Context, which is its
+// goroutine's. Cold.
+//
+//go:noinline
+func (c *Context) answerAtReturn(s *stream.Stream) {
+	ra, ok := s.ResponseWriter.(stream.ReturnAnswerer)
+	if !ok || s.GetHeadersSent() && !c.finalHeadOwed() || c.hijacked || c.upgraded {
+		return
+	}
+	ra.AnswerEmptyAtReturn(s, emptyAnswerHeadersOf(c.headHeaders(), headRequest(s)))
+	if !c.detached {
+		c.statusCode, c.written = 200, true
+	}
+}
+
+// answerWriterUnbegun is the end of an unmatched or OPTIONS chain that took a
+// StreamWriter and used it with nothing on the wire: closed first, or sent only
+// interim (1xx) heads. It is answered as a route's is, with the headers set on
+// the Context (celeris#1788). Cold.
+//
+//go:noinline
+func (c *Context) answerWriterUnbegun() {
+	if c.detached || !c.streamUsed.Load() && !c.interimOnly.Load() {
+		return
+	}
+	if sw := c.streamWriter; sw != nil && sw.bytesWritten.Load() == 0 {
+		c.answerUnbegunWriter(sw)
+	}
+}
+
+// finalHeadOwed reports that only interim (1xx) heads went out through a
+// StreamWriter, so that the request still owes its final answer.
+func (c *Context) finalHeadOwed() bool {
+	return c.interimOnly.Load() && !c.streamUsed.Load()
 }
 
 // emptyAnswerHeaders is the header list of an empty answer given for a handler
@@ -584,6 +663,15 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 		a.handlePanic(c, s, r)
 	}
 	if c.detached {
+		// The std engine and HTTP/2 end a detached request at its handler's
+		// return: with nothing sent, it is answered here (celeris#1788). Before
+		// the return is marked, so that a done on another goroutine cannot
+		// answer first, without the headers.
+		if snap := c.detachSnap; snap != nil && snap.fail != nil {
+			c.answerFailureAtReturn(s, snap.fail)
+		} else {
+			c.answerAtReturn(s)
+		}
 		c.handlerReturned()
 		go func() {
 			<-c.detachDone
@@ -600,6 +688,10 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 						status = snap.status
 					}
 					elapsed = snap.elapsed
+					// The answer the server gave for a failure.
+					if f := snap.fail; f != nil && f.sent != 0 {
+						status = f.sent
+					}
 				}
 				a.server.collector.RecordRequestSharded(uint32(c.workerID), elapsed, status)
 			}
@@ -623,7 +715,8 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 
 // handlePanic logs the panic and, when nothing was sent and the request is not
 // detached, writes a 500 response (a detached request's response is its
-// taker's, celeris#852). Separated from
+// taker's, celeris#852: the failure is recorded, and answered when the response
+// ends with nothing sent). Separated from
 // recoverAndRelease so debug.Stack() only runs when a panic actually occurs.
 //
 //go:noinline
@@ -650,6 +743,8 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 	// the collector records: the status the taker set, or 200 if it set none.
 	if !c.detached {
 		c.statusCode = 500
+	} else {
+		c.detachFailed(500, "Internal Server Error")
 	}
 	// A StreamWriter taken but not used yet has sent nothing: the 500 still
 	// goes out (celeris#835). A detached request's response is its taker's
@@ -672,12 +767,20 @@ func (a *routerAdapter) handlePanic(c *Context, s *stream.Stream, r any) {
 // failResponse tells the engine that a streamed response under way was broken
 // off by its handler, with the failure swallowed here: on HTTP/2 the processor
 // resets the stream (Stream.FailResponse), on HTTP/1 the native engines close
-// the connection without the last chunk (the writer's FailResponse). Neither
-// may end the response as if it were whole: a truncated body must not look
-// complete. A detached request's writer belongs to its goroutine and is not
-// touched.
+// the connection without the last chunk (the writer's FailResponse), and the std
+// engine aborts the request at the handler's return (FailAtReturn,
+// celeris#1787). None may end the response as if it were whole: a truncated body
+// must not look complete. A detached native request's writer belongs to its
+// goroutine and is not touched; the std writer only records the failure, for the
+// handler's return, which ends the response detached or not.
 func failResponse(c *Context, s *stream.Stream) {
 	s.FailResponse()
+	if f, ok := s.ResponseWriter.(stream.ReturnFailer); ok {
+		// Not what a writer born closed, or closed since, counted: a Close ended
+		// the response whole, and what it was given was discarded.
+		f.FailAtReturn(!c.detached && c.streamWriter != nil && c.streamWriter.bytesWritten.Load() > 0 &&
+			c.streamWriter.refused.Load() != errClosed)
+	}
 	if c.detached {
 		c.handlerFailed = true // completeDetached then does not end it (celeris#1770)
 		return
@@ -756,6 +859,9 @@ func (a *routerAdapter) runUnmatched(c *Context, s *stream.Stream, chain []Handl
 		c.bufferDepth = 1
 		_ = c.FlushResponse()
 	}
+	if c.streamTakenOnly {
+		c.answerWriterUnbegun()
+	}
 }
 
 // answerOptions runs optionsChain for an OPTIONS request the router answers
@@ -784,6 +890,8 @@ func (a *routerAdapter) answerOptions(c *Context, s *stream.Stream, allowVal str
 		c.statusCode = 200
 		_ = s.ResponseWriter.WriteResponse(s, 200, emptyAnswerHeaders(c, false), nil)
 		c.written = true
+	} else if c.streamTakenOnly {
+		c.answerWriterUnbegun()
 	}
 }
 
@@ -801,6 +909,9 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// processor, which ends a response its handler did not close
 		// (celeris#889): tell it the response is broken off.
 		failResponse(c, s)
+		if c.detached {
+			c.detachFailed(errorAnswer(err))
+		}
 		return
 	}
 	if a.errorHandler != nil {
@@ -811,6 +922,10 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// What was buffered stays: the handler may send or read it.
 		if !c.detached {
 			c.bufferDepth = 0
+		} else {
+			// Its writes are refused (ErrDetached), so the request still gets
+			// the default answer: recorded before it runs.
+			c.detachFailed(errorAnswer(err))
 		}
 		a.errorHandler(c, err)
 		if c.written {
@@ -823,7 +938,9 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		// returns ends the chain (celeris#927), but one that detaches and
 		// calls Next lets a later handler's error reach here. The Context's
 		// writers refuse a detached request (ErrDetached); the writes below
-		// would not.
+		// would not. If nothing has been sent when the response ends, the
+		// error recorded here is the answer.
+		c.detachFailed(errorAnswer(err))
 		return
 	}
 	writeErrorResponse(c, s, err)
@@ -843,6 +960,49 @@ func writeErrorResponse(c *Context, s *stream.Stream, err error) {
 		_ = s.ResponseWriter.WriteResponse(s, code, hdrs, []byte(msg))
 		c.written = true
 	}
+}
+
+// detachFailed records the failure of a detached request: the status and the
+// body of the default error answer, given if no final response has been sent
+// when the response ends. A later one (a panic in the error handler) replaces
+// it. msg is copied: it may be a view of the request. Only a detached request
+// comes here.
+//
+//go:noinline
+func (c *Context) detachFailed(code int, msg string) {
+	if s := c.detachSnap; s != nil {
+		s.fail = &detachFailure{code: code, msg: strings.Clone(msg)}
+	}
+}
+
+// detachedErrorHeaders are the headers of a detached request's default error
+// answer: writeErrorResponse's, from the response headers set before Detach.
+func (c *Context) detachedErrorHeaders() [][2]string {
+	set := c.headHeaders()
+	hdrs := make([][2]string, 0, len(set)+2)
+	hdrs = append(hdrs, set...)
+	hdrs = append(hdrs, [2]string{"content-type", "text/plain"})
+	return append(hdrs, [2]string{"cache-control", "no-store"})
+}
+
+// answerFailureAtReturn is answerAtReturn for a detached request whose handler
+// failed: on std and HTTP/2, where the response ends at the handler's return,
+// one with no final response gets the default error answer. A response closed
+// with nothing sent is answered with the empty 200, as without Detach. It runs
+// on the handler's goroutine and writes no field of the Context. Cold.
+//
+//go:noinline
+func (c *Context) answerFailureAtReturn(s *stream.Stream, f *detachFailure) {
+	ra, ok := s.ResponseWriter.(stream.ReturnAnswerer)
+	if !ok || s.GetHeadersSent() && !c.finalHeadOwed() || c.hijacked || c.upgraded {
+		return
+	}
+	sent, closed := ra.AnswerFailureAtReturn(s, f.code, c.detachedErrorHeaders(), []byte(f.msg))
+	if closed {
+		c.answerAtReturn(s)
+		return
+	}
+	f.sent = sent
 }
 
 // errorAnswer is the status and body the default error handling gives an error

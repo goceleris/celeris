@@ -862,6 +862,68 @@ func (a *h2InlineResponseAdapter) ResetStream(s *stream.Stream, code http2.ErrCo
 	a.queue.ResetStream(s, code)
 }
 
+// AnswerFailureAtReturn implements stream.ReturnAnswerer. A stream with only
+// interim heads is left to be reset (FailResponse).
+func (a *h2InlineResponseAdapter) AnswerFailureAtReturn(s *stream.Stream, status int, headers [][2]string, body []byte) (int, bool) {
+	s.EndUseAndWait()
+	switch {
+	case s.GetHeadersSent():
+		return 0, false
+	case s.ClosedUnsent():
+		return 0, true
+	}
+	_ = a.WriteResponse(s, status, headers, body)
+	return status, false
+}
+
+// AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
+func (a *h2InlineResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
+	s.EndUseAndWait()
+	if !s.GetHeadersSent() {
+		_ = a.WriteResponse(s, 200, headers, nil)
+		return
+	}
+	a.queue.answerAfterInterim(s, headers)
+}
+
+// AnswerFailureAtReturn implements stream.ReturnAnswerer. A stream with only
+// interim heads is left to be reset (FailResponse).
+func (a *h2ResponseAdapter) AnswerFailureAtReturn(s *stream.Stream, status int, headers [][2]string, body []byte) (int, bool) {
+	s.EndUseAndWait()
+	switch {
+	case s.GetHeadersSent():
+		return 0, false
+	case s.ClosedUnsent():
+		return 0, true
+	}
+	_ = a.WriteResponse(s, status, headers, body)
+	return status, false
+}
+
+// AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788).
+func (a *h2ResponseAdapter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
+	s.EndUseAndWait()
+	if !s.GetHeadersSent() {
+		_ = a.WriteResponse(s, 200, headers, nil)
+		return
+	}
+	a.answerAfterInterim(s, headers)
+}
+
+// answerAfterInterim gives a stream that sent only interim heads its final 200,
+// queued behind them, as the processor's queueOwedFinalHead does, with the
+// handler's headers (celeris#1788). A failed handler's stream is left to be
+// reset.
+//
+//go:noinline
+func (a *h2ResponseAdapter) answerAfterInterim(s *stream.Stream, headers [][2]string) {
+	if s.Streamed() && !s.FinalHeadSent() && !s.ResponseFailed() && a.WriteHeader(s, 200, headers) == nil {
+		_ = a.Close(s)
+	}
+}
+
+var _ stream.ReturnAnswerer = (*h2InlineResponseAdapter)(nil)
+var _ stream.ReturnAnswerer = (*h2ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.UseStreamer = (*h2InlineResponseAdapter)(nil)
 var _ stream.WriteAborter = (*h2InlineResponseAdapter)(nil)
@@ -2134,7 +2196,9 @@ func (a *h1ResponseAdapter) AnswerPending() (pending, detached bool) {
 	// the chunk path already counts; it is reset by every WriteHeader and by
 	// ResponseTaken, at a request's first take of a writer, so it is not another
 	// request's.
-	return !a.streamBegun && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
+	// An interim (1xx) head alone does not begin it: the final answer is still
+	// owed, and goes out with the handler's headers (celeris#1788).
+	return (!a.streamBegun || a.streamInterim && !a.streamBroken) && a.streamWritten == 0, a.gate.Load()&gateSwapped != 0
 }
 
 // AnswerEmptyOnClose implements stream.EmptyAnswerCloser (celeris#1766): the
@@ -2160,7 +2224,9 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 			defer a.leaveStream()
 		}
 	}
-	if a.streamBegun || a.streamWritten != 0 {
+	// Begun by a final head (or one that a failure broke off); after interim
+	// heads only, the answer is still owed (AnswerPending).
+	if a.streamBegun && (!a.streamInterim || a.streamBroken) || a.streamWritten != 0 {
 		return false, nil
 	}
 	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
@@ -2181,6 +2247,25 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 	}
 	_ = a.WriteResponse(nil, status, headers, nil)
 	return true, a.askWriteErr(0)
+}
+
+// AnswerFailureOnDone implements stream.FailureAnswerer: AnswerEmptyOnClose
+// with a body, for a detached connection only. Nothing is staged on a
+// connection that is gone or that refuses the bytes.
+func (a *h1ResponseAdapter) AnswerFailureOnDone(status int, headers [][2]string, body []byte) bool {
+	if a.streamBegun && (!a.streamInterim || a.streamBroken) || a.streamWritten != 0 {
+		return false
+	}
+	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
+	a.streamInterim, a.streamBroken = false, false
+	a.streamDeclared, a.streamWritten = 0, 0
+	if a.werr != nil || a.askWriteErr(emptyAnswerBound(headers)+len(body)) != nil {
+		return true
+	}
+	a.keepAlive = false // a detached connection serves one response
+	_ = a.WriteResponse(nil, status, headers, body)
+	_ = a.askWriteErr(0)
+	return true
 }
 
 // emptyAnswerFixed is the fixed part of an empty answer's head, with room to
@@ -2526,6 +2611,7 @@ func (a *h2ResponseAdapter) CloseUse(s *stream.Stream, gen uint64) error {
 		return m.EndOutbound(s, gen, a.sendData)
 	}
 	if !s.Streamed() { // no HEADERS yet, or a whole response: nothing to end (celeris#1766)
+		s.NoteClosedUnsent()
 		return nil
 	}
 	a.sendData(s.ID, true, nil)
@@ -2563,7 +2649,7 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
-var _ stream.EmptyAnswerCloser = (*h1ResponseAdapter)(nil)
+var _ stream.FailureAnswerer = (*h1ResponseAdapter)(nil)
 var _ stream.DoneCompleter = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)

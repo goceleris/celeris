@@ -978,6 +978,17 @@ func New(config ...Config) celeris.HandlerFunc {
 		var writeErr error
 
 		runStream := func() {
+			// done is deferred first, so that it runs last, and also when the
+			// teardown below panics (a panic of OnDisconnect): a detached
+			// request whose done never runs is never released.
+			//
+			// done ends the connection: on the native engines a detached
+			// HTTP/1.1 request is the last on its connection, which the
+			// server closes once this handler has returned, done was
+			// called and the queued bytes have been sent (celeris#1768).
+			// No idle deadline is set here: an expired one gives a client
+			// still reading the stream's last bytes one second.
+			defer done()
 			defer func() {
 				// Tear-down ordering — load-bearing:
 				//
@@ -1013,13 +1024,6 @@ func New(config ...Config) celeris.HandlerFunc {
 					onDisconnect(c, client)
 				}
 				releaseClient(client)
-				// done ends the connection: on the native engines a detached
-				// HTTP/1.1 request is the last on its connection, which the
-				// server closes once this handler has returned, done was
-				// called and the queued bytes have been sent (celeris#1768).
-				// No idle deadline is set here: an expired one gives a client
-				// still reading the stream's last bytes one second.
-				done()
 			}()
 
 			// The start (celeris#1595). Until the Client is open, a write to it
