@@ -335,3 +335,27 @@ func TestShutdownLateRestampStaysInTheBudget1801(t *testing.T) {
 		t.Errorf("the drain ends %v past the budget (bounded %v)", time.Duration(end-at), bounded)
 	}
 }
+
+// TestShutdownBudgetNeedsADeadline1801: only a live ctx with a deadline is a
+// budget a detached request is waited for.
+func TestShutdownBudgetNeedsADeadline1801(t *testing.T) {
+	withDeadline, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	cancellable, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done, over := context.WithTimeout(context.Background(), time.Minute)
+	over()
+	for _, row := range []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{{"deadline", withDeadline, true}, {"background", context.Background(), false},
+		{"cancellable", cancellable, false}, {"done", done, false}} {
+		var budget atomic.Pointer[context.Context]
+		budget.Store(&row.ctx)
+		x := &Worker{drainBudget: &budget}
+		if got := x.budgetLive(); got != row.want {
+			t.Errorf("%s: budget = %v, want %v", row.name, got, row.want)
+		}
+	}
+}

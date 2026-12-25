@@ -4,6 +4,7 @@ package celeris_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -664,4 +665,316 @@ func cpu1801() time.Duration {
 	var u syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
 	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+}
+
+// TestShutdownWithoutDeadlineDoesNotWait1801: a Shutdown whose ctx has no
+// deadline, a cancellable one included, waits for no request: a stream that
+// stops only when a write fails is ended at once (celeris#806), a request that
+// does not call done is closed, and a close function is called at once. So
+// too when another request is finished and going out.
+func TestShutdownWithoutDeadlineDoesNotWait1801(t *testing.T) {
+	for _, c := range cells1768() {
+		for _, ctxKind := range []string{"background", "cancellable"} {
+			t.Run(c.name+"/"+ctxKind, func(t *testing.T) {
+				var stop atomic.Bool
+				t.Cleanup(func() { stop.Store(true) })
+				started := make(chan struct{}, 4)
+				told := make(chan time.Time, 1)
+				ended := make(chan time.Time, 1)
+				silent := newJob1801(t)
+				s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
+					s.GET("/push", func(cx *celeris.Context) error {
+						done := cx.Detach()
+						sw := cx.StreamWriter()
+						go func() {
+							defer done()
+							started <- struct{}{}
+							for !stop.Load() {
+								if _, err := sw.Write([]byte("tick\n")); err != nil {
+									ended <- time.Now()
+									return
+								}
+								time.Sleep(5 * time.Millisecond)
+							}
+						}()
+						return nil
+					})
+					s.GET("/silent", silent.handler(nil))
+					s.GET("/told", func(cx *celeris.Context) error {
+						cx.SetWSDetachClose(func() { told <- time.Now() })
+						done := cx.Detach()
+						go func() {
+							defer done()
+							<-silent.release
+						}()
+						started <- struct{}{}
+						return nil
+					})
+				})
+				var clients []*client1801
+				for _, path := range []string{"/push", "/silent", "/told"} {
+					conn := dial1768(t, addr)
+					send1768(t, conn, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n")
+					clients = append(clients, read1801(conn))
+				}
+				awaitStart1801(t, started)
+				awaitStart1801(t, started)
+				awaitStart1801(t, silent.started)
+				ctx, cancel := context.Background(), func() {}
+				if ctxKind == "cancellable" {
+					ctx, cancel = context.WithCancel(context.Background())
+				}
+				defer cancel()
+				began := time.Now()
+				done := make(chan error, 1)
+				go func() { done <- s.Shutdown(ctx) }()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("Shutdown: %v", err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("Shutdown did not return: it waits without a deadline")
+				}
+				for _, ch := range []struct {
+					name string
+					at   <-chan time.Time
+				}{{"the push stream's write did not fail", ended}, {"the close function was not called", told}} {
+					select {
+					case at := <-ch.at:
+						if d := at.Sub(began); d > 2*time.Second {
+							t.Errorf("%s until %v into the Shutdown", ch.name, d)
+						}
+					case <-time.After(3 * time.Second):
+						t.Error(ch.name)
+					}
+				}
+				for _, cl := range clients {
+					cl.wait(t, 5*time.Second)
+				}
+			})
+		}
+	}
+}
+
+// The four sentences of Server.Shutdown's godoc on detached requests, one test
+// each. queued1801 is larger than the socket buffers, so that most of it is
+// still queued in the engine while the client reads nothing.
+const queued1801 = 2 << 20
+
+// writes1801 detaches, writes queued1801 bytes, reports queued, waits for
+// release, then closes its writer and calls done. closeFn, when not nil, is
+// installed as the close function before Detach.
+func writes1801(queued chan<- struct{}, release <-chan struct{}, closeFn func()) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		if closeFn != nil {
+			c.SetWSDetachClose(closeFn)
+		}
+		done := c.Detach()
+		sw := c.StreamWriter()
+		go func() {
+			defer done()
+			_ = sw.WriteHeader(200, nil)
+			piece := bytes.Repeat([]byte("q"), 64<<10)
+			for range queued1801 / len(piece) {
+				if _, err := sw.Write(piece); err != nil {
+					break
+				}
+			}
+			queued <- struct{}{}
+			<-release
+			_ = sw.Close()
+		}()
+		return nil
+	}
+}
+
+// read1801All reads the whole response on conn and reports how many body bytes
+// arrived and whether the body ended as a whole one (its last chunk).
+func read1801All(t *testing.T, conn net.Conn) (n int, whole bool) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	r, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("response: %v", err)
+	}
+	got, err := io.Copy(io.Discard, r.Body)
+	return int(got), err == nil
+}
+
+func shutdownCtx1801(s *celeris.Server, deadline time.Duration) *stop1801 {
+	if deadline > 0 {
+		return shutdown1801(s, deadline)
+	}
+	st := &stop1801{began: time.Now(), ch: make(chan error, 1)}
+	go func() { st.ch <- s.Shutdown(context.Background()) }()
+	return st
+}
+
+// "Shutdown tells a detached HTTP/1.1 request that has a close function to end,
+// and sends what it has queued."
+func TestShutdownTellsAndSendsQueued1801(t *testing.T) {
+	for _, c := range cells1768() {
+		for _, deadline := range []time.Duration{20 * time.Second, 0} {
+			t.Run(c.name+"/"+map[bool]string{true: "deadline", false: "no-deadline"}[deadline > 0], func(t *testing.T) {
+				queued, release := make(chan struct{}, 1), make(chan struct{})
+				t.Cleanup(func() { close(release) })
+				told := make(chan time.Time, 1)
+				s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
+					s.GET("/q", writes1801(queued, release, func() { told <- time.Now() }))
+				})
+				conn := smallBuffers1768(t, addr)
+				send1768(t, conn, "GET /q HTTP/1.1\r\nHost: x\r\n\r\n")
+				awaitStart1801(t, queued)
+				st := shutdownCtx1801(s, deadline)
+				select {
+				case at := <-told:
+					if d := at.Sub(st.began); d > time.Second {
+						t.Errorf("told %v into the Shutdown", d)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("the close function was not called")
+				}
+				if !st.running(500 * time.Millisecond) {
+					t.Errorf("Shutdown returned after %v with bytes still queued", st.took)
+				}
+				if n, _ := read1801All(t, conn); n != queued1801 {
+					t.Errorf("%d of the %d queued bytes arrived", n, queued1801)
+				}
+				st.wait(t, 10*time.Second)
+			})
+		}
+	}
+}
+
+// "One without a close function is waited for until done is called and its
+// response has been sent, but only when ctx has a deadline."
+func TestShutdownWaitsForDoneAndSendOnlyWithADeadline1801(t *testing.T) {
+	for _, c := range cells1768() {
+		for _, deadline := range []time.Duration{20 * time.Second, 0} {
+			t.Run(c.name+"/"+map[bool]string{true: "deadline", false: "no-deadline"}[deadline > 0], func(t *testing.T) {
+				queued, release := make(chan struct{}, 1), make(chan struct{})
+				var once sync.Once
+				free := func() { once.Do(func() { close(release) }) }
+				t.Cleanup(free)
+				s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
+					s.GET("/q", writes1801(queued, release, nil))
+				})
+				conn := smallBuffers1768(t, addr)
+				send1768(t, conn, "GET /q HTTP/1.1\r\nHost: x\r\n\r\n")
+				awaitStart1801(t, queued)
+				st := shutdownCtx1801(s, deadline)
+				if !st.running(600 * time.Millisecond) {
+					t.Fatalf("Shutdown returned after %v with bytes still queued", st.took)
+				}
+				if deadline == 0 {
+					// Not waited for: done is never called while the client
+					// reads, and Shutdown returns.
+					_, whole := read1801All(t, conn)
+					if whole {
+						t.Error("the response ended whole without done")
+					}
+					st.wait(t, 3*time.Second)
+					return
+				}
+				// Waited for until done: the client takes nothing yet.
+				free()
+				if !st.running(600 * time.Millisecond) {
+					t.Fatalf("Shutdown returned after %v, before the response was sent", st.took)
+				}
+				if n, whole := read1801All(t, conn); n != queued1801 || !whole {
+					t.Errorf("%d of %d bytes, whole %v", n, queued1801, whole)
+				}
+				if took := st.wait(t, 10*time.Second); took > 10*time.Second || st.err != nil {
+					t.Errorf("Shutdown: %v after %v", st.err, took)
+				}
+			})
+		}
+	}
+}
+
+// "A stream that only stops when a write fails holds Shutdown until that
+// deadline, so give it a close function."
+func TestShutdownWriteFailStreamNeedsACloseFunction1801(t *testing.T) {
+	const deadline = 2 * time.Second
+	for _, c := range cells1768() {
+		for _, withClose := range []bool{false, true} {
+			t.Run(c.name+"/"+map[bool]string{true: "close-function", false: "none"}[withClose], func(t *testing.T) {
+				var stop atomic.Bool
+				t.Cleanup(func() { stop.Store(true) })
+				started := make(chan struct{}, 1)
+				s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
+					s.GET("/push", func(cx *celeris.Context) error {
+						if withClose {
+							cx.SetWSDetachClose(func() {})
+						}
+						done := cx.Detach()
+						sw := cx.StreamWriter()
+						go func() {
+							defer done()
+							started <- struct{}{}
+							for !stop.Load() {
+								if _, err := sw.Write([]byte("tick\n")); err != nil {
+									return
+								}
+								time.Sleep(5 * time.Millisecond)
+							}
+						}()
+						return nil
+					})
+				})
+				conn := dial1768(t, addr)
+				send1768(t, conn, "GET /push HTTP/1.1\r\nHost: x\r\n\r\n")
+				cl := read1801(conn)
+				awaitStart1801(t, started)
+				st := shutdownCtx1801(s, deadline)
+				took := st.wait(t, deadline+5*time.Second)
+				if withClose && took > time.Second {
+					t.Errorf("with a close function Shutdown took %v", took)
+				}
+				if !withClose && took < deadline-50*time.Millisecond {
+					t.Errorf("without one Shutdown took %v, less than its deadline %v", took, deadline)
+				}
+				cl.wait(t, 5*time.Second)
+			})
+		}
+	}
+}
+
+// "Without a deadline, a request without a close function is closed at once."
+// At once when it has nothing queued, also beside a response still going out
+// (on io_uring its writes end with the send drain's first 250 ms).
+func TestShutdownWithoutDeadlineClosesAtOnce1801(t *testing.T) {
+	for _, c := range cells1768() {
+		t.Run(c.name, func(t *testing.T) {
+			idle := newJob1801(t)
+			queued, release := make(chan struct{}, 1), make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
+				s.GET("/idle", idle.handler(nil))
+				s.GET("/q", writes1801(queued, release, nil))
+			})
+			quiet := dial1768(t, addr)
+			send1768(t, quiet, "GET /idle HTTP/1.1\r\nHost: x\r\n\r\n")
+			cl := read1801(quiet)
+			awaitStart1801(t, idle.started)
+			slow := smallBuffers1768(t, addr)
+			send1768(t, slow, "GET /q HTTP/1.1\r\nHost: x\r\n\r\n")
+			awaitStart1801(t, queued)
+			st := shutdownCtx1801(s, 0)
+			// The one with bytes queued is not closed at once: what it has
+			// queued is sent first.
+			if !st.running(700 * time.Millisecond) {
+				t.Errorf("Shutdown returned after %v with bytes still queued", st.took)
+			}
+			n, _ := read1801All(t, slow)
+			t.Logf("without a deadline, read 700ms late: %d of %d queued bytes", n, queued1801)
+			if n != queued1801 {
+				t.Errorf("%d of the %d queued bytes arrived", n, queued1801)
+			}
+			st.wait(t, 5*time.Second)
+			_, at, _ := cl.wait(t, 5*time.Second)
+			t.Logf("the request with nothing queued was closed %v into the Shutdown", at.Sub(st.began))
+		})
+	}
 }

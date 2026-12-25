@@ -9,12 +9,13 @@ import (
 
 // Shutdown waits for a detached HTTP/1.1 request (celeris#1801), the io_uring
 // twin of epoll's shutdown_detached_1801.go: until its handler has returned and
-// done has been called, but no longer than the budget of the Engine.Shutdown
-// call. The wait is part of the send drain (sendDrainDone), behind the abandon
-// check: while a conn is waited for the drain is held, and its end is the
-// budget's alone, not WriteTimeout's (drainEnd). The loop serves on: the writes of the request's
-// goroutine go out, its conn is read (a client that left ends it, and the
-// wait), and no new request is taken.
+// done has been called, but no longer than the deadline of the Engine.Shutdown
+// call's ctx, the budget. A ctx without a deadline has no such wait
+// (budgetLive). The wait is part of the send drain (sendDrainDone), behind the
+// abandon check: while a conn is waited for the drain is held, and its end is
+// the budget's alone, not WriteTimeout's (drainEnd). The loop serves on: the
+// writes of the request's goroutine go out, its conn is read (a client that
+// left ends it, and the wait), and no new request is taken.
 //
 // The signal that the request is over is the mark closeDetached leaves
 // (stream.IdleDeadlineCloseWhenSent, celeris#1768); a marked connection is an
@@ -60,15 +61,21 @@ func waitedDetached(cs *connState) bool {
 	return h != nil && engine.Protocol(cs.protocol.Load()) == engine.HTTP1 && h.ShutdownWaits()
 }
 
-// budgetLive reports whether an Engine.Shutdown has handed over a budget that
-// is not done yet. Without one (a cancelled Listen context) nothing is waited
-// for.
+// budgetLive reports whether an Engine.Shutdown has handed over a budget with a
+// deadline that is not done yet. Without one (a cancelled Listen context, or a
+// Shutdown ctx with no deadline, a cancellable one included) no request is
+// waited for and every detached stream is ended as before: a stream that only
+// stops when a write fails must not hold such a Shutdown (celeris#806).
 func (w *Worker) budgetLive() bool {
 	if w.drainBudget == nil {
 		return false
 	}
 	p := w.drainBudget.Load()
-	return p != nil && (*p).Err() == nil
+	if p == nil || (*p).Err() != nil {
+		return false
+	}
+	_, ok := (*p).Deadline()
+	return ok
 }
 
 // waitsFor is waitedDetached for a worker that has a live budget. Worker

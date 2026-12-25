@@ -721,9 +721,9 @@ func (s *H1State) DispatchBufferedBody(ctx context.Context, handler stream.Handl
 	return rest, nil
 }
 
-// ShutdownWaits reports whether a graceful shutdown of a native engine waits
-// for this connection's request (celeris#1801): it has detached, and nothing
-// says the engine may end it at once. That is so for a stream that installed a
+// ShutdownWaits reports whether a graceful shutdown of a native engine whose ctx
+// has a deadline waits for this connection's request (celeris#1801): it has
+// detached, and nothing says the engine may end it at once. That is so for a stream that installed a
 // close function (WSReady: Server-Sent Events, a WebSocket), for an upgraded
 // connection (WSDataDelivery), for one whose raw write function was taken
 // (rawTaken), and for a response that is over, done called and the handler

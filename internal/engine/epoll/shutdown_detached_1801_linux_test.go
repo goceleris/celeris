@@ -290,3 +290,27 @@ func TestShutdownWaitFirstTurnClosesEveryIdleConn1801(t *testing.T) {
 		t.Errorf("%d conns left after the first turn, want the waited one alone", n)
 	}
 }
+
+// TestShutdownBudgetNeedsADeadline1801: only a live ctx with a deadline is a
+// budget a detached request is waited for.
+func TestShutdownBudgetNeedsADeadline1801(t *testing.T) {
+	withDeadline, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	cancellable, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done, over := context.WithTimeout(context.Background(), time.Minute)
+	over()
+	for _, row := range []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{{"deadline", withDeadline, true}, {"background", context.Background(), false},
+		{"cancellable", cancellable, false}, {"done", done, false}} {
+		var budget atomic.Pointer[context.Context]
+		budget.Store(&row.ctx)
+		x := &Loop{drainBudget: &budget}
+		if got := x.budgetLive(); got != row.want {
+			t.Errorf("%s: budget = %v, want %v", row.name, got, row.want)
+		}
+	}
+}

@@ -663,6 +663,14 @@ func (s *Server) cancelListen() {
 // call it from another goroutine (celeris#703). The Start* call that the
 // server was started with returns only after Shutdown has returned.
 //
+// Shutdown tells a detached HTTP/1.1 request that has a close function to end,
+// and sends what it has queued. One without a close function is waited for
+// until done is called and its response has been sent, but only when ctx has a
+// deadline. A stream that only stops when a write fails holds Shutdown until
+// that deadline, so give it a close function. Without a deadline, a request
+// without a close function is closed at once.
+// [Context.SetWSDetachClose] sets a close function.
+//
 // The drain waits for every HTTP/1.1 request and every HTTP/2 stream. std and
 // epoll accept no new connection once the shutdown has begun, and io_uring none
 // while it waits for HTTP/2 handlers or, past the first 250 ms of its send
@@ -823,7 +831,9 @@ func (s *Server) cancelListen() {
 //     close until then). An io_uring worker that has a response going out keeps accepting
 //     for its first 250 ms: it closes an accepted silent connection at 250 ms and
 //     answers, with Connection: close, a first request that arrives before then,
-//     on an accepted connection or a held-back one. std keeps the connection
+//     on an accepted connection or a held-back one. While it waits for a
+//     detached request, it stops accepting and closes those silent connections
+//     at once. std keeps the connection
 //     open until its first request is read, which is then dropped as above, or
 //     until net/http closes it for being five seconds old, so a client that
 //     connects and sends nothing can hold Shutdown on std for about five seconds,

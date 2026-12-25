@@ -11,8 +11,9 @@ import (
 )
 
 // Shutdown waits for a detached HTTP/1.1 request (celeris#1801): until its
-// handler has returned and done has been called, but no longer than the budget
-// of the Engine.Shutdown call. The wait comes after the wait for the pool
+// handler has returned and done has been called, but no longer than the
+// deadline of the Engine.Shutdown call's ctx, the budget. A ctx without a
+// deadline has no such wait (budgetLive). The wait comes after the wait for the pool
 // handlers and the requests in progress (poolWaitSettled) and before
 // shutdown(), and its phases stay as they are: the send drain stamps its own
 // start inside shutdown(), and a connection that is still waited for at the end
@@ -60,15 +61,21 @@ func (l *Loop) gateRefuses(cs *connState) bool {
 	return refusesRecv(cs) && !l.waitsFor(cs)
 }
 
-// budgetLive reports whether an Engine.Shutdown has handed over a budget that
-// is not done yet. Without one (a cancelled Listen context) nothing is waited
-// for.
+// budgetLive reports whether an Engine.Shutdown has handed over a budget with a
+// deadline that is not done yet. Without one (a cancelled Listen context, or a
+// Shutdown ctx with no deadline, a cancellable one included) no request is
+// waited for and every detached stream is ended as before: a stream that only
+// stops when a write fails must not hold such a Shutdown (celeris#806).
 func (l *Loop) budgetLive() bool {
 	if l.drainBudget == nil {
 		return false
 	}
 	p := l.drainBudget.Load()
-	return p != nil && (*p).Err() == nil
+	if p == nil || (*p).Err() != nil {
+		return false
+	}
+	_, ok := (*p).Deadline()
+	return ok
 }
 
 // waitsFor is waitedDetached for a loop that has a live budget. Loop thread.
