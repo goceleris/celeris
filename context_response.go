@@ -2256,7 +2256,8 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // until done is called and its response has been sent, but only when ctx has a
 // deadline. A stream that only stops when a write fails holds Shutdown until
 // that deadline, so give it a close function. Without a deadline, a request
-// without a close function is closed at once.
+// without a close function is closed without being waited for, after what it
+// has queued has been sent.
 // [Context.SetWSDetachClose] sets a close function.
 //
 // On the native engines a client that closes its sending side is taken to have

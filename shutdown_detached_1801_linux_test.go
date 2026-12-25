@@ -941,10 +941,12 @@ func TestShutdownWriteFailStreamNeedsACloseFunction1801(t *testing.T) {
 	}
 }
 
-// "Without a deadline, a request without a close function is closed at once."
-// At once when it has nothing queued, also beside a response still going out
-// (on io_uring its writes end with the send drain's first 250 ms).
-func TestShutdownWithoutDeadlineClosesAtOnce1801(t *testing.T) {
+// "Without a deadline, a request without a close function is closed without
+// being waited for, after what it has queued has been sent." Not "at once": the
+// queued bytes go first, and a connection with nothing queued can be closed only
+// when the send drain has gone on (on epoll until the loop's queued responses
+// are sent, on io_uring after the drain's first 250 ms).
+func TestShutdownWithoutDeadlineSendsQueuedThenCloses1801(t *testing.T) {
 	for _, c := range cells1768() {
 		t.Run(c.name, func(t *testing.T) {
 			idle := newJob1801(t)
@@ -963,7 +965,7 @@ func TestShutdownWithoutDeadlineClosesAtOnce1801(t *testing.T) {
 			awaitStart1801(t, queued)
 			st := shutdownCtx1801(s, 0)
 			// The one with bytes queued is not closed at once: what it has
-			// queued is sent first.
+			// queued is sent first. Neither is waited for: done is not called.
 			if !st.running(700 * time.Millisecond) {
 				t.Errorf("Shutdown returned after %v with bytes still queued", st.took)
 			}
