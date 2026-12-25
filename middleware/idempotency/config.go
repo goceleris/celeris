@@ -55,7 +55,8 @@ type Config struct {
 	BodyHash bool
 
 	// MaxBodyBytes caps the bytes hashed for BodyHash and the bytes
-	// stored in a completed response. Default: 1 MiB.
+	// stored in a completed response. A larger response is sent but not
+	// stored, so a retry runs the handler again. Default: 1 MiB.
 	MaxBodyBytes int
 
 	// Skip defines a function to skip this middleware for certain
