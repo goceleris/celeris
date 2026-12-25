@@ -5,6 +5,7 @@ package celeris_test
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -455,8 +456,12 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			time.Sleep(wait1855)
 			close(r.goOn)
 			_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
-			if n, err := read1855(bufio.NewReader(conn), 0); err == nil {
+			// Cut, and ended: a response that stays open is not the limit.
+			switch n, err := read1855(bufio.NewReader(conn), 0); {
+			case err == nil:
 				t.Errorf("the response arrived whole, %d bytes: the limit is gone, so say so in the release note", n)
+			case !errors.Is(err, io.ErrUnexpectedEOF):
+				t.Errorf("after %d bytes: %v; want the response cut and ended", n, err)
 			}
 		})
 		// A request that has arrived is answered, however small and whether
