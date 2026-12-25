@@ -641,6 +641,16 @@ type Config struct {
 	// take. On epoll, for a response parked on the socket, see WriteTimeout.
 	//
 	// How closely IdleTimeout is enforced is described under ReadTimeout.
+	//
+	// TCP keep-alive is separate from all these timeouts and has no field. An
+	// accepted connection carries Go's settings on every engine (15 s of
+	// silence, then a probe every 15 s, reset after 9 unanswered), so a peer
+	// that vanishes without closing is noticed after about 150 s, also on a
+	// connection no timeout covers, such as an idle detached stream. It does
+	// not act while bytes sent to the peer are unacknowledged (see
+	// WriteTimeout). With [Server.StartWithListener], std leaves the setting to
+	// the listener; the native engines listen on a socket of their own and set
+	// Go's.
 	IdleTimeout time.Duration
 	// ShutdownTimeout is the deadline of the graceful shutdown that cancelling
 	// the context of StartWithContext or StartWithListenerAndContext starts
