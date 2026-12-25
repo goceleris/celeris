@@ -488,7 +488,8 @@ func (rw *toStdlibResponseWriter) Close(_ *stream.Stream) error {
 // which has sent nothing, once done was called: the default error answer, as
 // without Detach. A request a Close ended keeps the empty 200, and one with only
 // interim heads is left to the caller's 500. It refuses the later StreamWriter
-// calls first.
+// calls before it writes. A call still running after done is writing: the
+// response is left to it, and cut by ToHandler's end.
 //
 //go:noinline
 func (rw *toStdlibResponseWriter) answerDetachedFailure(c *Context, f *detachFailure) {
@@ -496,11 +497,15 @@ func (rw *toStdlibResponseWriter) answerDetachedFailure(c *Context, f *detachFai
 	if !ok || c.hijacked || c.upgraded {
 		return
 	}
-	g.end(true)
-	if rw.flushed || g.closed || c.finalHeadOwed() {
+	if !g.mu.TryLock() {
 		return
 	}
-	_ = rw.writeResponseGuarded(g, c.stream, f.code, c.detachedErrorHeaders(), []byte(f.msg))
+	owed := !rw.flushed && !g.closed && !c.finalHeadOwed()
+	g.over = g.over || owed
+	g.mu.Unlock()
+	if owed {
+		_ = rw.writeResponseGuarded(g, c.stream, f.code, c.detachedErrorHeaders(), []byte(f.msg))
+	}
 }
 
 // answerNothingSent puts the headers of a handler that sent nothing into
