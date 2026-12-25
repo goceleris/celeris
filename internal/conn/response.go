@@ -131,6 +131,12 @@ var (
 
 	crlf = []byte("\r\n")
 
+	// lastChunk ends a chunked response (RFC 9112 section 7.1), for Close: one
+	// shared slice, so that ending a stream allocates nothing. Every write hook
+	// copies its argument before it returns (see chunkBuf), none writes into
+	// it, and its capacity is its length, so an append to it copies.
+	lastChunk = []byte{'0', '\r', '\n', '\r', '\n'}
+
 	// Pre-built content-type header lines for common MIME types.
 	// Avoids per-byte append and sanitization on the hot path.
 	ctJSON  = []byte("content-type: application/json\r\n")
@@ -2063,11 +2069,10 @@ func (a *h1ResponseAdapter) Close(_ *stream.Stream) error {
 	// The last chunk is asked for like any other write: one that would take
 	// the response past the engine's limit is not staged, so a Close never
 	// stages bytes and reports them refused.
-	last := []byte("0\r\n\r\n")
-	if err := a.askWriteErr(len(last)); err != nil {
+	if err := a.askWriteErr(len(lastChunk)); err != nil {
 		return err
 	}
-	a.write(last)
+	a.write(lastChunk)
 	if !a.streamBegun {
 		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
 	}
@@ -2101,11 +2106,10 @@ func (a *h1ResponseAdapter) countedClose() error {
 	// The last chunk is asked for like any other write: one that would take
 	// the response past the engine's limit is not staged, so a Close never
 	// stages bytes and reports them refused.
-	last := []byte("0\r\n\r\n")
-	if err := a.askWriteErr(len(last)); err != nil {
+	if err := a.askWriteErr(len(lastChunk)); err != nil {
 		return err
 	}
-	a.write(last)
+	a.write(lastChunk)
 	if !a.streamBegun {
 		a.streamWritten = 0 // a bare chunk's last chunk: main's wire; a second Close stages nothing
 	}
