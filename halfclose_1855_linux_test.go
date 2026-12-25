@@ -5,6 +5,7 @@ package celeris_test
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -131,6 +132,11 @@ func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 			return detached(cx, true)
 		})
 		g.GET("/small", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+		g.GET("/sleep", func(cx *celeris.Context) error {
+			note("/sleep")
+			time.Sleep(1200 * time.Millisecond)
+			return cx.String(200, "ok")
+		})
 		g.GET("/small-slow", func(cx *celeris.Context) error {
 			note("/small-slow")
 			time.Sleep(50 * time.Millisecond)
@@ -231,6 +237,23 @@ func (r *rig1855) disconnectsOnce(t *testing.T, bound time.Duration) {
 	}
 }
 
+// noneActive waits for the engine to count no connection: each was taken off
+// the count once.
+func (r *rig1855) noneActive(t *testing.T) {
+	t.Helper()
+	var n int64
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); time.Sleep(10 * time.Millisecond) {
+		info := r.s.EngineInfo()
+		if info == nil {
+			return
+		}
+		if n = info.Metrics.ActiveConnections; n == 0 {
+			return
+		}
+	}
+	t.Errorf("the engine counts %d connections", n)
+}
+
 func cpu1855() time.Duration {
 	var u syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
@@ -292,7 +315,37 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			time.Sleep(wait1855)
 			wantWhole1855(t, conn, 0, body1855)
 			r.disconnectsOnce(t, 5*time.Second)
+			r.noneActive(t)
 		})
+		// A connection left open for its handler costs no CPU meanwhile,
+		// alone or with a response before it still going out.
+		for _, pipelined := range []bool{false, true} {
+			name := "no-spin-while-the-handler-runs"
+			if pipelined {
+				name += "-pipelined"
+			}
+			run(name, native, func(t *testing.T) {
+				r := start1855(t, c, 30*time.Second)
+				paths, want := []string{"/sleep"}, []int{2}
+				if pipelined {
+					paths, want = []string{"/half", "/sleep"}, []int{3 << 19, 2}
+				}
+				conn := r.dial(t, paths...)
+				for range paths {
+					r.await(t)
+				}
+				halfClose1855(t, conn)
+				time.Sleep(100 * time.Millisecond)
+				before := cpu1855()
+				time.Sleep(800 * time.Millisecond)
+				if used := cpu1855() - before; used > 400*time.Millisecond {
+					t.Errorf("%v of CPU in 800 ms of a handler that sleeps", used)
+				}
+				wantWhole1855(t, conn, 0, want...)
+				r.disconnectsOnce(t, 5*time.Second)
+				r.noneActive(t)
+			})
+		}
 		run("pipelined", true, func(t *testing.T) {
 			r := start1855(t, c, 0)
 			conn := r.dial(t, "/half", "/half")
@@ -408,6 +461,7 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			if n := r.disconnected.Load(); n > 1 {
 				t.Errorf("OnDisconnect ran %d times", n)
 			}
+			r.noneActive(t)
 		})
 		run("read-end-then-reset", native && c.async, func(t *testing.T) {
 			r := start1855(t, c, 30*time.Second)
@@ -418,6 +472,7 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			_ = conn.SetLinger(0)
 			_ = conn.Close()
 			r.disconnectsOnce(t, 5*time.Second)
+			r.noneActive(t)
 		})
 		run("read-end-then-stall", native && c.async, func(t *testing.T) {
 			r := start1855(t, c, time.Second)
@@ -426,6 +481,7 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			halfClose1855(t, conn)
 			r.disconnectsOnce(t, 10*time.Second)
 			endsWithin1855(t, conn, 5*time.Second)
+			r.noneActive(t)
 		})
 		// celeris#1800: the read end is how a detached request that is not
 		// done learns that the client left.
@@ -479,16 +535,22 @@ func TestHalfCloseWithH2CUpgrade1855(t *testing.T) {
 			if addr == nil {
 				t.Fatal("no listener")
 			}
+			said := map[string]int{}
 			for range 20 {
 				conn := dial1768(t, addr.String())
 				send1768(t, conn, upgrade)
 				halfClose1855(t, conn)
-				endsWithin1855(t, conn, 5*time.Second)
-				if t.Failed() {
-					return
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				got, err := io.ReadAll(conn)
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					t.Errorf("the connection was still open 5 s on, after %d bytes", len(got))
+					break
 				}
+				line, _, _ := strings.Cut(string(got), "\r\n")
+				said[fmt.Sprintf("%q, stream 1 answered %v", line, strings.Contains(string(got), "ok"))]++
 				_ = conn.Close()
 			}
+			t.Logf("H2C %s: %v", c.name, said)
 		})
 	}
 }
