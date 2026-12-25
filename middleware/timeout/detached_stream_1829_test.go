@@ -164,7 +164,11 @@ func TestSSEBehindTimeoutRunsToTheDeadline(t *testing.T) {
 // The middleware writes nothing to a Context a goroutine owns, and leaves its
 // request context alive. Run with -race: the goroutine reads the context while
 // the middleware returns.
-func TestDetachedRequestKeepsItsContext(t *testing.T) {
+func TestDetachedRequestKeepsItsContext(t *testing.T) { detachedKeepsItsContext(t, false) }
+
+func TestDetachedRequestKeepsItsContextPreemptive(t *testing.T) { detachedKeepsItsContext(t, true) }
+
+func detachedKeepsItsContext(t *testing.T, preemptive bool) {
 	for _, eng := range detachedEngines() {
 		t.Run(eng.String(), func(t *testing.T) {
 			returned := make(chan struct{}, 1)
@@ -174,7 +178,7 @@ func TestDetachedRequestKeepsItsContext(t *testing.T) {
 					err := c.Next()
 					returned <- struct{}{}
 					return err
-				}, timeout.New(timeout.Config{Timeout: 20 * time.Second}))
+				}, timeout.New(timeout.Config{Timeout: 20 * time.Second, Preemptive: preemptive}))
 				s.GET("/own", func(c *celeris.Context) error {
 					sw := c.StreamWriter()
 					done := c.Detach()
@@ -350,14 +354,18 @@ func TestAttachedRequestContextIsRestored(t *testing.T) {
 
 // A WebSocket that outlives the timeout: its context ends at the deadline and
 // not before, the connection goes on, and the middleware reports no error.
-func TestWebSocketOutlivesTheTimeout(t *testing.T) {
+func TestWebSocketOutlivesTheTimeout(t *testing.T) { webSocketOutlivesTheTimeout(t, false) }
+
+func TestWebSocketOutlivesTheTimeoutPreemptive(t *testing.T) { webSocketOutlivesTheTimeout(t, true) }
+
+func webSocketOutlivesTheTimeout(t *testing.T, preemptive bool) {
 	const limit = time.Second
 	for _, eng := range detachedEngines() {
 		t.Run(eng.String(), func(t *testing.T) {
 			atStart := make(chan error, 1)
 			got := make(chan error, 1)
 			addr := detachedServer(t, eng, func(s *celeris.Server) {
-				s.Use(detachedRecorder(got), timeout.New(timeout.Config{Timeout: limit}))
+				s.Use(detachedRecorder(got), timeout.New(timeout.Config{Timeout: limit, Preemptive: preemptive}))
 				s.GET("/ws", websocket.New(websocket.Config{Handler: func(ws *websocket.Conn) {
 					first := true
 					for {
