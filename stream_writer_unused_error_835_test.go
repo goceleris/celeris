@@ -165,7 +165,9 @@ func TestErrorBeforeStreamWriterUseIsAnswered835(t *testing.T) {
 				_ = sw.Flush()
 				return errors.New("after a flush")
 			},
-			want: want{streamed: "Flush"},
+			// The first call sends the implicit 200 head (celeris#1770): the
+			// error is not answered, the response is the streamed one.
+			want: want{streamed: "WriteHeader 200|Flush"},
 		},
 		{
 			name: "panic-after-write",
@@ -174,7 +176,8 @@ func TestErrorBeforeStreamWriterUseIsAnswered835(t *testing.T) {
 				_, _ = sw.Write([]byte("x"))
 				panic("late panic")
 			},
-			want: want{streamed: "Write x"},
+			// The first call sends the implicit 200 head (celeris#1770).
+			want: want{streamed: "WriteHeader 200|Write x"},
 		},
 		{
 			name: "written-before-taken",

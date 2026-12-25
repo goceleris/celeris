@@ -80,6 +80,10 @@ const (
 	// judge's verdict cancel the stream without it. Close reads it to tell its own
 	// abort from them (Stream.AbortReset, celeris#1759).
 	flagAbortReset uint32 = 1 << 10
+	// flagFinalHead marks a use whose StreamWriter has sent its final head (a
+	// status of 200 and up; NoteStreamHeader): a second head sends nothing
+	// (celeris#1770). A 1xx sets flagStreamed only, so 103 then 200 stays legal.
+	flagFinalHead uint32 = 1 << 11
 )
 
 // Stream represents an HTTP/2 stream with its associated state and data.

@@ -208,6 +208,12 @@ func (s *Session) beforeSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.saveErr != nil {
+		// On a detached Context the save after the chain cannot take the cookie
+		// back (the Context reads as written there), and this head, with its
+		// copy of the headers, has not left: take it back now.
+		if ctxkit.DetachedHeaders(s.releaseCtx) != nil {
+			s.retractCookie(true)
+		}
 		return nil
 	}
 	return s.persistLocked(true)
@@ -354,7 +360,16 @@ func (s *Session) retractCookie(sending bool) {
 // save), so it rebuilds the header list through SetResponseHeaders rather
 // than mutating the slice ResponseHeaders returns.
 func (s *Session) removeSessionCookie(c *celeris.Context) {
-	hdrs := c.ResponseHeaders()
+	// A detached Context's heads are written from the copy Detach took, and only
+	// a before-send function, on the goroutine that writes the head, gets here
+	// for one: the copy is its list, and the live headers are left alone.
+	var hdrs [][2]string
+	own := ctxkit.DetachedHeaders(c)
+	if own != nil {
+		hdrs = *own
+	} else {
+		hdrs = c.ResponseHeaders()
+	}
 	idx := -1
 	if s.useCookie {
 		prefix := s.cookieName + "="
@@ -379,6 +394,10 @@ func (s *Session) removeSessionCookie(c *celeris.Context) {
 	rebuilt := make([][2]string, 0, len(hdrs)-1)
 	rebuilt = append(rebuilt, hdrs[:idx]...)
 	rebuilt = append(rebuilt, hdrs[idx+1:]...)
+	if own != nil {
+		*own = rebuilt
+		return
+	}
 	c.SetResponseHeaders(rebuilt)
 }
 

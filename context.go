@@ -30,6 +30,12 @@ func init() {
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}
+	ctxkit.DetachedHeaders = func(c any) *[][2]string {
+		if s := c.(*Context).detachSnap; s != nil {
+			return &s.headers
+		}
+		return nil
+	}
 	ctxkit.JoinedHeader = func(c any, key string) string {
 		return c.(*Context).joinedHeader(key)
 	}
@@ -176,6 +182,12 @@ type Context struct {
 	// look for and returns. It sits in the padding after the three bools:
 	// Context keeps its size and every field its offset.
 	respMulti bool
+	// endByDone: done was called and the handler has returned on a detached
+	// request whose response that pair ends (endDetached, completeDetached,
+	// native HTTP/1), so a Close from then on does nothing:
+	// only one of the two writes the end. In the same padding, after respMulti.
+	// Atomic: a late Close reads it while the release resets it.
+	endByDone atomic.Bool
 
 	queryCache  url.Values
 	queryCached bool
@@ -229,12 +241,24 @@ type Context struct {
 	// them). Together they let an error before the first use still be
 	// answered (celeris#835, reclaimUnusedStreamWriter).
 	streamTakenOnly bool
-	// upgraded is set by UpgradeWebSocket, so that it registers releaseUpgrade
-	// once per request. releaseUpgrade clears it.
-	upgraded   bool
-	streamUsed atomic.Bool
+	// upgraded is set by UpgradeWebSocket when it returns true. It registers
+	// releaseUpgrade once per request, which clears it (celeris#1775), and while
+	// it is set a StreamWriter puts no HTTP head or answer of its own on an
+	// upgraded connection (celeris#1770). In the padding after streamTakenOnly.
+	upgraded bool
+	// handlerFailed: a detached request's handler returned an error or panicked
+	// after its response began; donePanicked: done ran as the deferred call of a
+	// panicking goroutine. Each has one writer, and completeDetached reads both
+	// after done (celeris#1770). In padding, as upgraded is.
+	handlerFailed bool
+	donePanicked  bool
+	streamUsed    atomic.Bool
 
 	detached bool
+	// interimOnly: a StreamWriter's first use was an interim head, so the final
+	// one is owed (interimHead) and the response is not given back. In the
+	// padding before detachGen. Atomic, as streamUsed.
+	interimOnly atomic.Bool
 	// detachGen is the stream's use token (Stream.Gen) when Detach ran, while
 	// the handler was still running. On HTTP/2 the stream ends with the
 	// handler and goes back to a pool shared by every connection, so a call a
@@ -255,8 +279,9 @@ type Context struct {
 	// unchanged.
 	poison     keptPoison
 	detachDone chan struct{}
-	// detachSnap is allocated only when Detach() runs and stores the
-	// status + elapsed snapshot captured by done() so the metrics
+	// detachSnap is allocated only when Detach() runs. It holds the copy of
+	// the response headers taken there, which the detached request's heads are
+	// written from, and the status + elapsed snapshot captured by done() so the metrics
 	// goroutine can read final values without racing late writes from
 	// a handler that touches the Context after calling done()
 	// (contract violation but seen in practice with deferred logger
@@ -861,11 +886,13 @@ func (c *Context) OnRelease(fn func()) {
 }
 
 func (c *Context) reset() {
-	for i := len(c.onRelease) - 1; i >= 0; i-- {
-		func() {
-			defer func() { _ = recover() }()
-			c.onRelease[i]()
-		}()
+	// Only an extended request has release functions (OnRelease marks it). They
+	// run first, and resetExtended refuses the request's StreamWriters and waits
+	// for a head that another goroutine is copying out of the Context
+	// (endStreamWriters, celeris#1770): all before any field such a head reads
+	// is written below.
+	if c.extended {
+		c.releaseExtended()
 	}
 	// Not nil: the read-only stand-in (stream.Released), so a goroutine that
 	// kept the Context reads empty request values in the gap instead of
@@ -933,13 +960,25 @@ func (c *Context) reset() {
 	c.workerIDSet = false
 	c.startTimeNs = 0
 	c.startTime = time.Time{}
-	if c.extended {
-		c.resetExtended()
+}
+
+// releaseExtended is what an extended request's release does before reset
+// writes the other fields: its release functions, the last registered first, and
+// then resetExtended.
+//
+//go:noinline
+func (c *Context) releaseExtended() {
+	for i := len(c.onRelease) - 1; i >= 0; i-- {
+		func() {
+			defer func() { _ = recover() }()
+			c.onRelease[i]()
+		}()
 	}
+	c.resetExtended()
 }
 
 // resetExtended clears the state that only an extended request sets (see
-// Context.extended). reset calls it at the end of every extended request, and
+// Context.extended). releaseExtended calls it for every extended request, and
 // acquireContext when a call on the Context in the gap after its release (a
 // goroutine that kept it) set extended state again (celeris#1598).
 func (c *Context) resetExtended() {
@@ -980,8 +1019,19 @@ func (c *Context) resetExtended() {
 	if c.streamWriter != nil {
 		c.endStreamWriters()
 		c.clearStreamWriter()
+		// Set only on a request with a writer. After endStreamWriters: a
+		// Close that no longer finds it set finds its writer refused. A load
+		// first, so only a request that set it stores.
+		if c.endByDone.Load() {
+			c.endByDone.Store(false)
+		}
+		if c.interimOnly.Load() {
+			c.interimOnly.Store(false)
+		}
 	}
 	c.streamTakenOnly = false
+	c.handlerFailed = false
+	c.donePanicked = false
 	c.streamUsed.Store(false)
 	c.detached = false
 	c.detachGen = 0
@@ -1089,10 +1139,27 @@ func (c *Context) runBeforeSend() error {
 	return nil
 }
 
-// detachSnapshot captures the response status and request elapsed time
-// at the moment a detached handler signals completion via Detach's
-// returned done(). Allocated lazily so non-detached requests pay no cost.
+// detachSnapshot is what Detach allocates for a request, so non-detached
+// requests pay no cost. headers is a copy of the response headers set before
+// Detach, taken on the handler's goroutine: every head written for the
+// detached request reads it (Context.headHeaders), never the live headers,
+// which the handler's goroutine may go on changing (celeris#1770). status and
+// elapsed are the response status and request elapsed time at the moment the
+// detached handler signals completion via Detach's returned done().
+//
+// doneCalled and returned are the two halves of the end of a detached request
+// (Context.endDetached): done stores the first and loads the second, the
+// handler's return stores the second and loads the first, so whichever comes
+// last sees both. They live here so that no other request pays for them.
 type detachSnapshot struct {
-	status  int
-	elapsed time.Duration
+	status     int
+	elapsed    time.Duration
+	headers    [][2]string
+	doneCalled atomic.Bool
+	returned   atomic.Bool
+	// mu is held by a call made on a writer between the two (lateCall), and
+	// taken before the response is ended, so that the end waits for it. late
+	// is the refusal that sends such a call there (Context.guardWriters).
+	mu   sync.Mutex
+	late error
 }

@@ -124,6 +124,9 @@ var sweepCallees1430 = map[string]string{
 	"sweepHorizon":     "the safety cap, made of the configured timeouts",
 	"idleBound":        "min(IdleTimeout, ReadTimeout)",
 	"min":              "builtin",
+
+	// celeris#1768.
+	"closeWhenSent": "starts the close of a detached conn marked to close once sent: it reads no clock, and the close it starts lowers the next look itself (markClosing, beginLinger)",
 }
 
 func parseSweepFiles1430(t *testing.T) (*token.FileSet, map[string]*ast.File) {

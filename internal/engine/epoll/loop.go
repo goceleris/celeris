@@ -2646,7 +2646,16 @@ func (l *Loop) closeWhenFlushed(cs *connState) {
 	if h := testHookCloseWhenFlushed.Load(); h != nil {
 		(*h)(cs)
 	}
-	if (cs.h1State != nil && cs.h1State.Detached.Load()) || !csWritePending(cs) {
+	// A detached conn is closed at once, except one marked to close once sent
+	// (closeWhenSent): its response is drained like any other. Tested on its
+	// own, so that a conn that is not detached does what it did.
+	if cs.h1State != nil && cs.h1State.Detached.Load() {
+		if cs.h1State.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent {
+			l.closeDrained(cs.fd)
+			return
+		}
+	}
+	if !csWritePending(cs) {
 		l.closeDrained(cs.fd)
 		return
 	}
@@ -2661,6 +2670,29 @@ func (l *Loop) closeWhenFlushed(cs *connState) {
 		return
 	}
 	cs.epollOut = true
+}
+
+// closeWhenSent closes a detached conn marked
+// stream.IdleDeadlineCloseWhenSent (celeris#1768) as after a response that said
+// Connection: close: at once when the kernel has taken the whole response, else
+// once it has, under the closing drain's bound, and then with the lingering
+// close (celeris#1695). Loop thread, from the sweep; a conn whose lock is held
+// is met again at the next one.
+//
+//go:noinline
+func (l *Loop) closeWhenSent(cs *connState) {
+	mu := cs.detachMu
+	if !mu.TryLock() {
+		return
+	}
+	if !cs.writeRefused {
+		cs.linger = lingerOwed
+	}
+	mu.Unlock()
+	// A stall clock of the detached stream ends here: the closing drain's
+	// clock is the same field.
+	cs.endDetachedStall()
+	l.closeWhenFlushed(cs)
 }
 
 // markClosing defers cs's close until its queued response has gone out
@@ -5304,12 +5336,18 @@ func (l *Loop) checkTimeouts() {
 				continue
 			}
 		}
-		if snap.detached {
+		// A detached conn that closeWhenSent is closing (celeris#1768) is
+		// drained and lingered on by the branch below, as any closing conn is.
+		if snap.detached && (!cs.peerClosed || snap.idleDL != stream.IdleDeadlineCloseWhenSent) {
 			// The middleware owns its deadlines and moves them off the loop
 			// (sweepDue keeps a loop that holds one at the floor); here the
 			// next tick looks again.
 			due = min(due, rearm)
 			dl := snap.idleDL
+			if dl == stream.IdleDeadlineCloseWhenSent {
+				l.closeWhenSent(cs)
+				continue
+			}
 			if dl <= 0 || now <= dl {
 				// Unset, or pushed back out by the middleware (a WS frame
 				// extends it): forget any grace stamp so a later expiry
@@ -6012,7 +6050,9 @@ func (l *Loop) closeConnAfter(fd int, drained bool) {
 	// kernel lingers (celeris#1695): SHUT_WR now, the descriptor and every
 	// count kept until the peer's FIN or the bounds (endLinger). An HTTP/1
 	// conn only, not truly detached (its middleware owns the close).
-	if drained && cs.linger == lingerOwed && cs.h1State != nil && !trulyDetached && cs.h2State == nil && l.beginLinger(cs) {
+	// A detached conn marked to close once sent lingers too (celeris#1768).
+	if drained && cs.linger == lingerOwed && cs.h1State != nil && cs.h2State == nil &&
+		(!trulyDetached || cs.h1State.IdleDeadlineNs.Load() == stream.IdleDeadlineCloseWhenSent) && l.beginLinger(cs) {
 		return
 	}
 	_ = unix.EpollCtl(l.epollFD, unix.EPOLL_CTL_DEL, fd, nil)

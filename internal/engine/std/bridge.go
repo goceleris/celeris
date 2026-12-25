@@ -257,6 +257,7 @@ func (rw *stdResponseWriter) WriteHeader(s *stream.Stream, status int, headers [
 	if dw, ok := rw.w.(*detachedWriter); ok {
 		return dw.streamHeader(s, status, headers)
 	}
+	headers = StreamHeadFields(status, headers)
 	h := rw.w.Header()
 	if s.ProtoMajor() == 2 {
 		AddH2ResponseFields(h, headers)
@@ -480,6 +481,31 @@ func AppendRequestHeaders(hdrs [][2]string, h http.Header) [][2]string {
 		}
 	}
 	return hdrs
+}
+
+// StreamHeadFields returns the fields a StreamWriter's head of the given status
+// carries: headers without a content-length for a 1xx or 204 head, which never
+// carries one (RFC 9110 section 8.6; net/http's HTTP/2 server would send the
+// field it was given), and headers itself, no copy, for every other status (a
+// 304 may carry one) or when there is none. Used by the streamers' WriteHeader
+// only, not by the whole-response writers (celeris#1770).
+func StreamHeadFields(status int, headers [][2]string) [][2]string {
+	if status >= 200 && status != 204 {
+		return headers
+	}
+	for i, h := range headers {
+		if len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+			out := make([][2]string, i, len(headers)-1)
+			copy(out, headers[:i])
+			for _, h := range headers[i+1:] {
+				if len(h[0]) != len("content-length") || !strings.EqualFold(h[0], "content-length") {
+					out = append(out, h)
+				}
+			}
+			return out
+		}
+	}
+	return headers
 }
 
 // AddH2ResponseFields copies the handler's response fields into h for an

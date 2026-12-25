@@ -183,7 +183,11 @@ type H2Controller interface {
 // streaming implement this interface on their ResponseWriter. The existing
 // WriteResponse path is preserved for non-streaming responses (hot path).
 type Streamer interface {
-	// WriteHeader sends the status line and headers. Must be called once before Write.
+	// WriteHeader sends the status line and headers. Call it before the first
+	// Write or Flush: a StreamWriter sends a 200 head when its first call is a
+	// Write or Flush. What a Streamer itself does then is the engine's: the ones
+	// over net/http (std and ToHandler) send the 200 that net/http implies, and
+	// those of the native engines send no head.
 	WriteHeader(stream *Stream, status int, headers [][2]string) error
 	// Write sends a chunk of the response body. May be called multiple times.
 	Write(stream *Stream, data []byte) error
@@ -309,12 +313,42 @@ type DrainStreamer interface {
 	WaitDrainUse(ctx context.Context, stream *Stream, gen uint64, maxUnsent int) error
 }
 
+// DoneCompleter is a Streamer whose response stays open after a detached
+// handler returned and done was called: the native HTTP/1 writer (celeris#1770).
+// CompleteDetached ends a response that began and was not closed, as the engine
+// ends one at the return of a handler that is not detached. It reports false for
+// a response that is cut (failed, or a failed write, or a body that is not as
+// long as its declared length): nothing is sent for it and the caller closes the
+// connection.
+type DoneCompleter interface {
+	Streamer
+	CompleteDetached(stream *Stream, failed bool) (whole bool)
+}
+
+// IdleDeadlineCloseWhenSent is the value of a detached native HTTP/1
+// connection's idle deadline (Stream.OnWSSetIdleDeadline) that marks it to be
+// closed when its queued bytes have been sent, as after a response that said
+// Connection: close: under the closing drain's bound, and with the lingering
+// close. An expired deadline (1) gives the queued bytes one second instead.
+// Set it with Stream.CloseWhenSent, after the last write (celeris#1768).
+const IdleDeadlineCloseWhenSent int64 = -1 << 63
+
+// CloseWhenSent marks a detached native HTTP/1 stream's connection
+// IdleDeadlineCloseWhenSent. It does nothing on a stream whose connection has
+// no idle deadline (std, HTTP/2). Call it once nothing more will be written:
+// the engine's next sweep acts on it. Safe from any goroutine.
+func (s *Stream) CloseWhenSent() {
+	if set := s.OnWSSetIdleDeadline; set != nil {
+		set(IdleDeadlineCloseWhenSent)
+	}
+}
+
 // EmptyAnswerCloser is a Streamer that can answer a response that never began
 // with the empty answer the caller built (celeris#1766): the native HTTP/1
 // writer. It is asked in three places, all cold: StreamWriter.Close (a Close
 // before any WriteHeader), the done function of a detached Context, and the
 // handler's return for a writer that was taken and used only in ways that put
-// nothing on the wire (a Flush).
+// nothing on the wire.
 //
 // AnswerPending is the cheap question, asked first and on every such Close (a
 // response that began, the common case, ends it there): whether the response has

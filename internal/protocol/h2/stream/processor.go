@@ -416,7 +416,14 @@ func (p *Processor) settleStreamed(stream *Stream) {
 	if o == outcomeComplete {
 		st, ok := stream.ResponseWriter.(Streamer)
 		if ok {
-			err := st.Close(stream)
+			var err error
+			if written == 0 && !stream.FinalHeadSent() {
+				// Only interim (1xx) responses were sent: the final one is owed,
+				// as at a handler's return on HTTP/1.1 (celeris#1770).
+				err = queueOwedFinalHead(st, stream)
+			} else {
+				err = st.Close(stream)
+			}
 			if err == nil {
 				p.handlerUnfinished(stream.ID, false, written, declared, nil)
 				return
@@ -428,6 +435,19 @@ func (p *Processor) settleStreamed(stream *Stream) {
 	}
 	p.resetHandlerStream(stream)
 	p.handlerUnfinished(stream.ID, true, written, declared, nil)
+}
+
+// queueOwedFinalHead answers a stream that sent only interim heads with the
+// empty 200, through the writer's streamed methods: they queue behind the
+// interim heads, where WriteResponse, on a stream whose handler ran on the event
+// loop, writes straight to the connection and so ahead of them (celeris#1770).
+//
+//go:noinline
+func queueOwedFinalHead(st Streamer, s *Stream) error {
+	if err := st.WriteHeader(s, 200, [][2]string{{"content-length", "0"}}); err != nil {
+		return err
+	}
+	return st.Close(s)
 }
 
 // settleFailed runs when a handler is over without having answered: it
