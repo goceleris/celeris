@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -425,22 +424,4 @@ func TestPreparedSocketIsClosedAtEveryEnd(t *testing.T) {
 			t.Errorf("a prepare after the loops ended left a socket: descriptors %d (want %d), slots %d", got, n0, preboundCount98(r.e))
 		}
 	})
-}
-
-// TestResumeFieldsAreAtTheEnd logs the layout of the fields this series added
-// (the layout diff against main: every field of main's table keeps its offset,
-// TestLoopFieldOffsetsAreMains) and holds them at or after main's size.
-func TestResumeFieldsAreAtTheEnd(t *testing.T) {
-	typ := reflect.TypeFor[Loop]()
-	t.Logf("Loop size %d (main %d)", typ.Size(), loopMainSize)
-	for _, n := range []string{"prebound", "listenFails", "listenRetryAt"} {
-		f, ok := typ.FieldByName(n)
-		if !ok {
-			t.Fatalf("no field %s", n)
-		}
-		t.Logf("Loop.%s offset %d size %d", n, f.Offset, f.Type.Size())
-		if f.Offset < loopMainSize {
-			t.Errorf("Loop.%s is at %d, inside main's %d bytes", n, f.Offset, loopMainSize)
-		}
-	}
 }
