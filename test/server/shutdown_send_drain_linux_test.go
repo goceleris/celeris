@@ -336,6 +336,9 @@ func TestShutdownDetachedPushDoesNotHoldTheDrain806(t *testing.T) {
 			var stopProd atomic.Bool
 			srv := startDrainServer806(t, e, budget, 0, func(c *celeris.Config) { c.SocketSendBuf = 16 << 10 }, func(s *celeris.Server) {
 				s.GET("/push", func(c *celeris.Context) error {
+					// A close function: the engines end this stream, and Shutdown does
+					// not wait for it (celeris#1801).
+					c.SetWSDetachClose(func() {})
 					done := c.Detach()
 					sw := c.StreamWriter()
 					_ = sw.WriteHeader(http.StatusOK, [][2]string{{"content-type", "application/octet-stream"}})

@@ -93,6 +93,9 @@ func runIOUringGateArm884(t *testing.T, eng celeris.EngineType, gate string, asy
 		s.POST("/up", func(c *celeris.Context) error { return c.String(http.StatusOK, "got %d", len(c.Body())) })
 		bulk := s.GET("/bulk/:i", func(c *celeris.Context) error {
 			i, convErr := strconv.Atoi(c.Param("i"))
+			// A close function: the engines end this stream, and Shutdown does
+			// not wait for it (celeris#1801).
+			c.SetWSDetachClose(func() {})
 			done := c.Detach()
 			sw := c.StreamWriter()
 			if sw == nil || convErr != nil || i < 0 || i >= nBulk {
