@@ -2143,7 +2143,8 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // headers set before Detach. That holds without a StreamWriter too. If the
 // handler returned an error or panicked after Detach, the client gets the
 // error's status, or 500, with the default error body instead. A custom error
-// handler runs for a returned error, but it cannot write the response. On std
+// handler runs for a returned error, but it cannot write the response unless
+// it takes the StreamWriter. On std
 // and over HTTP/2 the response ends when the handler returns. A handler that
 // failed before anything was sent is answered in the same way there. Finish
 // writing before done, and close a stream that wraps the writer. Only the
@@ -4021,7 +4022,8 @@ func chainClosed(sw *StreamWriter) bool {
 // handler has returned without an error and done has been called. On std and
 // over HTTP/2 the response ends when the handler returns. On epoll, io_uring
 // and Adaptive over HTTP/1.1, done answers a detached request whose
-// StreamWriter has sent nothing with an empty 200 and Connection: close. A
+// StreamWriter has sent nothing with an empty 200 and Connection: close,
+// unless the handler failed. A
 // response that was refused, hijacked or already written is left as it is.
 func (c *Context) StreamWriter() *StreamWriter {
 	if keptContextCheck {
