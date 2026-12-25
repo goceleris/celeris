@@ -540,7 +540,7 @@ func TestH1NoAnswerAndClosedNoContent889(t *testing.T) {
 // response whatever the handler set: one content-length (a handler's own is not
 // sent beside the fallback's: two differing ones are a framing error, RFC 9112
 // section 6.3, and net/http's client refuses them), a HEAD keeps the size its
-// handler declared; and the std engine's own answer is not changed by this.
+// handler declared; std answers with the same headers (celeris#1788).
 func TestH1NoAnswerWithHeaders889(t *testing.T) {
 	for _, a := range h1ReturnArms889() {
 		t.Run(a.name, func(t *testing.T) {
@@ -558,15 +558,13 @@ func TestH1NoAnswerWithHeaders889(t *testing.T) {
 			h.send(req889("HEAD", "/hx", "") + req889("GET", "/ok", ""))
 			_ = h.c.SetReadDeadline(time.Now().Add(2 * time.Second))
 			resp, err := http.ReadResponse(h.br, &http.Request{Method: "HEAD"})
-			// (std answers as net/http did, without the handler's headers)
-			if err != nil || resp.StatusCode != 200 || (a.eng != celeris.Std && resp.ContentLength != 1234) {
+			if err != nil || resp.StatusCode != 200 || resp.ContentLength != 1234 {
 				t.Fatalf("HEAD /hx: %v %+v, want a 200 declaring 1234", err, resp)
 			}
 			if st, body, err := h.read("GET", 2*time.Second); st != 200 || body != "ok" || err != nil {
 				t.Errorf("GET /ok behind HEAD /hx: status %d body %q err %v (timeout %v)", st, body, err, isTimeout889(err))
 			}
-			// headers the handler set: std answers as net/http did (without them), the native
-			// engines send them with the empty 200
+			// headers the handler set go out with the empty 200
 			h = r.dial(t)
 			h.send(req889("GET", "/xa", ""))
 			_ = h.c.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -574,16 +572,16 @@ func TestH1NoAnswerWithHeaders889(t *testing.T) {
 			if err != nil || resp.StatusCode != 200 {
 				t.Fatalf("GET /xa: %v %+v", err, resp)
 			}
-			if got, want := resp.Header.Get("X-A"), map[bool]string{true: "", false: "1"}[a.eng == celeris.Std]; got != want {
-				t.Errorf("GET /xa: X-A %q, want %q", got, want)
+			if got := resp.Header.Get("X-A"); got != "1" {
+				t.Errorf("GET /xa: X-A %q, want %q", got, "1")
 			}
 		})
 	}
 }
 
 // A handler that sent only an interim response through the StreamWriter gets
-// its final response: an empty 200, or a 500 when it failed after the 1xx (std:
-// net/http answers 200 and the router swallows the error).
+// its final response: an empty 200, or a 500 when it failed after the 1xx, on
+// every engine (std: celeris#1787).
 func TestH1InterimOnlyIsAnswered889(t *testing.T) {
 	for _, a := range h1ReturnArms889() {
 		t.Run(a.name, func(t *testing.T) {
@@ -600,12 +598,8 @@ func TestH1InterimOnlyIsAnswered889(t *testing.T) {
 					t.Fatalf("GET %s: status %d err %v, want the 103", tc.path, st, err)
 				}
 				st, _, err = h.read("GET", 2*time.Second)
-				want := tc.final
-				if a.eng == celeris.Std {
-					want = 200
-				}
-				if st != want || err != nil {
-					t.Errorf("GET %s: after the 103 status %d err %v (timeout %v), want a final %d", tc.path, st, err, isTimeout889(err), want)
+				if st != tc.final || err != nil {
+					t.Errorf("GET %s: after the 103 status %d err %v (timeout %v), want a final %d", tc.path, st, err, isTimeout889(err), tc.final)
 				}
 				if tc.final == 200 || a.eng == celeris.Std {
 					if st, body, err := h.read("GET", 2*time.Second); st != 200 || body != "ok" || err != nil {

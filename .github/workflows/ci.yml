@@ -3979,15 +3979,21 @@ jobs:
   # run on the portable goroutine-per-connection loop (celeris#937). Nothing
   # here needs a Windows runner: a cross-compile type-checks every package for
   # the target, including the _test.go files `go vet` loads.
+  # The 32-bit Linux rows are celeris#1541: nothing else in this workflow
+  # builds for them, and main stopped building for both unseen.
   windows-cross:
-    name: Cross-compile (windows/${{ matrix.arch }})
+    name: Cross-compile (${{ matrix.os }}/${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - { os: windows, arch: amd64 }
+          - { os: windows, arch: arm64 }
+          - { os: linux, arch: "386" }
+          - { os: linux, arch: arm }
     env:
-      GOOS: windows
+      GOOS: ${{ matrix.os }}
       GOARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -4004,6 +4010,10 @@ jobs:
       # build constraint. There is no package list to compute, so there is no
       # list that can silently come back empty and vet nothing.
       - name: Vet root module
+        # Not on 32-bit Linux: vet reports the shifts by 32 of two power-of-two
+        # helpers, which are harmless there, and the tests of other packages
+        # than the root and epoll do not all compile for it.
+        if: ${{ matrix.os == 'windows' }}
         run: go vet ./...
       - name: Build middleware/compress
         run: go build ./...

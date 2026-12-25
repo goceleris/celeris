@@ -2179,8 +2179,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // After Detach, the Context will not be released when the handler returns.
 // The caller MUST call the returned done function when finished with the Context —
 // failure to do so permanently leaks the Context from the pool.
-// On the native engines it can also leave an HTTP/1.1 connection open until the
-// server shuts down.
+// Call it on every path, also when the handler returns an error. On epoll,
+// io_uring and Adaptive, an HTTP/1.1 client whose request never gets its done
+// waits for an answer until the server shuts down.
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
@@ -2188,15 +2189,21 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // Context is valid until its handler returns, unless it was detached before
 // that, and then until done is called. Over HTTP/1.1 on epoll, io_uring and
 // Adaptive, a response of a [StreamWriter] that nothing closed is completed
-// once done has been called and the handler has returned without an error. On
-// epoll, io_uring and Adaptive, an HTTP/1.1 request that has sent no final
+// once done has been called and the handler has returned without an error.
+//
+// On epoll, io_uring and Adaptive, an HTTP/1.1 request that has sent no final
 // response once both have happened gets an empty 200 with the response
-// headers set before Detach. That holds without a StreamWriter too, and when
-// the handler returned an error or panicked after Detach. On std and over
-// HTTP/2 the response ends when the handler returns. Finish writing before
-// done, and close a stream that wraps the writer. Only the handler itself may
-// still write after done, through a StreamWriter taken before it, until it
-// returns. After that a Write, Flush or WriteHeader returns [ErrStreamEnded]
+// headers set before Detach. That holds without a StreamWriter too. If the
+// handler returned an error or panicked after Detach, the client gets the
+// error's status, or 500, with the default error body instead. A custom error
+// handler runs for a returned error, but it cannot write the response unless
+// it takes the StreamWriter. On std
+// and over HTTP/2 the response ends when the handler returns. A handler that
+// failed before anything was sent is answered in the same way there. Finish
+// writing before done, and close a stream that wraps the writer. Only the
+// handler itself may still write after done, through a StreamWriter taken
+// before it, until it returns. After that a Write, Flush or WriteHeader
+// returns [ErrStreamEnded]
 // and sends nothing. Do not call done while a Close is running. To keep
 // reading the request only, use [Context.Copy] instead. Any other use of the
 // Context after its handler returned is a mistake: in a race or validation
@@ -3804,6 +3811,18 @@ func (c *Context) answerOnDone(ch chan struct{}) bool {
 	if c.detachDone != ch || c.released() || !c.streamTakenOnly || c.hijacked {
 		return false
 	}
+	// A failed request's answer is completeDetached's (answerFailureOnDone),
+	// and so is that of a done that ran before the handler returned (its
+	// deferred call in a panic): whether it failed is not known yet. fail is
+	// read only once returned is seen, which orders the handler's writes.
+	if snap := c.detachSnap; snap != nil && (!snap.returned.Load() || snap.fail != nil) {
+		return false
+	}
+	// After interim heads only, the final answer is completeDetached's, which
+	// knows whether the handler failed.
+	if c.interimOnly.Load() && !c.streamUsed.Load() {
+		return false
+	}
 	sw := c.streamWriter
 	if sw == nil || sw.refused.Load() != nil {
 		return false
@@ -3835,6 +3854,11 @@ func (c *Context) completeDetached() {
 		snap.mu.Lock()
 		c.endDetached(c.detachDone)
 		snap.mu.Unlock()
+		// The error answer of a failed request, before anything below ends the
+		// response with the empty 200.
+		if snap.fail != nil {
+			c.answerFailureOnDone(snap.fail)
+		}
 	}
 	if !c.streamTakenOnly || c.hijacked || c.ownsConn() {
 		return
@@ -3859,7 +3883,9 @@ func (c *Context) completeDetached() {
 	}
 	// done skips the empty answer while a Close holds the writer, and that
 	// Close, finding done called, writes nothing: answer it here.
-	if sw.bytesWritten.Load() == 0 {
+	// A failed handler that sent only interim heads is not answered: its
+	// response is cut (CompleteDetached).
+	if sw.bytesWritten.Load() == 0 && (!c.handlerFailed && !c.donePanicked || !c.interimOnly.Load()) {
 		if answered, _ := c.answerEmpty(sw, true); answered && c.detachSnap != nil {
 			// What the collector records; read after this, on this goroutine.
 			c.detachSnap.status = 200
@@ -3874,6 +3900,45 @@ func (c *Context) completeDetached() {
 	// The response has its end: every writer of the request is closed, so a
 	// Close from now on writes nothing, whatever the release resets meanwhile.
 	c.closeWriters(sw)
+}
+
+// answerFailureOnDone gives a detached native HTTP/1 request whose handler
+// returned an error or panicked the default error answer, if no final response
+// was sent by the time done was called and the handler had returned. A failure
+// behind interim heads only is a plain 500, as without Detach. A writer closed
+// with nothing sent has answered already (the adapter says the response has
+// begun). It runs on the goroutine that waits for done. Cold.
+//
+//go:noinline
+func (c *Context) answerFailureOnDone(f *detachFailure) {
+	// Not on a connection the request hijacked or took for itself, and not
+	// behind a response written whole before Detach.
+	if !c.detachNative || c.hijacked || c.ownsConn() || c.written && !c.streamTakenOnly {
+		return
+	}
+	fa, ok := c.stream.ResponseWriter.(stream.FailureAnswerer)
+	if !ok {
+		return
+	}
+	if sw := c.streamWriter; sw == nil {
+		// As closeDetached: not the body count of an earlier response.
+		fa.ResponseTaken()
+	} else {
+		// A Close running when done was called answers itself.
+		for sw.refused.Load() == errClosing {
+			runtime.Gosched()
+		}
+	}
+	code, msg, hdrs := f.code, f.msg, [][2]string(nil)
+	if c.finalHeadOwed() {
+		code, msg = 500, "Internal Server Error"
+		hdrs = [][2]string{{"content-type", "text/plain; charset=utf-8"}}
+	} else {
+		hdrs = c.detachedErrorHeaders()
+	}
+	if fa.AnswerFailureOnDone(code, hdrs, []byte(msg)) {
+		f.sent = code
+	}
 }
 
 // closeDetached ends the connection of a detached native HTTP/1 request that is
@@ -3907,22 +3972,28 @@ func (c *Context) closeDetached() {
 	s.CloseWhenSent()
 }
 
-// answerUnbegunWriter is the handler's return for a native HTTP/1 request whose
-// StreamWriter was taken and used only in ways that put nothing on the wire (a
-// Flush on an upgraded connection that was not detached): the response has not
-// begun, so it is answered with the empty 200 like a handler that sent nothing,
-// as the writer's own state says (celeris#1766). A
-// response that began is ended as before, one written whole before the take is
-// not answered twice, and a Close that answered or a writer a before-send
-// function refused holds a refusal and is skipped. Cold; HandleStream calls it
-// only for a Context whose writer was taken on an unwritten response.
+// answerUnbegunWriter is the handler's return for a request whose StreamWriter
+// was taken and wrote no bytes. On a native HTTP/1 request the writer may have
+// been used only in ways that put nothing on the wire (a Flush on an upgraded
+// connection that was not detached): the response has not begun, so it is
+// answered with the empty 200 like a handler that sent nothing, as the writer's
+// own state says (celeris#1766). A response that began is ended as before, one
+// written whole before the take is not answered twice, and a Close that answered
+// or a writer a before-send function refused holds a refusal and is skipped. On
+// std and HTTP/2 a Close before any head sends nothing, so such a request is
+// answered by answerAtReturn (celeris#1788), which does nothing once a head went
+// out. Cold; HandleStream calls it only for a Context whose writer was taken on
+// an unwritten response.
 //
 //go:noinline
 func (c *Context) answerUnbegunWriter(sw *StreamWriter) {
-	if c.hijacked || sw.refused.Load() != nil {
+	if c.hijacked {
 		return
 	}
-	_, _ = c.answerEmpty(sw, false)
+	if sw.refused.Load() == nil {
+		_, _ = c.answerEmpty(sw, false)
+	}
+	c.answerAtReturn(c.stream)
 }
 
 // chainClosed reports whether a writer in the chain that ends at sw holds
@@ -3954,11 +4025,14 @@ func chainClosed(sw *StreamWriter) bool {
 // had never been taken: the error handler or the default error response
 // writes it (celeris#835). This is what lets a handler such as sse.New take
 // the writer, then reject the request (authentication in OnConnect) with a
-// proper status. Once the writer has been used, or the Context detached, the
-// response belongs to the stream and an error is not written.
+// proper status. Once the writer has been used, the response belongs to the
+// stream and an error is not written. On a detached Context with nothing
+// sent, the error is answered when the response ends.
 // A handler that takes the writer, sends nothing and returns nil is answered
-// with an empty 200, as a handler that answers nothing is; so is one that sent
-// only an interim (1xx) response; on epoll, io_uring and Adaptive a 500 answers one that failed after it (std answers an empty 200).
+// with an empty 200, as a handler that answers nothing is. So is one that
+// sent only an interim (1xx) head. A handler that fails after only an
+// interim head is answered 500. On HTTP/2 under epoll, io_uring and Adaptive
+// its stream is reset instead.
 //
 // On native engines (epoll, io_uring), the caller must call [Context.Detach]
 // before spawning a goroutine that uses the StreamWriter. Call Close() when done.
@@ -3984,21 +4058,25 @@ func chainClosed(sw *StreamWriter) bool {
 // [Config].Logger, and the end of an unclosed complete response at Debug level.
 //
 // On HTTP/1.1 a handler that returns without calling Close does not leave the
-// client waiting either: the chunked response is ended with its last chunk when
-// the handler returns, on every engine (a HEAD response, and one with a status
-// that has no content, 1xx, 204 and 304, has none to send). A response that
-// declared a content-length is ended only if the handler wrote exactly that
-// many bytes. A handler that panicked or returned an error after its headers
-// went out, or wrote a body that is not as long as it declared, has not
-// finished a response, so the last chunk is not sent: on epoll, io_uring and
-// Adaptive the connection is closed without it, and the client sees a
-// truncated body (the HTTP/1.1 form of the reset above; on the std engine the
-// router recovers a panic and swallows an error before net/http sees it, so
-// net/http ends the response). An explicit Close ends the response whatever was
-// written. A Context that was detached before the handler returned is the
-// goroutine's to end: nothing is sent at the handler's return.
-// On epoll, io_uring and Adaptive over HTTP/1.1, done answers a detached request
-// whose StreamWriter has sent nothing with an empty 200 and Connection: close. A
+// client waiting either: the chunked response is ended with its last chunk
+// when the handler returns, on every engine (a HEAD response, and one with a
+// status that has no content, 1xx, 204 and 304, has none to send). A response
+// that declared a content-length is ended only if the handler wrote exactly
+// that many bytes. A handler that panicked or returned an error after its
+// headers went out, or wrote a body that is not as long as it declared, has
+// not finished a response, so the last chunk is not sent: the connection is
+// closed without it, on every engine, and the client sees a truncated body
+// (the HTTP/1.1 form of the reset above). On std over HTTP/1.1 two clients
+// cannot tell: one that has received all of a declared Content-Length, and an
+// HTTP/1.0 client when no length was declared. An explicit Close ends the
+// response whatever was written. Over HTTP/1.1 on epoll, io_uring and
+// Adaptive, a Context that was detached before the handler returned is the
+// goroutine's to end: without a Close, the engine ends the response once the
+// handler has returned without an error and done has been called. On std and
+// over HTTP/2 the response ends when the handler returns. On epoll, io_uring
+// and Adaptive over HTTP/1.1, done answers a detached request whose
+// StreamWriter has sent nothing with an empty 200 and Connection: close,
+// unless the handler failed. A
 // response that was refused, hijacked or already written is left as it is.
 func (c *Context) StreamWriter() *StreamWriter {
 	if keptContextCheck {

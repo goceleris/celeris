@@ -384,6 +384,17 @@ type detachedWriter struct {
 	// wmu guards over, and is held across each call into net/http.
 	wmu  sync.Mutex
 	over bool
+	// final is set under wmu once a StreamWriter's final head (200 and up) was
+	// given to net/http, ended once its Close returned nil. failed and wrote are
+	// the handler's failure (stdResponseWriter.FailAtReturn), on the handler's
+	// goroutine only (celeris#1787).
+	final, ended  bool
+	failed, wrote bool
+	// interim is set under wmu once a StreamWriter sent a 1xx head.
+	interim bool
+	// early is set once stdResponseWriter.AnswerEmptyAtReturn has refused the
+	// later calls, ahead of returned; the handler's goroutine only.
+	early bool
 	// hijacked is set by Hijack, under wmu, and read without it by cutWrite:
 	// a hijacked connection is never cut.
 	hijacked atomic.Bool
@@ -549,7 +560,49 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 	}
 	w.ResponseWriter.WriteHeader(status)
 	s.SetHeadersSent()
+	w.final = w.final || status >= 200
+	w.interim = w.interim || status < 200 && status != http.StatusSwitchingProtocols
 	return nil
+}
+
+// returned is the handler's return for a guarded writer: every later call is
+// refused (markOver). A handler that failed after only interim (1xx) heads,
+// detached or not, is answered 500, as native HTTP/1 answers it. If it failed after its
+// response began and did not Close, it then panics with http.ErrAbortHandler,
+// on which net/http closes
+// an HTTP/1.1 connection without the last chunk and resets an HTTP/2 stream, so
+// a cut body is not taken for a whole one (celeris#1787). What was written is
+// flushed first, as the native engines send it: net/http drops what it still
+// buffers when a handler aborts.
+//
+// After an early refusal (AnswerEmptyAtReturn) it does not cut again: a call
+// holding wmu now is only being refused, and a cut here would take the answer
+// just written with it.
+//
+//go:noinline
+func (w *detachedWriter) returned() {
+	w.markOver(!w.early)
+	if w.failedInterim() {
+		w.ResponseWriter.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.ResponseWriter.Write([]byte("Internal Server Error"))
+		return
+	}
+	if w.failed && !w.ended && (w.final || w.wrote) && !w.hijacked.Load() {
+		if f, ok := w.ResponseWriter.(http.Flusher); ok {
+			// Bounded as every write of a detached stream is (the watchdog):
+			// its own write deadline is cleared.
+			d := w.begin()
+			f.Flush()
+			w.done(d)
+		}
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// failedInterim reports a handler that failed with only interim (1xx) heads on
+// the wire, detached or not, so that the 500 is still owed.
+func (w *detachedWriter) failedInterim() bool {
+	return w.failed && w.interim && !w.final && !w.wrote && !w.ended && !w.hijacked.Load()
 }
 
 // flush is Flush with the error: stream.ErrStreamEnded once the request is
@@ -578,6 +631,7 @@ func (w *detachedWriter) closed() error {
 	if w.over {
 		return stream.ErrStreamEnded
 	}
+	w.ended = true
 	return nil
 }
 

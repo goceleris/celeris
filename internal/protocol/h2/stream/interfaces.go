@@ -250,6 +250,35 @@ type TakeNotifier interface {
 	StreamTaken()
 }
 
+// ReturnAnswerer is a ResponseWriter of an engine that answers a request at
+// its handler's return when nothing was sent: the std engine's and HTTP/2's.
+// (The native HTTP/1 writer sends nothing by itself and is answered with
+// WriteResponse.) The router calls AnswerEmptyAtReturn on the handler's
+// goroutine, once the chain is back, with the header list of the empty answer
+// (status 200, no body), which only it can build: the engine no longer has the
+// Context. A detached request's goroutine may still hold the writer, so the
+// implementation refuses its later calls first, and writes nothing if a head
+// went out meanwhile (celeris#1788).
+type ReturnAnswerer interface {
+	AnswerEmptyAtReturn(stream *Stream, headers [][2]string)
+	// AnswerFailureAtReturn is the same for a detached request whose handler
+	// failed: the answer has the given status, headers and body. sent is the
+	// status the client gets for it from the engine, zero if it gets none
+	// (a final head went out, or an HTTP/2 stream with only interim heads,
+	// which is reset). closed reports a writer closed with nothing sent:
+	// nothing was written, and the caller gives the empty answer.
+	AnswerFailureAtReturn(stream *Stream, status int, headers [][2]string, body []byte) (sent int, closed bool)
+}
+
+// ReturnFailer is a ResponseWriter that has to know that its handler failed
+// (an error or a panic) once a response was under way, to end it as cut at the
+// handler's return: the std engine's, whose net/http would otherwise end it as
+// whole (celeris#1787). wrote says that a StreamWriter wrote body bytes. Called
+// on the handler's goroutine, only on the failure path, detached or not.
+type ReturnFailer interface {
+	FailAtReturn(wrote bool)
+}
+
 // UseStreamer is a Streamer whose calls are tied to one use of a stream
 // object (celeris#904). A stream is pooled, and on HTTP/2 its use ends when
 // its handler returns, detached or not (Context.Detach); a StreamWriter that a
@@ -341,6 +370,15 @@ func (s *Stream) CloseWhenSent() {
 	if set := s.OnWSSetIdleDeadline; set != nil {
 		set(IdleDeadlineCloseWhenSent)
 	}
+}
+
+// FailureAnswerer is the native HTTP/1 writer's error answer to a detached
+// request whose handler failed and which has sent no final response.
+// AnswerFailureOnDone writes it with Connection: close and reports whether the
+// response was still owed; it writes nothing on one that has begun.
+type FailureAnswerer interface {
+	EmptyAnswerCloser
+	AnswerFailureOnDone(status int, headers [][2]string, body []byte) (answered bool)
 }
 
 // EmptyAnswerCloser is a Streamer that can answer a response that never began

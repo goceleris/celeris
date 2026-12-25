@@ -414,11 +414,86 @@ func (rw *stdResponseWriter) StreamTaken() {
 
 // handlerReturned is called when the handler has returned, before the bridge
 // writes anything of its own: later calls of a guarded writer are refused, and
-// a write that a goroutine is parked in is cut (detachedWriter.markOver).
+// a write that a goroutine is parked in is cut (detachedWriter.markOver). A
+// handler that failed with a response under way ends here
+// (detachedWriter.returned).
 func (rw *stdResponseWriter) handlerReturned() {
 	if dw, ok := rw.w.(*detachedWriter); ok {
-		dw.markOver(true)
+		dw.returned() // out of line, so that this stays inlined in ServeHTTP
 	}
+}
+
+// FailAtReturn implements stream.ReturnFailer (celeris#1787). A response under
+// way on a StreamWriter has a guarded writer (StreamTaken); any other is written
+// whole, and there is nothing to cut.
+func (rw *stdResponseWriter) FailAtReturn(wrote bool) {
+	if dw, ok := rw.w.(*detachedWriter); ok {
+		dw.failed, dw.wrote = true, wrote
+	}
+}
+
+// AnswerEmptyAtReturn implements stream.ReturnAnswerer (celeris#1788): the empty
+// 200 of a handler that sent nothing, with the headers the router built. A
+// detached handler's goroutine may still hold the writer, so its later calls
+// are refused first, as handlerReturned does right after. net/http sends the
+// answer when ServeHTTP returns, so there is no Flush here.
+func (rw *stdResponseWriter) AnswerEmptyAtReturn(s *stream.Stream, headers [][2]string) {
+	w := rw.w
+	if dw, ok := w.(*detachedWriter); ok {
+		dw.markOver(true)
+		dw.early = true
+		w = dw.ResponseWriter
+		if dw.final || dw.failedInterim() {
+			// A goroutine's final head went out meanwhile, or returned owes
+			// the 500 of a handler that failed after only 1xx heads.
+			return
+		}
+		// Headers sent here are interim (1xx) ones only: the final answer is
+		// still owed, and net/http takes it after them.
+	} else if s.GetHeadersSent() {
+		return
+	}
+	h := w.Header()
+	if s.ProtoMajor() == 2 {
+		AddH2ResponseFields(h, headers)
+	} else {
+		for _, hdr := range headers {
+			h.Add(hdr[0], hdr[1])
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	s.SetHeadersSent()
+}
+
+// AnswerFailureAtReturn implements stream.ReturnAnswerer. As
+// AnswerEmptyAtReturn, the later calls of a detached handler's goroutine are
+// refused first. A failure behind interim heads only is answered by returned
+// (failedInterim).
+func (rw *stdResponseWriter) AnswerFailureAtReturn(s *stream.Stream, status int, headers [][2]string, body []byte) (int, bool) {
+	dw, ok := rw.w.(*detachedWriter)
+	if !ok {
+		if s.GetHeadersSent() {
+			return 0, false
+		}
+		_ = rw.WriteResponse(s, status, headers, body)
+		return status, false
+	}
+	dw.markOver(true)
+	dw.early = true
+	switch {
+	case dw.failedInterim():
+		return http.StatusInternalServerError, false
+	case dw.final:
+		return 0, false
+	case dw.ended:
+		return 0, true
+	}
+	// Bounded as every write of a detached stream is (the watchdog): its own
+	// write deadline is cleared.
+	d := dw.begin()
+	_ = (&stdResponseWriter{w: dw.ResponseWriter}).WriteResponse(s, status, headers, body)
+	dw.done(d)
+	return status, false
 }
 
 // streamEnded is called as the request's ServeHTTP returns (see
@@ -471,6 +546,8 @@ var _ stream.Streamer = (*stdResponseWriter)(nil)
 var _ stream.DetachNotifier = (*stdResponseWriter)(nil)
 var _ stream.TakeNotifier = (*stdResponseWriter)(nil)
 var _ stream.WriteAborter = (*stdResponseWriter)(nil)
+var _ stream.ReturnAnswerer = (*stdResponseWriter)(nil)
+var _ stream.ReturnFailer = (*stdResponseWriter)(nil)
 
 // AppendRequestHeaders appends the fields of h to hdrs as the stream's request
 // headers: names lowercased, and several Cookie lines joined into one field
