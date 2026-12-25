@@ -2832,26 +2832,39 @@ func mergeStreamHeaders(ctxHs, caller [][2]string) [][2]string {
 	if len(caller) >= len(ctxHs) && slices.Equal(ctxHs, caller[:len(ctxHs)]) {
 		return caller
 	}
-	add := 0
-	for _, h := range ctxHs {
-		if contextHeaderAdded(h, caller) {
-			add++
+	// One pass: each Context header is asked about once. out stays nil while
+	// the answer can still be the caller's slice, or ctxHs itself.
+	var out [][2]string
+	drop := -1 // index of the first Context header left out
+	for i, h := range ctxHs {
+		if !contextHeaderAdded(h, caller) {
+			if drop < 0 {
+				drop = i
+			}
+			continue
 		}
-	}
-	if add == 0 {
-		return caller
-	}
-	if len(caller) == 0 && add == len(ctxHs) {
-		return ctxHs
-	}
-	out := make([][2]string, 0, len(caller)+add)
-	out = append(out, caller...)
-	for _, h := range ctxHs {
-		if contextHeaderAdded(h, caller) {
-			out = append(out, h)
+		if out == nil {
+			if len(caller) == 0 && drop < 0 {
+				continue
+			}
+			out = make([][2]string, 0, len(caller)+len(ctxHs))
+			out = append(out, caller...)
+			if len(caller) == 0 {
+				out = append(out, ctxHs[:drop]...)
+			}
 		}
+		out = append(out, h)
 	}
-	return out
+	switch {
+	case out != nil:
+		return out
+	case len(caller) > 0 || drop == 0:
+		return caller // nothing of the Context's is added
+	case drop < 0:
+		return ctxHs // no caller headers and nothing dropped
+	}
+	// Only the headers in front of the first one left out are added.
+	return append(make([][2]string, 0, drop), ctxHs[:drop]...)
 }
 
 // contextHeaderAdded reports whether the Context's header h goes into a merged
@@ -2869,7 +2882,7 @@ func contextHeaderAdded(h [2]string, caller [][2]string) bool {
 	multi := (len(name) == len("set-cookie") && strings.EqualFold(name, "set-cookie")) ||
 		(len(name) == len("vary") && strings.EqualFold(name, "vary"))
 	for _, k := range caller {
-		if len(k[0]) != len(name) || !strings.EqualFold(k[0], name) {
+		if len(k[0]) != len(name) || (k[0] != name && !strings.EqualFold(k[0], name)) {
 			continue
 		}
 		if !multi || k[1] == h[1] {
