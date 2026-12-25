@@ -4,7 +4,10 @@
 // carries the header named by [Config.KeyHeader] (default "Idempotency-Key"),
 // the middleware acquires an atomic lock via [KVStore], runs the handler once,
 // persists the response, and replays it on subsequent requests with the same
-// key. Concurrent duplicates return 409 Conflict (overridable via
+// key. When the first response cannot be given again (it was
+// streamed, or the handler took over the connection), a retry
+// gets OnConflict.
+// Concurrent duplicates return 409 Conflict (overridable via
 // [Config.OnConflict]). Requests without the key header pass through unchanged.
 //
 // Install it with Server.Use, or on a group or route. Server.Pre runs

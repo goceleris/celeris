@@ -216,7 +216,7 @@ type Context struct {
 	maxFormSize   int64
 
 	captureBody bool
-	// preRouting is set while the Server.Pre chain runs (runPreRouting). It
+	// preRouting is set while the Server.Pre chain runs (HandleStream). It
 	// sits in the padding after captureBody.
 	preRouting bool
 	// sent is sentWanted once a middleware has asked for what FlushResponse

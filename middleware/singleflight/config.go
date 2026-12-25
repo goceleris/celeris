@@ -19,6 +19,8 @@ type Config struct {
 	// KeyFunc extracts the deduplication key from the request. Requests
 	// with the same key that arrive while a leader request is in-flight
 	// are coalesced — waiters receive a copy of the leader's response.
+	// When the leader flushed, streamed or took over the connection, there is
+	// no response to copy, and each waiter runs the handler itself.
 	//
 	// Default: method + "\x00" + path + "\x00q=" + sorted-query-string,
 	// then the Authorization, Cookie and Accept-Encoding headers and the

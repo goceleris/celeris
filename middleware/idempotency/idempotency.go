@@ -5,13 +5,16 @@
 // The first request to acquire the lock runs the handler, persists the
 // response under the same key, and releases the lock. Subsequent
 // requests with the same key replay the stored response.
+// When the first response cannot be given again (it was streamed, or the
+// handler took over the connection), a retry gets OnConflict.
 //
 // Concurrent duplicates that arrive while the original is still
 // in-flight return 409 Conflict (configurable via [Config.OnConflict]).
 // A handler that returns an error or panics releases the lock, so the
-// client can retry. This also holds when the handler had already sent its
-// response. A process that dies with the lock held leaks it; the lock
-// expires after [Config.LockTimeout] so the next request can retry.
+// client can retry, also when it had already sent its response. A handler
+// that took over the connection keeps the key. A process that dies with the
+// lock held leaks it; the lock expires after [Config.LockTimeout] so the next
+// request can retry.
 //
 // When [Config.BodyHash] is enabled, the request body hash is stored
 // alongside the response; mismatches on replay return 422

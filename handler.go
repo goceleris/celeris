@@ -203,7 +203,12 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 		c.index = -1
 		// Error AND abort: error wins — handleError still runs, then we
 		// flush any buffered body.
-		if err := runPreRouting(c); err != nil {
+		// Marked for the middleware that must know it is under Server.Pre. A
+		// panic clears the mark in recoverAndRelease.
+		c.preRouting = true
+		err := c.Next()
+		c.preRouting = false
+		if err != nil {
 			a.handleError(c, s, err)
 			if c.buffered && !c.written {
 				c.bufferDepth = 1
@@ -564,14 +569,6 @@ const adaptivePromoteTTL = 5 * time.Second
 // is therefore adaptiveSettleTTL plus one request.
 const adaptiveSettleTTL = 5 * time.Second
 
-// runPreRouting runs the Server.Pre chain with c marked as being in it. The
-// mark is cleared by a defer, so a panic leaves no Context marked in the pool.
-func runPreRouting(c *Context) error {
-	c.preRouting = true
-	defer func() { c.preRouting = false }()
-	return c.Next()
-}
-
 // recoverAndRelease handles panic recovery and context release. Extracted to a
 // separate noinline function so that HandleStream's stack frame is not inflated
 // by the deferred closure and debug.Stack() call (P5).
@@ -589,6 +586,7 @@ func runPreRouting(c *Context) error {
 //go:noinline
 func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 	if r := recover(); r != nil {
+		c.preRouting = false
 		a.handlePanic(c, s, r)
 	}
 	if c.detached {
