@@ -81,6 +81,10 @@ func TestRecordedStatusAfterAnError(t *testing.T) {
 		{"wrapped404", func(*celeris.Context) error { return fmt.Errorf("w: %w", celeris.NewHTTPError(404, "nope")) }, 404},
 		{"emptybody", func(*celeris.Context) error { return celeris.ErrEmptyBody }, 400},
 		{"panic", func(*celeris.Context) error { panic("boom") }, 500},
+		// A status outside 100 to 999 is answered 500, and recorded so.
+		{"code0", func(*celeris.Context) error { return celeris.NewHTTPError(0, "x") }, 500},
+		{"code50", func(*celeris.Context) error { return celeris.NewHTTPError(50, "x") }, 500},
+		{"code1000", func(*celeris.Context) error { return celeris.NewHTTPError(1000, "x") }, 500},
 		{"unused-writer", func(c *celeris.Context) error {
 			c.StreamWriter()
 			return celeris.NewHTTPError(401, "no")

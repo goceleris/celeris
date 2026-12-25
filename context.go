@@ -1236,14 +1236,15 @@ func (c *Context) recorded(err error) int {
 	// detached first, as in reclaimUnusedStreamWriter.
 	if c.buffered || c.hijacked || c.upgraded || c.streamUsed.Load() ||
 		c.written && (c.detached || !c.streamTakenOnly || c.interimOnly.Load()) {
-		return c.statusCode
+		return ctxkit.WireStatus(c.statusCode)
 	}
 	if err != nil {
 		code, _ := errorAnswer(err)
-		c.recordedStatus, c.extended = uint16(code), true
+		// What goes on the wire: a status outside 100 to 999 is sent as 500.
+		c.recordedStatus, c.extended = uint16(ctxkit.WireStatus(code)), true
 	}
 	if c.recordedStatus != 0 {
 		return int(c.recordedStatus)
 	}
-	return c.statusCode
+	return ctxkit.WireStatus(c.statusCode)
 }
