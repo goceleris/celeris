@@ -498,6 +498,11 @@ type connState struct {
 	// flush, and drainDetachQueue applies the held completions and puts it
 	// on the dirty list again.
 	relinkOwed bool
+	// readEnded (guarded by asyncInMu) records that the read side ended (a
+	// read returned 0) while the dispatch goroutine still had a request to
+	// serve: it closes the conn once it has served what arrived
+	// (celeris#1855). Reset on release.
+	readEnded bool
 	// heldSends (worker-thread only) are the ring SEND completions of this
 	// conn that arrived while its dispatch goroutine held detachMu across a
 	// handler, in arrival order (a SEND_ZC gives two). handleSend applies a
@@ -802,6 +807,7 @@ func releaseConnState(cs *connState) {
 	cs.asyncParked = false
 	cs.closeOwed = false
 	cs.relinkOwed = false
+	cs.readEnded = false
 	cs.heldSends = cs.heldSends[:0]
 	cs.closeErr = nil
 	cs.transplantPending.Store(false)

@@ -4,6 +4,7 @@ package celeris_test
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -36,6 +37,7 @@ const (
 
 // rig1855 is a server with the routes of these tests.
 type rig1855 struct {
+	s            *celeris.Server
 	addr         string
 	entered      chan string // a handler that has started to write, or to wait
 	finished     chan struct{}
@@ -95,7 +97,7 @@ func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 		SocketSendBuf: sendBuf1855, WriteTimeout: writeTimeout,
 		OnDisconnect: func(string) { r.disconnected.Add(1) },
 	}
-	_, r.addr = start1768(t, c, cfg, func(s *celeris.Server) {
+	r.s, r.addr = start1768(t, c, cfg, func(s *celeris.Server) {
 		g := s.Group("")
 		if c.async {
 			// With AsyncHandlers alone a route runs inline until a timed run of
@@ -129,6 +131,11 @@ func start1855(t *testing.T, c cell1768, writeTimeout time.Duration) *rig1855 {
 			return detached(cx, true)
 		})
 		g.GET("/small", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+		g.GET("/small-slow", func(cx *celeris.Context) error {
+			note("/small-slow")
+			time.Sleep(50 * time.Millisecond)
+			return cx.String(200, "ok")
+		})
 	})
 	t.Cleanup(free) // before the server's own cleanup
 	return r
@@ -344,6 +351,81 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 			halfClose1855(t, conn)
 			endsWithin1855(t, conn, 2*time.Second)
 			r.disconnectsOnce(t, 5*time.Second)
+		})
+		// A request that has arrived is answered, however small and whether
+		// its handler has started or not: the FIN with the request, or while
+		// the handler runs. Many times: which of the two it meets is a race.
+		for _, during := range []bool{false, true} {
+			name := "small-fin-with-request"
+			if during {
+				name = "small-fin-during"
+			}
+			run(name, true, func(t *testing.T) {
+				r := start1855(t, c, 0)
+				for i := range 20 {
+					conn := r.dial(t, "/small-slow")
+					if during {
+						r.await(t)
+					}
+					halfClose1855(t, conn)
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+					br := bufio.NewReader(conn)
+					if n, err := read1855(br, 0); n != 2 || err != nil {
+						t.Fatalf("try %d: %d of 2 bytes, %v", i, n, err)
+					}
+					if _, err := br.ReadByte(); err != io.EOF {
+						t.Fatalf("try %d: after the response, %v; want the connection closed", i, err)
+					}
+					_ = conn.Close()
+				}
+			})
+		}
+		run("fin-before-any-request", true, func(t *testing.T) {
+			r := start1855(t, c, 30*time.Second)
+			conn := dial1768(t, r.addr)
+			time.Sleep(wait1855)
+			halfClose1855(t, conn)
+			endsWithin1855(t, conn, 2*time.Second)
+		})
+		// The close the dispatch goroutine owes after a read end meets another:
+		// a Shutdown, a reset, the WriteTimeout stall bound. The connection is
+		// closed once (run these with -race).
+		run("read-end-then-shutdown", native && c.async, func(t *testing.T) {
+			r := start1855(t, c, 30*time.Second)
+			conn := r.dial(t, "/slow-handler")
+			r.await(t)
+			halfClose1855(t, conn)
+			time.Sleep(50 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- r.s.Shutdown(ctx) }()
+			wantWhole1855(t, conn, 0, body1855)
+			if err := <-done; err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			if n := r.disconnected.Load(); n > 1 {
+				t.Errorf("OnDisconnect ran %d times", n)
+			}
+		})
+		run("read-end-then-reset", native && c.async, func(t *testing.T) {
+			r := start1855(t, c, 30*time.Second)
+			conn := r.dial(t, "/slow-handler")
+			r.await(t)
+			halfClose1855(t, conn)
+			time.Sleep(50 * time.Millisecond)
+			_ = conn.SetLinger(0)
+			_ = conn.Close()
+			r.disconnectsOnce(t, 5*time.Second)
+		})
+		run("read-end-then-stall", native && c.async, func(t *testing.T) {
+			r := start1855(t, c, time.Second)
+			conn := r.dial(t, "/slow-handler")
+			r.await(t)
+			halfClose1855(t, conn)
+			r.disconnectsOnce(t, 10*time.Second)
+			endsWithin1855(t, conn, 5*time.Second)
 		})
 		// celeris#1800: the read end is how a detached request that is not
 		// done learns that the client left.

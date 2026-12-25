@@ -4345,6 +4345,46 @@ func (w *Worker) switchToH2Local(cs *connState) error {
 	return processErr
 }
 
+// readEnd is the recv's end of the stream: a zero-length completion, so the
+// client has finished sending. It may well still be reading (a half-close), so
+// a request that has arrived is answered, and the conn closed after it
+// (celeris#1855): one still to be served by the dispatch goroutine by leaving
+// the conn to it (leaveReadEndToDispatch); otherwise closeOnRecvEnd closes,
+// which sends what is queued first. A reset or a recv error does not come
+// here. Worker thread.
+//
+//go:noinline
+func (w *Worker) readEnd(fd int, cs *connState) {
+	if !cs.asyncClosed.Load() && cs.leaveReadEndToDispatch() {
+		// For a handler that detaches after this, as closeOnRecvEnd parks it
+		// for one that holds detachMu.
+		if cs.closeErr == nil {
+			cs.closeErr = errPeerClosed
+		}
+		return
+	}
+	w.closeOnRecvEnd(fd, cs, errPeerClosed)
+}
+
+// leaveReadEndToDispatch is asked when the client has finished sending. With a
+// request the dispatch goroutine has still to serve (input queued for it, or a
+// handler running), the conn is left to it, which closes it once it has served
+// what arrived (readEnded, celeris#1855), and it reports true. False otherwise:
+// no goroutine, one parked with nothing to do, or a handler that has detached.
+// Worker thread.
+func (cs *connState) leaveReadEndToDispatch() bool {
+	if cs.asyncCond.L == nil {
+		return false
+	}
+	cs.asyncInMu.Lock()
+	defer cs.asyncInMu.Unlock()
+	if !cs.asyncRun || cs.asyncDetachUnlocked || (cs.asyncParked && len(cs.asyncInBuf) == 0) {
+		return false
+	}
+	cs.readEnded = true
+	return true
+}
+
 // closeOnRecvEnd is handleRecv's peer-FIN and recv-error tail: tell the
 // registered OnError, then close. A conn with a detachMu runs it under that
 // lock, and one without runs it inline here, as epoll does (celeris#886 item 9).
@@ -4450,7 +4490,7 @@ func (w *Worker) handleRecv(c *completionEntry, fd int, now int64) {
 		// which no error classifier recognises, so every ordinary disconnect
 		// read as a protocol error (celeris#564).
 		if c.Res == 0 {
-			w.closeOnRecvEnd(fd, cs, errPeerClosed)
+			w.readEnd(fd, cs)
 			return
 		}
 		// Recv was cancelled by drainDetachQueue (WS backpressure pause).
@@ -6764,6 +6804,18 @@ func (w *Worker) serveAsync(cs *connState, holds *dispatchHolds) {
 		}
 		cs.asyncParked = true
 		for len(cs.asyncInBuf) == 0 && !cs.asyncClosed.Load() {
+			if cs.readEnded {
+				// What arrived before the client finished sending is served:
+				// close, as the error exits below do (celeris#1855). The
+				// worker sends what is queued first (closeConn).
+				cs.asyncParked = false
+				cs.asyncClosed.Store(true)
+				cs.endDispatch() // enqueued below: that is the hand-back
+				holds.asyncInMu = false
+				cs.asyncInMu.Unlock()
+				w.enqueueDetach(cs)
+				return
+			}
 			// celeris#364: revert this conn to inline when the route that
 			// promoted it has de-promoted (its TTL expired). Safe ONLY here:
 			// asyncInBuf is empty (no in-flight input, last response already
