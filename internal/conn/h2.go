@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -824,9 +825,13 @@ func NewH2StateFromUpgrade(handler stream.Handler, cfg H2Config, write func([]by
 	// Build stream 1 header list: H2 pseudo-headers first, then regular
 	// headers (H2 requires pseudos precede all others).
 	h2Headers := make([][2]string, 0, len(info.Headers)+4)
+	// Method and URI are views of the HTTP/1 read buffer, and stream 1 can
+	// outlive it: on the worker pool (an sse.New route, celeris#1505) its
+	// handler reads them while the engine reads the next bytes into that
+	// buffer. So they are copied here, as the other headers were.
 	h2Headers = append(h2Headers,
-		[2]string{":method", info.Method},
-		[2]string{":path", info.URI},
+		[2]string{":method", strings.Clone(info.Method)},
+		[2]string{":path", strings.Clone(info.URI)},
 		[2]string{":scheme", "http"},
 		[2]string{":authority", authority},
 	)
