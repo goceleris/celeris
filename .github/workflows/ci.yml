@@ -757,7 +757,7 @@ jobs:
       # celeris#1786: the peer of an idle detached stream that vanishes without a
       # FIN is found only by TCP keep-alive. The test drops the connection's
       # packets in a network namespace of its own, so it needs root: the root step
-      # above skips it (allow-listed) and it runs here under sudo, on epoll,
+      # (job `unit-root`) skips it, allow-listed, and it runs here under sudo, on epoll,
       # io_uring and adaptive, skipping forbidden.
       - name: celeris#1786 vanished peer, as root (skipping forbidden)
         if: ${{ !cancelled() }}
@@ -1628,8 +1628,8 @@ jobs:
           #     below runs it as root, counts it and forbids the skip.
           #   * TestVanishedPeerIsClosed (internal/keepalive1786test, celeris#1786):
           #     it makes a network namespace and drops packets in it, so it needs
-          #     root; the step "celeris#1786 vanished peer" below runs it under
-          #     sudo and forbids the skip.
+          #     root; the step "celeris#1786 vanished peer" of the `unit` job
+          #     runs it under sudo and forbids the skip.
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
