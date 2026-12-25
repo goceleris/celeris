@@ -39,7 +39,8 @@ const maxToHandlerBodySize = maxBodySize
 // a panic after only an interim (1xx) head. If the handler of a detached
 // Context failed before a final response was sent, the client gets the
 // error's status, or 500, with the default error body. After a Close, or
-// when that handler succeeded, the client gets an empty 200.
+// when that handler succeeded, the client gets an empty 200 if no final
+// response was sent.
 // An error or a panic aborts a streamed response that has begun and was not
 // closed. The written bytes are sent, then ToHandler panics with
 // [http.ErrAbortHandler], as [net/http/httputil.ReverseProxy] does. A handler

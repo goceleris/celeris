@@ -57,7 +57,12 @@ func startDetach1811(t *testing.T, eng celeris.EngineType, routes func(*celeris.
 		default:
 		}
 		if a := s.Addr(); a != nil {
-			t.Cleanup(func() { cancel(); <-done })
+			t.Cleanup(func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Log(err)
+				}
+			})
 			return a.String()
 		}
 		time.Sleep(5 * time.Millisecond)

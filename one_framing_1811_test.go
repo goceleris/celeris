@@ -613,7 +613,12 @@ func start1811(t *testing.T, eng celeris.EngineType, proto celeris.Protocol) str
 		default:
 		}
 		if a := s.Addr(); a != nil {
-			t.Cleanup(func() { cancel(); <-done })
+			t.Cleanup(func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Log(err)
+				}
+			})
 			if info := s.EngineInfo(); info == nil || info.Type != eng {
 				t.Fatalf("engine %+v runs, want %v", info, eng)
 			}

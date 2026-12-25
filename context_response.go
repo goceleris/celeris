@@ -2260,9 +2260,9 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // After Detach, the Context will not be released when the handler returns.
 // The caller MUST call the returned done function when finished with the Context —
 // failure to do so permanently leaks the Context from the pool.
-// Call it on every path, also when the handler returns an error. On epoll,
-// io_uring and Adaptive, an HTTP/1.1 client whose request never gets its done
-// waits for an answer until the server shuts down.
+// Call it on every path, also when the handler returns an error. Without it,
+// an HTTP/1.1 client on epoll, io_uring or Adaptive that has not got its whole
+// response waits until the server shuts down.
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
