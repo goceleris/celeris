@@ -1,0 +1,60 @@
+# Throwaway test lane: runs `go test` on GitHub's runners for the jobs listed in .github/lane.json.
+# Lives only on lane/** branches (pushed by hosted-lane.sh); it is never merged.
+# A job is green when tests ran, whatever their result; the result is the "LANE RESULT" line.
+name: lane
+on:
+  push:
+    branches: ["lane/**"]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: m
+        run: |
+          echo "matrix=$(jq -c '{include: .}' .github/lane.json)" >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    name: ${{ matrix.name }} ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: tests
+        env:
+          LANE_DIR: ${{ matrix.dir }}
+          LANE_PKGS: ${{ matrix.packages }}
+          LANE_RUN: ${{ matrix.run }}
+          LANE_FLAGS: ${{ matrix.flags }}
+          LANE_COUNT: ${{ matrix.count }}
+          LANE_MEMLOCK: ${{ matrix.memlock }}
+          LANE_TIMEOUT: ${{ matrix.timeout }}
+        run: |
+          set +e -uo pipefail
+          case "$LANE_MEMLOCK" in
+            unlimited) sudo prlimit --pid "$$" --memlock=unlimited:unlimited ;;
+            [0-9]*) sudo prlimit --pid "$$" --memlock="$LANE_MEMLOCK:$LANE_MEMLOCK" ;;
+          esac
+          echo "LANE HOST kernel=$(uname -r) arch=$(uname -m) cpus=$(nproc) memlock_kib=$(ulimit -l) commit=$GITHUB_SHA"
+          cd "$LANE_DIR" || exit 1
+          read -r -a pkgs <<< "$LANE_PKGS"
+          read -r -a flags <<< "$LANE_FLAGS"
+          go test -timeout="$LANE_TIMEOUT" ${flags[@]+"${flags[@]}"} -count="$LANE_COUNT" -run "$LANE_RUN" -v "${pkgs[@]}" > "$RUNNER_TEMP/lane.log" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/lane.log"
+          echo "===== LANE SUMMARY"
+          grep -E '^(ok|FAIL|panic:)|^ *--- (FAIL|SKIP)|^WARNING: DATA RACE|test timed out|build failed' "$RUNNER_TEMP/lane.log" | head -200
+          ran=$(grep -c -E '^=== RUN' "$RUNNER_TEMP/lane.log")
+          echo "LANE RESULT rc=$rc ran=$ran fail=$(grep -c -E '^ *--- FAIL' "$RUNNER_TEMP/lane.log") skip=$(grep -c -E '^ *--- SKIP' "$RUNNER_TEMP/lane.log") race=$(grep -c '^WARNING: DATA RACE' "$RUNNER_TEMP/lane.log")"
+          # red only when the job did not do its job: no test ran at all
+          [ "$ran" -gt 0 ]
