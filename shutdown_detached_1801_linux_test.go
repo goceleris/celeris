@@ -750,7 +750,7 @@ func TestShutdownWithoutDeadlineDoesNotWait1801(t *testing.T) {
 					}
 				}
 				for _, cl := range clients {
-					cl.wait(t, 5*time.Second)
+					_, _, _ = cl.wait(t, 5*time.Second)
 				}
 			})
 		}
@@ -936,7 +936,7 @@ func TestShutdownWriteFailStreamNeedsACloseFunction1801(t *testing.T) {
 				if !withClose && took < deadline-50*time.Millisecond {
 					t.Errorf("without one Shutdown took %v, less than its deadline %v", took, deadline)
 				}
-				cl.wait(t, 5*time.Second)
+				_, _, _ = cl.wait(t, 5*time.Second)
 			})
 		}
 	}
@@ -1081,7 +1081,7 @@ func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
 			}
 			_, _ = read1801All(t, slow)
 			j.free()
-			cl.wait(t, 8*time.Second)
+			_, _, _ = cl.wait(t, 8*time.Second)
 			st.wait(t, 10*time.Second)
 		})
 	}

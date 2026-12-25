@@ -338,7 +338,7 @@ func TestShutdownLateRestampStaysInTheBudget1801(t *testing.T) {
 	if w.detachedWait(at - int64(100*time.Millisecond)) {
 		t.Fatal("still waiting")
 	}
-	end, bounded := w.drainEnd(w.shutdownDrainStart, int64(shutdownSendDrainNanos))
+	end, bounded := w.drainEnd(w.shutdownDrainStart, shutdownSendDrainNanos)
 	// drainclock.At reads the clocks at each call, so the deadline on its scale
 	// moves by a little between the two reads.
 	if !bounded || end > at+int64(time.Millisecond) {

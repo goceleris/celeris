@@ -106,7 +106,7 @@ func (w *Worker) waitsFor(cs *connState) bool {
 func (w *Worker) restampAt(now int64) int64 {
 	if p := w.drainBudget.Load(); p != nil {
 		if d, ok := (*p).Deadline(); ok {
-			now = max(w.shutdownDrainStart, min(now, drainclock.At(d)-int64(shutdownSendDrainNanos)))
+			now = max(w.shutdownDrainStart, min(now, drainclock.At(d)-shutdownSendDrainNanos))
 		}
 	}
 	return now
