@@ -1199,13 +1199,21 @@ type detachFailure struct {
 }
 
 // recorded is the status a middleware records for a request: for one whose
-// chain returned err with nothing written or buffered yet, the status the
-// default error handling answers it with (errorAnswer), kept for the request's
-// other records; otherwise the Context's own. A StreamWriter that has been
-// used is read through streamUsed only: on a detached request the writer is its
+// chain returned err with no response of its own yet, the status the default
+// error handling answers it with (errorAnswer), kept for the request's other
+// records; otherwise the Context's own. A StreamWriter that has been used is
+// read through streamUsed only: on a detached request the writer is its
 // goroutine's.
 func (c *Context) recorded(err error) int {
-	if err != nil && !c.written && !c.buffered && !c.hijacked && !c.upgraded && !c.streamUsed.Load() {
+	// A response of its own, written, buffered or taken over, is what the
+	// client gets, whatever an inner middleware recorded. A StreamWriter taken
+	// and not used is not one: the error is still answered (celeris#835).
+	// detached first, as in reclaimUnusedStreamWriter.
+	if c.buffered || c.hijacked || c.upgraded || c.streamUsed.Load() ||
+		c.written && (c.detached || !c.streamTakenOnly || c.interimOnly.Load()) {
+		return c.statusCode
+	}
+	if err != nil {
 		code, _ := errorAnswer(err)
 		c.recordedStatus, c.extended = uint16(code), true
 	}
