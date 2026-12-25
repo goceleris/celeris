@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
@@ -543,7 +544,7 @@ func (w *detachedWriter) streamHeader(s *stream.Stream, status int, headers [][2
 			h.Add(hdr[0], hdr[1])
 		}
 	}
-	w.ResponseWriter.WriteHeader(status)
+	w.ResponseWriter.WriteHeader(ctxkit.WireStatus(status))
 	s.SetHeadersSent()
 	return nil
 }

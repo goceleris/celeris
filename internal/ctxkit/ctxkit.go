@@ -8,6 +8,16 @@ import (
 	"time"
 )
 
+// WireStatus is the status that goes on the wire for the one a handler gave: a
+// status outside 100 to 999 (a 0, say) goes out as 500, which keeps the status
+// line three digits.
+func WireStatus(status int) int {
+	if status < 100 || status > 999 {
+		return 500
+	}
+	return status
+}
+
 // ReleaseContext is registered by the celeris package at init time.
 // internal/conn/h1.go uses it to release cached contexts on connection close.
 var ReleaseContext func(c any)

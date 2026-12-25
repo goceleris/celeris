@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-// TestStatusOutsideThreeDigits pins the native writers never putting a status
-// outside 100 to 999 on the wire: it goes out as 500, framed, and the
-// connection serves the next request.
+// TestStatusOutsideThreeDigits pins that no engine puts a status outside 100 to
+// 999 on the wire: it goes out as 500, framed, and the connection serves the
+// next request.
 func TestStatusOutsideThreeDigits(t *testing.T) {
 	handlers := []struct {
 		name string
@@ -41,7 +41,7 @@ func TestStatusOutsideThreeDigits(t *testing.T) {
 	for _, engine := range []struct {
 		name string
 		e    EngineType
-	}{{"epoll", Epoll}, {"io_uring", IOUring}, {"adaptive", Adaptive}} {
+	}{{"epoll", Epoll}, {"io_uring", IOUring}, {"adaptive", Adaptive}, {"std", Std}} {
 		for _, proto := range []string{"h1", "h2c"} {
 			t.Run(engine.name+"/"+proto, func(t *testing.T) {
 				s := New(Config{Engine: engine.e})

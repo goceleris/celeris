@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/protocol/h2/frame"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 
@@ -1384,13 +1385,8 @@ func statusCodeString(code int) string {
 }
 
 // wireStatus keeps the status on the wire three digits: a status outside 100
-// to 999 (a 0, say, from a response that was never written) goes out as 500.
-func wireStatus(status int) int {
-	if status < 100 || status > 999 {
-		return 500
-	}
-	return status
-}
+// to 999 (a 0, say) goes out as 500.
+func wireStatus(status int) int { return ctxkit.WireStatus(status) }
 
 // statusText is the reason phrase of a status line: net/http's
 // http.StatusText for every code it names, so the native engines answer with
