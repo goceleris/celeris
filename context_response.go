@@ -587,7 +587,7 @@ func (c *Context) Blob(code int, contentType string, data []byte) error {
 		return ErrResponseWritten
 	}
 	if c.detached {
-		return ErrDetached
+		return c.refuseDetached()
 	}
 	if c.bufferDepth > 0 {
 		c.capturedBody = append(c.capturedBody[:0], data...)
@@ -671,7 +671,7 @@ func (c *Context) NoContent(code int) error {
 		return ErrResponseWritten
 	}
 	if c.detached {
-		return ErrDetached
+		return c.refuseDetached()
 	}
 	if c.bufferDepth > 0 {
 		c.capturedStatus = code
@@ -1209,7 +1209,7 @@ func (c *Context) serveOpened(f *os.File, filePath, contentType string, onOpen f
 	// The answer Blob or the sendfile path below would give, given before the
 	// request's headers are read: a Context released while a goroutine kept
 	// it no longer has them (celeris#1598).
-	if c.written {
+	if c.isWritten() {
 		return ErrResponseWritten
 	}
 	c.SetHeader("accept-ranges", "bytes")
@@ -1604,7 +1604,7 @@ func (c *Context) Respond(code int, v any) error {
 	// The answer the response method below would give, given before Negotiate
 	// reads the request's Accept: a Context released while a goroutine kept it
 	// no longer has the request (celeris#1598).
-	if c.written {
+	if c.isWritten() {
 		return ErrResponseWritten
 	}
 	best := c.Negotiate("application/json", "application/xml", "text/plain")
@@ -1679,7 +1679,7 @@ func (c *Context) FlushResponse() error {
 	if keptContextCheck {
 		c.panicIfKept("FlushResponse")
 	}
-	if c.written {
+	if c.isWritten() {
 		return ErrResponseWritten
 	}
 	if !c.buffered {
@@ -1754,7 +1754,7 @@ func (c *Context) IsWritten() bool {
 	if keptContextCheck {
 		c.panicIfKept("IsWritten")
 	}
-	return c.written
+	return c.isWritten()
 }
 
 // BytesWritten returns the response body size in bytes, or 0 if no response
@@ -1764,6 +1764,13 @@ func (c *Context) IsWritten() bool {
 func (c *Context) BytesWritten() int {
 	if keptContextCheck {
 		c.panicIfKept("BytesWritten")
+	}
+	// Detached: not c.streamWriter, which a detached goroutine may be storing.
+	if c.detached {
+		if sw := c.takenWriter(); sw != nil {
+			return int(sw.bytesWritten.Load())
+		}
+		return c.bytesWritten
 	}
 	if c.streamWriter != nil {
 		return int(c.streamWriter.bytesWritten.Load())
@@ -1833,7 +1840,7 @@ func (c *Context) Hijack() (net.Conn, error) {
 	if c.detached {
 		return nil, ErrHijackAfterDetach
 	}
-	if c.written {
+	if c.isWritten() {
 		return nil, errors.New("celeris: cannot hijack after response written")
 	}
 	h, ok := c.stream.ResponseWriter.(stream.Hijacker)
@@ -1958,8 +1965,21 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 	if c.stream.OnWSRawWrite == nil {
 		return nil
 	}
-	return c.stream.OnWSRawWrite()
+	fn := c.stream.OnWSRawWrite()
+	if fn != nil && c.detached {
+		// The connection is this request's own from here: done neither closes
+		// it nor sends on it (ownsConn, celeris#1768).
+		c.rawTaken = true
+	}
+	return fn
 }
+
+// ownsConn reports whether the request took its connection for itself:
+// UpgradeWebSocket returned true, or WSRawWriteFn gave a detached request the
+// raw write function. No answer of the server's own goes on such a connection,
+// and done does not close it. rawTaken is read only on a detached Context:
+// Detach clears it, and the release does not.
+func (c *Context) ownsConn() bool { return c.upgraded || (c.rawTaken && c.detached) }
 
 // SetWSErrorHandler installs a handler that the engine calls when an error
 // ends the connection. The WebSocket middleware uses it to return the cause
@@ -1974,8 +1994,9 @@ func (c *Context) WSRawWriteFn() func([]byte) {
 // request. It is the engine's error for a request it could not read, or the
 // close verdict of a request that asked for Connection: close, or of a
 // response that said it, such as the server's own close at shutdown. That close
-// is no failure and the handler is still called. Test for these with
-// [errors.Is] and [errors.As], not on the concrete type.
+// is no failure and the handler is still called. The close that follows done
+// does not call it. Test for these with [errors.Is] and [errors.As], not on the
+// concrete type.
 //
 // The engine calls it before it closes the connection, and before the function
 // given to [Context.SetWSDetachClose] runs. The close at the idle deadline set
@@ -2049,7 +2070,8 @@ func (c *Context) WSReadPauser() (pause, resume func()) {
 
 // SetWSIdleDeadline sets the absolute deadline (Unix nanoseconds) at which
 // the engine should close this detached connection. Used by the WebSocket
-// middleware to enforce IdleTimeout on the engine path. Pass 0 to clear.
+// middleware to enforce IdleTimeout on the engine path. Pass 0 to clear the
+// deadline. That does not undo the close that follows done.
 // May be called repeatedly to extend the deadline. No-op on engines that
 // do not support engine-integrated WebSocket.
 func (c *Context) SetWSIdleDeadline(ns int64) {
@@ -2068,7 +2090,7 @@ func (c *Context) SetWSIdleDeadline(ns int64) {
 // machinery to keep the connection alive after the request handler
 // returns. True for an HTTP/1.1 connection on the native engines (epoll,
 // io_uring) and where an OnDetach hook is wired; false for an HTTP/2 stream (no
-// hook) and on the std engine (which closes the conn when the handler returns).
+// hook) and on the std engine (where the response ends when the handler returns).
 //
 // Middleware that spawns a goroutine to drive a long-lived stream
 // (Server-Sent Events, WebSocket, chunked progress) should consult
@@ -2104,6 +2126,8 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // After Detach, the Context will not be released when the handler returns.
 // The caller MUST call the returned done function when finished with the Context —
 // failure to do so permanently leaks the Context from the pool.
+// On the native engines it can also leave an HTTP/1.1 connection open until the
+// server shuts down.
 // This is required for streaming responses on native engines where the handler
 // must return to free the event loop thread.
 //
@@ -2112,18 +2136,20 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // that, and then until done is called. Over HTTP/1.1 on epoll, io_uring and
 // Adaptive, a response of a [StreamWriter] that nothing closed is completed
 // once done has been called and the handler has returned without an error. On
-// std and over HTTP/2 the response ends when the handler returns. Finish
-// writing before done, and close a stream that wraps the writer. Only the
-// handler itself may still write after done, through a StreamWriter taken
-// before it, until it returns. After that a Write, Flush or WriteHeader
-// returns [ErrStreamEnded] and sends nothing. Do not call done while a Close
-// is running. On epoll, io_uring and Adaptive, done sends no HTTP/1.1 answer
-// for a request that took no StreamWriter. To keep reading the request only,
-// use [Context.Copy] instead. Any other use of the Context after its handler
-// returned is a mistake: in a race or validation build every method called on
-// it then panics (a detached Context is exempt until done is called and the
-// handler has returned); in other builds the call is not detected and can act
-// on another request.
+// epoll, io_uring and Adaptive, an HTTP/1.1 request that has sent no final
+// response once both have happened gets an empty 200 with the response
+// headers set before Detach. That holds without a StreamWriter too, and when
+// the handler returned an error or panicked after Detach. On std and over
+// HTTP/2 the response ends when the handler returns. Finish writing before
+// done, and close a stream that wraps the writer. Only the handler itself may
+// still write after done, through a StreamWriter taken before it, until it
+// returns. After that a Write, Flush or WriteHeader returns [ErrStreamEnded]
+// and sends nothing. Do not call done while a Close is running. To keep
+// reading the request only, use [Context.Copy] instead. Any other use of the
+// Context after its handler returned is a mistake: in a race or validation
+// build every method called on it then panics (a detached Context is exempt
+// until done is called and the handler has returned); in other builds the
+// call is not detected and can act on another request.
 //
 // A StreamWriter call made after its request has ended (its handler returned
 // without [Context.Detach]) returns an error and sends nothing, on every engine.
@@ -2149,10 +2175,24 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // (see [Config.WriteTimeout]).
 //
 // There, a response that is not detached and says Connection: close ends its
-// connection once it has been sent. The connection of a detached stream is
-// closed by its owner, not by that header (celeris#1696). In io_uring's
-// unsupported fixed-files mode the header does not end the connection
-// (celeris#1699).
+// connection once it has been sent. In io_uring's unsupported fixed-files
+// mode the header does not end the connection (celeris#1699).
+//
+// On the native engines a detached HTTP/1.1 request is the last one on its
+// connection. If the client sends more bytes before done, the connection can
+// be closed and the rest of the response lost. A response head written after
+// Detach says Connection: close. Once the handler has returned and done has
+// been called, the engine sends the queued bytes and closes the connection.
+// A client that takes none of them for WriteTimeout (5 seconds when it is
+// off, and at least 5 seconds on io_uring) is closed without them.
+//
+// done neither answers nor closes a connection that was hijacked, one for
+// which [Context.UpgradeWebSocket] returned true, or one for which
+// [Context.WSRawWriteFn] returned a function. [Context.SetWSIdleDeadline]
+// closes the last two.
+//
+// On the native engines a client that closes its sending side is taken to have
+// left. Its detached connection can be closed before the response is written.
 //
 // [Context.Hijack] after Detach returns [ErrHijackAfterDetach]. Detach after a
 // successful [Context.Hijack] only keeps the Context out of the
@@ -2272,6 +2312,11 @@ func (c *Context) Detach() (done func()) {
 	// writes to.
 	snap := &detachSnapshot{headers: slices.Clone(c.respHeaders)}
 	c.detachSnap = snap
+	if sw := c.streamWriter; sw != nil {
+		c.publishWriter(sw) // taken before Detach
+	}
+	c.detachNative = !c.hijacked && c.stream.OnDetach != nil
+	c.rawTaken = false // WSRawWriteFn's mark is this detached use's
 	c.detached = true
 	return func() {
 		// A detached native HTTP/1 request that never began its response is
@@ -2634,7 +2679,7 @@ func (sw *StreamWriter) markUsedImplicit() error {
 // implicit (Write, Flush), after them and before the response is marked used, it
 // sends the implicit 200 head, only when the writer was taken on a response that
 // had not been written (c.streamTakenOnly), and not after Hijack (c.hijacked) or
-// UpgradeWebSocket (c.upgraded) (celeris#1770). A writer taken after a response
+// UpgradeWebSocket or WSRawWriteFn (ownsConn) (celeris#1770). A writer taken after a response
 // written whole (c.String and the like) is born closed and does not get here
 // (celeris#1766). A Close first is not implicit: its answer is celeris#1766's.
 //
@@ -2727,7 +2772,9 @@ func (sw *StreamWriter) contextHead(caller [][2]string, implicit bool) (headers 
 	}
 	c := sw.ctx
 	headers = caller
-	if c.streamTakenOnly && !c.hijacked && !c.upgraded {
+	// A detached request that took the raw write function gets no implicit
+	// head either (ownsConn, celeris#1768).
+	if c.streamTakenOnly && !c.hijacked && !c.upgraded && (!implicit || !c.rawTaken || !c.detached) {
 		adds = true
 		set := c.headHeaders()
 		headers = mergeStreamHeaders(set, caller)
@@ -3231,6 +3278,10 @@ func (sw *StreamWriter) Flush() error {
 
 // Close signals end of the response body and syncs the byte count back to
 // the owning Context so that [Context.BytesWritten] reflects the total.
+//
+// After Detach, Close can return an error that wraps [net.ErrClosed] although
+// the response arrived whole. A client may close the connection as soon as it
+// has read the end of the response.
 func (sw *StreamWriter) Close() error {
 	// Before refused: the release resets this after it has refused the writer.
 	if sw.ctx.endByDone.Load() {
@@ -3493,12 +3544,13 @@ func (c *Context) closeWritersWalk(sw, head *StreamWriter) {
 // definition; a writer on the detached side of its connection says so itself, so
 // the Close path never reads c.detached.
 //
-// The status is recorded (c.statusCode = 200, for the logger and the metrics) only
-// on the handler's own goroutine: a detached request's goroutine does not write
-// Context fields the handler goroutine's middleware reads after Next (the done
-// path records the 200 in the done snapshot instead; a detached Close records
-// nothing, and the field's default is 200). c.written is already true here (the
-// take marks it). Cold.
+// The status is recorded (c.statusCode = 200, for the logger and the
+// metrics) only on the handler's own goroutine: a detached request's
+// goroutine does not write Context fields the handler goroutine's middleware
+// reads after Next (the done path records the 200 in the done snapshot
+// instead; a detached Close records nothing, and the field's default is
+// 200). The take has already made the response count as written (isWritten).
+// Cold.
 //
 // The stream comes from the writer: the object c.stream holds for as long as
 // the request lasts, and a field nothing writes after the take. What is left
@@ -3523,7 +3575,7 @@ func (c *Context) answerEmpty(sw *StreamWriter, force bool) (bool, error) {
 	// An upgraded connection that was detached is the WebSocket's: no HTTP
 	// answer goes on it (celeris#1770). Without Detach no 101 can have been
 	// written, and the client gets the ordinary answer.
-	if !pending || ((force || detached) && c.upgraded) {
+	if !pending || ((force || detached) && c.ownsConn()) {
 		return false, nil
 	}
 	done, err := ea.AnswerEmptyOnClose(sw.stream, 200, emptyAnswerHeadersOf(c.headHeaders(), c.method == "HEAD"), force || detached)
@@ -3576,7 +3628,7 @@ func late(r *error) bool {
 //
 //go:noinline
 func (c *Context) guardWriters(snap *detachSnapshot) {
-	if !c.streamTakenOnly || c.hijacked || c.upgraded || c.streamWriter == nil {
+	if !c.streamTakenOnly || c.hijacked || c.ownsConn() || c.streamWriter == nil {
 		return
 	}
 	if _, ends := c.streamWriter.streamer.(stream.DoneCompleter); !ends {
@@ -3631,7 +3683,7 @@ func (c *Context) endDetached(ch chan struct{}) {
 //
 //go:noinline
 func (c *Context) markEndByDone(ch chan struct{}) {
-	if c.detachDone != ch || !c.streamTakenOnly || c.hijacked || c.upgraded {
+	if c.detachDone != ch || !c.streamTakenOnly || c.hijacked || c.ownsConn() {
 		return
 	}
 	if sw := c.streamWriter; sw != nil {
@@ -3736,7 +3788,7 @@ func (c *Context) completeDetached() {
 		c.endDetached(c.detachDone)
 		snap.mu.Unlock()
 	}
-	if !c.streamTakenOnly || c.hijacked || c.upgraded {
+	if !c.streamTakenOnly || c.hijacked || c.ownsConn() {
 		return
 	}
 	sw := c.streamWriter
@@ -3776,6 +3828,37 @@ func (c *Context) completeDetached() {
 	// The response has its end: every writer of the request is closed, so a
 	// Close from now on writes nothing, whatever the release resets meanwhile.
 	c.closeWriters(sw)
+}
+
+// closeDetached ends the connection of a detached native HTTP/1 request that is
+// over, done called and its handler returned (celeris#1768): the request is the
+// last on its connection, so the engine closes it once the queued bytes have
+// gone. A request that put nothing on the wire is answered first with the empty
+// 200 and Connection: close, as net/http and HTTP/2 answer it at the handler's
+// return; the request's recorded status stays the one done saw, as on those.
+// A connection the request hijacked or
+// took for itself (ownsConn) is left alone: no HTTP byte of the server's and no
+// close go on it. It runs on the goroutine that waits for done, after
+// completeDetached and before the Context's release, so done does nothing for
+// it. Cold.
+//
+//go:noinline
+func (c *Context) closeDetached() {
+	if !c.detachNative || c.hijacked || c.ownsConn() {
+		return
+	}
+	s := c.stream
+	if !c.isWritten() {
+		if ea, ok := s.ResponseWriter.(stream.EmptyAnswerCloser); ok {
+			// Forget the body count of the connection's earlier response, as a
+			// request's first take of a StreamWriter does.
+			ea.ResponseTaken()
+			// The headers set before Detach, as every head of a detached
+			// request reads them (headHeaders).
+			_, _ = ea.AnswerEmptyOnClose(s, 200, emptyAnswerHeadersOf(c.headHeaders(), c.method == "HEAD"), true)
+		}
+	}
+	s.CloseWhenSent()
 }
 
 // answerUnbegunWriter is the handler's return for a request whose StreamWriter
@@ -3963,8 +4046,15 @@ func (c *Context) StreamWriter() *StreamWriter {
 	// extended path. Without this a StreamWriter used without Detach stayed
 	// on the pooled Context, and the next request on it reported its bytes
 	// as its own (BytesWritten).
-	c.extended = true
-	c.written = true
+	//
+	// On a detached Context neither is stored: its handler's goroutine may
+	// still be reading c.written (Next, after the handler returned), and
+	// Detach set extended already. That the response is written is then read
+	// from the published writer (isWritten).
+	if !c.detached {
+		c.extended = true
+		c.written = true
+	}
 	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c, prev: head}
 	if u, ok := s.(stream.UseStreamer); ok {
 		sw.use, sw.gen = u, gen
@@ -3977,6 +4067,9 @@ func (c *Context) StreamWriter() *StreamWriter {
 		sw.refused.Store(errClosed)
 	}
 	c.streamWriter = sw
+	if c.detached {
+		c.publishWriter(sw)
+	}
 	return sw
 }
 
@@ -3989,7 +4082,39 @@ func closedStreamWriter(c *Context, head *StreamWriter) *StreamWriter {
 	sw := &StreamWriter{ctx: c, prev: head}
 	sw.refused.Store(errClosed)
 	c.streamWriter = sw
+	c.publishWriter(sw)
 	return sw
+}
+
+// publishWriter records the StreamWriter of a detached request where its
+// handler's goroutine can read it while another goroutine takes one.
+func (c *Context) publishWriter(sw *StreamWriter) {
+	if s := c.detachSnap; s != nil {
+		s.writer.Store(sw)
+	}
+}
+
+// takenWriter is a detached request's published StreamWriter, nil before any
+// was taken.
+func (c *Context) takenWriter() *StreamWriter {
+	if s := c.detachSnap; s != nil {
+		return s.writer.Load()
+	}
+	return nil
+}
+
+// isWritten is IsWritten without the kept-Context check: c.written, or a
+// StreamWriter taken on a detached Context, which does not store it.
+func (c *Context) isWritten() bool {
+	return c.written || c.detached && c.takenWriter() != nil
+}
+
+// refuseDetached is what a response method answers on a detached Context.
+func (c *Context) refuseDetached() error {
+	if c.takenWriter() != nil {
+		return ErrResponseWritten
+	}
+	return ErrDetached
 }
 
 // errStreamEnded is the error a writer of an ended request returns. A pointer
@@ -4091,7 +4216,9 @@ func (c *Context) endStreamWriters() {
 // request: the response is no longer theirs, and a goroutine that kept one
 // must not write a second response after the one the caller writes.
 func (c *Context) reclaimUnusedStreamWriter() bool {
-	if !c.streamTakenOnly || c.detached || c.streamUsed.Load() {
+	// detached first: the handler's goroutine comes here while a detached one
+	// may be storing streamTakenOnly.
+	if c.detached || !c.streamTakenOnly || c.streamUsed.Load() {
 		return false
 	}
 	return c.giveBackStreamWriters()

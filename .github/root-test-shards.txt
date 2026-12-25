@@ -188,3 +188,11 @@ f TestH2FramesOnAResetStreamAreNotActivity889
 f TestH2BurstOfExpiriesIsAnsweredInOneSweep889
 f TestShutdownTimeoutHooksGetWhatIsLeft
 f TestLargeResponseIsDeliveredH2
+# celeris#1768's detached-close tests (~228 s of test time under -race), on the shards with the most room.
+d TestDetachedH2CKeepsTheConnection1768
+d TestDetachedClosingAtShutdown1768
+e TestDetachedSlowReaderGetsEveryByte1768
+e TestDetachedConnectionNotClosedWhileOwned1768
+f TestDetachedOwnConnectionIsLeftAlone1768
+f TestDetachedDoneAfterTheFDWasReused1768
+f TestDetachedStoppedReaderIsCut1768

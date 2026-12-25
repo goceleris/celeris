@@ -388,7 +388,10 @@ type Config struct {
 	// detached connection with bytes queued for its peer, which acknowledges none of
 	// them for WriteTimeout, is closed (the stream's context ends and its
 	// OnDisconnect runs), whatever the middleware's idle deadline or the last
-	// read of the connection. "Queued" means bytes the engine holds because
+	// read of the connection. Once the handler has returned and done has been
+	// called, the engine sends the queued bytes and closes the connection (see
+	// [Context.Detach] for the exceptions). "Queued" means bytes the engine
+	// holds because
 	// the kernel's send buffer for the connection was full: a write the kernel
 	// takes is not queued, so a client that reads nothing is first noticed
 	// when that buffer is full, and the buffer grows on its own up to the

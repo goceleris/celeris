@@ -305,9 +305,11 @@ func mustFrameEmptyBody(status int) bool {
 // after it. An interim response (1xx, which includes 101 Switching Protocols of
 // an upgrade) is not final: it neither says close nor ends the connection.
 //
-// A response that closes clears keepAlive, which handleH1Request turns into the
-// end of the connection once the response has gone out. It does not read the
-// adapter of a handler that detached: that connection is closed by its owner.
+// A response that closes clears keepAlive, which handleH1Request turns into
+// the end of the connection once the response has gone out. It does not read
+// the adapter of a handler that detached: the engine closes that connection
+// once done has been called and the handler has returned (celeris#1768),
+// unless it was hijacked, upgraded to a WebSocket or taken for raw writes.
 func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if !a.keepAlive {
 		return true
@@ -1425,8 +1427,17 @@ func statusText(code int) string {
 // h1 streaming support — h1ResponseAdapter implements stream.Streamer.
 
 func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
-	if a.gate.Load()&gateSwapped == 0 {
+	// The first statement is the pre-Detach side's and what differs from it
+	// after Detach; the body below is countedHeader's, unchanged.
+	switch {
+	case a.gate.Load()&gateSwapped == 0:
 		return a.countedHeader(status, headers)
+	default:
+		// A detached request is the last on its connection (celeris#1768):
+		// every final head written after Detach says Connection: close, and
+		// an interim one (1xx, 101 among them) never does, also where the
+		// request asked for the close.
+		a.keepAlive = status < 200
 	}
 	// A final head was already sent (a 1xx may still be followed by the final
 	// head; nothing may follow the final one): a second head would land in the
