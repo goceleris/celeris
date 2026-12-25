@@ -444,3 +444,51 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 		}
 	}
 }
+
+// TestHalfCloseWithH2CUpgrade1855: an h2c upgrade request sent with its FIN.
+// Whatever is answered, the connection ends: nothing reports the FIN twice, and
+// no timeout but WriteTimeout is set here.
+func TestHalfCloseWithH2CUpgrade1855(t *testing.T) {
+	const upgrade = "GET /small HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\n" +
+		"Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n"
+	for _, c := range cells1768() {
+		t.Run(c.name, func(t *testing.T) {
+			s := celeris.New(celeris.Config{
+				Engine: c.eng, AsyncHandlers: c.async, Protocol: celeris.Auto, Addr: "127.0.0.1:0", Workers: 2,
+				IdleTimeout: -1, ReadTimeout: -1, WriteTimeout: 30 * time.Second, ShutdownTimeout: 2 * time.Second,
+			})
+			route := s.GET("/small", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+			if c.async {
+				route.Async()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			stopped := make(chan error, 1)
+			go func() { stopped <- s.StartWithContext(ctx) }()
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case <-stopped:
+				case <-time.After(20 * time.Second):
+					t.Error("server did not stop")
+				}
+			})
+			var addr net.Addr
+			for dl := time.Now().Add(10 * time.Second); addr == nil && time.Now().Before(dl); addr = s.Addr() {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if addr == nil {
+				t.Fatal("no listener")
+			}
+			for range 20 {
+				conn := dial1768(t, addr.String())
+				send1768(t, conn, upgrade)
+				halfClose1855(t, conn)
+				endsWithin1855(t, conn, 5*time.Second)
+				if t.Failed() {
+					return
+				}
+				_ = conn.Close()
+			}
+		})
+	}
+}

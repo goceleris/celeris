@@ -4377,10 +4377,19 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds, method, path stri
 				cs.asyncInMu.Unlock()
 			} else {
 				cs.asyncInMu.Lock()
+				// A client that finished sending with its upgrade request sends
+				// nothing more, and no read says so again: close, as for a
+				// failed switch, after what is queued (celeris#1855).
+				ended := cs.readEnded
+				if ended {
+					cs.asyncClosed.Store(true)
+				}
 				cs.asyncInBuf = cs.asyncInBuf[:0]
 				cs.endDispatch() // enqueued below: that is the hand-back
 				cs.asyncInMu.Unlock()
-				cs.asyncH2Promoted.Store(true)
+				if !ended {
+					cs.asyncH2Promoted.Store(true)
+				}
 			}
 			l.enqueueDetach(cs)
 			return
