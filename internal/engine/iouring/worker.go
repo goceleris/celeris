@@ -9530,6 +9530,10 @@ func bindListenSocket(addr string, deferAccept bool) (int, error) {
 		return -1, fmt.Errorf("SO_REUSEPORT: %w", err)
 	}
 
+	// TCP keep-alive, inherited by every accepted socket, so accept pays
+	// nothing for it (celeris#1786). Best effort, as the options around it.
+	_ = sockopts.SetListenKeepAlive(fd)
+
 	// TCP_DEFER_ACCEPT: the kernel holds a connection out of the accept queue
 	// until its first data arrives, saving a recv arm per idle connection. It
 	// also hides that connection from acceptQueuedOnPause, which is why a
