@@ -204,14 +204,6 @@ func TestWaitedDetached1801(t *testing.T) {
 	}{
 		{"detached", func(*connState) {}, true},
 		{"lock held", func(cs *connState) { cs.detachMu.Lock() }, true},
-		{"lock held by a handler that has not detached", func(cs *connState) {
-			cs.detachMu.Lock()
-			cs.asyncRun = true
-		}, false},
-		{"lock held after a Detach on the dispatch goroutine", func(cs *connState) {
-			cs.detachMu.Lock()
-			cs.asyncRun, cs.asyncDetachUnlocked = true, true
-		}, true},
 		{"not detached", func(cs *connState) { cs.h1State.Detached.Store(false) }, false},
 		{"no lock", func(cs *connState) { cs.detachMu = nil }, false},
 		{"told", func(cs *connState) { cs.h1State.WSReady.Store(true) }, false},
@@ -366,6 +358,39 @@ func TestShutdownBudgetNeedsADeadline1801(t *testing.T) {
 		x := &Worker{drainBudget: &budget}
 		if got := x.budgetLive(); got != row.want {
 			t.Errorf("%s: budget = %v, want %v", row.name, got, row.want)
+		}
+	}
+}
+
+// TestShutdownRunningHandlerCountsOnlyPastTheFloor1801: in the drain's first
+// 250 ms a conn whose dispatch goroutine runs a handler that has not detached
+// does not start the wait; a held lock of any other holder does, and so does
+// that conn once the 250 ms are over.
+func TestShutdownRunningHandlerCountsOnlyPastTheFloor1801(t *testing.T) {
+	const start = int64(time.Second)
+	early, late := start+shutdownSendDrainNanos/2, start+shutdownSendDrainNanos+1
+	for _, row := range []struct {
+		name  string
+		mut   func(*connState)
+		early bool // waited for inside the floor
+	}{
+		{"handler running, not detached", func(cs *connState) { cs.asyncRun = true }, false},
+		{"handler running after its Detach", func(cs *connState) { cs.asyncRun, cs.asyncDetachUnlocked = true, true }, true},
+		{"goroutine parked", func(cs *connState) { cs.asyncRun, cs.asyncParked = true, true }, true},
+		{"no dispatch goroutine", func(*connState) {}, true},
+	} {
+		for _, at := range []int64{early, late} {
+			w := waitWorker1801(t)
+			w.detach = nil
+			w.shutdownDrainStart = start
+			cs := waitedConn1801()
+			row.mut(cs)
+			cs.detachMu.Lock()
+			w.conns[3], w.liveConns = cs, []int{3}
+			want := row.early || at == late
+			if got := w.detachedWait(at); got != want {
+				t.Errorf("%s, %v into the drain: waited = %v, want %v", row.name, time.Duration(at-start), got, want)
+			}
 		}
 	}
 }

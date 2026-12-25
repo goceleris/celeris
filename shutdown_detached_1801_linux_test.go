@@ -1087,10 +1087,10 @@ func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
 	}
 }
 
-// TestShutdownRequestInFlightIsNoDetachedWait1801: a handler on a dispatch
-// goroutine holds the connection's detach lock while it runs. Nothing has
-// detached, so Shutdown does what it did: a request on an idle keep-alive
-// connection, sent at once, is still answered.
+// TestShutdownRequestInFlightIsNoDetachedWait1801: the guard for a running
+// async handler that never detaches. It holds the connection's detach lock, and
+// Shutdown does what it did: for 250 ms a request on an idle keep-alive
+// connection is still answered and, on io_uring, so is a new connection.
 func TestShutdownRequestInFlightIsNoDetachedWait1801(t *testing.T) {
 	for _, c := range cells1768() {
 		t.Run(c.name, func(t *testing.T) {
@@ -1146,6 +1146,25 @@ func TestShutdownRequestInFlightIsNoDetachedWait1801(t *testing.T) {
 			if served == 0 {
 				t.Error("no request on an idle connection was answered: the reads stopped at once")
 			}
+			if c.eng == celeris.IOUring {
+				fresh := 0
+				for range 4 {
+					conn, err := net.DialTimeout("tcp", addr, time.Second)
+					if err != nil {
+						continue
+					}
+					_, _ = io.WriteString(conn, "GET /p HTTP/1.1\r\nHost: x\r\n\r\n")
+					_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+					if r, err := http.ReadResponse(bufio.NewReader(conn), nil); err == nil && r.StatusCode == 200 {
+						fresh++
+					}
+					_ = conn.Close()
+				}
+				t.Logf("%d of 4 new connections answered", fresh)
+				if fresh == 0 {
+					t.Error("no new connection was answered inside the first 250 ms: the accept stopped at once")
+				}
+			}
 			for i, cl := range slow {
 				raw, _, _ := cl.wait(t, 8*time.Second)
 				if a := parse1768(t, "GET", raw); a.body != "slow" {
@@ -1154,5 +1173,61 @@ func TestShutdownRequestInFlightIsNoDetachedWait1801(t *testing.T) {
 			}
 			st.wait(t, 10*time.Second)
 		})
+	}
+}
+
+// TestShutdownDetachAfterItBeganIsWaited1801: a handler that calls Detach after
+// Shutdown began becomes a waited request from then on. done comes inside the
+// budget and the client gets the whole response: with the Detach inside the
+// drain's first 250 ms, past them, and past a WriteTimeout shorter than the
+// handler.
+func TestShutdownDetachAfterItBeganIsWaited1801(t *testing.T) {
+	for _, c := range cells1768() {
+		for _, v := range []struct {
+			name  string
+			after time.Duration // from the Shutdown to the Detach
+			wt    time.Duration
+		}{{"inside-250ms", 100 * time.Millisecond, 0}, {"past-250ms", 700 * time.Millisecond, 0}, {"past-write-timeout", 900 * time.Millisecond, 300 * time.Millisecond}} {
+			t.Run(c.name+"/"+v.name, func(t *testing.T) {
+				entered, detach := make(chan struct{}, 1), make(chan struct{})
+				var once sync.Once
+				free := func() { once.Do(func() { close(detach) }) }
+				t.Cleanup(free)
+				s, addr := start1768(t, c, celeris.Config{WriteTimeout: v.wt}, func(s *celeris.Server) {
+					s.GET("/late", func(cx *celeris.Context) error {
+						entered <- struct{}{}
+						<-detach
+						done := cx.Detach()
+						sw := cx.StreamWriter()
+						go func() {
+							defer done()
+							_ = sw.WriteHeader(200, nil)
+							_, _ = sw.Write([]byte("one"))
+							time.Sleep(400 * time.Millisecond)
+							_, _ = sw.Write([]byte("two"))
+							_ = sw.Close()
+						}()
+						return nil
+					})
+				})
+				conn := dial1768(t, addr)
+				send1768(t, conn, "GET /late HTTP/1.1\r\nHost: x\r\n\r\n")
+				cl := read1801(conn)
+				awaitStart1801(t, entered)
+				st := shutdown1801(s, 10*time.Second)
+				time.Sleep(v.after)
+				free()
+				raw, _, err := cl.wait(t, 10*time.Second)
+				if err != nil {
+					t.Errorf("client: %v", err)
+				}
+				if a := parse1768(t, "GET", raw); a.body != "onetwo" {
+					t.Errorf("body %q, want onetwo", a.body)
+				}
+				if took := st.wait(t, 15*time.Second); st.err != nil || took > 8*time.Second {
+					t.Errorf("Shutdown: %v after %v", st.err, took)
+				}
+			})
+		}
 	}
 }

@@ -44,8 +44,8 @@ func (w *Worker) waitingDetached() bool { return w.detach != nil && w.detach.wai
 // closed. The state is read under detachMu, with TryLock: a dispatch goroutine
 // holds it across its handler and may rewrite h1State and protocol (an h2c
 // upgrade), and a Lock would park the loop behind it (celeris#593). A held
-// lock counts as waited, unless the holder is the dispatch goroutine running a
-// handler that has not detached. Worker thread.
+// lock counts as waited, but see detachedWait for the drain's first 250 ms.
+// Worker thread.
 func waitedDetached(cs *connState) bool {
 	if cs.closing || cs.linger >= lingerActive || cs.writeEnded.Load() || cs.asyncClosed.Load() {
 		return false
@@ -55,20 +55,18 @@ func waitedDetached(cs *connState) bool {
 		return false // never detached: no lock, no detach
 	}
 	if !mu.TryLock() {
-		// The dispatch goroutine holds the lock across a handler that has not
-		// detached: a request in progress, which the drain waits for as such
-		// (h1RequestInProgress). Counted here, any such request would start
-		// this wait's first turn, which stops the accept and the reads at once,
-		// on a server with nothing detached.
-		return !handlerRunning(cs)
+		return true
 	}
 	defer mu.Unlock()
 	h := cs.h1State
 	return h != nil && engine.Protocol(cs.protocol.Load()) == engine.HTTP1 && h.ShutdownWaits()
 }
 
-// handlerRunning reports whether cs's dispatch goroutine is out of its park
-// loop and has not released detachMu for good at a Detach.
+// handlerRunning reports whether cs's dispatch goroutine is running a handler
+// that has not detached: out of its park loop, and detachMu not released for
+// good at a Detach (asyncDetachUnlocked, which OnDetach sets before it
+// publishes Detached and lets go of the lock). Read under asyncInMu, so with
+// no need of detachMu. False is "detached, or not known".
 func handlerRunning(cs *connState) bool {
 	cs.asyncInMu.Lock()
 	defer cs.asyncInMu.Unlock()
@@ -134,9 +132,17 @@ func (w *Worker) detachedWait(now int64) bool {
 	if w.waitingDetached() && now < d.waitNext {
 		return true
 	}
+	// In the drain's first 250 ms, with no first turn made yet, a conn whose
+	// handler is running and has not detached is not one to wait for here: it
+	// is a request in progress, which the drain already waits for
+	// (h1RequestInProgress), and counting it would stop the accept and the
+	// reads at once, which the drain otherwise keeps for those 250 ms. Later
+	// its held lock counts, so that a handler that calls Detach after the drain
+	// began is waited for to the budget, and not cut at WriteTimeout.
+	early := d == nil && now <= w.shutdownDrainStart+shutdownSendDrainNanos
 	waited := false
 	for _, fd := range w.liveConns {
-		if cs := w.conns[fd]; cs != nil && waitedDetached(cs) {
+		if cs := w.conns[fd]; cs != nil && waitedDetached(cs) && !(early && handlerRunning(cs)) {
 			waited = true
 			break
 		}
