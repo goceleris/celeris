@@ -376,6 +376,13 @@ func TestAcceptControlReal_PauseKeepsTheLinger(t *testing.T) {
 func TestAcceptControlReal_DefaultEngineSwitchesUnderAPause(t *testing.T) {
 	e, addr, stop := newBoundAdaptiveH(t, respHandler{}, false)
 	defer stop()
+	// Only the test switches. On io_uring a pause cancels each worker's accept,
+	// which the engine counts as an error (error_accept_cancelled); on a server
+	// this quiet, a controller tick that falls between the pause and ForceSwitch
+	// reads that as an error rate, reverts to epoll, and ForceSwitch then goes
+	// back to io_uring (celeris#1817). Frozen, the controller does not switch;
+	// ForceSwitch still does.
+	e.FreezeSwitching()
 	ka := dialKeepAlive(t, addr)
 
 	// Paused with no standby built: the switch that needs one is refused.
