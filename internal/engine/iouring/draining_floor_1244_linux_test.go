@@ -127,6 +127,51 @@ func startDraining1244(t *testing.T, addr string, workers int, disableDefer bool
 	return run
 }
 
+// foreign1244 is a worker of another engine that called the seam while a rig's
+// hook was installed (the seam is process-wide), as its own thread saw it at the
+// first call. Only a worker in a shutdown drain calls the seam, so its context
+// is cancelled and its engine's Listen, which waits for it, has not returned.
+type foreign1244 struct {
+	id        int
+	engine    *atomic.Pointer[context.Context] // &engine.drainBudget: tells the engines apart
+	addr      net.Addr
+	handler   string // its handler's type: tells which test started the engine
+	shutdown  bool   // Engine.Shutdown handed over its budget; else only Listen's context was cancelled
+	abandoned bool
+	draining  bool
+	conns     int
+	pending   bool // a send pending at the first call
+	calls     int  // passes of its drain seen
+}
+
+// conn1244 is one conn of a rig's worker as the worker's own thread saw it at its
+// first pass of the drain.
+type conn1244 struct {
+	peer    string // "" where the engine records none (a fixed file)
+	pending bool   // a send pending
+}
+
+// connsOf1244 reads w's conns on w's own thread. A conn whose lock is held counts
+// as pending, as in hasPendingSends.
+func connsOf1244(w *Worker) []conn1244 {
+	var out []conn1244
+	for _, fd := range w.liveConns {
+		cs := w.conns[fd]
+		if cs == nil {
+			continue
+		}
+		c := conn1244{peer: cs.remoteAddr, pending: true}
+		if mu := cs.detachMu; mu == nil {
+			c.pending = connSendInFlight(cs)
+		} else if mu.TryLock() {
+			c.pending = connSendInFlight(cs)
+			mu.Unlock()
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // drainRig1244 is a started engine with stalled responses on its workers, a
 // clock that can be held, and a seam that says when every worker is past the
 // first pass of its drain.
@@ -137,6 +182,9 @@ type drainRig1244 struct {
 	clk     *heldClock1244
 	ready   chan struct{} // closed when every worker has made two passes of the drain
 	pending map[*Worker]bool
+	conns   map[*Worker][]conn1244 // of the rig's workers, at the same pass
+	nW      *atomic.Int64          // the hook's
+	foreign map[*Worker]*foreign1244
 	mu      sync.Mutex
 	stall   []net.Conn
 }
@@ -145,38 +193,27 @@ const stalled1244 = 16
 
 func newDrainRig1244(t *testing.T, disableDefer bool) *drainRig1244 {
 	t.Helper()
-	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}}
+	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}, conns: map[*Worker][]conn1244{}, foreign: map[*Worker]*foreign1244{}}
 	r.clk = &heldClock1244{epoch: time.Now()}
+	// First registered, so run last: what the seam saw up to the end.
+	t.Cleanup(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.logForeignLocked1244("at the end of the test")
+	})
 
 	// Restored last: after the engine has been stopped (its reap is registered
 	// by the start below), and the seams are process-wide.
 	restoreClock := drainclock.SetSeam(r.clk.read)
 	t.Cleanup(restoreClock)
 
-	var (
-		nW     atomic.Int64 // set once the engine has started
-		passes = map[*Worker]int{}
-		once   sync.Once
-	)
-	hook := func(w *Worker) {
-		r.mu.Lock()
-		passes[w]++
-		if passes[w] == 1 {
-			r.pending[w] = w.hasPendingSends()
-		}
-		all := int64(len(passes)) >= nW.Load()
-		for _, n := range passes {
-			all = all && n >= 2
-		}
-		r.mu.Unlock()
-		if all {
-			once.Do(func() { close(r.ready) })
-		}
-	}
+	var nW atomic.Int64 // set once the engine has started
+	h := &bigCount1244{holdHandler896: newHoldHandler896(true)}
+	// The handler is this rig's alone, and a worker has it before it runs.
+	hook := r.hook(h, &nW)
 	sendDrainSeam.Store(&hook)
 	t.Cleanup(func() { sendDrainSeam.Store(nil) })
 
-	h := &bigCount1244{holdHandler896: newHoldHandler896(true)}
 	r.addr = freeAddr639(t)
 	r.run = startDraining1244(t, r.addr, 2, disableDefer, h)
 	nW.Store(int64(len(r.run.e.workers)))
@@ -191,8 +228,8 @@ func newDrainRig1244(t *testing.T, disableDefer bool) *drainRig1244 {
 	})
 
 	// Stalled responses: 16 clients with a 4 KiB receive buffer ask for 32 MiB
-	// and read nothing, so that every worker has a send pending (it holds one
-	// with p = 1 - 2^-16).
+	// and read nothing, so that every worker has a send pending (the kernel
+	// gives one of the two workers none of the 16 with p = 2^-15).
 	d := net.Dialer{Control: func(_, _ string, rc syscall.RawConn) error {
 		return rc.Control(func(fd uintptr) { _ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096) })
 	}}
@@ -248,15 +285,116 @@ func (r *drainRig1244) beginDrain() {
 	}
 }
 
-// checkPremise ends the test if a worker had no send pending at its first pass
-// of the drain: p = 2^-stalled1244 per worker, and then the cell has nothing to
-// say of a worker that has a response going out.
+// hook returns what the rig puts in the seam. own is the handler of the rig's
+// engine and nW its number of workers, 0 until it has started.
+func (r *drainRig1244) hook(own stream.Handler, nW *atomic.Int64) func(*Worker) {
+	var (
+		passes = map[*Worker]int{}
+		once   sync.Once
+	)
+	r.nW = nW
+	return func(w *Worker) {
+		r.mu.Lock()
+		if w.handler != own {
+			r.sawForeignLocked1244(w)
+			r.mu.Unlock()
+			return
+		}
+		passes[w]++
+		if passes[w] == 1 {
+			r.pending[w] = w.hasPendingSends()
+			r.conns[w] = connsOf1244(w)
+		}
+		all := int64(len(passes)) >= nW.Load()
+		for _, n := range passes {
+			all = all && n >= 2
+		}
+		r.mu.Unlock()
+		if all {
+			once.Do(func() { close(r.ready) })
+		}
+	}
+}
+
+// sawForeignLocked1244 records a worker of another engine. It runs on that
+// worker's thread, with r.mu held, and logs nothing: the test goroutine does.
+func (r *drainRig1244) sawForeignLocked1244(w *Worker) {
+	f := r.foreign[w]
+	if f == nil {
+		f = &foreign1244{
+			id:        w.id,
+			engine:    w.drainBudget,
+			addr:      w.listenAddr,
+			handler:   fmt.Sprintf("%T", w.handler),
+			shutdown:  w.drainBudget != nil && w.drainBudget.Load() != nil,
+			abandoned: w.abandoned.Load(),
+			draining:  w.draining,
+			conns:     len(w.liveConns),
+			pending:   w.hasPendingSends(),
+		}
+		r.foreign[w] = f
+	}
+	f.calls++
+}
+
+// logWorkersLocked1244 logs, for each of the rig's workers, how many of the
+// stalled conns it held and how many of those had a send pending, at its first
+// pass of the drain. r.mu is held by the caller; it is released while the workers
+// that have not made that pass are waited for (10 s at most). Test goroutine.
+func (r *drainRig1244) logWorkersLocked1244() {
+	r.t.Helper()
+	for dl := time.Now().Add(10 * time.Second); int64(len(r.pending)) < r.nW.Load() && time.Now().Before(dl); {
+		r.mu.Unlock()
+		time.Sleep(time.Millisecond)
+		r.mu.Lock()
+	}
+	stalled := map[string]bool{}
+	for _, c := range r.stall {
+		stalled[c.LocalAddr().String()] = true
+	}
+	for w, p := range r.pending {
+		var held, sending, noPeer int
+		for _, c := range r.conns[w] {
+			switch {
+			case c.peer == "":
+				noPeer++
+			case stalled[c.peer]:
+				held++
+				if c.pending {
+					sending++
+				}
+			}
+		}
+		r.t.Logf("the rig's worker %d at its first pass of the drain: %d of the %d stalled conns, a send pending on %d of them; %d conns in all, %d with no recorded peer; a send pending on the worker: %v",
+			w.id, held, len(r.stall), sending, len(r.conns[w]), noPeer, p)
+	}
+	if seen, want := int64(len(r.pending)), r.nW.Load(); seen < want {
+		r.t.Logf("%d of the rig's %d workers never made a first pass of the drain", want-seen, want)
+	}
+}
+
+// logForeignLocked1244 logs the other engines' workers the seam has seen. Test
+// goroutine, r.mu held.
+func (r *drainRig1244) logForeignLocked1244(when string) {
+	r.t.Helper()
+	for w, f := range r.foreign {
+		r.t.Logf("%s: a worker of another engine called the drain seam: worker=%p id=%d engine=%p addr=%v handler=%s draining=%v Shutdown=%v abandoned=%v conns=%d sendPending=%v calls=%d",
+			when, w, f.id, f.engine, f.addr, f.handler, f.draining, f.shutdown, f.abandoned, f.conns, f.pending, f.calls)
+	}
+}
+
+// checkPremise ends the test if one of the rig's workers had no send pending at
+// its first pass of the drain: then the cell has nothing to say of a worker that
+// has a response going out. A worker holds none of the stalled conns with
+// p = 2^-stalled1244, so one of the two does with p = 2^-15.
 func (r *drainRig1244) checkPremise() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for w, p := range r.pending {
 		if !p {
-			r.t.Fatalf("worker %d had no send pending when its drain began: the premise of the cell is not met (p = 2^-%d)", w.id, stalled1244)
+			r.logWorkersLocked1244()
+			r.logForeignLocked1244("the premise failed")
+			r.t.Fatalf("worker %d had no send pending when its drain began: the premise of the cell is not met (p = 2^-%d)", w.id, stalled1244-1)
 		}
 	}
 }
@@ -315,6 +453,52 @@ func fin1244(c net.Conn, d time.Duration) error {
 func isTimeout1244(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// TestDrainingFloorRigCountsOnlyItsOwnWorkers1244: the seam is process-wide, so
+// a worker of another engine that is still in its drain calls the rig's hook
+// too. It has nothing of the rig's, no send pending, and its id can be one of
+// the rig's. The premise is about the rig's workers: it is recorded apart, and
+// does not count towards "every worker is in its drain".
+func TestDrainingFloorRigCountsOnlyItsOwnWorkers1244(t *testing.T) {
+	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}, conns: map[*Worker][]conn1244{}, foreign: map[*Worker]*foreign1244{}}
+	own := newHoldHandler896(false)
+	var nW atomic.Int64
+	nW.Store(2)
+	hook := r.hook(own, &nW)
+	sending := func(id int) *Worker { // one of the rig's, a response going out
+		return &Worker{id: id, handler: own, conns: []*connState{{sending: true}}, liveConns: []int{0}}
+	}
+	w0, w1 := sending(0), sending(1)
+	other := &Worker{id: 1, handler: newHoldHandler896(false)}
+	ready := func() bool {
+		select {
+		case <-r.ready:
+			return true
+		default:
+			return false
+		}
+	}
+
+	hook(other)
+	hook(w0)
+	hook(w1)
+	hook(w0)
+	hook(other)
+	r.checkPremise() // ends the test if other is taken for one of the rig's
+	if ready() {
+		t.Error("ready before the second pass of the rig's second worker")
+	}
+	hook(w1)
+	if !ready() {
+		t.Error("not ready after two passes of each of the rig's workers")
+	}
+	if _, ok := r.pending[other]; ok || len(r.pending) != 2 {
+		t.Errorf("%d workers counted as the rig's (the other engine's among them: %v), want its 2", len(r.pending), ok)
+	}
+	if f := r.foreign[other]; f == nil || f.id != 1 || f.pending || f.calls != 2 {
+		t.Errorf("the other engine's worker is recorded as %+v, want id 1, no send pending, 2 calls", f)
+	}
 }
 
 // TestDrainingFloorAnswersADeferredConn1244 is test/server's A-deferred-draining
