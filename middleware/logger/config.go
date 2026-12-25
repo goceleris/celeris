@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // defaultSensitiveHeaders is the immutable source list. Callers get a
@@ -283,7 +284,7 @@ func CLFConfig() Config {
 				host,
 				time.Now().Add(-latency).UTC().Format("02/Jan/2006:15:04:05 -0700"),
 				c.Method(), c.Path(), proto,
-				c.StatusCode(), c.BytesWritten(),
+				ctxkit.RecordedStatus(c, nil), c.BytesWritten(),
 				ref, ua,
 			)
 			return []slog.Attr{slog.String("clf", line)}

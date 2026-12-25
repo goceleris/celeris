@@ -223,3 +223,8 @@ func WorkerIDFrom(ctx context.Context) (int, bool) {
 	}
 	return id, true
 }
+
+// RecordedStatus is registered by the celeris package at init time: the status
+// a middleware records for c, a *celeris.Context, whose chain returned err. A
+// nil err gives the status recorded before, or the Context's.
+var RecordedStatus func(c any, err error) int
