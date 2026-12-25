@@ -314,8 +314,12 @@ func (a *h1ResponseAdapter) closing(status int, headers [][2]string) bool {
 	if !a.keepAlive {
 		return true
 	}
+	// A status below 100 goes out as 500 (wireStatus): it is final too. Nested,
+	// so that a final status still costs the one compare.
 	if status < 200 {
-		return false
+		if wireStatus(status) == status {
+			return false
+		}
 	}
 	if sd := a.shutdown; (sd != nil && sd.Load()) || (h1HeadersSayClose(headers) && !a.handlerCloseStays) {
 		a.keepAlive = false
@@ -375,7 +379,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	// across requests on the same keep-alive connection.
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 
@@ -544,7 +548,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 // equivalent to the buffered response that would otherwise be emitted.
 func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, headers [][2]string, bodyLen int64) []byte {
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	if status == 200 {
@@ -1437,7 +1441,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	buf = appendStatusLine(buf, status)
@@ -1499,7 +1503,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
-	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
+	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
 	buf = appendStatusLine(buf, status)
