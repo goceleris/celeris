@@ -2774,7 +2774,7 @@ func (sw *StreamWriter) contextHead(caller [][2]string, implicit bool) (headers 
 	headers = caller
 	// A detached request that took the raw write function gets no implicit
 	// head either (ownsConn, celeris#1768).
-	if c.streamTakenOnly && !c.hijacked && !c.upgraded && !(implicit && c.rawTaken && c.detached) {
+	if c.streamTakenOnly && !c.hijacked && !c.upgraded && (!implicit || !c.rawTaken || !c.detached) {
 		adds = true
 		set := c.headHeaders()
 		headers = mergeStreamHeaders(set, caller)
