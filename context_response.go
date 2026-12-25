@@ -4047,7 +4047,7 @@ func (c *Context) closeDetached() {
 			ea.ResponseTaken()
 			// The headers set before Detach, as every head of a detached
 			// request reads them (headHeaders).
-			_, _ = ea.AnswerEmptyOnClose(s, 200, emptyAnswerHeadersOf(c.headHeaders(), c.method == "HEAD"), true)
+			_, _ = ea.AnswerEmptyOnClose(s, 200, emptyAnswerHeadersOf(c.headHeaders(), headRequest(s)), true)
 		}
 	}
 	s.CloseWhenSent()
