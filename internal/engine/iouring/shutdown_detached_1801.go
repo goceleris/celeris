@@ -77,6 +77,20 @@ func (w *Worker) waitsFor(cs *connState) bool {
 	return w.budgetLive() && waitedDetached(cs)
 }
 
+// restampAt is the drain's new start when the wait ends at now: now, but no
+// later than the floor (shutdownSendDrainNanos) before the budget's deadline,
+// since drainEnd grants the floor from the start: restamped just before the
+// deadline, the drain would end up to the floor past the budget. It never moves
+// the start back before the old stamp, whose floor stands. Worker thread.
+func (w *Worker) restampAt(now int64) int64 {
+	if p := w.drainBudget.Load(); p != nil {
+		if d, ok := (*p).Deadline(); ok {
+			now = max(w.shutdownDrainStart, min(now, drainclock.At(d)-int64(shutdownSendDrainNanos)))
+		}
+	}
+	return now
+}
+
 // detachedWait reports whether the send drain waits on for detached requests,
 // and does the wait's work at its first turn and its end. While it waits the
 // drain is held (sendDrainDone) and its end is the budget's (drainEnd). The
@@ -111,7 +125,7 @@ func (w *Worker) detachedWait(now int64) bool {
 			d.waiting = false
 			if !d.restamped {
 				d.restamped = true
-				w.shutdownDrainStart = now
+				w.shutdownDrainStart = w.restampAt(now)
 			}
 		}
 		return false

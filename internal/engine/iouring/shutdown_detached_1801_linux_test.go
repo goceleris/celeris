@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/goceleris/celeris/internal/conn"
+	"github.com/goceleris/celeris/internal/drainclock"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 	"github.com/goceleris/celeris/internal/resource"
@@ -306,5 +307,31 @@ func TestShutdownDrainIsRestampedOnce1801(t *testing.T) {
 	w.drainBudget.Store(&done)
 	if w.detachedWait(2*step) || w.shutdownDrainStart != 1 {
 		t.Errorf("at the budget: start %d, want it left at 1", w.shutdownDrainStart)
+	}
+}
+
+// TestShutdownLateRestampStaysInTheBudget1801: a wait that ends less than the
+// drain's floor before the budget's deadline does not move the drain's end past
+// it.
+func TestShutdownLateRestampStaysInTheBudget1801(t *testing.T) {
+	w := waitWorker1801(t)
+	deadline := time.Now().Add(time.Minute)
+	ctx, stop := context.WithDeadline(context.Background(), deadline)
+	defer stop()
+	w.drainBudget.Store(&ctx)
+	at := drainclock.At(deadline)
+	w.shutdownDrainStart = at - int64(2*time.Second)
+	a := waitedConn1801()
+	w.conns[3], w.liveConns = a, []int{3}
+	if !w.detachedWait(at - int64(time.Second)) {
+		t.Fatal("not waiting")
+	}
+	a.h1State.IdleDeadlineNs.Store(stream.IdleDeadlineCloseWhenSent)
+	if w.detachedWait(at - int64(100*time.Millisecond)) {
+		t.Fatal("still waiting")
+	}
+	end, bounded := w.drainEnd(w.shutdownDrainStart, int64(shutdownSendDrainNanos))
+	if !bounded || end > at {
+		t.Errorf("the drain ends %v past the budget (bounded %v)", time.Duration(end-at), bounded)
 	}
 }
