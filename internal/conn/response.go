@@ -1446,8 +1446,12 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
-	buf = appendStatusLine(buf, status)
-	buf = appendCachedDate(buf)
+	if status == 200 { // the fused block, as WriteResponse's: one append
+		buf = appendCachedStatus200Date(buf)
+	} else {
+		buf = appendStatusLine(buf, status)
+		buf = appendCachedDate(buf)
+	}
 	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
@@ -1516,8 +1520,12 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
 	}
-	buf = appendStatusLine(buf, status)
-	buf = appendCachedDate(buf)
+	if status == 200 { // the fused block, as WriteResponse's: one append
+		buf = appendCachedStatus200Date(buf)
+	} else {
+		buf = appendStatusLine(buf, status)
+		buf = appendCachedDate(buf)
+	}
 	if !noContent { // RFC 9112 section 6.1: not on a 1xx, 204 or 304
 		buf = append(buf, "transfer-encoding: chunked\r\n"...)
 	}
