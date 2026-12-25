@@ -4012,13 +4012,17 @@ func (c *Context) StreamWriter() *StreamWriter {
 		if s, ok = rw.(stream.Streamer); !ok {
 			return nil
 		}
-		ea, _ = s.(stream.EmptyAnswerCloser)
 	}
-	if head == nil && ea != nil {
+	if head == nil {
 		// The request's first writer: the native HTTP/1 writer forgets the body
 		// count of the response it served before (celeris#1766). Not for a second
 		// take: a bare chunk staged by the first writer stays counted.
-		ea.ResponseTaken()
+		if !h1 {
+			ea, _ = s.(stream.EmptyAnswerCloser)
+		}
+		if ea != nil {
+			ea.ResponseTaken()
+		}
 	}
 	// A response that was written whole before this take (c.String, c.JSON, the
 	// WriteResponse path) is over: the writer is born closed, as one taken after a
