@@ -2674,7 +2674,9 @@ func (sw *StreamWriter) markUsedImplicit() error {
 }
 
 // firstUse is the first use of the response through a StreamWriter (cold: once per
-// request). It runs the Context's before-send functions; one that refuses leaves
+// request). Its callers, the markUsed functions, have each just read streamUsed
+// false, so it does not read it again. It runs the Context's before-send
+// functions; one that refuses leaves
 // the writer unused (the error is still answered, celeris#835) and refused for
 // good: every later call on it returns the same error and sends nothing. With
 // implicit (Write, Flush), after them and before the response is marked used, it
@@ -2687,46 +2689,43 @@ func (sw *StreamWriter) markUsedImplicit() error {
 //go:noinline
 func (sw *StreamWriter) firstUse(implicit bool) error {
 	c := sw.ctx
-	if !c.streamUsed.Load() {
-		// On HTTP/2 a first call that arrives once the stream has ended is
-		// refused: this check comes first, whether or not a function is
-		// pending, or the store of the used flag below would mark the next
-		// request's writer as used and skip its before-send functions
-		// (celeris#904). A call that lands after the Context is reused but
-		// before the stream has ended is not refused; it is the invalid shape
-		// of a call after the request ended without Detach, which is invalid
-		// on every engine.
-		if sw.use != nil {
-			if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
-				return stream.ErrStreamEnded
-			}
+	// On HTTP/2 a first call that arrives once the stream has ended is
+	// refused: this check comes first, whether or not a function is
+	// pending, or the store of the used flag below would mark the next
+	// request's writer as used and skip its before-send functions
+	// (celeris#904). A call that lands after the Context is reused but
+	// before the stream has ended is not refused; it is the invalid shape
+	// of a call after the request ended without Detach, which is invalid
+	// on every engine.
+	if sw.use != nil {
+		if _, live := sw.stream.UseResponseWriter(sw.gen); !live {
+			return stream.ErrStreamEnded
 		}
-		if c.beforeSend.Load() != nil {
-			if err := c.runBeforeSend(); err != nil {
-				// A copy declared here: storing &err itself would move err
-				// to the heap on every call, refused or not.
-				refusal := err
-				sw.refused.Store(&refusal)
-				return err
-			}
-		}
-		var err error
-		if implicit {
-			headers, declared, adds, ok := sw.contextHead(nil, true)
-			if !ok {
-				// The request has ended: nothing of the Context is touched.
-				return sw.headRefusal()
-			}
-			if adds {
-				err = sw.writeImplicitHead(headers, declared)
-			}
-		}
-		// Marked used whether or not the head went out, as WriteHeader's is: the
-		// response may be on the wire, and the error path must not answer it again.
-		c.streamUsed.Store(true)
-		return err
 	}
-	return nil
+	if c.beforeSend.Load() != nil {
+		if err := c.runBeforeSend(); err != nil {
+			// A copy declared here: storing &err itself would move err
+			// to the heap on every call, refused or not.
+			refusal := err
+			sw.refused.Store(&refusal)
+			return err
+		}
+	}
+	var err error
+	if implicit {
+		headers, declared, adds, ok := sw.contextHead(nil, true)
+		if !ok {
+			// The request has ended: nothing of the Context is touched.
+			return sw.headRefusal()
+		}
+		if adds {
+			err = sw.writeImplicitHead(headers, declared)
+		}
+	}
+	// Marked used whether or not the head went out, as WriteHeader's is: the
+	// response may be on the wire, and the error path must not answer it again.
+	c.streamUsed.Store(true)
+	return err
 }
 
 // writeImplicitHead sends the head of a response whose first call was a Write
