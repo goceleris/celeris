@@ -2249,6 +2249,25 @@ func (a *h1ResponseAdapter) AnswerEmptyOnClose(_ *stream.Stream, status int, hea
 	return true, a.askWriteErr(0)
 }
 
+// AnswerFailureOnDone implements stream.FailureAnswerer: AnswerEmptyOnClose
+// with a body, for a detached connection only. Nothing is staged on a
+// connection that is gone or that refuses the bytes.
+func (a *h1ResponseAdapter) AnswerFailureOnDone(status int, headers [][2]string, body []byte) bool {
+	if a.streamBegun && (!a.streamInterim || a.streamBroken) || a.streamWritten != 0 {
+		return false
+	}
+	a.streamBegun, a.streamNoBody, a.streamOpen = true, true, false
+	a.streamInterim, a.streamBroken = false, false
+	a.streamDeclared, a.streamWritten = 0, 0
+	if a.werr != nil || a.askWriteErr(emptyAnswerBound(headers)+len(body)) != nil {
+		return true
+	}
+	a.keepAlive = false // a detached connection serves one response
+	_ = a.WriteResponse(nil, status, headers, body)
+	_ = a.askWriteErr(0)
+	return true
+}
+
 // emptyAnswerFixed is the fixed part of an empty answer's head, with room to
 // spare: status line, date, content-length, connection: close, the blank line.
 const emptyAnswerFixed = 128
@@ -2630,7 +2649,7 @@ func (a *h2ResponseAdapter) dataFrames(id uint32, endStream bool, data []byte) *
 
 var _ stream.Streamer = (*h1ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h1ResponseAdapter)(nil)
-var _ stream.EmptyAnswerCloser = (*h1ResponseAdapter)(nil)
+var _ stream.FailureAnswerer = (*h1ResponseAdapter)(nil)
 var _ stream.DoneCompleter = (*h1ResponseAdapter)(nil)
 var _ stream.Streamer = (*h2ResponseAdapter)(nil)
 var _ stream.DrainStreamer = (*h2ResponseAdapter)(nil)

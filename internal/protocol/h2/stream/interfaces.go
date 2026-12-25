@@ -372,6 +372,15 @@ func (s *Stream) CloseWhenSent() {
 	}
 }
 
+// FailureAnswerer is the native HTTP/1 writer's error answer to a detached
+// request whose handler failed and which has sent no final response.
+// AnswerFailureOnDone writes it with Connection: close and reports whether the
+// response was still owed; it writes nothing on one that has begun.
+type FailureAnswerer interface {
+	EmptyAnswerCloser
+	AnswerFailureOnDone(status int, headers [][2]string, body []byte) (answered bool)
+}
+
 // EmptyAnswerCloser is a Streamer that can answer a response that never began
 // with the empty answer the caller built (celeris#1766): the native HTTP/1
 // writer. It is asked in three places, all cold: StreamWriter.Close (a Close

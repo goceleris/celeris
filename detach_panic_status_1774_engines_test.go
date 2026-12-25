@@ -15,9 +15,9 @@ import (
 // goroutine, and panics. handlePanic wrote c.statusCode = 500 while the done
 // func read it for the metrics snapshot (a race under -race), and the status the
 // collector recorded depended on which ran first. The recorded status must be the
-// taker's snapshot: the status set before the panic. On std the response ends at
-// the handler's return: there the taker has sent nothing, so the client gets the
-// 500 of the panic, and 500 is what is recorded.
+// taker's snapshot: the status set before the panic. A taker that has sent
+// nothing when the response ends leaves the client the 500 of the panic, and 500
+// is what is recorded.
 //
 //	go test -race -count=1 -run TestDetachThenPanicOnEngines1774 .
 func TestDetachThenPanicOnEngines1774(t *testing.T) {
@@ -38,13 +38,9 @@ func TestDetachThenPanicOnEngines1774(t *testing.T) {
 		for _, taker := range []struct {
 			status     int
 			wantErrors uint64
-		}{{200, 0}, {503, 1}} {
+		}{{200, 1}, {503, 1}} {
 			t.Run(c.name+"/"+strconv.Itoa(taker.status), func(t *testing.T) {
-				want := taker.wantErrors
-				if c.std {
-					want = 1
-				}
-				detachPanicOnEngine1774(t, c.eng, c.std, taker.status, want)
+				detachPanicOnEngine1774(t, c.eng, c.std, taker.status, taker.wantErrors)
 			})
 		}
 	}

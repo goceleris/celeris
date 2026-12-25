@@ -15,11 +15,6 @@ import (
 	"github.com/goceleris/celeris/middleware/recovery"
 )
 
-// nativeH1AnswersDetachFail: epoll, io_uring and adaptive answer a failed
-// detached request over HTTP/1.1. They do not on this base (celeris#1768 is
-// what gives their detached requests an answer at the end).
-const nativeH1AnswersDetachFail = false
-
 // failWith fails the request: an error, or a panic.
 func failWith(kind string) error {
 	switch kind {
@@ -178,10 +173,6 @@ func TestDetachedFailureIsAnswered(t *testing.T) {
 				})
 				var recorded uint64
 				for _, proto := range protocols {
-					if proto == "h1" && cl.engine != celeris.Std && !nativeH1AnswersDetachFail {
-						t.Run(proto, func(t *testing.T) { t.Skip("native HTTP/1.1 is answered with celeris#1768's end") })
-						continue
-					}
 					for _, mode := range modes {
 						for _, kind := range failKinds {
 							for _, method := range []string{"GET", "HEAD"} {
@@ -346,6 +337,25 @@ var otherCases = []otherCase{
 		}()
 		return errors.New("boom")
 	}, std: wantAnswer{500, "Internal Server Error"}, native: wantAnswer{200, "late"}},
+	// A goroutine that takes the writer while the handler's goroutine fails,
+	// and sends nothing through it.
+	{name: "late-take", h: func(c *celeris.Context) error {
+		done := c.Detach()
+		go func() {
+			defer done()
+			_ = c.StreamWriter()
+		}()
+		return errors.New("boom")
+	}, std: wantAnswer{500, "Internal Server Error"}, native: wantAnswer{500, "Internal Server Error"}},
+	// No StreamWriter and a goroutine that calls done later.
+	{name: "no-writer-goroutine-panic", h: func(c *celeris.Context) error {
+		done := c.Detach()
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			done()
+		}()
+		panic("kaboom")
+	}, std: wantAnswer{500, "Internal Server Error"}, native: wantAnswer{500, "Internal Server Error"}},
 	// A detached request that succeeds is as before.
 	{name: "success", h: func(c *celeris.Context) error {
 		done := c.Detach()
@@ -380,10 +390,6 @@ func TestDetachedFailureLeavesBegunAndSuccess(t *testing.T) {
 			})
 			for _, proto := range protocols {
 				native1 := proto == "h1" && cl.engine != celeris.Std
-				if native1 && !nativeH1AnswersDetachFail {
-					t.Run(proto, func(t *testing.T) { t.Skip("native HTTP/1.1 is answered with celeris#1768's end") })
-					continue
-				}
 				for _, mode := range modes {
 					for _, k := range otherCases {
 						t.Run(proto+"/"+mode+"/"+k.name, func(t *testing.T) {

@@ -173,6 +173,8 @@ type row1768 struct {
 	saysClose bool
 	// before: a header is set before Detach and the answer carries it.
 	before bool
+	// status is the answer's, 200 when zero.
+	status int
 }
 
 // before1768 sets a response header before h runs, so before its Detach.
@@ -241,7 +243,7 @@ func rows1768() []row1768 {
 		{name: "handler-error", h: before1768(func(c *celeris.Context) error {
 			c.Detach()()
 			return errors.New("after detach 1768")
-		}), saysClose: true, before: true},
+		}), saysClose: true, before: true, status: 500, body: "Internal Server Error"},
 		{name: "writer-taken-handler-error", h: before1768(func(c *celeris.Context) error {
 			done := c.Detach()
 			if c.StreamWriter() == nil {
@@ -252,12 +254,12 @@ func rows1768() []row1768 {
 				time.Sleep(20 * time.Millisecond)
 			}()
 			return errors.New("writer taken 1768")
-		}), saysClose: true, before: true},
+		}), saysClose: true, before: true, status: 500, body: "Internal Server Error"},
 		{name: "panic-deferred-done", h: before1768(func(c *celeris.Context) error {
 			done := c.Detach()
 			defer done()
 			panic("panic 1768")
-		}), saysClose: true, before: true},
+		}), saysClose: true, before: true, status: 500, body: "Internal Server Error"},
 		{name: "string-before-detach", h: func(c *celeris.Context) error {
 			if err := c.String(200, "hello"); err != nil {
 				return err
@@ -324,8 +326,12 @@ func TestDetachedRequestClosesAfterDone1768(t *testing.T) {
 						t.Fatalf("the connection was not closed cleanly after done: %v; got %q", err, raw)
 					}
 					a := parse1768(t, method, raw)
-					if a.final.StatusCode != 200 || a.body != r.body {
-						t.Errorf("status %d body %q, want 200 %q", a.final.StatusCode, a.body, r.body)
+					status := r.status
+					if status == 0 {
+						status = 200
+					}
+					if a.final.StatusCode != status || a.body != r.body {
+						t.Errorf("status %d body %q, want %d %q", a.final.StatusCode, a.body, status, r.body)
 					}
 					if r.before && a.final.Header.Get("X-Before") != "1768" {
 						t.Errorf("the header set before Detach is missing: %q", raw)

@@ -3751,6 +3751,13 @@ func (c *Context) answerOnDone(ch chan struct{}) bool {
 	if c.detachDone != ch || c.released() || !c.streamTakenOnly || c.hijacked {
 		return false
 	}
+	// A failed request's answer is completeDetached's (answerFailureOnDone),
+	// and so is that of a done that ran before the handler returned (its
+	// deferred call in a panic): whether it failed is not known yet. fail is
+	// read only once returned is seen, which orders the handler's writes.
+	if snap := c.detachSnap; snap != nil && (!snap.returned.Load() || snap.fail != nil) {
+		return false
+	}
 	// After interim heads only, the final answer is completeDetached's, which
 	// knows whether the handler failed.
 	if c.interimOnly.Load() && !c.streamUsed.Load() {
@@ -3787,6 +3794,11 @@ func (c *Context) completeDetached() {
 		snap.mu.Lock()
 		c.endDetached(c.detachDone)
 		snap.mu.Unlock()
+		// The error answer of a failed request, before anything below ends the
+		// response with the empty 200.
+		if snap.fail != nil {
+			c.answerFailureOnDone(snap.fail)
+		}
 	}
 	if !c.streamTakenOnly || c.hijacked || c.ownsConn() {
 		return
@@ -3828,6 +3840,45 @@ func (c *Context) completeDetached() {
 	// The response has its end: every writer of the request is closed, so a
 	// Close from now on writes nothing, whatever the release resets meanwhile.
 	c.closeWriters(sw)
+}
+
+// answerFailureOnDone gives a detached native HTTP/1 request whose handler
+// returned an error or panicked the default error answer, if no final response
+// was sent by the time done was called and the handler had returned. A failure
+// behind interim heads only is a plain 500, as without Detach. A writer closed
+// with nothing sent has answered already (the adapter says the response has
+// begun). It runs on the goroutine that waits for done. Cold.
+//
+//go:noinline
+func (c *Context) answerFailureOnDone(f *detachFailure) {
+	// Not on a connection the request hijacked or took for itself, and not
+	// behind a response written whole before Detach.
+	if !c.detachNative || c.hijacked || c.ownsConn() || c.written && !c.streamTakenOnly {
+		return
+	}
+	fa, ok := c.stream.ResponseWriter.(stream.FailureAnswerer)
+	if !ok {
+		return
+	}
+	if sw := c.streamWriter; sw == nil {
+		// As closeDetached: not the body count of an earlier response.
+		fa.ResponseTaken()
+	} else {
+		// A Close running when done was called answers itself.
+		for sw.refused.Load() == errClosing {
+			runtime.Gosched()
+		}
+	}
+	code, msg, hdrs := f.code, f.msg, [][2]string(nil)
+	if c.finalHeadOwed() {
+		code, msg = 500, "Internal Server Error"
+		hdrs = [][2]string{{"content-type", "text/plain; charset=utf-8"}}
+	} else {
+		hdrs = c.detachedErrorHeaders()
+	}
+	if fa.AnswerFailureOnDone(code, hdrs, []byte(msg)) {
+		f.sent = code
+	}
 }
 
 // closeDetached ends the connection of a detached native HTTP/1 request that is
