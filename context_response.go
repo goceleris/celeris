@@ -3173,10 +3173,10 @@ func (sw *StreamWriter) abortedByUs() bool {
 //	event loop (an inline handler)   kernel (a read)
 //	same, after Hijack               0                            ErrWaitBeforeDetach at
 //	                                                              once
-//	HTTP/2, route marked Async       bytes buffered for the       nil at once (Write
+//	HTTP/2, handler on the pool      bytes buffered for the       nil at once (Write
 //	                                 peer's window, normally 0    already waited for the
 //	                                                              window)
-//	HTTP/2, route not Async          bytes buffered for the       ErrWaitOnLoop at once
+//	HTTP/2, handler on the loop      bytes buffered for the       ErrWaitOnLoop at once
 //	                                 peer's window (the buffer
 //	                                 is not capped)
 //	HTTP/2, after the handler        0                            an error at once (the
