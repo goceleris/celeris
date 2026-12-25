@@ -49,17 +49,16 @@ const maxToHandlerBodySize = maxBodySize
 // WriteTimeout still applies to a detached response here (the std engine
 // lifts it for a detached stream; under ToHandler the server is yours).
 //
-// A StreamWriter call made once the request is over (the handler returned
-// without Detach, or, after Detach, done was called and the handler returned)
-// returns [ErrStreamEnded] and sends nothing, as on the std engine: net/http's
-// ResponseWriter must not be used after ServeHTTP returns. The calls are
-// serialized, and one in progress when the request ends is cut by a write
-// deadline in the past. If the
+// A StreamWriter call made once the request is over (the handler has returned,
+// and done was called if it detached) returns [ErrStreamEnded] and sends
+// nothing, as on the std engine: net/http's ResponseWriter must not be used
+// after ServeHTTP returns. The calls are serialized, and one in progress when
+// the request ends is cut by a write deadline in the past. If the
 // http.ResponseWriter in front of ToHandler cannot take a deadline (a wrapper
-// that does not unwrap to the server's own), such a call is waited for: with no
-// WriteTimeout and a client that stays connected and reads nothing, ServeHTTP
-// then does not return. Streaming after the request is over is misuse; keep
-// WriteTimeout set, or let such wrappers unwrap.
+// that does not unwrap to the server's own), such a call is waited for: with
+// no WriteTimeout and a client that stays connected and reads nothing,
+// ServeHTTP then does not return. Streaming after the request is over is
+// misuse; keep WriteTimeout set, or let such wrappers unwrap.
 //
 // Over HTTP/2 the response leaves out the handler's connection-specific fields
 // (RFC 9113 section 8.2.2) and the fields a Connection value names; over HTTP/1
