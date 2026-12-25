@@ -179,6 +179,18 @@ func routes1801(c cell1768, s *celeris.Server) *celeris.RouteGroup {
 	return g
 }
 
+// portFree1801 fails the test unless addr can be bound again. Go's Listen sets
+// no SO_REUSEPORT, so a listener the engine has left open refuses it.
+func portFree1801(t *testing.T, addr string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Errorf("the port is not free after Shutdown returned: %v", err)
+		return
+	}
+	_ = ln.Close()
+}
+
 // TestShutdownWaitsForDetachedRequest1801: done 600 ms after Shutdown, the
 // whole response reaches the client, also with a WriteTimeout shorter than the
 // wait (the wait is bounded by the budget alone, and the io_uring drain's clock
@@ -222,6 +234,7 @@ func TestShutdownWaitsForDetachedRequest1801(t *testing.T) {
 				if st.err != nil || took > 5*time.Second {
 					t.Errorf("Shutdown: %v after %v, want nil soon after done", st.err, took)
 				}
+				portFree1801(t, addr)
 			})
 		}
 	}
@@ -241,6 +254,7 @@ func TestShutdownReturnsAtBudgetWithoutDone1801(t *testing.T) {
 			awaitStart1801(t, j.started)
 			st := shutdown1801(s, budget)
 			took := st.wait(t, 10*time.Second)
+			portFree1801(t, addr)
 			if took < budget-50*time.Millisecond || took > budget+time.Second {
 				t.Errorf("Shutdown returned after %v, want the budget %v", took, budget)
 			}

@@ -141,6 +141,7 @@ func TestShutdownHeldDetachLockIsWaitedToTheBudget1801(t *testing.T) {
 			defer unlock()
 			ctx, stop := context.WithTimeout(context.Background(), budget)
 			defer stop()
+			addr := e.Addr().String()
 			began := time.Now()
 			_ = e.Shutdown(ctx)
 			cancel()
@@ -155,6 +156,19 @@ func TestShutdownHeldDetachLockIsWaitedToTheBudget1801(t *testing.T) {
 			t.Logf("shutdown() entered %v into a budget of %v", took, budget)
 			if took < budget-100*time.Millisecond || took > budget+500*time.Millisecond {
 				t.Errorf("shutdown() entered after %v, want at the budget %v", took, budget)
+			}
+			// No listener is left, with the lock still held. A plain Listen
+			// (no SO_REUSEPORT) is refused beside one.
+			for dl := time.Now().Add(500 * time.Millisecond); ; time.Sleep(10 * time.Millisecond) {
+				ln, err := net.Listen("tcp", addr)
+				if err == nil {
+					_ = ln.Close()
+					break
+				}
+				if time.Now().After(dl) {
+					t.Errorf("the port is not free while the lock is held: %v", err)
+					break
+				}
 			}
 			unlock()
 			select {
