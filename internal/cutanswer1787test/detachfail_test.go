@@ -78,16 +78,18 @@ func failPlain(kind string) celeris.HandlerFunc {
 }
 
 // waitRecorded waits for the collector's n-th request and returns its 5xx count.
-func waitRecorded(t *testing.T, s *celeris.Server, n uint64) uint64 {
+func waitRecorded(t *testing.T, s *celeris.Server, n, errs uint64) uint64 {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		snap := s.Collector().Snapshot()
-		if snap.RequestsTotal >= n {
+		// The collector counts a request and then its error: both are waited
+		// for, or the count of errors can be read in between.
+		if snap.RequestsTotal >= n && snap.ErrorsTotal >= errs {
 			return snap.ErrorsTotal
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("request %d was not recorded within 5 s (requests=%d)", n, snap.RequestsTotal)
+			t.Fatalf("request %d was not recorded within 5 s (requests=%d, 5xx=%d, want %d and %d)", n, snap.RequestsTotal, snap.ErrorsTotal, n, errs)
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -184,9 +186,10 @@ func TestDetachedFailureIsAnswered(t *testing.T) {
 								// OnError would replace.
 								var want answer
 								if !onError || control == "panic" {
+									errsBefore := srv.Collector().Snapshot().ErrorsTotal
 									want = fetch(t, proto, method, "http://"+addr+"/"+mode+"/"+control+"/plain")
 									recorded++
-									waitRecorded(t, srv, recorded)
+									waitRecorded(t, srv, recorded, errsBefore+uint64(failStatus[control]/500))
 								}
 								for _, shape := range detachShapes {
 									path := "/" + mode + "/" + kind + "/" + shape
@@ -197,7 +200,7 @@ func TestDetachedFailureIsAnswered(t *testing.T) {
 										before := srv.Collector().Snapshot().ErrorsTotal
 										a := fetch(t, proto, method, "http://"+addr+path)
 										recorded++
-										after := waitRecorded(t, srv, recorded)
+										after := waitRecorded(t, srv, recorded, before+uint64(failStatus[kind]/500))
 										checkFailed(t, a, method, kind)
 										if want.resp != nil {
 											sameAnswer(t, a, want)

@@ -130,7 +130,7 @@ func gone(t *testing.T, cl cell, proto, kind string, detach bool) []string {
 		_ = conn.Close()
 	}
 	close(left)
-	waitRecorded(t, srv, 1)
+	waitRecorded(t, srv, 1, 0)
 	// The std engine ends the response after the request is recorded.
 	time.Sleep(200 * time.Millisecond)
 	return logs.loud()
