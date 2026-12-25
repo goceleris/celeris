@@ -342,7 +342,7 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// session inline), and a detach on a stream with no hook (for example
 			// HTTP/2), whose handler goes on serving the stream inline on the loop
 			// thread after Detach: a blocking run, timed as a plain one.
-		case !hook && rt.isStreamRoute(c.method, fullPath):
+		case !hook && dur > adaptivePromoteThreshold && rt.isStreamRoute(c.method, fullPath):
 			// An HTTP/2 stream of an sse.New route runs on the h2 worker pool
 			// for as long as the stream lasts (celeris#1505). Its length says
 			// nothing about the route's HTTP/1 requests, which a promotion

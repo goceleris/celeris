@@ -319,10 +319,11 @@ func (r *Route) Async() *Route {
 // libraries do. A route runs inline when it is marked Sync, when it is not
 // marked and [Config.AsyncHandlers] is false, and, with AsyncHandlers, until
 // a timed run of it promotes it (a promotion lasts a few seconds, after which
-// the route is timed inline again). On the epoll and io_uring engines (and
-// [Adaptive], which runs both) an inline handler runs on the event-loop
-// goroutine, and a Goexit cannot be recovered: it ends that loop for good.
-// Every connection the loop owns goes unserved, and the loop's own
+// the route is timed inline again). The HTTP/2 streams of an sse.New route
+// with no mark do not run inline (see [Route.Async]). On the epoll and
+// io_uring engines (and [Adaptive], which runs both) an inline handler runs on
+// the event-loop goroutine, and a Goexit cannot be recovered: it ends that loop
+// for good. Every connection the loop owns goes unserved, and the loop's own
 // SO_REUSEPORT listener stops accepting, so a share of new connections hang.
 // The engine logs an Error ("... ended without returning", with the engine,
 // the loop or worker id, the number of connections it owned and the stack of

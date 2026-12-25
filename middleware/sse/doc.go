@@ -249,7 +249,7 @@
 //     [celeris.ErrWaitOnLoop]. On std and over HTTP/2 the drain does not add a
 //     wait.
 //   - HTTP/2 (h2c) on epoll, io_uring and adaptive: an event written from the
-//     worker pool, the route marked Async, waits for the peer's flow-control
+//     worker pool, where the stream runs, waits for the peer's flow-control
 //     window in the write itself, bounded by WriteTimeout, and the middleware
 //     adds no wait. After a close, the wait also ends when the client grants no
 //     window for 2 s, as described above.
