@@ -52,6 +52,22 @@ func (s *statusSink) Handle(_ context.Context, r slog.Record) error {
 	return nil
 }
 
+// waitLogged waits until both loggers have recorded path. The deadline only
+// ends a failing run.
+func waitLogged(sink, clfSink *statusSink, path string) {
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		sink.mu.Lock()
+		_, a := sink.seen[path]
+		sink.mu.Unlock()
+		clfSink.mu.Lock()
+		_, b := clfSink.clf[path]
+		clfSink.mu.Unlock()
+		if a && b {
+			return
+		}
+	}
+}
+
 // A request whose handler returned an error is logged with the status it is
 // answered with, not with the 200 the Context held when the chain returned.
 func TestRecordedStatusAfterAnError(t *testing.T) {
@@ -135,6 +151,9 @@ func TestRecordedStatusAfterAnError(t *testing.T) {
 					if resp.StatusCode != tc.want {
 						t.Errorf("%s: answered %d, want %d", path, resp.StatusCode, tc.want)
 					}
+					// The record can follow the response: a handler that
+					// writes is answered before the logger has run.
+					waitLogged(sink, clfSink, path)
 					sink.mu.Lock()
 					got := sink.seen[path]
 					sink.mu.Unlock()
