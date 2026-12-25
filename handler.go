@@ -1062,9 +1062,6 @@ type h2Routes routerAdapter
 // cost what they would without stream routes. The processor asks as it is made,
 // once for a connection: the routes are all registered by then (before Start).
 func (a *routerAdapter) H2RouteResolver() stream.AsyncRouteResolver {
-	if len(a.server.router.streamRoutes) == 0 {
-		return a
-	}
 	return (*h2Routes)(a)
 }
 
