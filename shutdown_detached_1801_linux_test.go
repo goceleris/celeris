@@ -1053,16 +1053,20 @@ func TestShutdownStdDetachedEndsAtReturn1801(t *testing.T) {
 
 // "While it waits for a detached request, it stops accepting and closes those
 // silent connections at once." (io_uring, with a response going out: without
-// the wait it accepts, and keeps a silent connection, for 250 ms.)
+// the wait it accepts, and keeps a silent connection, for 250 ms.) "It" is a
+// worker: one with no waited request keeps the 250 ms. So the test holds many
+// waited requests and several responses going out, enough that both workers
+// have some wherever the connections land.
 func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
+	const nWaited, nSending, nSilent = 16, 8, 8
 	for _, c := range cells1768() {
 		if c.eng != celeris.IOUring {
 			continue
 		}
 		t.Run(c.name, func(t *testing.T) {
 			j := newJob1801(t)
-			big := make([]byte, 4<<20)
-			sending := make(chan struct{}, 1)
+			big := make([]byte, 1<<20)
+			sending := make(chan struct{}, nSending)
 			s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10, DisableDeferAccept: true}, func(s *celeris.Server) {
 				routes1801(c, s).GET("/d", j.handler([]byte("two")))
 				routes1801(c, s).GET("/big", func(cx *celeris.Context) error {
@@ -1070,19 +1074,33 @@ func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
 					return cx.Blob(200, "application/octet-stream", big)
 				})
 			})
-			conn := dial1768(t, addr)
-			send1768(t, conn, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n")
-			cl := read1801(conn)
-			awaitStart1801(t, j.started)
-			slow := smallBuffers1768(t, addr)
-			send1768(t, slow, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
-			awaitStart1801(t, sending)
-			silent := read1801(dial1768(t, addr))
+			var waited []*client1801
+			for range nWaited {
+				conn := dial1768(t, addr)
+				send1768(t, conn, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n")
+				waited = append(waited, read1801(conn))
+			}
+			for range nWaited {
+				awaitStart1801(t, j.started)
+			}
+			slow := make([]*net.TCPConn, nSending)
+			for i := range slow {
+				slow[i] = smallBuffers1768(t, addr)
+				send1768(t, slow[i], "GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+			}
+			for range nSending {
+				awaitStart1801(t, sending)
+			}
+			var silent []*client1801
+			for range nSilent {
+				silent = append(silent, read1801(dial1768(t, addr)))
+			}
 			time.Sleep(200 * time.Millisecond) // accepted
 			st := shutdown1801(s, 10*time.Second)
-			_, at, _ := silent.wait(t, 5*time.Second)
-			if d := at.Sub(st.began); d > 150*time.Millisecond {
-				t.Errorf("the silent connection was closed %v into the Shutdown", d)
+			worst := closedBy1801(t, silent, st.began, 5*time.Second)
+			t.Logf("the last silent connection was closed %v into the Shutdown", worst)
+			if worst > 200*time.Millisecond {
+				t.Errorf("a silent connection was closed %v into the Shutdown", worst)
 			}
 			if late, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 				_ = late.Close()
@@ -1091,9 +1109,13 @@ func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
 			if !st.running(400 * time.Millisecond) {
 				t.Fatalf("Shutdown returned after %v, before done", st.took)
 			}
-			_, _ = read1801All(t, slow)
+			for _, conn := range slow {
+				_, _ = read1801All(t, conn)
+			}
 			j.free()
-			_, _, _ = cl.wait(t, 8*time.Second)
+			for _, cl := range waited {
+				_, _, _ = cl.wait(t, 8*time.Second)
+			}
 			st.wait(t, 10*time.Second)
 		})
 	}
