@@ -255,3 +255,38 @@ func TestShutdownWaitTurnCost1801(t *testing.T) {
 		t.Errorf("a look takes %v, more than the 10 ms between two", look)
 	}
 }
+
+// TestShutdownWaitFirstTurnClosesEveryIdleConn1801: the wait's first turn
+// closes every idle conn, as phase 0 of shutdown does, not one pass of them
+// (gateClosesPerPass), and leaves the waited one.
+func TestShutdownWaitFirstTurnClosesEveryIdleConn1801(t *testing.T) {
+	const idle = 3*gateClosesPerPass + 8
+	l := newReapLoop(t)
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	var budget atomic.Pointer[context.Context]
+	budget.Store(&ctx)
+	l.drainBudget = &budget
+	add := func(cs *connState) {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fds[1]) })
+		cs.fd = fds[0]
+		l.conns[cs.fd] = cs
+		l.addLiveConn(cs)
+	}
+	waited := waitedConn1801()
+	add(waited)
+	t.Cleanup(func() { _ = unix.Close(waited.fd) })
+	for range idle {
+		add(&connState{})
+	}
+	if !l.detachedWait() {
+		t.Fatal("not waiting")
+	}
+	if n := len(l.liveConns); n != 1 || l.conns[waited.fd] != waited {
+		t.Errorf("%d conns left after the first turn, want the waited one alone", n)
+	}
+}
