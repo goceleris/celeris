@@ -65,6 +65,10 @@ func TestRecordedStatusAfterAnError(t *testing.T) {
 		{"wrapped404", func(*celeris.Context) error { return fmt.Errorf("w: %w", celeris.NewHTTPError(404, "nope")) }, 404},
 		{"emptybody", func(*celeris.Context) error { return celeris.ErrEmptyBody }, 400},
 		{"panic", func(*celeris.Context) error { panic("boom") }, 500},
+		{"unused-writer", func(c *celeris.Context) error {
+			c.StreamWriter()
+			return celeris.NewHTTPError(401, "no")
+		}, 401},
 		{"ok", func(c *celeris.Context) error { return c.String(201, "made") }, 201},
 		{"written", func(c *celeris.Context) error {
 			if err := c.String(202, "written"); err != nil {
@@ -94,13 +98,31 @@ func TestRecordedStatusAfterAnError(t *testing.T) {
 						return tc.h(c)
 					}).Async()
 				}
+				translate := func(c *celeris.Context) error {
+					err := c.Next()
+					if err != nil {
+						if werr := c.String(403, "translated"); werr != nil {
+							return werr
+						}
+					}
+					return err
+				}
+				s.GET("/translated/error", translate, New(Config{Output: slog.New(slog.DiscardHandler)}),
+					func(*celeris.Context) error { return errors.New("boom") }).Async()
 				return s
 			}, nativetest.Options[*celeris.Server]{})
 			client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-			for _, mode := range []string{"plain", "detached"} {
+			for _, mode := range []string{"plain", "detached", "translated"} {
 				for _, tc := range cases {
+					// One route: the error is answered 403 above the inner logger.
+					if mode == "translated" {
+						if tc.name != "error" {
+							continue
+						}
+						tc.want = 403
+					}
 					// A detached request cannot use the Context's writers.
-					if mode == "detached" && (tc.name == "ok" || tc.name == "written") {
+					if mode == "detached" && (tc.name == "ok" || tc.name == "written" || tc.name == "unused-writer") {
 						continue
 					}
 					path := "/" + mode + "/" + tc.name
