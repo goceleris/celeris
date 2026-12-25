@@ -1428,7 +1428,7 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 	a.streamBroken = false
 	a.streamInterim = status >= 100 && status < 200 && status != 101
 	a.streamOpen = !a.streamNoBody
-	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
+	a.streamDeclared, a.streamWritten = -1, 0 // a length in headers is read in the loop below
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
@@ -1444,8 +1444,17 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
-		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
-			continue
+		if len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+			// Read from the whole list, once, at the first such field (a
+			// second one makes it declaredInvalid): a head with none, the
+			// common one, is walked once. headers may have lost its
+			// Connection fields by now, never a length.
+			if a.streamDeclared == -1 {
+				a.streamDeclared = declaredLength(headers)
+			}
+			if status != 304 {
+				continue
+			}
 		}
 		// Same invariant as WriteResponse: headers reach this path
 		// pre-validated by celeris.Context's Set methods.
@@ -1489,7 +1498,7 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 	a.streamBroken = false
 	a.streamInterim = status >= 100 && status < 200 && status != 101
 	a.streamOpen = !a.streamNoBody
-	a.streamDeclared, a.streamWritten = declaredLength(headers), 0
+	a.streamDeclared, a.streamWritten = -1, 0 // a length in headers is read in the loop below
 	buf := a.respBuf[:0]
 	closing := a.closing(status, headers)
 	if closing && status >= 200 { // an interim head's Connection (101: Upgrade) is the handler's
@@ -1505,8 +1514,17 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		// sender must not send both), and a 1xx or 204 head never does (RFC 9110
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
-		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
-			continue
+		if len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+			// Read from the whole list, once, at the first such field (a
+			// second one makes it declaredInvalid): a head with none, the
+			// common one, is walked once. headers may have lost its
+			// Connection fields by now, never a length.
+			if a.streamDeclared == -1 {
+				a.streamDeclared = declaredLength(headers)
+			}
+			if status != 304 {
+				continue
+			}
 		}
 		// Same invariant as WriteResponse: headers reach this path
 		// pre-validated by celeris.Context's Set methods.
