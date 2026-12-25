@@ -196,3 +196,5 @@ e TestDetachedConnectionNotClosedWhileOwned1768
 f TestDetachedOwnConnectionIsLeftAlone1768
 f TestDetachedDoneAfterTheFDWasReused1768
 f TestDetachedStoppedReaderIsCut1768
+# celeris#1855: a half-closed client gets what it is owed (~100 s under -race).
+e TestHalfCloseSendsWhatIsOwed1855
