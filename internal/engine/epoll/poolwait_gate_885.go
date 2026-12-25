@@ -11,6 +11,7 @@ import (
 	"github.com/goceleris/celeris/internal/drainclock"
 	"github.com/goceleris/celeris/internal/engine"
 	"github.com/goceleris/celeris/internal/mono"
+	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
 // The gate of the wait for HTTP/2 pool handlers (celeris#885 item 49), the
@@ -350,6 +351,14 @@ func (l *Loop) stopDetachedProducers() {
 			continue
 		}
 		if promoted && (cs.h1State == nil || !cs.h1State.Detached.Load()) {
+			mu.Unlock()
+			continue
+		}
+		// A detached request the shutdown waits for writes on, and one that is
+		// over (marked to close once sent) has no more to write and drains as any
+		// closing response does (celeris#1801). Only while a budget is live.
+		if h := cs.h1State; h != nil && !cs.detachClosed && l.budgetLive() &&
+			(h.ShutdownWaits() || h.IdleDeadlineNs.Load() == stream.IdleDeadlineCloseWhenSent) {
 			mu.Unlock()
 			continue
 		}

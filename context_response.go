@@ -2251,6 +2251,13 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // [Context.WSRawWriteFn] returned a function. [Context.SetWSIdleDeadline]
 // closes the last two.
 //
+// On epoll, io_uring and Adaptive, Shutdown waits for a detached HTTP/1.1
+// request until its handler has returned and done has been called, but no
+// longer than its budget. It does not wait for a request that called
+// [Context.SetWSDetachClose] or [Context.WSRawWriteFn], such as an SSE stream
+// or a WebSocket: it ends those at once. A request that never calls done holds
+// Shutdown for the whole budget.
+//
 // On the native engines a client that closes its sending side is taken to have
 // left. Its detached connection can be closed before the response is written.
 //

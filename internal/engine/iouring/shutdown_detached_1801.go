@@ -1,0 +1,123 @@
+//go:build linux
+
+package iouring
+
+import (
+	"github.com/goceleris/celeris/internal/drainclock"
+	"github.com/goceleris/celeris/internal/engine"
+)
+
+// Shutdown waits for a detached HTTP/1.1 request (celeris#1801), the io_uring
+// twin of epoll's shutdown_detached_1801.go: until its handler has returned and
+// done has been called, but no longer than the budget of the Engine.Shutdown
+// call. The wait is part of the send drain (sendDrainDone), behind the abandon
+// check: while a conn is waited for the drain is held, and its end is the
+// budget's alone, not WriteTimeout's (drainEnd). The loop serves on: the writes of the request's
+// goroutine go out, its conn is read (a client that left ends it, and the
+// wait), and no new request is taken.
+//
+// The signal that the request is over is the mark closeDetached leaves
+// (stream.IdleDeadlineCloseWhenSent, celeris#1768); a marked connection is an
+// ordinary closing response. The drain's clock was stamped before the wait, so
+// it is restamped once, when the last waited conn is marked (or gone): without
+// that the drain's end, taken from the old stamp, could be past already and cut
+// the response done has just queued. None of this runs until the loop's context
+// is cancelled, but for one test in gateReadsOn past the gate.
+
+// waitedDetached reports whether cs holds a detached request that a shutdown
+// with a budget waits for (conn.H1State.ShutdownWaits), and is not closing or
+// closed. The state is read under detachMu, with TryLock: a dispatch goroutine
+// holds it across its handler and may rewrite h1State and protocol (an h2c
+// upgrade), and a Lock would park the loop behind it (celeris#593). A held
+// lock counts as waited. Worker thread.
+func waitedDetached(cs *connState) bool {
+	if cs.closing || cs.linger >= lingerActive || cs.writeEnded.Load() || cs.asyncClosed.Load() {
+		return false
+	}
+	mu := cs.detachMu
+	if mu == nil {
+		return false // never detached: no lock, no detach
+	}
+	if !mu.TryLock() {
+		return true
+	}
+	defer mu.Unlock()
+	h := cs.h1State
+	return h != nil && engine.Protocol(cs.protocol.Load()) == engine.HTTP1 && h.ShutdownWaits()
+}
+
+// budgetLive reports whether an Engine.Shutdown has handed over a budget that
+// is not done yet. Without one (a cancelled Listen context) nothing is waited
+// for.
+func (w *Worker) budgetLive() bool {
+	if w.drainBudget == nil {
+		return false
+	}
+	p := w.drainBudget.Load()
+	return p != nil && (*p).Err() == nil
+}
+
+// waitsFor is waitedDetached for a worker that has a live budget. Worker
+// thread.
+func (w *Worker) waitsFor(cs *connState) bool {
+	return w.budgetLive() && waitedDetached(cs)
+}
+
+// detachedWait reports whether the send drain waits on for detached requests,
+// and does the wait's work at its first turn and its end. While it waits the
+// drain is held (sendDrainDone) and its end is the budget's (drainEnd). The
+// first turn closes the listener, reads no more requests (refuseRecv;
+// gateReadsOn reads a waited conn all the same), ends the producers that are not
+// waited for and closes every idle conn, not one pass of them
+// (gateClosesPerPass). Later turns are left to the drain's own gate. The conns
+// are looked at once per h2PoolDrainPoll. When the wait ends with no conn waited
+// for, the drain's clock is restamped, once; when it ends because the budget is
+// done it is not, and the drain's end, past already, stops the worker as
+// before. Worker thread.
+func (w *Worker) detachedWait(now int64) bool {
+	if !w.budgetLive() {
+		w.detachWaiting = false
+		return false
+	}
+	if w.detachWaiting && now < w.detachWaitNext {
+		return true
+	}
+	waited := false
+	for _, fd := range w.liveConns {
+		if cs := w.conns[fd]; cs != nil && waitedDetached(cs) {
+			waited = true
+			break
+		}
+	}
+	if !waited {
+		if w.detachWaiting {
+			w.detachWaiting = false
+			if !w.detachRestamped {
+				w.detachRestamped = true
+				w.shutdownDrainStart = now
+			}
+		}
+		return false
+	}
+	w.detachWaiting = true
+	w.detachWaitNext = now + int64(h2PoolDrainPoll)
+	if w.detachGated {
+		return true
+	}
+	w.detachGated = true
+	// The listener closes first, with the refusal still down: what stopAccepting
+	// accepts (the queue it drains) is read on and answered (celeris#1589).
+	open := w.listenFD >= 0
+	w.stopAccepting(w.runCtx)
+	if open {
+		w.readOnWhatTheDrainTook()
+	}
+	w.refuseRecv = true
+	w.stopDetachedProducers()
+	closed := w.closeIdleH1()
+	for passes := len(w.liveConns)/gateClosesPerPass + 1; passes > 0 && closed >= gateClosesPerPass; passes-- {
+		closed = w.closeIdleH1()
+	}
+	w.producersStopNext = drainclock.Now() + int64(h2PoolDrainPoll)
+	return true
+}

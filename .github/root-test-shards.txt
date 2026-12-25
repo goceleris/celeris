@@ -196,3 +196,14 @@ e TestDetachedConnectionNotClosedWhileOwned1768
 f TestDetachedOwnConnectionIsLeftAlone1768
 f TestDetachedDoneAfterTheFDWasReused1768
 f TestDetachedStoppedReaderIsCut1768
+# celeris#1801's Shutdown-waits-for-detached tests (~105 s of test time under -race in docker with 4 CPUs).
+d TestShutdownWaitsForDetachedRequest1801
+d TestShutdownWaitTakesNoPipelinedRequest1801
+e TestShutdownWaitsForAThousandDetachedRequests1801
+e TestShutdownPeerThatLeftEndsTheWait1801
+e TestShutdownAfterAdaptiveSwitchWaitsForDetached1801
+f TestShutdownTwoWaitedOneAfterTheOtherStaysInBudget1801
+f TestShutdownWaitBesideARequestInProgress1801
+f TestShutdownReturnsAtBudgetWithoutDone1801
+d TestShutdownTellsStreamsAtOnceWhileItWaits1801
+d TestShutdownClosesIdleConnsAtOnceWhileItWaits1801

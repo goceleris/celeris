@@ -68,6 +68,13 @@ const gateClosesPerPass = 64
 // called only when refuseRecv is set and the conn is HTTP/1 or undecided, and
 // it marks the conn close-after when it says yes. Worker thread.
 func (w *Worker) gateReadsOn(cs *connState) bool {
+	// A conn whose detached request the shutdown waits for is read, so that a
+	// client that left ends the wait (celeris#1801). Bytes it sends behind its
+	// request close it, as when serving: ProcessH1 takes no second request on a
+	// detached conn.
+	if w.waitsFor(cs) {
+		return true
+	}
 	if cs.gateRead && !cs.writeEnded.Load() {
 		// The gate's first pass found a request that reached the kernel before
 		// the gate, in its socket queue (holdUnreadAtGate) or as a recv CQE not
@@ -158,7 +165,7 @@ func dispatchHasWork(cs *connState) bool {
 // still seen), and a CQE the kernel posts after the look, which is the race
 // std's own idle close has, between the question and close(2).
 // Worker thread.
-func (w *Worker) closeIdleH1() {
+func (w *Worker) closeIdleH1() int {
 	first := !w.gateSwept
 	w.gateSwept = true
 	if first {
@@ -226,6 +233,7 @@ func (w *Worker) closeIdleH1() {
 		w.closeConn(fd)
 		closed++
 	}
+	return closed
 }
 
 // discardUnreadOfClosingConn reads what the kernel holds in the receive queue of
@@ -477,6 +485,11 @@ func (w *Worker) h1RequestInProgress() bool {
 // arriving cannot bring a response to send, or a request in progress, that keeps
 // the worker serving up to the floor (celeris#1229). Worker thread.
 func (w *Worker) sendDrainDone(now int64) (done, held bool) {
+	// A detached request waited for holds the drain, and its end is then the
+	// budget's (drainEnd, celeris#1801).
+	if w.detachedWait(now) {
+		return false, true
+	}
 	if w.hasPendingSends() || w.h1RequestInProgress() {
 		return false, false
 	}

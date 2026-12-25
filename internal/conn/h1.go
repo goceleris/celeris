@@ -301,6 +301,12 @@ type H1State struct {
 	// therefore does NOT mean the conn is a WebSocket.
 	WSReady atomic.Bool
 
+	// rawTaken: Context.WSRawWriteFn handed a detached request the raw write
+	// function, so the connection is that request's own and a graceful shutdown
+	// does not wait for it (ShutdownWaits, celeris#1801). Atomic: stored on the
+	// handler's goroutine, read on the engine's. In the padding after WSReady.
+	rawTaken atomic.Bool
+
 	// OnError is called by the engine when an error ends the connection (a read
 	// or send error such as EPIPE or ECONNRESET, the peer's EOF, the verdict of
 	// a request, or [ErrWriteRefused]). The verdict of a request is the error of
@@ -713,6 +719,24 @@ func (s *H1State) DispatchBufferedBody(ctx context.Context, handler stream.Handl
 		return nil, s.closeVerdict()
 	}
 	return rest, nil
+}
+
+// ShutdownWaits reports whether a graceful shutdown of a native engine waits
+// for this connection's request (celeris#1801): it has detached, and nothing
+// says the engine may end it at once. That is so for a stream that installed a
+// close function (WSReady: Server-Sent Events, a WebSocket), for an upgraded
+// connection (WSDataDelivery), for one whose raw write function was taken
+// (rawTaken), and for a response that is over, done called and the handler
+// returned, which the connection's idle deadline marks
+// (stream.IdleDeadlineCloseWhenSent): that one is an ordinary closing response.
+// What makes the connection closing, closed or hijacked is the engine's to ask.
+//
+// Every field read is atomic but WSDataDelivery, which the upgrade writes
+// before Detach: the Detached load orders that read. A conn whose dispatch
+// goroutine owns its parse state must hold the engine's detachMu to reach s.
+func (s *H1State) ShutdownWaits() bool {
+	return s.Detached.Load() && !s.WSReady.Load() && s.WSDataDelivery == nil &&
+		!s.rawTaken.Load() && s.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent
 }
 
 // NewH1State creates a new H1 connection state with zero-copy header parsing.
@@ -1730,6 +1754,9 @@ func populateCachedStream(state *H1State, req *h1.Request, body []byte) *stream.
 			state.WSDataDelivery = delivery
 		}
 		s.OnWSRawWrite = func() func([]byte) {
+			if state.RawWriteFn != nil {
+				state.rawTaken.Store(true)
+			}
 			return state.RawWriteFn
 		}
 		s.OnWSDetachClose = func(closeFn func()) {

@@ -1091,6 +1091,19 @@ type Worker struct {
 	// gate, at the end of the struct, so that no other field moves. Loop-thread only.
 	handOver deferlinger.HandOver
 	gate     *engine.CloseGate
+
+	// The wait for detached requests (detachedWait, celeris#1801):
+	// detachWaiting while it holds the send drain, detachGated once its first
+	// turn has been done, detachRestamped once shutdownDrainStart has been
+	// restamped, and detachWaitNext (drainclock.Now) before which the conns are
+	// not looked at again. Worker thread. Declared last, cold, so that no other
+	// field moves.
+	detachWaiting   bool
+	detachGated     bool
+	detachRestamped bool
+	detachWaitNext  int64
+	// detachStopNext paces stopDetachedProducers while detachWaiting.
+	detachStopNext int64
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -8943,7 +8956,9 @@ func (w *Worker) drainEnd(start, floor int64) (end int64, bounded bool) {
 	}
 	d, hasDeadline := (*p).Deadline()
 	ext := drainclock.At(d)
-	if wt := int64(w.cfg.WriteTimeout); wt > 0 && (!hasDeadline || start+wt < ext) {
+	// Not while a detached request is waited for: that wait is bounded by the
+	// budget alone (celeris#1801).
+	if wt := int64(w.cfg.WriteTimeout); wt > 0 && !w.detachWaiting && (!hasDeadline || start+wt < ext) {
 		ext, hasDeadline = start+wt, true
 	}
 	if !hasDeadline {
@@ -9099,6 +9114,16 @@ func endDetachedWrites(cs *connState) {
 // drainDetachQueue pass that skips a detachClosed conn also counts it) is left
 // for that pass and tried again on the next. Worker thread.
 func (w *Worker) stopDetachedProducers() {
+	// While detached requests are waited for, the drain asks on every pass of a
+	// loop that serves their writes: the walk over every conn is paced
+	// (celeris#1801).
+	if w.detachWaiting {
+		now := drainclock.Now()
+		if now < w.detachStopNext {
+			return
+		}
+		w.detachStopNext = now + int64(h2PoolDrainPoll)
+	}
 	for _, fd := range w.liveConns {
 		cs := w.conns[fd]
 		if cs == nil || cs.detachMu == nil {
@@ -9115,6 +9140,15 @@ func (w *Worker) stopDetachedProducers() {
 			continue
 		}
 		if promoted && (cs.h1State == nil || !cs.h1State.Detached.Load()) {
+			cs.detachMu.Unlock()
+			continue
+		}
+		// A detached request the shutdown waits for writes on, and one that is
+		// over (marked to close once sent) has no more to write: it drains and
+		// lingers as any closing response does, which writeEnded would stop
+		// (celeris#1801). Only while a budget is live.
+		if h := cs.h1State; h != nil && !cs.detachClosed && w.budgetLive() &&
+			(h.ShutdownWaits() || h.IdleDeadlineNs.Load() == stream.IdleDeadlineCloseWhenSent) {
 			cs.detachMu.Unlock()
 			continue
 		}

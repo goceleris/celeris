@@ -451,6 +451,13 @@ type Loop struct {
 	// gate, at the end of the struct, so that no other field moves. Loop-thread-only.
 	handOver deferlinger.HandOver
 	gate     *engine.CloseGate
+
+	// detachWaiting is set while shutdown waits for detached requests
+	// (detachedWait, celeris#1801), and detachWaitNext is the time
+	// (drainclock.Now) before which the loop does not look again. Loop thread.
+	// Declared last, cold, so that no other field moves.
+	detachWaiting  bool
+	detachWaitNext int64
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -719,14 +726,14 @@ func (l *Loop) runLoop(ctx context.Context) {
 			if sb := l.shutdownBegun; sb != nil && !sb.Load() {
 				sb.Store(true)
 			}
-			if l.poolWaitSettled() {
+			// Waiting for HTTP/2 pool handlers (h2DrainStart is set): from
+			// poolWaitGrace into the wait, serve no more HTTP/1 and let no
+			// detached stream write (celeris#885 item 49). Then for the
+			// detached requests (celeris#1801).
+			if l.shutdownDue() {
 				l.shutdown()
 				return
 			}
-			// Waiting for HTTP/2 pool handlers (h2DrainStart is set): from
-			// poolWaitGrace into the wait, serve no more HTTP/1 and let no
-			// detached stream write (celeris#885 item 49).
-			l.poolWaitGate()
 		}
 
 		// Cache the atomic load: ACTIVE→LINGERING→DRAINING and
@@ -1998,7 +2005,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 	}
 	// Past the pool wait's gate an HTTP/1 conn is read no more (celeris#885
 	// item 49): one load and branch per read event.
-	if l.refuseRecv && refusesRecv(cs) {
+	if l.refuseRecv && l.gateRefuses(cs) {
 		return
 	}
 

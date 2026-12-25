@@ -669,11 +669,12 @@ func (s *Server) cancelListen() {
 // drain, for that drain (it keeps accepting, and serving the requests of its
 // keep-alive connections, for at most those 250 ms, celeris#595, celeris#806);
 // past them it reads no more request from an HTTP/1.1 connection, ends the
-// writes of its detached streams (Server-Sent Events, WebSocket: epoll ends
-// them at the cancel) and only finishes the responses it has queued. An HTTP/2
-// stream on an async route (marked Async, or promoted to async under
-// [Config.AsyncHandlers]) runs on the shared HTTP/2 worker pool: epoll,
-// io_uring and adaptive send each HTTP/2 connection GOAWAY, refuse
+// writes of its detached streams (those with a close function, see
+// [Context.Detach]) and only finishes the responses it has queued.
+// Server-Sent Events and WebSocket are such streams, and epoll ends them at the
+// cancel. An HTTP/2 stream on an async route (marked Async, or promoted to
+// async under [Config.AsyncHandlers]) runs on the shared HTTP/2 worker pool:
+// epoll, io_uring and adaptive send each HTTP/2 connection GOAWAY, refuse
 // (REFUSED_STREAM) a stream its client opens after it, and serve the connection
 // until those handlers have returned and their responses have gone out,
 // response DATA waiting for the client's WINDOW_UPDATE included, while ctx is
@@ -734,9 +735,10 @@ func (s *Server) cancelListen() {
 // that can still reset it, as it can net/http's). Not changed: a response whose
 // head went out before Shutdown began (a stream under way keeps the head it
 // sent; its connection is closed by the shutdown, at once or when the gate looks
-// at it, 250 ms into a wait), a
-// detached stream (Server-Sent Events, a WebSocket), which the engines end
-// themselves, and a hijacked connection, which is the application's. HTTP/2
+// at it, 250 ms into a wait), the
+// detached streams (those with a close function, see [Context.Detach]), such as
+// Server-Sent Events and a WebSocket, which the engines end themselves, and a
+// hijacked connection, which is the application's. HTTP/2
 // connections get GOAWAY instead.
 //
 // What a connection gets depends on what it has sent when Shutdown begins
