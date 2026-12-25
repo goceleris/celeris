@@ -803,6 +803,14 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 		return
 	}
 	if a.errorHandler != nil {
+		// Every middleware has returned, so a BufferResponse level still
+		// open (a FlushResponse with nothing to send does not end it) has
+		// no one left to flush it: it would capture the handler's answer
+		// and the client would get the default one instead.
+		// What was buffered stays: the handler may send or read it.
+		if !c.detached {
+			c.bufferDepth = 0
+		}
 		a.errorHandler(c, err)
 		if c.written {
 			return

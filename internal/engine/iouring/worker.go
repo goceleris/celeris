@@ -631,7 +631,8 @@ type Worker struct {
 	// deferCapable records whether listenFD was created with
 	// TCP_DEFER_ACCEPT, which is whether a pause has anything to clear and
 	// linger for. A listener created without it (DisableDeferAccept) closes
-	// at once. Loop-thread only.
+	// at once, but for the wait of a hand-over (celeris#1794).
+	// Loop-thread only.
 	deferCapable bool
 	// exited (declared here, after deferCapable, to sit in the padding that
 	// follows it and leave the layout of the fields below unchanged) is set by
@@ -1082,10 +1083,14 @@ type Worker struct {
 	// hasListener is true while the worker holds an open listener (set when it
 	// listens, cleared where it closes it): Engine.ListenerCount scans it, from
 	// any goroutine. gate is the engine's CloseGate, asked at the end of a pause's
-	// linger (holdListenerOpen). Both declared last, cold, so that no other field
-	// moves.
+	// linger (holdListenerOpen). Declared last with handOver, cold, so that no
+	// other field moves.
 	hasListener atomic.Bool
-	gate        *engine.CloseGate
+	// handOver is what this worker knows about the hand-over waits of the pause
+	// in progress (celeris#1794, deferlinger.HandOver). In the padding before
+	// gate, at the end of the struct, so that no other field moves. Loop-thread only.
+	handOver deferlinger.HandOver
+	gate     *engine.CloseGate
 }
 
 // recvArmStats are the recv-arming witnesses behind celeris#484 / #560,
@@ -3087,8 +3092,11 @@ func (w *Worker) onAcceptedFD(ctx context.Context, newFD int, now int64, isFixed
 //     that arrives after the clear enters the accept queue at once. A
 //     listener created without the option, or a zero linger, closes at
 //     once instead: nothing on it can be deferred.
+//     In a hand-over (BeginHandOver, celeris#1794) it does not close at once:
+//     it steers new connections away and waits deferlinger.HandOverGrace.
 //   - LINGERING, before the deadline: nothing. adaptiveTimeout caps the
-//     ring wait at the deadline.
+//     ring wait at the deadline. A hand-over's wait ends at once when the pause
+//     is no longer a hand-over (a PauseAccept).
 //   - LINGERING → CLOSED at the deadline: closeListenerAfterDrain.
 //   - LINGERING → ACTIVE (a resume arrived first): the option goes back on
 //     the same descriptor, which is never closed and whose accept was never
@@ -3107,18 +3115,32 @@ func (w *Worker) stepAcceptPause(ctx context.Context, paused bool) {
 		// the group's model, the same step as the option goes back.
 		capweight.Resume(w.listenFD)
 		w.lingerUntil = 0
+		w.handOver = 0
 	case w.lingerUntil == 0:
 		if !w.pause.Observed() {
 			return // test hook only: model a worker that sees the pause late
 		}
-		if w.lingerUntil = deferlinger.Enter(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id); w.lingerUntil == 0 {
-			w.closeListenerAfterDrain(ctx)
-		} else {
-			// The listener lingers: new connections go to the members that stay
-			// (internal/capweight), until it closes or a resume ends the pause.
-			capweight.Pause(w.listenFD)
+		handOver := w.pause.IsHandOver()
+		if handOver && w.gate != nil && w.gate.Hold() {
+			// The incoming engine has no listener yet, so there is nothing to
+			// steer to until it has one (the gate's wait, below).
+			w.handOver = deferlinger.HandOverOwed
 		}
-	case w.lingerUntil.Passed():
+		w.lingerUntil = deferlinger.Enter(w.listenFD, w.deferCapable, w.pause, w.logger, "worker", w.id)
+		if w.lingerUntil == 0 && !handOver {
+			w.closeListenerAfterDrain(ctx)
+			return
+		}
+		// The listener stays for a while: new connections go to the members that
+		// stay (internal/capweight), until it closes or a resume ends the pause.
+		capweight.Pause(w.listenFD)
+		if w.lingerUntil == 0 {
+			// A hand-over with nothing to linger for (celeris#1794): a connection
+			// taken before the draw changed still completes into the queue.
+			w.lingerUntil = deferlinger.After(deferlinger.HandOverGrace())
+			w.handOver |= deferlinger.HandOverWaiting
+		}
+	case w.lingerUntil.Passed(), w.handOver&deferlinger.HandOverWaiting != 0 && !w.pause.IsHandOver():
 		w.closeListenerAfterDrain(ctx)
 	}
 }
@@ -3167,6 +3189,7 @@ func (w *Worker) closeListenerAfterDrain(ctx context.Context) {
 	closeFD(lfd)
 	w.closingFD = 0
 	w.lingerUntil = 0
+	w.handOver = 0
 	deferlinger.NoteClose()
 	w.listenFDClosed.Store(true)
 	w.pause.Notify()

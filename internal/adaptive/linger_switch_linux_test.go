@@ -206,7 +206,10 @@ func TestLingerTransplantConserves(t *testing.T) {
 		churnWG.Wait()
 	})
 	t.Cleanup(stopChurn)
-	for range 4 {
+	// Sixteen, so that some are in flight towards the outgoing listeners when
+	// the switch steers new connections away (celeris#1794): with four, about
+	// one run in fifty had none there, and the premise below was missed.
+	for range 16 {
 		churnWG.Go(func() {
 			for {
 				select {

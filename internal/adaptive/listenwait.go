@@ -28,8 +28,9 @@ import (
 // about 1.5 s) that is harmless, because the outgoing engine keeps the port
 // served for far longer than a loop takes to wake. When it does not linger
 // (resource.Config.DisableDeferAccept, or a zero linger) its listeners close
-// at once, and a dial that arrives between that close and the first
-// re-created listener finds the SO_REUSEPORT group empty and is refused.
+// after a hand-over's wait only (celeris#1794, deferlinger.HandOverGrace), and
+// a dial that arrives between that close and the first re-created listener
+// finds the SO_REUSEPORT group empty and is refused.
 //
 // The sub-engines expose no signal that a loop has listened (the field is
 // loop-thread-only), so performSwitch asks the kernel: it lists the TCP LISTEN

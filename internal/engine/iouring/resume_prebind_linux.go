@@ -195,10 +195,25 @@ var holdRecheck = 250 * time.Millisecond
 // holdRecheck (the ring wait is capped at the linger's deadline). Never once
 // the worker's context is cancelled (a shutdown closes listeners without
 // asking). Worker thread.
+//
+// Once the gate opens, a listener that was held in a hand-over waits
+// deferlinger.HandOverGrace more before it closes (celeris#1794): the incoming
+// engine's join is what steers new connections away from it, so a connection it
+// took just before is still in progress. A pause that is no longer a hand-over
+// waits for nothing.
 func (w *Worker) holdListenerOpen(ctx context.Context) bool {
-	if w.gate == nil || ctx.Err() != nil || w.listenFD < 0 || !w.gate.Hold() {
+	if w.gate == nil || ctx.Err() != nil || w.listenFD < 0 {
 		return false
 	}
+	if !w.gate.Hold() {
+		if w.handOver&deferlinger.HandOverOwed == 0 || !w.pause.IsHandOver() {
+			return false
+		}
+		w.handOver = deferlinger.HandOverWaiting
+		w.lingerUntil = deferlinger.After(deferlinger.HandOverGrace())
+		return true
+	}
+	w.handOver = deferlinger.HandOverOwed
 	w.lingerUntil = deferlinger.After(holdRecheck)
 	if w.gate.Extended() {
 		w.logger.Warn("a paused engine keeps its listeners open: the engine a switch made active has no listener (its workers could not re-create theirs); they close when it has one",

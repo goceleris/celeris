@@ -12,8 +12,8 @@ import (
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
 
-// The lingering close of an HTTP/1 connection that the server ends after a
-// response (celeris#1695), the io_uring twin of epoll's
+// The lingering close of a connection that the server ends after a response
+// (celeris#1695), the io_uring twin of epoll's
 // (internal/engine/epoll/linger_close_1695.go), modelled on net/http's
 // closeWriteAndWait: the whole response sent, then a half-close (SHUT_WR),
 // then what the client still sends is read and discarded until its own FIN or
@@ -21,8 +21,10 @@ import (
 // which destroys what the send queue still holds of the response. Only the
 // server's own close after a response it queued lingers
 // (conn.H1State.EndedByServer); a client's close, a close with no response, a
-// lost response, a truly detached stream (except one marked to close once
-// sent, closeWhenSent, celeris#1768) and HTTP/2 do not.
+// lost response and a truly detached stream (except one marked to close once
+// sent, closeWhenSent, celeris#1768) do not. HTTP/2 conns linger at the
+// shutdown only (celeris#1796, lingerAtShutdown): nothing else marks them
+// lingerOwed.
 //
 // The conn keeps its table slot, the live set, connCount and its
 // Config.MaxConns slot until the real close (endLinger, then finishClose's
@@ -74,21 +76,14 @@ func prepShutdown(sqePtr unsafe.Pointer, fd int, how int, fixed bool) {
 // which has no descriptor of its own), the conn marked closing (so it is read
 // no more as HTTP, takes no hand-off and is skipped by the shutdown's gate),
 // one recv armed. It reports false, and the caller closes as before, when the
-// linger is off, the conn is not a plain HTTP/1 one, or the half-close cannot
-// be placed. Worker thread.
+// linger is off, the conn is neither an HTTP/2 one nor a plain HTTP/1 one, or
+// the half-close cannot be placed. Worker thread.
 func (w *Worker) beginLinger(fd int, cs *connState) bool {
 	if !lingerOn || cs.forceRSTClose || cs.sending || cs.zcNotifPending || len(cs.heldSends) > 0 {
 		return false
 	}
-	if engine.Protocol(cs.protocol.Load()) != engine.HTTP1 || cs.h1State == nil {
+	if !lingerableProtocol(cs) {
 		return false
-	}
-	// A detached conn is its middleware's, unless it is marked to close once
-	// sent (celeris#1768).
-	if cs.h1State.Detached.Load() {
-		if cs.h1State.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent {
-			return false
-		}
 	}
 	if cs.recvPaused || cs.recvCancelPending > 0 || cs.transplantReap > 0 {
 		return false
@@ -117,6 +112,21 @@ func (w *Worker) beginLinger(fd int, cs *connState) bool {
 		_ = w.prepareRecv(cs, cs.buf)
 	}
 	return true
+}
+
+// lingerableProtocol reports whether cs's protocol lets it linger: an HTTP/2
+// conn (celeris#1796), or a plain HTTP/1 one, not truly detached (its
+// middleware owns it) unless it is marked to close once sent (celeris#1768).
+// Close paths only.
+func lingerableProtocol(cs *connState) bool {
+	switch engine.Protocol(cs.protocol.Load()) {
+	case engine.H2C:
+		return true
+	case engine.HTTP1:
+		return cs.h1State != nil && (!cs.h1State.Detached.Load() ||
+			cs.h1State.IdleDeadlineNs.Load() == stream.IdleDeadlineCloseWhenSent)
+	}
+	return false
 }
 
 // lingerRecv is handleRecv for a lingering conn: the provided buffer goes back
@@ -280,8 +290,8 @@ func (w *Worker) closeWhenSent(cs *connState, fd int) {
 
 // lingerAtShutdown is the shutdown's linger stage (celeris#1695), run by the
 // worker's loop once its send drain is done, while the ring still serves:
-// every plain HTTP/1 conn that still holds output in the kernel (a fixed file,
-// which cannot be asked, always) is closed the way a
+// every plain HTTP/1 and every HTTP/2 conn that still holds output in the
+// kernel (a fixed file, which cannot be asked, always) is closed the way a
 // server close is, so it lingers (beginLinger, at its close). The loop goes on
 // serving the lingering conns' recvs, and its sweep their bounds; the stage is
 // over when none is left (true), and the drain's end (drainEnd, what is left of
@@ -305,8 +315,7 @@ func (w *Worker) lingerAtShutdown() (over bool) {
 		if cs.closing || cs.linger == lingerDone || !cs.detected || cs.writeEnded.Load() {
 			continue
 		}
-		if engine.Protocol(cs.protocol.Load()) != engine.HTTP1 || cs.h1State == nil || (cs.h1State.Detached.Load() &&
-			cs.h1State.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent) {
+		if !lingerableProtocol(cs) {
 			continue
 		}
 		if !cs.fixedFile && !socketOwesOutput(fd) {
