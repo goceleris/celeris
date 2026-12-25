@@ -182,13 +182,20 @@ func TestIdempotencyOutcomes(t *testing.T) {
 				if row.upgrade {
 					method = "GET"
 				}
+				// A response can arrive before its request's chain has
+				// returned: the retry is sent only after the first one has.
+				returned := make(chan struct{}, 8)
+				finished := func(c *celeris.Context) error {
+					defer func() { returned <- struct{}{} }()
+					return c.Next()
+				}
 				addr, stop := mw719Start(t, func() *celeris.Server {
 					srv := celeris.New(celeris.Config{Engine: a.engine, AsyncHandlers: a.async})
 					mw := idempotency.New(idempotency.Config{Methods: []string{"GET", "POST"}, MaxBodyBytes: 64})
 					if row.pre {
-						srv.Pre(mw)
+						srv.Pre(finished, mw)
 					} else {
-						srv.Use(mw)
+						srv.Use(finished, mw)
 					}
 					srv.Handle(method, "/x", func(c *celeris.Context) error { runs.Add(1); return row.h(c) })
 					srv.POST("/other", held)
@@ -201,6 +208,11 @@ func TestIdempotencyOutcomes(t *testing.T) {
 					body = "first"
 				}
 				first := outcomeSend(addr, method, "/x", "key-1", body, row.upgrade)
+				select {
+				case <-returned:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the first request's chain never returned")
+				}
 				if first.err != nil || first.status != row.status || first.body != row.body {
 					t.Errorf("first request: %d %q err=%v, want %d %q", first.status, first.body, first.err, row.status, row.body)
 				}

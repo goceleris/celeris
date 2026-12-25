@@ -122,13 +122,21 @@ func TestCacheOutcomes(t *testing.T) {
 			}
 			t.Run(row.name+"/"+a.name, func(t *testing.T) {
 				var runs atomic.Int32
+				// A response can arrive before its request's chain has
+				// returned: the next request is sent only after it has, or it
+				// joins the first one as a waiter (celeris#1851).
+				returned := make(chan struct{}, 2)
+				finished := func(c *celeris.Context) error {
+					defer func() { returned <- struct{}{} }()
+					return c.Next()
+				}
 				addr, stop := mw719Start(t, func() *celeris.Server {
 					srv := celeris.New(celeris.Config{Engine: a.engine, AsyncHandlers: a.async})
 					mw := cache.New(cache.Config{StatusFilter: storeAll, MaxBodyBytes: 64})
 					if row.pre {
-						srv.Pre(mw)
+						srv.Pre(finished, mw)
 					} else {
-						srv.Use(mw)
+						srv.Use(finished, mw)
 					}
 					srv.GET("/x", func(c *celeris.Context) error { runs.Add(1); return row.h(c) })
 					return srv
@@ -136,6 +144,11 @@ func TestCacheOutcomes(t *testing.T) {
 				defer stop()
 				for i := range 2 {
 					got := outcomeGet(addr, row.upgrade)
+					select {
+					case <-returned:
+					case <-time.After(10 * time.Second):
+						t.Fatalf("request %d's chain never returned", i+1)
+					}
 					if got.err != nil || got.status != row.status || got.body != row.body {
 						t.Errorf("request %d: %d %q err=%v, want %d %q", i+1, got.status, got.body, got.err, row.status, row.body)
 					}
