@@ -167,6 +167,18 @@ func awaitStart1801(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+// routes1801 is where a test's routes are registered: a group marked Async in
+// the async cells. With AsyncHandlers alone a route runs inline on the loop
+// until a timed run of it blocks, so a test's first request would not reach the
+// connection's dispatch goroutine.
+func routes1801(c cell1768, s *celeris.Server) *celeris.RouteGroup {
+	g := s.Group("")
+	if c.async {
+		g.Async()
+	}
+	return g
+}
+
 // TestShutdownWaitsForDetachedRequest1801: done 600 ms after Shutdown, the
 // whole response reaches the client, also with a WriteTimeout shorter than the
 // wait (the wait is bounded by the budget alone, and the io_uring drain's clock
@@ -187,7 +199,7 @@ func TestShutdownWaitsForDetachedRequest1801(t *testing.T) {
 					tail[i] = 'y'
 				}
 				s, addr := start1768(t, c, celeris.Config{WriteTimeout: v.wt, SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
-					s.GET("/d", j.handler(tail))
+					routes1801(c, s).GET("/d", j.handler(tail))
 				})
 				conn := smallBuffers1768(t, addr)
 				send1768(t, conn, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -222,7 +234,7 @@ func TestShutdownReturnsAtBudgetWithoutDone1801(t *testing.T) {
 	for _, c := range cells1768() {
 		t.Run(c.name, func(t *testing.T) {
 			j := newJob1801(t)
-			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) { s.GET("/d", j.handler(nil)) })
+			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) { routes1801(c, s).GET("/d", j.handler(nil)) })
 			conn := dial1768(t, addr)
 			send1768(t, conn, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n")
 			cl := read1801(conn)
@@ -258,7 +270,7 @@ func TestShutdownDoesNotWaitForOwnedOrToldStreams1801(t *testing.T) {
 				started := make(chan struct{}, 1)
 				var told atomic.Int64
 				s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-					s.GET("/s", func(cx *celeris.Context) error {
+					routes1801(c, s).GET("/s", func(cx *celeris.Context) error {
 						switch shape {
 						case "close-func":
 							cx.SetWSDetachClose(func() { told.Store(time.Now().UnixNano()) })
@@ -314,8 +326,8 @@ func TestShutdownTellsStreamsAtOnceWhileItWaits1801(t *testing.T) {
 			release := make(chan struct{})
 			t.Cleanup(func() { close(release) })
 			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-				s.GET("/d", j.handler([]byte("two")))
-				s.GET("/sse", func(cx *celeris.Context) error {
+				routes1801(c, s).GET("/d", j.handler([]byte("two")))
+				routes1801(c, s).GET("/sse", func(cx *celeris.Context) error {
 					cx.SetWSDetachClose(func() { told <- time.Now() })
 					done := cx.Detach()
 					go func() {
@@ -362,8 +374,8 @@ func TestShutdownClosesIdleConnsAtOnceWhileItWaits1801(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			j := newJob1801(t)
 			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-				s.GET("/d", j.handler([]byte("two")))
-				s.GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+				routes1801(c, s).GET("/d", j.handler([]byte("two")))
+				routes1801(c, s).GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
 			})
 			idle := idle1801(t, addr, 200)
 			conn := dial1768(t, addr)
@@ -428,7 +440,7 @@ func TestShutdownPeerThatLeftEndsTheWait1801(t *testing.T) {
 				j := newJob1801(t)
 				gone := make(chan struct{}, 4)
 				s, addr := start1768(t, c, celeris.Config{OnDisconnect: func(string) { gone <- struct{}{} }}, func(s *celeris.Server) {
-					s.GET("/d", j.handler(nil))
+					routes1801(c, s).GET("/d", j.handler(nil))
 				})
 				conn := dial1768(t, addr)
 				send1768(t, conn, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -471,8 +483,8 @@ func TestShutdownWaitTakesNoPipelinedRequest1801(t *testing.T) {
 			j := newJob1801(t)
 			var second atomic.Int32
 			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-				s.GET("/d", j.handler([]byte("two")))
-				s.GET("/second", func(cx *celeris.Context) error {
+				routes1801(c, s).GET("/d", j.handler([]byte("two")))
+				routes1801(c, s).GET("/second", func(cx *celeris.Context) error {
 					second.Add(1)
 					return cx.String(200, "second")
 				})
@@ -507,8 +519,8 @@ func TestShutdownWaitBesideARequestInProgress1801(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			j := newJob1801(t)
 			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-				s.GET("/d", j.handler([]byte("two")))
-				s.POST("/up", func(cx *celeris.Context) error { return cx.String(200, "got %d", len(cx.Body())) })
+				routes1801(c, s).GET("/d", j.handler([]byte("two")))
+				routes1801(c, s).POST("/up", func(cx *celeris.Context) error { return cx.String(200, "got %d", len(cx.Body())) })
 			})
 			conn := dial1768(t, addr)
 			send1768(t, conn, "GET /d HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -547,9 +559,9 @@ func TestShutdownTwoWaitedOneAfterTheOtherStaysInBudget1801(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			a, b, stuck := newJob1801(t), newJob1801(t), newJob1801(t)
 			s, addr := start1768(t, c, celeris.Config{WriteTimeout: 30 * time.Second, SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
-				s.GET("/a", a.handler([]byte("two")))
-				s.GET("/b", b.handler([]byte("two")))
-				s.GET("/stuck", stuck.handler(make([]byte, bigBody1768)))
+				routes1801(c, s).GET("/a", a.handler([]byte("two")))
+				routes1801(c, s).GET("/b", b.handler([]byte("two")))
+				routes1801(c, s).GET("/stuck", stuck.handler(make([]byte, bigBody1768)))
 			})
 			var cls []*client1801
 			for _, p := range []struct {
@@ -600,8 +612,8 @@ func TestShutdownWaitsForAThousandDetachedRequests1801(t *testing.T) {
 			t.Run("serve", func(t *testing.T) {
 				j := newJob1801(t)
 				s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-					s.GET("/d", j.handler([]byte("two")))
-					s.GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+					routes1801(c, s).GET("/d", j.handler([]byte("two")))
+					routes1801(c, s).GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
 				})
 				idle := idle1801(t, addr, 200)
 				cls := make([]*client1801, n)
@@ -683,7 +695,7 @@ func TestShutdownWithoutDeadlineDoesNotWait1801(t *testing.T) {
 				ended := make(chan time.Time, 1)
 				silent := newJob1801(t)
 				s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-					s.GET("/push", func(cx *celeris.Context) error {
+					routes1801(c, s).GET("/push", func(cx *celeris.Context) error {
 						done := cx.Detach()
 						sw := cx.StreamWriter()
 						go func() {
@@ -699,8 +711,8 @@ func TestShutdownWithoutDeadlineDoesNotWait1801(t *testing.T) {
 						}()
 						return nil
 					})
-					s.GET("/silent", silent.handler(nil))
-					s.GET("/told", func(cx *celeris.Context) error {
+					routes1801(c, s).GET("/silent", silent.handler(nil))
+					routes1801(c, s).GET("/told", func(cx *celeris.Context) error {
 						cx.SetWSDetachClose(func() { told <- time.Now() })
 						done := cx.Detach()
 						go func() {
@@ -822,7 +834,7 @@ func TestShutdownTellsAndSendsQueued1801(t *testing.T) {
 				t.Cleanup(func() { close(release) })
 				told := make(chan time.Time, 1)
 				s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
-					s.GET("/q", writes1801(queued, release, func() { told <- time.Now() }))
+					routes1801(c, s).GET("/q", writes1801(queued, release, func() { told <- time.Now() }))
 				})
 				conn := smallBuffers1768(t, addr)
 				send1768(t, conn, "GET /q HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -859,7 +871,7 @@ func TestShutdownWaitsForDoneAndSendOnlyWithADeadline1801(t *testing.T) {
 				free := func() { once.Do(func() { close(release) }) }
 				t.Cleanup(free)
 				s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
-					s.GET("/q", writes1801(queued, release, nil))
+					routes1801(c, s).GET("/q", writes1801(queued, release, nil))
 				})
 				conn := smallBuffers1768(t, addr)
 				send1768(t, conn, "GET /q HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -905,7 +917,7 @@ func TestShutdownWriteFailStreamNeedsACloseFunction1801(t *testing.T) {
 				t.Cleanup(func() { stop.Store(true) })
 				started := make(chan struct{}, 1)
 				s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-					s.GET("/push", func(cx *celeris.Context) error {
+					routes1801(c, s).GET("/push", func(cx *celeris.Context) error {
 						if withClose {
 							cx.SetWSDetachClose(func() {})
 						}
@@ -954,8 +966,8 @@ func TestShutdownWithoutDeadlineSendsQueuedThenCloses1801(t *testing.T) {
 			queued, release := make(chan struct{}, 1), make(chan struct{})
 			t.Cleanup(func() { close(release) })
 			s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10}, func(s *celeris.Server) {
-				s.GET("/idle", idle.handler(nil))
-				s.GET("/q", writes1801(queued, release, nil))
+				routes1801(c, s).GET("/idle", idle.handler(nil))
+				routes1801(c, s).GET("/q", writes1801(queued, release, nil))
 			})
 			quiet := dial1768(t, addr)
 			send1768(t, quiet, "GET /idle HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -1052,8 +1064,8 @@ func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
 			big := make([]byte, 4<<20)
 			sending := make(chan struct{}, 1)
 			s, addr := start1768(t, c, celeris.Config{SocketSendBuf: 32 << 10, DisableDeferAccept: true}, func(s *celeris.Server) {
-				s.GET("/d", j.handler([]byte("two")))
-				s.GET("/big", func(cx *celeris.Context) error {
+				routes1801(c, s).GET("/d", j.handler([]byte("two")))
+				routes1801(c, s).GET("/big", func(cx *celeris.Context) error {
 					sending <- struct{}{}
 					return cx.Blob(200, "application/octet-stream", big)
 				})
@@ -1097,12 +1109,12 @@ func TestShutdownRequestInFlightIsNoDetachedWait1801(t *testing.T) {
 			const nSlow, nIdle = 8, 32
 			entered := make(chan struct{}, nSlow)
 			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
-				s.GET("/slow", func(cx *celeris.Context) error {
+				routes1801(c, s).GET("/slow", func(cx *celeris.Context) error {
 					entered <- struct{}{}
 					time.Sleep(800 * time.Millisecond)
 					return cx.String(200, "slow")
 				}).Async()
-				s.GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+				routes1801(c, s).GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
 			})
 			idle := make([]net.Conn, nIdle)
 			brs := make([]*bufio.Reader, nIdle)
@@ -1194,7 +1206,7 @@ func TestShutdownDetachAfterItBeganIsWaited1801(t *testing.T) {
 				free := func() { once.Do(func() { close(detach) }) }
 				t.Cleanup(free)
 				s, addr := start1768(t, c, celeris.Config{WriteTimeout: v.wt}, func(s *celeris.Server) {
-					s.GET("/late", func(cx *celeris.Context) error {
+					routes1801(c, s).GET("/late", func(cx *celeris.Context) error {
 						entered <- struct{}{}
 						<-detach
 						done := cx.Detach()

@@ -24,7 +24,9 @@ func TestShutdownAfterAdaptiveSwitchWaitsForDetached1801(t *testing.T) {
 			release := make(chan struct{})
 			started := make(chan struct{}, 4)
 			addr, s := wdStartNative(t, Adaptive, Config{AsyncHandlers: async}, func(s *Server) {
-				s.GET("/x", func(c *Context) error {
+				// Async() in the async cell: with AsyncHandlers alone the first
+				// request runs inline on the loop.
+				x := s.GET("/x", func(c *Context) error {
 					done := c.Detach()
 					sw := c.StreamWriter()
 					go func() {
@@ -36,6 +38,9 @@ func TestShutdownAfterAdaptiveSwitchWaitsForDetached1801(t *testing.T) {
 					}()
 					return nil
 				})
+				if async {
+					x.Async()
+				}
 			})
 			ae, ok := (*s.engineRef.Load()).(*adaptive.Engine)
 			if !ok {
