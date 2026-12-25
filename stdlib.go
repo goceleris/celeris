@@ -351,6 +351,9 @@ func (rw *toStdlibResponseWriter) WriteResponse(s *stream.Stream, status int, he
 			h.Add(hdr[0], hdr[1])
 		}
 	}
+	if len(headers) > 2 && (len(h["Content-Type"]) > 1 || len(h["Content-Length"]) > 1) {
+		std.SetOneOfEach(h, s, headers)
+	}
 	if len(body) > 0 && h.Get("Content-Length") == "" {
 		h.Set("Content-Length", strconv.Itoa(len(body)))
 	}
@@ -380,6 +383,9 @@ func (rw *toStdlibResponseWriter) writeResponseGuarded(g *toStdlibGuarded, s *st
 		for _, hdr := range headers {
 			h.Add(hdr[0], hdr[1])
 		}
+	}
+	if len(headers) > 2 && (len(h["Content-Type"]) > 1 || len(h["Content-Length"]) > 1) {
+		std.SetOneOfEach(h, s, headers)
 	}
 	if len(body) > 0 && h.Get("Content-Length") == "" {
 		h.Set("Content-Length", strconv.Itoa(len(body)))

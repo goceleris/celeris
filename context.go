@@ -40,6 +40,10 @@ func init() {
 	ctxkit.ReclaimUnusedStreamWriter = func(c any) bool {
 		return c.(*Context).reclaimUnusedStreamWriter()
 	}
+	ctxkit.Answerable = func(c any) bool {
+		ctx, ok := c.(*Context)
+		return ok && ctx.answerable()
+	}
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}

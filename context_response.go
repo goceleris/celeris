@@ -689,10 +689,75 @@ func (c *Context) NoContent(code int) error {
 	c.statusCode = code
 	c.written = true
 	c.bytesWritten = 0
+	// No body goes out, so a length set on the Context is not this
+	// response's (celeris#1811). A HEAD keeps it, as it declares the GET's,
+	// and so do 1xx, 204 and 304.
+	if len(c.respHeaders) > 0 && code >= 200 && code != 204 && code != 304 {
+		c.zeroDeclaredLength()
+	}
 	if c.stream.ResponseWriter != nil {
-		return c.stream.ResponseWriter.WriteResponse(c.stream, code, c.respHeaders, nil)
+		headers := c.respHeaders
+		if len(headers) > 1 {
+			headers = bodylessHeaders(headers, headRequest(c.stream))
+		}
+		return c.stream.ResponseWriter.WriteResponse(c.stream, code, headers, nil)
 	}
 	return nil
+}
+
+// bodylessHeaders returns a list the handler built alone, for a response with
+// no body, as the writers can take it (celeris#1811): one content-type and one
+// content-length at most, and no handler header that the native HTTP/1 writer
+// would send as content-type. That writer takes two fields ending in
+// content-length for a writer's own content-type and content-length, and
+// writes the first value without its name when it is one it knows by heart. It
+// drops Connection fields from a closing response before it looks, so wherever
+// such a value sits, the length goes first. headers is not written to.
+func bodylessHeaders(headers [][2]string, head bool) [][2]string {
+	if stream.NamesTwice(headers) {
+		headers = stream.OneOfEach(headers, head)
+	}
+	length, known := -1, false
+	for i, h := range headers {
+		switch {
+		case h[0] == "content-length":
+			length = i
+		case h[0] != "content-type" && writerKnowsByHeart(h[1]):
+			known = true
+		}
+	}
+	if length <= 0 || !known {
+		return headers
+	}
+	out := make([][2]string, 0, len(headers))
+	out = append(out, headers[length])
+	out = append(out, headers[:length]...)
+	return append(out, headers[length+1:]...)
+}
+
+// writerKnowsByHeart reports whether v is a content type the native HTTP/1
+// writer has a whole field line for (internal/conn, WriteResponse).
+func writerKnowsByHeart(v string) bool {
+	switch v {
+	case "application/json", "text/plain", "text/html; charset=utf-8", "application/xml", "application/octet-stream":
+		return true
+	}
+	return false
+}
+
+// zeroDeclaredLength makes a content-length set on c say 0, unless the request
+// on the wire is a HEAD. The wire, not c.method: a middleware may have changed
+// that one (SetMethod), and the client still asked for a HEAD or did not. The
+// native parsers set Stream.IsHEAD; std and ToHandler keep the :method field.
+func (c *Context) zeroDeclaredLength() {
+	for _, h := range c.respHeaders {
+		if h[0] == "content-length" {
+			if !c.stream.IsHEAD && !slices.Contains(c.stream.Headers, [2]string{":method", "HEAD"}) {
+				c.SetHeader("content-length", "0")
+			}
+			return
+		}
+	}
 }
 
 // SetHeader sets a response header, replacing any existing value for the key:
@@ -1223,6 +1288,7 @@ func (c *Context) serveOpened(f *os.File, filePath, contentType string, onOpen f
 		switch out {
 		case httprange.Unsatisfiable:
 			var crBuf [32]byte
+			c.dropContentFields()
 			c.SetHeader("content-range", string(httprange.AppendUnsatisfied(crBuf[:0], size)))
 			// The empty body of a 416 is not an encoded stream.
 			c.delRespHeader("content-encoding")
@@ -1529,6 +1595,21 @@ func (c *Context) delRespHeader(key string) {
 			return
 		}
 	}
+}
+
+// answerable reports whether a response method of c would still write.
+func (c *Context) answerable() bool { return !c.detached && !c.written }
+
+// dropContentFields removes the content-type and content-length set on c, before
+// celeris writes an error answer of its own in place of the response they
+// described (celeris#1811). Where no answer can follow, the headers are left
+// alone: those of a detached Context belong to its goroutine.
+func (c *Context) dropContentFields() {
+	if !c.answerable() {
+		return
+	}
+	c.delRespHeader("content-type")
+	c.delRespHeader("content-length")
 }
 
 // respHeader returns the value of the response header key (lowercase, as
@@ -3638,7 +3719,7 @@ func (c *Context) answerEmpty(sw *StreamWriter, force bool) (bool, error) {
 	if !pending || ((force || detached) && c.ownsConn()) {
 		return false, nil
 	}
-	done, err := ea.AnswerEmptyOnClose(sw.stream, 200, emptyAnswerHeadersOf(c.headHeaders(), c.method == "HEAD"), force || detached)
+	done, err := ea.AnswerEmptyOnClose(sw.stream, 200, emptyAnswerHeadersOf(c.headHeaders(), headRequest(sw.stream)), force || detached)
 	if done && !force && !detached {
 		c.statusCode = 200
 	}

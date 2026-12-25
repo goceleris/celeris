@@ -468,12 +468,22 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 		buf = append(buf, crlf...)
 	} else {
 		// General path: merged loop checks for content-length while appending.
-		hasContentLength := false
+		// At a second content-length or content-type (the handler set one next
+		// to the writer's) the response is written over from a list with one of
+		// each (celeris#1811). Nothing of it has left buf by then.
+		hasContentLength, hasContentType := false, false
 		for _, h := range headers {
 			if h[0] == "content-length" {
+				if hasContentLength {
+					return a.WriteResponse(nil, status, stream.OneOfEach(headers, a.isHEAD), body)
+				}
 				hasContentLength = true
 			}
 			if h[0] == "content-type" {
+				if hasContentType {
+					return a.WriteResponse(nil, status, stream.OneOfEach(headers, a.isHEAD), body)
+				}
+				hasContentType = true
 				switch h[1] {
 				case "application/json":
 					buf = append(buf, ctJSON...)
@@ -542,8 +552,8 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 
 // appendFileResponseHead builds the H1 response header block for a
 // sendfile body: status line + date, the caller's headers (with cached
-// content-type lines reused), an injected content-length of bodyLen
-// unless the caller already supplied one, the connection-close line when
+// content-type lines reused), a content-length of bodyLen (one among the
+// caller's headers is not sent), the connection-close line when
 // not keep-alive, and the terminating blank CRLF. It mirrors the general
 // (non-fast) path of WriteResponse so a sendfile response is byte-for-byte
 // equivalent to the buffered response that would otherwise be emitted.
@@ -558,42 +568,55 @@ func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, heade
 		buf = appendStatusLine(buf, status)
 		buf = appendCachedDate(buf)
 	}
-	hasContentLength := false
-	for _, h := range headers {
-		if h[0] == "content-length" {
-			hasContentLength = true
-		}
-		if h[0] == "content-type" {
-			switch h[1] {
-			case "application/json":
-				buf = append(buf, ctJSON...)
-				continue
-			case "text/plain":
-				buf = append(buf, ctPlain...)
-				continue
-			case "text/html; charset=utf-8":
-				buf = append(buf, ctHTML...)
-				continue
-			case "application/xml":
-				buf = append(buf, ctXML...)
-				continue
-			case "application/octet-stream":
-				buf = append(buf, ctOctet...)
+	// The body's length is known here, so a content-length among the headers
+	// is not sent. A second content-type starts the header lines again, once,
+	// from a list with one (celeris#1811), as in WriteResponse.
+	start := len(buf)
+	for {
+		hasContentType, twice := false, false
+		for _, h := range headers {
+			if h[0] == "content-length" {
 				continue
 			}
+			if h[0] == "content-type" {
+				if hasContentType {
+					twice = true
+					break
+				}
+				hasContentType = true
+				switch h[1] {
+				case "application/json":
+					buf = append(buf, ctJSON...)
+					continue
+				case "text/plain":
+					buf = append(buf, ctPlain...)
+					continue
+				case "text/html; charset=utf-8":
+					buf = append(buf, ctHTML...)
+					continue
+				case "application/xml":
+					buf = append(buf, ctXML...)
+					continue
+				case "application/octet-stream":
+					buf = append(buf, ctOctet...)
+					continue
+				}
+			}
+			// Headers reach this path pre-validated CRLF-free (same invariant
+			// as WriteResponse — Context.Set* sanitize at set time).
+			buf = append(buf, h[0]...)
+			buf = append(buf, ": "...)
+			buf = append(buf, h[1]...)
+			buf = append(buf, crlf...)
 		}
-		// Headers reach this path pre-validated CRLF-free (same invariant
-		// as WriteResponse — Context.Set* sanitize at set time).
-		buf = append(buf, h[0]...)
-		buf = append(buf, ": "...)
-		buf = append(buf, h[1]...)
-		buf = append(buf, crlf...)
+		if !twice {
+			break
+		}
+		buf, headers = buf[:start], stream.OneOfEach(headers, a.isHEAD)
 	}
-	if !hasContentLength {
-		buf = append(buf, clPrefix...)
-		buf = strconv.AppendInt(buf, bodyLen, 10)
-		buf = append(buf, crlf...)
-	}
+	buf = append(buf, clPrefix...)
+	buf = strconv.AppendInt(buf, bodyLen, 10)
+	buf = append(buf, crlf...)
 	if closing {
 		buf = append(buf, "connection: close\r\n"...)
 	}
@@ -746,6 +769,11 @@ func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, he
 		// Slow path: construct the response-header slice (status pseudo-
 		// header prepended) only when the standard encoder is actually
 		// needed.
+		// A framing field of the handler's beside the writer's goes out once
+		// (celeris#1811). A response without one has two fields here at most.
+		if len(headers) > 2 && stream.NamesTwice(headers) {
+			headers = stream.OneOfEach(headers, s.IsHEAD)
+		}
 		var hdrBuf [16][2]string
 		responseHeaders := hdrBuf[:0:16]
 		if len(headers)+1 > 16 {
@@ -1041,6 +1069,11 @@ func (a *h2ResponseAdapter) WriteResponse(s *stream.Stream, status int, headers 
 	enc := getH2StreamEncoder()
 
 	// Stack-allocated header buffer for common case (≤7 response headers).
+	// A framing field of the handler's beside the writer's goes out once
+	// (celeris#1811). A response without one has two fields here at most.
+	if len(headers) > 2 && stream.NamesTwice(headers) {
+		headers = stream.OneOfEach(headers, s.IsHEAD)
+	}
 	var hdrBuf [16][2]string
 	responseHeaders := hdrBuf[:0:16]
 	if len(headers)+1 > 16 {
