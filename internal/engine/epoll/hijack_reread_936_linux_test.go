@@ -468,6 +468,18 @@ func TestHijackedDescriptorIsNotWrittenAfterReadEnd936(t *testing.T) {
 	}
 	testHookCloseOnReadEnd.Store(&hook)
 	t.Cleanup(func() { testHookCloseOnReadEnd.Store(nil) })
+	// The loop reads on past the hand-off only once /hj's handler runs, so
+	// under detachMu, with /ok's reply still queued. A read end met before the
+	// handler has the lock leaves the close to the dispatch goroutine, and
+	// closeOnReadEnd never runs (celeris#1855).
+	handoff := func(int, *connState) {
+		select {
+		case <-h.entered:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	testHookAsyncHandoff.Store(&handoff)
+	t.Cleanup(func() { testHookAsyncHandoff.Store(nil) })
 
 	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
@@ -476,16 +488,9 @@ func TestHijackedDescriptorIsNotWrittenAfterReadEnd936(t *testing.T) {
 	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	// /ok is answered inline and its reply stays in writeBuf; /hj promotes the
-	// conn. The FIN follows once /hj's handler runs, so under detachMu: a FIN
-	// read before the handler has the lock leaves the close to the dispatch
-	// goroutine, and closeOnReadEnd never runs (celeris#1855).
+	// conn. The FIN follows at once.
 	if _, err := io.WriteString(c, "GET /ok HTTP/1.1\r\nHost: x\r\n\r\nGET /hj HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 		t.Fatal(err)
-	}
-	select {
-	case <-h.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("/hj's handler never started")
 	}
 	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
 		t.Fatal(err)
