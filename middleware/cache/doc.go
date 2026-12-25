@@ -20,8 +20,8 @@
 //
 // A response that was flushed, streamed or taken over is not stored.
 //
-// It buffers the response, so a route behind it cannot stream. Skip such
-// routes.
+// It buffers the response of a request it acts on, so such a request cannot
+// stream. Skip the routes that stream.
 //
 // Install it with Server.Use, or on a group or route: under Server.Pre
 // it cannot see the handler's response, and nothing is stored.

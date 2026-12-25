@@ -11,8 +11,8 @@
 // recomputed, on a 206 too, where a matching If-None-Match answers 304 as it
 // does for a full response.
 //
-// It buffers the response, so a route behind it cannot stream. Skip such
-// routes.
+// It buffers the response of a request it acts on, so such a request cannot
+// stream. Skip the routes that stream.
 //
 // By default the validator is a CRC-32 (IEEE) checksum of the body, emitted
 // as a weak tag (W/"xxxxxxxx"). Configure behavior through [Config]:
