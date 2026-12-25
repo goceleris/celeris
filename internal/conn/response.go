@@ -735,6 +735,41 @@ func (a *h2InlineResponseAdapter) peerMaxFrame() uint32 {
 	return a.maxFrameSize
 }
 
+// oneFraming returns headers with one content-type and one content-length
+// (celeris#1811), for a list of more than two fields. Context.Blob's list
+// begins with its own two, lower case: only the fields after them can name
+// either again. Any other list is looked at whole. Not inlined: a response
+// without a handler header does not reach it.
+//
+//go:noinline
+func oneFraming(headers [][2]string, head bool) [][2]string {
+	if headers[0][0] == "content-type" && headers[1][0] == "content-length" {
+		for _, h := range headers[2:] {
+			if framingName(h[0]) {
+				return stream.OneOfEach(headers, head)
+			}
+		}
+		return headers
+	}
+	if stream.NamesTwice(headers) {
+		return stream.OneOfEach(headers, head)
+	}
+	return headers
+}
+
+// framingName reports whether name is content-type or content-length in any
+// case. The first letter is looked at before EqualFold, which x-request-id,
+// as long as content-type, would otherwise pay for.
+func framingName(name string) bool {
+	switch len(name) {
+	case len("content-type"):
+		return name == "content-type" || name[0]|0x20 == 'c' && strings.EqualFold(name, "content-type")
+	case len("content-length"):
+		return name == "content-length" || name[0]|0x20 == 'c' && strings.EqualFold(name, "content-length")
+	}
+	return false
+}
+
 func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, headers [][2]string, body []byte) error {
 	if len(body) > 0 && s.IsHEAD {
 		body = nil
@@ -771,8 +806,8 @@ func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, he
 		// needed.
 		// A framing field of the handler's beside the writer's goes out once
 		// (celeris#1811). A response without one has two fields here at most.
-		if len(headers) > 2 && stream.NamesTwice(headers) {
-			headers = stream.OneOfEach(headers, s.IsHEAD)
+		if len(headers) > 2 {
+			headers = oneFraming(headers, s.IsHEAD)
 		}
 		var hdrBuf [16][2]string
 		responseHeaders := hdrBuf[:0:16]
@@ -1071,8 +1106,8 @@ func (a *h2ResponseAdapter) WriteResponse(s *stream.Stream, status int, headers 
 	// Stack-allocated header buffer for common case (≤7 response headers).
 	// A framing field of the handler's beside the writer's goes out once
 	// (celeris#1811). A response without one has two fields here at most.
-	if len(headers) > 2 && stream.NamesTwice(headers) {
-		headers = stream.OneOfEach(headers, s.IsHEAD)
+	if len(headers) > 2 {
+		headers = oneFraming(headers, s.IsHEAD)
 	}
 	var hdrBuf [16][2]string
 	responseHeaders := hdrBuf[:0:16]
