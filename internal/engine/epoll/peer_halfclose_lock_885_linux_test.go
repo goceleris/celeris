@@ -312,7 +312,7 @@ func TestOnPeerHalfCloseLeavesAHijackedConnAlone885(t *testing.T) {
 				t.Errorf("celeris885: a hijacked conn was closed from a half-close read before the hijack: closeCount=%d asyncClosed=%v",
 					l.closeCount.Load(), cs.asyncClosed.Load())
 			}
-			if cs.halfCloseOwed {
+			if cs.halfCloseOwed != halfCloseNone {
 				t.Errorf("celeris885: a hijacked conn was owed a half-close")
 			}
 			// The lock was released on the way out.

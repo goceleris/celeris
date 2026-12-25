@@ -373,9 +373,11 @@ type connState struct {
 	// onPeerHalfClose could not act on because the conn's dispatch goroutine
 	// held detachMu across a handler: the event is edge-triggered and will
 	// not come again, so the goroutine's hand-back (drainDetachQueue) runs
-	// onPeerHalfClose once more (celeris#885 items 27 and 36). Reset on
-	// release. (Declared here for the padding before recvPauseDesired.)
-	halfCloseOwed bool
+	// onPeerHalfClose once more (celeris#885 items 27 and 36). It says what
+	// is owed: the event, or a read that returned 0 (readEnd, celeris#1855),
+	// which also waits for a handler still to run. Reset on release.
+	// (Declared here for the padding before recvPauseDesired.)
+	halfCloseOwed halfClose
 	// relinkOwed (guarded by asyncInMu) is set by the dirty pass or the
 	// EPOLLOUT resume when they give the conn up because its dispatch
 	// goroutine holds detachMu across a handler (celeris#669). The goroutine
@@ -684,7 +686,7 @@ func releaseConnState(cs *connState) {
 	cs.closeErr = nil
 	cs.relinkOwed = false
 	cs.relinkPending = false
-	cs.halfCloseOwed = false
+	cs.halfCloseOwed = halfCloseNone
 	cs.gen = 0
 	cs.fd = 0
 	connStatePool.Put(cs)
