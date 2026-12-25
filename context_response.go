@@ -2135,15 +2135,20 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // Context is valid until its handler returns, unless it was detached before
 // that, and then until done is called. Over HTTP/1.1 on epoll, io_uring and
 // Adaptive, a response of a [StreamWriter] that nothing closed is completed
-// once done has been called and the handler has returned without an error. On
-// epoll, io_uring and Adaptive, an HTTP/1.1 request that has sent no final
+// once done has been called and the handler has returned without an error.
+//
+// On epoll, io_uring and Adaptive, an HTTP/1.1 request that has sent no final
 // response once both have happened gets an empty 200 with the response
-// headers set before Detach. That holds without a StreamWriter too, and when
-// the handler returned an error or panicked after Detach. On std and over
-// HTTP/2 the response ends when the handler returns. Finish writing before
-// done, and close a stream that wraps the writer. Only the handler itself may
-// still write after done, through a StreamWriter taken before it, until it
-// returns. After that a Write, Flush or WriteHeader returns [ErrStreamEnded]
+// headers set before Detach. That holds without a StreamWriter too. If the
+// handler returned an error or panicked after Detach, the client gets the
+// error's status, or 500, with the default error body instead. A custom error
+// handler runs for a returned error, but it cannot write the response. On std
+// and over HTTP/2 the response ends when the handler returns. A handler that
+// failed before anything was sent is answered in the same way there. Finish
+// writing before done, and close a stream that wraps the writer. Only the
+// handler itself may still write after done, through a StreamWriter taken
+// before it, until it returns. After that a Write, Flush or WriteHeader
+// returns [ErrStreamEnded]
 // and sends nothing. Do not call done while a Close is running. To keep
 // reading the request only, use [Context.Copy] instead. Any other use of the
 // Context after its handler returned is a mistake: in a race or validation
