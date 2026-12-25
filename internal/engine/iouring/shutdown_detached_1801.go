@@ -142,7 +142,7 @@ func (w *Worker) detachedWait(now int64) bool {
 	early := d == nil && now <= w.shutdownDrainStart+shutdownSendDrainNanos
 	waited := false
 	for _, fd := range w.liveConns {
-		if cs := w.conns[fd]; cs != nil && waitedDetached(cs) && !(early && handlerRunning(cs)) {
+		if cs := w.conns[fd]; cs != nil && waitedDetached(cs) && (!early || !handlerRunning(cs)) {
 			waited = true
 			break
 		}
