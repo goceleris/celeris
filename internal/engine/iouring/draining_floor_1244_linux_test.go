@@ -144,6 +144,34 @@ type foreign1244 struct {
 	calls     int  // passes of its drain seen
 }
 
+// conn1244 is one conn of a rig's worker as the worker's own thread saw it at its
+// first pass of the drain.
+type conn1244 struct {
+	peer    string // "" where the engine records none (a fixed file)
+	pending bool   // a send pending
+}
+
+// connsOf1244 reads w's conns on w's own thread. A conn whose lock is held counts
+// as pending, as in hasPendingSends.
+func connsOf1244(w *Worker) []conn1244 {
+	var out []conn1244
+	for _, fd := range w.liveConns {
+		cs := w.conns[fd]
+		if cs == nil {
+			continue
+		}
+		c := conn1244{peer: cs.remoteAddr, pending: true}
+		if mu := cs.detachMu; mu == nil {
+			c.pending = connSendInFlight(cs)
+		} else if mu.TryLock() {
+			c.pending = connSendInFlight(cs)
+			mu.Unlock()
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // drainRig1244 is a started engine with stalled responses on its workers, a
 // clock that can be held, and a seam that says when every worker is past the
 // first pass of its drain.
@@ -154,6 +182,8 @@ type drainRig1244 struct {
 	clk     *heldClock1244
 	ready   chan struct{} // closed when every worker has made two passes of the drain
 	pending map[*Worker]bool
+	conns   map[*Worker][]conn1244 // of the rig's workers, at the same pass
+	nW      *atomic.Int64          // the hook's
 	foreign map[*Worker]*foreign1244
 	mu      sync.Mutex
 	stall   []net.Conn
@@ -163,7 +193,7 @@ const stalled1244 = 16
 
 func newDrainRig1244(t *testing.T, disableDefer bool) *drainRig1244 {
 	t.Helper()
-	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}, foreign: map[*Worker]*foreign1244{}}
+	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}, conns: map[*Worker][]conn1244{}, foreign: map[*Worker]*foreign1244{}}
 	r.clk = &heldClock1244{epoch: time.Now()}
 	// First registered, so run last: what the seam saw up to the end.
 	t.Cleanup(func() {
@@ -262,6 +292,7 @@ func (r *drainRig1244) hook(own stream.Handler, nW *atomic.Int64) func(*Worker) 
 		passes = map[*Worker]int{}
 		once   sync.Once
 	)
+	r.nW = nW
 	return func(w *Worker) {
 		r.mu.Lock()
 		if w.handler != own {
@@ -272,6 +303,7 @@ func (r *drainRig1244) hook(own stream.Handler, nW *atomic.Int64) func(*Worker) 
 		passes[w]++
 		if passes[w] == 1 {
 			r.pending[w] = w.hasPendingSends()
+			r.conns[w] = connsOf1244(w)
 		}
 		all := int64(len(passes)) >= nW.Load()
 		for _, n := range passes {
@@ -305,6 +337,42 @@ func (r *drainRig1244) sawForeignLocked1244(w *Worker) {
 	f.calls++
 }
 
+// logWorkersLocked1244 logs, for each of the rig's workers, how many of the
+// stalled conns it held and how many of those had a send pending, at its first
+// pass of the drain. r.mu is held by the caller; it is released while the workers
+// that have not made that pass are waited for (10 s at most). Test goroutine.
+func (r *drainRig1244) logWorkersLocked1244() {
+	r.t.Helper()
+	for dl := time.Now().Add(10 * time.Second); int64(len(r.pending)) < r.nW.Load() && time.Now().Before(dl); {
+		r.mu.Unlock()
+		time.Sleep(time.Millisecond)
+		r.mu.Lock()
+	}
+	stalled := map[string]bool{}
+	for _, c := range r.stall {
+		stalled[c.LocalAddr().String()] = true
+	}
+	for w, p := range r.pending {
+		var held, sending, noPeer int
+		for _, c := range r.conns[w] {
+			switch {
+			case c.peer == "":
+				noPeer++
+			case stalled[c.peer]:
+				held++
+				if c.pending {
+					sending++
+				}
+			}
+		}
+		r.t.Logf("the rig's worker %d at its first pass of the drain: %d of the %d stalled conns, a send pending on %d of them; %d conns in all, %d with no recorded peer; a send pending on the worker: %v",
+			w.id, held, len(r.stall), sending, len(r.conns[w]), noPeer, p)
+	}
+	if seen, want := int64(len(r.pending)), r.nW.Load(); seen < want {
+		r.t.Logf("%d of the rig's %d workers never made a first pass of the drain", want-seen, want)
+	}
+}
+
 // logForeignLocked1244 logs the other engines' workers the seam has seen. Test
 // goroutine, r.mu held.
 func (r *drainRig1244) logForeignLocked1244(when string) {
@@ -324,6 +392,7 @@ func (r *drainRig1244) checkPremise() {
 	defer r.mu.Unlock()
 	for w, p := range r.pending {
 		if !p {
+			r.logWorkersLocked1244()
 			r.logForeignLocked1244("the premise failed")
 			r.t.Fatalf("worker %d had no send pending when its drain began: the premise of the cell is not met (p = 2^-%d)", w.id, stalled1244-1)
 		}
@@ -392,7 +461,7 @@ func isTimeout1244(err error) bool {
 // the rig's. The premise is about the rig's workers: it is recorded apart, and
 // does not count towards "every worker is in its drain".
 func TestDrainingFloorRigCountsOnlyItsOwnWorkers1244(t *testing.T) {
-	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}, foreign: map[*Worker]*foreign1244{}}
+	r := &drainRig1244{t: t, ready: make(chan struct{}), pending: map[*Worker]bool{}, conns: map[*Worker][]conn1244{}, foreign: map[*Worker]*foreign1244{}}
 	own := newHoldHandler896(false)
 	var nW atomic.Int64
 	nW.Store(2)
