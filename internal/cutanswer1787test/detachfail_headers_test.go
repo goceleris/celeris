@@ -26,10 +26,14 @@ func checkOwnFraming(t *testing.T, a answer) {
 		t.Fatalf("no whole response: %v", a.err)
 	}
 	h := a.resp.Header
+	// The native engines send no content-length on this answer over HTTP/2:
+	// none or the right one there, exactly one over HTTP/1.1.
+	lengths := h.Values("Content-Length")
+	badLength := len(lengths) > 1 || len(lengths) == 1 && lengths[0] != strconv.Itoa(len(a.body)) ||
+		a.resp.ProtoMajor == 1 && len(lengths) != 1
 	if a.resp.StatusCode != http.StatusInternalServerError || a.body != "Internal Server Error" ||
 		len(h.Values("Content-Type")) != 1 || h.Get("Content-Type") != "text/plain" ||
-		len(h.Values("Content-Length")) != 1 || h.Get("Content-Length") != strconv.Itoa(len(a.body)) ||
-		h.Get("X-Kept") != "1" {
+		badLength || h.Get("X-Kept") != "1" {
 		t.Errorf("status %d, body %q, headers %v", a.resp.StatusCode, a.body, h)
 	}
 }
