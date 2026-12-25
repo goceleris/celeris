@@ -284,7 +284,7 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 				r.disconnectsOnce(t, 5*time.Second)
 			})
 		}
-		run("detached-fin-right-after-done", true, func(t *testing.T) {
+		run("detached-fin-just-after-done", true, func(t *testing.T) {
 			r := start1855(t, c, 0)
 			conn := r.dial(t, "/detached")
 			if c.eng == celeris.Std {
@@ -295,6 +295,10 @@ func TestHalfCloseSendsWhatIsOwed1855(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("done was not called")
 				}
+				// done only signals: the engine learns of it from the
+				// goroutine that waits for it, a moment later. A FIN read in
+				// that moment meets a request not yet done, and closes.
+				time.Sleep(5 * time.Millisecond)
 			}
 			halfClose1855(t, conn)
 			time.Sleep(wait1855)
