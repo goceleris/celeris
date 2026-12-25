@@ -754,6 +754,26 @@ jobs:
             echo "expected exactly $want synack=0 tests to run and PASS with no SKIP line"
             exit 1
           fi
+      # celeris#1786: the peer of an idle detached stream that vanishes without a
+      # FIN is found only by TCP keep-alive. The test drops the connection's
+      # packets in a network namespace of its own, so it needs root: the root step
+      # (job `unit-root`) skips it, allow-listed, and it runs here under sudo, on epoll,
+      # io_uring and adaptive, skipping forbidden.
+      - name: celeris#1786 vanished peer, as root (skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=300s -v -exec sudo -run '^TestVanishedPeerIsClosed$' \
+            ./internal/keepalive1786test/ 2>&1 | tee /tmp/c1786.log
+          passed=$(grep -cE '^--- PASS: TestVanishedPeerIsClosed \(' /tmp/c1786.log || true)
+          cells=$(grep -cE 'RESULT (epoll|io_uring|adaptive): the vanished peer was closed' /tmp/c1786.log || true)
+          skipped=$(grep -cE '^[[:space:]]*--- SKIP' /tmp/c1786.log || true)
+          echo "celeris#1786 vanished peer: top-level PASS $passed (want 1), engine cells $cells (want 3), SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne 1 ] || [ "$cells" -ne 3 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected TestVanishedPeerIsClosed to PASS with all three engine cells and no SKIP line"
+            exit 1
+          fi
       # celeris#731: the session IDs the session middleware keeps past a
       # request (the key the write-behind worker writes under, the Session a
       # detached stream keeps through the Context, a Session returned by
@@ -1606,12 +1626,16 @@ jobs:
           #     ("PREMISE: no raw socket (CAP_NET_RAW)") where the user has no CAP_NET_RAW,
           #     which is this runner's user; the step "capacity weighting, every engine"
           #     below runs it as root, counts it and forbids the skip.
+          #   * TestVanishedPeerIsClosed (internal/keepalive1786test, celeris#1786):
+          #     it makes a network namespace and drops packets in it, so it needs
+          #     root; the step "celeris#1786 vanished peer" of the `unit` job
+          #     runs it under sudo and forbids the skip.
           # The entries are matched by name, not by package: two of them
           # (the TestPauseAccept...SynackRetriesZero pair) exist in internal/engine/iouring
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener|TestVanishedPeerIsClosed'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)

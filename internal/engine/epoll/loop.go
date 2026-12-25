@@ -6642,6 +6642,9 @@ func bindListenSocket(addr string, deferAccept bool) (int, error) {
 	// socket at SYN time, so per-accept ApplyFD can skip its own NODELAY
 	// setsockopt (one fewer syscall per accept on the hot path).
 	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+	// TCP keep-alive, inherited by accepted sockets like TCP_NODELAY
+	// (celeris#1786). Best effort, as the options around it.
+	_ = sockopts.SetListenKeepAlive(fd)
 	// TCP_DEFER_ACCEPT: the kernel holds a connection out of the accept queue
 	// until its first data arrives, saving a wakeup per idle connection. It
 	// also hides that connection from acceptQueuedOnPause, which is why a
