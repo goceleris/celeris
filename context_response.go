@@ -2179,11 +2179,12 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // mode the header does not end the connection (celeris#1699).
 //
 // On the native engines a detached HTTP/1.1 request is the last one on its
-// connection. A response head written after Detach says Connection: close.
-// Once the handler has returned and done has been called, the engine sends the
-// queued bytes and closes the connection. A client that takes none of them for
-// WriteTimeout (5 seconds when it is off, and at least 5 seconds on io_uring)
-// is closed without them.
+// connection. If the client sends more bytes before done, the connection can
+// be closed and the rest of the response lost. A response head written after
+// Detach says Connection: close. Once the handler has returned and done has
+// been called, the engine sends the queued bytes and closes the connection.
+// A client that takes none of them for WriteTimeout (5 seconds when it is
+// off, and at least 5 seconds on io_uring) is closed without them.
 //
 // done neither answers nor closes a connection that was hijacked, one for
 // which [Context.UpgradeWebSocket] returned true, or one for which
