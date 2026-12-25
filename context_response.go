@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/goceleris/celeris/internal/conn"
 	"github.com/goceleris/celeris/internal/ctxkit"
 	"github.com/goceleris/celeris/internal/httprange"
 	"github.com/goceleris/celeris/internal/mono"
@@ -3979,10 +3980,6 @@ func (c *Context) StreamWriter() *StreamWriter {
 	var gen uint64
 	if !c.detached {
 		rw, gen = c.stream.ResponseWriter, c.stream.Gen()
-		// std: guard the writer against a call after the handler returned.
-		if n, ok := rw.(stream.TakeNotifier); ok {
-			n.StreamTaken()
-		}
 	} else {
 		// A detached Context's goroutine may call this after the handler
 		// returned, when on HTTP/2 the stream has ended and the pooled object
@@ -4001,17 +3998,27 @@ func (c *Context) StreamWriter() *StreamWriter {
 		}
 		gen = c.detachGen
 	}
-	s, ok := rw.(stream.Streamer)
-	if !ok {
-		return nil
+	// The native HTTP/1 writer, the common stream, is told apart by its type;
+	// the others are asked for each interface.
+	s, ea, h1 := conn.AsH1Stream(rw)
+	if !h1 {
+		// std: guard the writer against a call after the handler returned.
+		if !c.detached {
+			if n, ok := rw.(stream.TakeNotifier); ok {
+				n.StreamTaken()
+			}
+		}
+		var ok bool
+		if s, ok = rw.(stream.Streamer); !ok {
+			return nil
+		}
+		ea, _ = s.(stream.EmptyAnswerCloser)
 	}
-	if head == nil {
+	if head == nil && ea != nil {
 		// The request's first writer: the native HTTP/1 writer forgets the body
 		// count of the response it served before (celeris#1766). Not for a second
 		// take: a bare chunk staged by the first writer stays counted.
-		if ea, ok := s.(stream.EmptyAnswerCloser); ok {
-			ea.ResponseTaken()
-		}
+		ea.ResponseTaken()
 	}
 	// A response that was written whole before this take (c.String, c.JSON, the
 	// WriteResponse path) is over: the writer is born closed, as one taken after a
@@ -4038,8 +4045,10 @@ func (c *Context) StreamWriter() *StreamWriter {
 		c.written = true
 	}
 	sw := &StreamWriter{streamer: s, stream: c.stream, ctx: c, prev: head}
-	if u, ok := s.(stream.UseStreamer); ok {
-		sw.use, sw.gen = u, gen
+	if !h1 {
+		if u, ok := s.(stream.UseStreamer); ok {
+			sw.use, sw.gen = u, gen
+		}
 	}
 	// Born closed: an earlier writer of this request was closed (a Close that
 	// returned nil), the head or one below it (celeris#1766). Stored before the

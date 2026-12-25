@@ -1398,6 +1398,18 @@ func statusText(code int) string {
 
 // h1 streaming support — h1ResponseAdapter implements stream.Streamer.
 
+// AsH1Stream reports whether rw is the writer of an HTTP/1 request on epoll,
+// io_uring or Adaptive, and returns it as the two interfaces
+// celeris.Context.StreamWriter uses of it: one comparison of the type for that
+// writer, where asking rw for each interface is a lookup apiece. It is neither
+// a stream.TakeNotifier (std's) nor a stream.UseStreamer (HTTP/2's).
+func AsH1Stream(rw stream.ResponseWriter) (stream.Streamer, stream.EmptyAnswerCloser, bool) {
+	if a, ok := rw.(*h1ResponseAdapter); ok {
+		return a, a, true
+	}
+	return nil, nil, false
+}
+
 func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers [][2]string) error {
 	// The first statement is the pre-Detach side's and what differs from it
 	// after Detach; the body below is countedHeader's, unchanged.
