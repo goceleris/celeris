@@ -3231,6 +3231,10 @@ func (sw *StreamWriter) Flush() error {
 
 // Close signals end of the response body and syncs the byte count back to
 // the owning Context so that [Context.BytesWritten] reflects the total.
+//
+// After Detach, Close can return an error that wraps [net.ErrClosed] although
+// the response arrived whole. A client may close the connection as soon as it
+// has read the end of the response.
 func (sw *StreamWriter) Close() error {
 	// Before refused: the release resets this after it has refused the writer.
 	if sw.ctx.endByDone.Load() {

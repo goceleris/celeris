@@ -2,7 +2,9 @@ package compress
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"testing"
@@ -90,7 +92,8 @@ func TestCompressedStreamClosedAfterDone1770(t *testing.T) {
 										body, err = io.ReadAll(zr)
 									}
 									_ = resp.Body.Close()
-									if err != nil || resp.Header.Get("Content-Encoding") != enc || string(body) != want {
+									whole := err == nil && resp.Header.Get("Content-Encoding") == enc && string(body) == want
+									if !whole {
 										bad++
 										last = resp.Header.Get("Content-Encoding") + " " + string(body)
 										if err != nil {
@@ -99,8 +102,13 @@ func TestCompressedStreamClosedAfterDone1770(t *testing.T) {
 									}
 									select {
 									case err := <-closed:
-										if err != nil {
-											t.Fatalf("Close after done = %v", err)
+										// An HTTP/1.1 client here asks to close, and may have
+										// done so once it read the last chunk, before Close
+										// asked the engine: Close then reports the closed
+										// connection for a response that arrived whole.
+										peerGone := proto == "h1" && whole && errors.Is(err, net.ErrClosed)
+										if err != nil && !peerGone {
+											t.Fatalf("Close after done = %v (body whole: %v)", err, whole)
 										}
 									case <-time.After(5 * time.Second):
 										t.Fatal("the handler did not finish")
