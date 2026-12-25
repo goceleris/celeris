@@ -15,17 +15,25 @@ func TestLeaveReadEndToDispatch1855(t *testing.T) {
 		name                  string
 		run, parked, detached bool
 		input                 string
+		held, closing         bool
 		want                  bool
 	}{
 		{name: "no goroutine"},
 		{name: "parked, nothing queued", run: true, parked: true},
 		{name: "parked, input queued", run: true, parked: true, input: "GET", want: true},
-		{name: "running", run: true, want: true},
+		{name: "running, the lock not taken", run: true, want: true},
+		{name: "running under the lock, nothing queued", run: true, held: true},
+		{name: "running under the lock, a request queued behind", run: true, held: true, input: "GET", want: true},
+		{name: "closing", run: true, closing: true},
 		{name: "detached", run: true, detached: true},
 	} {
 		cs := acquireConnState(context.Background(), 3, 4096, true)
 		cs.asyncRun, cs.asyncParked, cs.asyncDetachUnlocked = row.run, row.parked, row.detached
 		cs.asyncInBuf = append(cs.asyncInBuf[:0], row.input...)
+		cs.asyncClosed.Store(row.closing)
+		if row.held {
+			cs.detachMu.Lock()
+		}
 		if got := cs.leaveReadEndToDispatch(); got != row.want || cs.readEnded != row.want {
 			t.Errorf("%s: left = %v, readEnded = %v, want %v", row.name, got, cs.readEnded, row.want)
 		}

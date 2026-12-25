@@ -4357,6 +4357,9 @@ func (w *Worker) switchToH2Local(cs *connState) error {
 func (w *Worker) readEnd(fd int, cs *connState) {
 	// A close already decided goes its own way, as on epoll.
 	if cs.asyncClosed.Load() {
+		if !cs.closeDecided() {
+			w.closeOnRecvEnd(fd, cs, errPeerClosed)
+		}
 		return
 	}
 	if cs.leaveReadEndToDispatch() {
@@ -4371,22 +4374,48 @@ func (w *Worker) readEnd(fd int, cs *connState) {
 }
 
 // leaveReadEndToDispatch is asked when the client has finished sending. With a
-// request the dispatch goroutine has still to serve (input queued for it, or a
-// handler running), the conn is left to it, which closes it once it has served
-// what arrived (readEnded, celeris#1855), and it reports true. False otherwise:
-// no goroutine, one parked with nothing to do, or a handler that has detached.
-// Worker thread.
+// request the dispatch goroutine has still to serve that closeConn would close
+// over, the conn is left to it, which closes it once it has served what arrived
+// (readEnded, celeris#1855), and it reports true: input queued for it, or input
+// taken whose handler does not hold detachMu. False otherwise: a conn already
+// closing, no goroutine, one parked with nothing to do, a handler that has
+// detached, and one that holds detachMu with nothing queued behind it, which
+// closeConn waits for as before. Worker thread.
 func (cs *connState) leaveReadEndToDispatch() bool {
-	if cs.asyncCond.L == nil {
+	if cs.asyncCond.L == nil || cs.asyncClosed.Load() {
 		return false
 	}
 	cs.asyncInMu.Lock()
 	defer cs.asyncInMu.Unlock()
-	if !cs.asyncRun || cs.asyncDetachUnlocked || (cs.asyncParked && len(cs.asyncInBuf) == 0) {
+	if !cs.asyncRun || cs.asyncDetachUnlocked {
 		return false
+	}
+	if len(cs.asyncInBuf) == 0 {
+		if cs.asyncParked {
+			return false
+		}
+		if mu := cs.detachMu; mu != nil {
+			if !mu.TryLock() {
+				return false
+			}
+			mu.Unlock()
+		}
 	}
 	cs.readEnded = true
 	return true
+}
+
+// closeDecided reports, for a conn whose asyncClosed is set, whether its close
+// is already on its way: owed to the dispatch goroutine, or queued by one that
+// has gone. Not so while a goroutine that set the flag itself is still there (an
+// abort that is logging). Worker thread.
+func (cs *connState) closeDecided() bool {
+	if cs.asyncCond.L == nil {
+		return true
+	}
+	cs.asyncInMu.Lock()
+	defer cs.asyncInMu.Unlock()
+	return cs.closeOwed || !cs.asyncRun
 }
 
 // closeOnRecvEnd is handleRecv's peer-FIN and recv-error tail: tell the

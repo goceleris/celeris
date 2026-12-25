@@ -1261,13 +1261,10 @@ func (l *Loop) onPeerHalfClose(fd int) {
 		return
 	}
 	// A request that reached the dispatch goroutine with the FIN may not have
-	// run yet, with detachMu free: the conn is left to the goroutine, as in
-	// readEnd (celeris#1855). One whose handler holds the lock is owed below.
-	if mu := cs.detachMu; mu != nil && mu.TryLock() {
-		mu.Unlock()
-		if cs.leaveReadEndToDispatch() {
-			return
-		}
+	// run yet: the conn is left to the goroutine, as in readEnd (celeris#1855).
+	// One whose handler holds the lock is owed below.
+	if cs.leaveReadEndToDispatch() {
+		return
 	}
 	mu := cs.detachMu
 	if mu != nil && !mu.TryLock() {
@@ -2905,11 +2902,13 @@ func (l *Loop) closingDrainBound() time.Duration {
 //
 //go:noinline
 func (l *Loop) readEnd(fd int, cs *connState) {
-	// A close already decided goes its own way: queued for drainDetachQueue,
-	// which sends what is queued first, or owed to a running handler. Every
-	// later wakeup of the edge-triggered socket (EPOLLOUT too) reports the end
-	// of reading again, and must not close ahead of it.
 	if cs.asyncClosed.Load() {
+		// A close already decided goes its own way. Every later wakeup of the
+		// edge-triggered socket (EPOLLOUT too) reports the end of reading
+		// again, and must not close ahead of the queued drain.
+		if !cs.closeDecided() {
+			l.closeOnReadEnd(fd, cs, errPeerClosed)
+		}
 		return
 	}
 	if cs.leaveReadEndToDispatch() {
@@ -2946,22 +2945,48 @@ func (l *Loop) responseQueued(cs *connState) bool {
 }
 
 // leaveReadEndToDispatch is asked when the client has finished sending. With a
-// request the dispatch goroutine has still to serve (input queued for it, or a
-// handler running), the conn is left to it, which closes it once it has served
-// what arrived (readEnded, celeris#1855), and it reports true. False otherwise:
-// no goroutine, one parked with nothing to do, or a handler that has detached.
-// Loop thread.
+// request the dispatch goroutine has still to serve that closeConn would close
+// over, the conn is left to it, which closes it once it has served what arrived
+// (readEnded, celeris#1855), and it reports true: input queued for it, or input
+// taken whose handler does not hold detachMu. False otherwise: a conn already
+// closing, no goroutine, one parked with nothing to do, a handler that has
+// detached, and one that holds detachMu with nothing queued behind it, which
+// closeConn waits for as before. Loop thread.
 func (cs *connState) leaveReadEndToDispatch() bool {
-	if cs.asyncCond.L == nil {
+	if cs.asyncCond.L == nil || cs.asyncClosed.Load() {
 		return false
 	}
 	cs.asyncInMu.Lock()
 	defer cs.asyncInMu.Unlock()
-	if !cs.asyncRun || cs.asyncDetachUnlocked || (cs.asyncParked && len(cs.asyncInBuf) == 0) {
+	if !cs.asyncRun || cs.asyncDetachUnlocked {
 		return false
+	}
+	if len(cs.asyncInBuf) == 0 {
+		if cs.asyncParked {
+			return false
+		}
+		if mu := cs.detachMu; mu != nil {
+			if !mu.TryLock() {
+				return false
+			}
+			mu.Unlock()
+		}
 	}
 	cs.readEnded = true
 	return true
+}
+
+// closeDecided reports, for a conn whose asyncClosed is set, whether its close
+// is already on its way: owed to the dispatch goroutine, or queued by one that
+// has gone. Not so while a goroutine that set the flag itself is still there (an
+// abort that is logging). Loop thread.
+func (cs *connState) closeDecided() bool {
+	if cs.asyncCond.L == nil {
+		return true
+	}
+	cs.asyncInMu.Lock()
+	defer cs.asyncInMu.Unlock()
+	return cs.closeOwed || !cs.asyncRun
 }
 
 // closeOnReadEnd is drainRead's read-error and EOF branch: flush what is
