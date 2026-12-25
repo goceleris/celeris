@@ -81,8 +81,14 @@ func TestHandlerHeaderKeepsItsName1811(t *testing.T) {
 			if !slices.Contains(lines, name+": "+v) {
 				t.Errorf("%s %s: no %q line, got %q", method, path, name+": "+v, lines)
 			}
-			if n := len(slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return !strings.HasPrefix(l, "content-length:") })); n != 1 && !strings.Contains(lines[0], "304") && !slices.Contains(lines, "transfer-encoding: chunked") {
-				t.Errorf("%s %s: %d content-length lines: %q", method, path, n, lines)
+			// One content-length line, none on a chunked answer; a 304 may
+			// have either count.
+			want := 1
+			if slices.Contains(lines, "transfer-encoding: chunked") {
+				want = 0
+			}
+			if n := len(slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return !strings.HasPrefix(l, "content-length:") })); n != want && !strings.Contains(lines[0], "304") {
+				t.Errorf("%s %s: %d content-length lines, want %d: %q", method, path, n, want, lines)
 			}
 			for _, l := range lines {
 				if strings.HasPrefix(l, "content-type:") {
