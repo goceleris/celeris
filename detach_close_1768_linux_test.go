@@ -171,6 +171,16 @@ type row1768 struct {
 	// saysClose: the final head was written after Detach, or the request asked
 	// for the close. A head written before Detach has no promise.
 	saysClose bool
+	// before: a header is set before Detach and the answer carries it.
+	before bool
+}
+
+// before1768 sets a response header before h runs, so before its Detach.
+func before1768(h celeris.HandlerFunc) celeris.HandlerFunc {
+	return func(c *celeris.Context) error {
+		c.SetHeader("x-before", "1768")
+		return h(c)
+	}
 }
 
 // detached1768 detaches and runs write on a goroutine that owns the request
@@ -221,22 +231,33 @@ func rows1768() []row1768 {
 		{name: "writer-not-closed", h: writing1768(stream1768("hello", false)), body: "hello", saysClose: true},
 		{name: "implicit-head", h: writing1768(func(_ *celeris.Context, sw *celeris.StreamWriter) { _, _ = sw.Write([]byte("hello")) }), body: "hello", saysClose: true},
 		{name: "writer-never-begun", h: writing1768(func(*celeris.Context, *celeris.StreamWriter) {}), saysClose: true},
-		{name: "nothing", h: detached1768(func(*celeris.Context) {}), saysClose: true},
+		{name: "nothing", h: before1768(detached1768(func(*celeris.Context) {})), saysClose: true, before: true},
 		{name: "nothing-done-in-handler", h: func(c *celeris.Context) error { c.Detach()(); return nil }, saysClose: true},
 		{name: "json-refused", h: detached1768(func(c *celeris.Context) {
 			if err := c.JSON(200, 1); !errors.Is(err, celeris.ErrDetached) {
 				panic("JSON after Detach was not refused")
 			}
 		}), saysClose: true},
-		{name: "handler-error", h: func(c *celeris.Context) error {
+		{name: "handler-error", h: before1768(func(c *celeris.Context) error {
 			c.Detach()()
 			return errors.New("after detach 1768")
-		}, saysClose: true},
-		{name: "panic-deferred-done", h: func(c *celeris.Context) error {
+		}), saysClose: true, before: true},
+		{name: "writer-taken-handler-error", h: before1768(func(c *celeris.Context) error {
+			done := c.Detach()
+			if c.StreamWriter() == nil {
+				panic("no StreamWriter after Detach")
+			}
+			go func() {
+				defer done()
+				time.Sleep(20 * time.Millisecond)
+			}()
+			return errors.New("writer taken 1768")
+		}), saysClose: true, before: true},
+		{name: "panic-deferred-done", h: before1768(func(c *celeris.Context) error {
 			done := c.Detach()
 			defer done()
 			panic("panic 1768")
-		}, saysClose: true},
+		}), saysClose: true, before: true},
 		{name: "string-before-detach", h: func(c *celeris.Context) error {
 			if err := c.String(200, "hello"); err != nil {
 				return err
@@ -305,6 +326,9 @@ func TestDetachedRequestClosesAfterDone1768(t *testing.T) {
 					a := parse1768(t, method, raw)
 					if a.final.StatusCode != 200 || a.body != r.body {
 						t.Errorf("status %d body %q, want 200 %q", a.final.StatusCode, a.body, r.body)
+					}
+					if r.before && a.final.Header.Get("X-Before") != "1768" {
+						t.Errorf("the header set before Detach is missing: %q", raw)
 					}
 					if r.saysClose && !a.final.Close {
 						t.Errorf("the head does not say Connection: close: %q", raw)

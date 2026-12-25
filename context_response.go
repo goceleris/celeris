@@ -2136,18 +2136,20 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // that, and then until done is called. Over HTTP/1.1 on epoll, io_uring and
 // Adaptive, a response of a [StreamWriter] that nothing closed is completed
 // once done has been called and the handler has returned without an error. On
-// std and over HTTP/2 the response ends when the handler returns. Finish
-// writing before done, and close a stream that wraps the writer. Only the
-// handler itself may still write after done, through a StreamWriter taken
-// before it, until it returns. After that a Write, Flush or WriteHeader
-// returns [ErrStreamEnded] and sends nothing. Do not call done while a Close
-// is running. On epoll, io_uring and Adaptive, done sends no HTTP/1.1 answer
-// for a request that took no StreamWriter. To keep reading the request only,
-// use [Context.Copy] instead. Any other use of the Context after its handler
-// returned is a mistake: in a race or validation build every method called on
-// it then panics (a detached Context is exempt until done is called and the
-// handler has returned); in other builds the call is not detected and can act
-// on another request.
+// epoll, io_uring and Adaptive, an HTTP/1.1 request that has sent no final
+// response once both have happened gets an empty 200 with the response
+// headers set before Detach. That holds without a StreamWriter too, and when
+// the handler returned an error or panicked after Detach. On std and over
+// HTTP/2 the response ends when the handler returns. Finish writing before
+// done, and close a stream that wraps the writer. Only the handler itself may
+// still write after done, through a StreamWriter taken before it, until it
+// returns. After that a Write, Flush or WriteHeader returns [ErrStreamEnded]
+// and sends nothing. Do not call done while a Close is running. To keep
+// reading the request only, use [Context.Copy] instead. Any other use of the
+// Context after its handler returned is a mistake: in a race or validation
+// build every method called on it then panics (a detached Context is exempt
+// until done is called and the handler has returned); in other builds the
+// call is not detected and can act on another request.
 //
 // A StreamWriter call made after its request has ended (its handler returned
 // without [Context.Detach]) returns an error and sends nothing, on every engine.
@@ -2183,8 +2185,8 @@ func (c *Context) EngineSupportsAsyncDetach() bool {
 // WriteTimeout (5 seconds when it is off, and at least 5 seconds on io_uring)
 // is closed without them.
 //
-// done does not close a connection that was hijacked, one for which
-// [Context.UpgradeWebSocket] returned true, or one for which
+// done neither answers nor closes a connection that was hijacked, one for
+// which [Context.UpgradeWebSocket] returned true, or one for which
 // [Context.WSRawWriteFn] returned a function. [Context.SetWSIdleDeadline]
 // closes the last two.
 //
