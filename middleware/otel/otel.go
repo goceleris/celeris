@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 
 	otelglobal "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -530,6 +531,9 @@ func New(config ...Config) celeris.HandlerFunc {
 
 			duration := time.Since(c.StartTime()).Seconds()
 			status := c.StatusCode()
+			if err != nil {
+				status = ctxkit.RecordedStatus(c, err)
+			}
 
 			if span.IsRecording() {
 				span.SetAttributes(
@@ -567,6 +571,9 @@ func New(config ...Config) celeris.HandlerFunc {
 		err := c.Next()
 
 		status := c.StatusCode()
+		if err != nil {
+			status = ctxkit.RecordedStatus(c, err)
+		}
 
 		if span.IsRecording() {
 			span.SetAttributes(

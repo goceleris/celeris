@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 var attrPool = sync.Pool{New: func() any {
@@ -101,6 +102,9 @@ func New(config ...Config) celeris.HandlerFunc {
 		latency := time.Since(c.StartTime())
 
 		status := c.StatusCode()
+		if err != nil {
+			status = ctxkit.RecordedStatus(c, err)
+		}
 		level := levelFn(status)
 
 		ctx := c.Context()

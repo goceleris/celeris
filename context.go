@@ -30,6 +30,9 @@ func init() {
 	ctxkit.BeforeSend = func(c any, fn *func() error) {
 		c.(*Context).setBeforeSend(fn)
 	}
+	ctxkit.RecordedStatus = func(c any, err error) int {
+		return c.(*Context).recorded(err)
+	}
 	ctxkit.DetachedHeaders = func(c any) *[][2]string {
 		if s := c.(*Context).detachSnap; s != nil {
 			return &s.headers
@@ -202,7 +205,11 @@ type Context struct {
 	multipartForm *multipart.Form
 	maxFormSize   int64
 
-	captureBody    bool
+	captureBody bool
+	// recordedStatus is the status of the error answer a middleware has
+	// recorded before it was sent (ctxkit.RecordedStatus), 0 otherwise. It
+	// sits in the padding after captureBody (celeris#1837).
+	recordedStatus uint16
 	capturedBody   []byte
 	capturedStatus int
 	capturedType   string
@@ -1008,6 +1015,7 @@ func (c *Context) resetExtended() {
 	c.formErr = nil
 	c.formValues = nil
 	c.captureBody = false
+	c.recordedStatus = 0
 	// Retain the capturedBody backing array across pool cycles so the
 	// next Buffer/Capture request's append doesn't start from nil.
 	// Cap retention at 64 KiB so an outlier response doesn't bloat
@@ -1188,4 +1196,21 @@ type detachFailure struct {
 	code int
 	msg  string
 	sent int
+}
+
+// recorded is the status a middleware records for a request: for one whose
+// chain returned err with nothing written or buffered yet, the status the
+// default error handling answers it with (errorAnswer), kept for the request's
+// other records; otherwise the Context's own. A StreamWriter that has been
+// used is read through streamUsed only: on a detached request the writer is its
+// goroutine's.
+func (c *Context) recorded(err error) int {
+	if err != nil && !c.written && !c.buffered && !c.hijacked && !c.upgraded && !c.streamUsed.Load() {
+		code, _ := errorAnswer(err)
+		c.recordedStatus, c.extended = uint16(code), true
+	}
+	if c.recordedStatus != 0 {
+		return int(c.recordedStatus)
+	}
+	return c.statusCode
 }

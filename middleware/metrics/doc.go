@@ -73,6 +73,9 @@
 // size. If metrics runs after compress, it records the compressed network-level
 // size. Be aware of this when interpreting response size dashboards.
 //
+// When a custom error handler sends another status than the error names, the
+// status recorded here is the error's.
+//
 // # Documentation
 //
 // Full guides and examples: https://goceleris.dev/docs/observability

@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/common/expfmt"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // New creates a Prometheus metrics middleware with the given config.
@@ -160,6 +161,9 @@ func New(config ...Config) celeris.HandlerFunc {
 		duration := time.Since(c.StartTime()).Seconds()
 
 		status := c.StatusCode()
+		if err != nil {
+			status = ctxkit.RecordedStatus(c, err)
+		}
 		if _, ignored := ignoreStatus[status]; ignored {
 			return err
 		}
