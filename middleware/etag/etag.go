@@ -4,6 +4,7 @@ import (
 	"hash/crc32"
 
 	"github.com/goceleris/celeris"
+	"github.com/goceleris/celeris/internal/ctxkit"
 )
 
 // compressibleKey is the context key under which etag, and middleware/static,
@@ -76,6 +77,14 @@ func New(config ...Config) celeris.HandlerFunc {
 
 		c.BufferResponse()
 		err := c.Next()
+
+		// A request detached or taken over below, with nothing buffered, is
+		// not this middleware's to flush: FlushResponse would give
+		// ErrResponseWritten, which marks a detached request failed and cuts
+		// its stream.
+		if ctxkit.TakenUnbuffered(c) {
+			return err
+		}
 
 		status := c.ResponseStatus()
 		body := c.ResponseBody()

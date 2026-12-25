@@ -297,6 +297,13 @@ func New(config ...Config) celeris.HandlerFunc {
 			panic(panicVal)
 		}
 
+		// A request detached or taken over below, with nothing buffered, is
+		// not this middleware's to flush: FlushResponse would give
+		// ErrResponseWritten, which marks a detached request failed and cuts
+		// its stream.
+		if ctxkit.TakenUnbuffered(c) {
+			return handlerErr
+		}
 		if ferr := c.FlushResponse(); ferr != nil && handlerErr == nil {
 			handlerErr = ferr
 		}
