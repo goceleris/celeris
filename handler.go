@@ -342,6 +342,11 @@ func (a *routerAdapter) HandleStream(ctx context.Context, s *stream.Stream) erro
 			// session inline), and a detach on a stream with no hook (for example
 			// HTTP/2), whose handler goes on serving the stream inline on the loop
 			// thread after Detach: a blocking run, timed as a plain one.
+		case !hook && rt.isStreamRoute(c.method, fullPath):
+			// An HTTP/2 stream of an sse.New route runs on the h2 worker pool
+			// for as long as the stream lasts (celeris#1505). Its length says
+			// nothing about the route's HTTP/1 requests, which a promotion
+			// would move to a dispatch goroutine, so it is not classified.
 		case dur > adaptiveBlockingThreshold:
 			// Over the blocking bar, so taken as a blocking I/O round-trip:
 			// promote on the first such run rather than waiting for
@@ -1047,6 +1052,25 @@ func (a *routerAdapter) HasAsyncRoutes() bool {
 	return a.server.router.hasAsyncRoutes()
 }
 
+// h2Routes is the routerAdapter as the HTTP/2 processor asks it: the same
+// routes, and a stream route (sse.New, see noteStreamRoute) is async too.
+type h2Routes routerAdapter
+
+// H2RouteResolver implements stream.H2RouteResolverProvider.
+func (a *routerAdapter) H2RouteResolver() stream.AsyncRouteResolver { return (*h2Routes)(a) }
+
+// RouteAsync reports whether an HTTP/2 stream for method+path runs on the h2
+// worker pool. The processor passes the path without its query string.
+func (h *h2Routes) RouteAsync(method, path string) bool {
+	return h.server.router.h2RouteAsync(method, path)
+}
+
+// HasAsyncRoutes reports whether any HTTP/2 stream can.
+func (h *h2Routes) HasAsyncRoutes() bool {
+	rt := h.server.router
+	return rt.hasAsyncRoutes() || len(rt.streamRoutes) > 0
+}
+
 // AsyncRouteCount returns the number of routes registered with .Async() or .UsesDriver().
 // Engines expose this through Metrics().AsyncRoutes for diagnostics.
 func (a *routerAdapter) AsyncRouteCount() int {
@@ -1054,6 +1078,8 @@ func (a *routerAdapter) AsyncRouteCount() int {
 }
 
 var (
-	_ stream.Handler            = (*routerAdapter)(nil)
-	_ stream.AsyncRouteResolver = (*routerAdapter)(nil)
+	_ stream.Handler                 = (*routerAdapter)(nil)
+	_ stream.AsyncRouteResolver      = (*routerAdapter)(nil)
+	_ stream.H2RouteResolverProvider = (*routerAdapter)(nil)
+	_ stream.AsyncRouteResolver      = (*h2Routes)(nil)
 )

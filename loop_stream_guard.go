@@ -53,8 +53,9 @@ func loopStreamWarnEntries(logger *slog.Logger) int {
 // here, before anything of it is written, with a 500 and one Warn for the route
 // that says to mark it Async. It returns nil for everything else: HTTP/1 (the
 // hook exists), the std engine (no loop), and an HTTP/2 stream the processor
-// runs on the worker pool (a route marked Async, or a connection over its
-// outbound budget), where the handler has a goroutine of its own.
+// runs on the worker pool (a route marked Async, a route whose own handler is
+// sse.New's, or a connection over its outbound budget), where the handler has a
+// goroutine of its own.
 //
 // The test reads the stream's response writer, which the processor sets to the
 // inline writer only for an inline handler: nothing is stored on the stream or

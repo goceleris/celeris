@@ -777,7 +777,7 @@ func New(config ...Config) celeris.HandlerFunc {
 		{"x-accel-buffering", "no"},
 	}
 
-	return func(c *celeris.Context) error {
+	serve := func(c *celeris.Context) error {
 		if skip.ShouldSkip(c) {
 			return c.Next()
 		}
@@ -797,8 +797,9 @@ func New(config ...Config) celeris.HandlerFunc {
 		// it is written and before OnConnect runs; the check at the end of this
 		// function (EngineSupportsAsyncDetach) is the same test that runs the
 		// stream inline. A HEAD request is answered at once below and holds
-		// nothing. Nothing changes for HTTP/1, the std engine or a route on the
-		// h2 worker pool (marked Async).
+		// nothing. Nothing changes for HTTP/1, the std engine or a stream on the
+		// h2 worker pool: a route marked Async, or one whose handler is this
+		// function (MarkStreamHandler below).
 		if c.Method() != "HEAD" && !c.EngineSupportsAsyncDetach() {
 			if err := ctxkit.RefuseLoopStream(c, "SSE stream"); err != nil {
 				return err
@@ -1146,4 +1147,9 @@ func New(config ...Config) celeris.HandlerFunc {
 		runStream()
 		return writeErr
 	}
+	// A route whose handler this is runs its HTTP/2 streams on the h2 worker
+	// pool (celeris#1505). The router knows it by this function, so it is
+	// returned as it is.
+	ctxkit.MarkStreamHandler(celeris.HandlerFunc(serve))
+	return serve
 }

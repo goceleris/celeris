@@ -34,7 +34,9 @@ func (g *RouteGroup) handle(method, path string, handlers ...HandlerFunc) *Route
 	chain = append(chain, g.server.middleware...)
 	chain = append(chain, g.middleware...)
 	chain = append(chain, handlers...)
-	return g.server.router.addRouteWithAsync(method, fullPath, chain, g.async)
+	route := g.server.router.addRouteWithAsync(method, fullPath, chain, g.async)
+	g.server.router.noteStreamRoute(method, fullPath, g.async, handlers)
+	return route
 }
 
 // Async sets the dispatch mode for all routes registered on this group
@@ -52,10 +54,10 @@ func (g *RouteGroup) handle(method, path string, handlers ...HandlerFunc) *Route
 // Async only affects routes registered AFTER the call. To make the entire
 // group async, call .Async() immediately after Group(...).
 //
-// On HTTP/2 on the native engines (epoll, io_uring, adaptive) an SSE route
-// needs .Async() and is refused with a 500 without it, and a handler that
-// detaches and keeps writing holds the event loop. On HTTP/1.1 WebSocket and
-// SSE need no mark. See [Route.Async].
+// On HTTP/2 on the native engines (epoll, io_uring, adaptive) a handler of your
+// own that detaches and keeps writing holds the event loop unless its route is
+// async. A route whose handler is sse.New's needs no mark, and on HTTP/1.1
+// WebSocket and SSE need none. See [Route.Async].
 func (g *RouteGroup) Async() *RouteGroup {
 	g.async = asyncOn
 	return g
@@ -66,8 +68,8 @@ func (g *RouteGroup) Async() *RouteGroup {
 // async default. Individual routes can still override via [Route.Async].
 // Chainable.
 //
-// SAFETY: on HTTP/2 on the native engines an SSE route marked Sync is refused,
-// and a handler that detaches and keeps writing holds the event loop. On
+// SAFETY: on HTTP/2 on the native engines an SSE route on a Sync group is
+// refused, and a handler that detaches and keeps writing holds the event loop. On
 // HTTP/1.1 the flag changes nothing for WebSocket and SSE. See [Route.Sync].
 func (g *RouteGroup) Sync() *RouteGroup {
 	g.async = asyncOff
