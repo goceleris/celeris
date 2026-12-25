@@ -25,17 +25,17 @@ func WireStatus(status int) int {
 type Outcome uint8
 
 const (
-	// Unwritten: nothing was written, buffered or taken over.
+	// Unwritten means nothing was written, buffered or taken over.
 	Unwritten Outcome = iota
-	// Held: the response is buffered and not sent; the capture is what goes out.
+	// Held means the response is buffered and not sent; the capture is what goes out.
 	Held
-	// Sent: the handler flushed the buffered response, and what went out
+	// Sent means the handler flushed the buffered response, and what went out
 	// (status, type, headers, body) is still held (KeepSent, SentResponse).
 	Sent
-	// Gone: written past the capture (a StreamWriter, a write after the buffer
+	// Gone means it was written past the capture (a StreamWriter, a write after the buffer
 	// was discarded), or flushed and no longer held in full.
 	Gone
-	// Taken: the connection or the response was taken over (Hijack, Detach, a
+	// Taken means the connection or the response was taken over (Hijack, Detach, a
 	// WebSocket upgrade). No other field of the Context may be read.
 	Taken
 )
