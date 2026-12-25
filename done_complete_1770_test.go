@@ -107,16 +107,19 @@ func TestDoneCompletesABegunResponse1770(t *testing.T) {
 			}
 			time.Sleep(20 * time.Millisecond)
 			deadline := state.IdleDeadlineNs.Load()
-			got, closed := read(), deadline == stream.IdleDeadlineCloseWhenSent
-			if deadline != 0 && !closed {
-				t.Errorf("idle deadline %d, want 0 or the close-when-sent mark: an expired one drops queued bytes after a second", deadline)
+			got, marked := read(), deadline == stream.IdleDeadlineCloseWhenSent
+			// Whole or cut, a finished detached request is closed once what is
+			// queued has been sent (celeris#1768); an expired deadline would
+			// drop queued bytes after a second.
+			if !marked {
+				t.Errorf("idle deadline %d, want the close-when-sent mark", deadline)
 			}
 			outcome := "waiting"
 			switch {
-			case closed:
-				outcome = cut
 			case strings.HasSuffix(got, "0\r\n\r\n") || strings.HasSuffix(got, "close\r\n\r\n"):
 				outcome = whole
+			case marked:
+				outcome = cut
 			}
 			t.Logf("DONERIG %s: %s %q", tc.kind, outcome, got)
 			if outcome != tc.want || !strings.HasSuffix(got, tc.tail) {

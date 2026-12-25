@@ -588,6 +588,7 @@ func (a *routerAdapter) recoverAndRelease(c *Context, s *stream.Stream) {
 		go func() {
 			<-c.detachDone
 			c.completeDetached()
+			c.closeDetached()
 			if a.server.collector != nil {
 				// Read the snapshot captured by Detach's done() callback
 				// to avoid racing late writes from a handler that touched
@@ -794,7 +795,7 @@ func (a *routerAdapter) handleError(c *Context, s *stream.Stream, err error) {
 	if err == nil {
 		return
 	}
-	if c.written && !c.reclaimUnusedStreamWriter() {
+	if c.isWritten() && !c.reclaimUnusedStreamWriter() {
 		// The response is under way and cannot be answered with the error. A
 		// streamed one that ends here would be taken for whole by the HTTP/2
 		// processor, which ends a response its handler did not close
