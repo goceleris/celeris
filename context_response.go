@@ -2826,6 +2826,12 @@ func headRequest(s *stream.Stream) bool {
 // and nothing of it is dropped; otherwise one fresh slice, once per stream.
 // Never retained by the engines (they copy the fields out as they write them).
 func mergeStreamHeaders(ctxHs, caller [][2]string) [][2]string {
+	// A caller list that begins with the Context's own, pair for pair (a handler
+	// that passes c.ResponseHeaders(), with or without headers appended), leaves
+	// nothing to add: each Context header has its identical twin.
+	if len(caller) >= len(ctxHs) && slices.Equal(ctxHs, caller[:len(ctxHs)]) {
+		return caller
+	}
 	add := 0
 	for _, h := range ctxHs {
 		if contextHeaderAdded(h, caller) {
