@@ -1086,3 +1086,73 @@ func TestShutdownWaitingClosesSilentConns1801(t *testing.T) {
 		})
 	}
 }
+
+// TestShutdownRequestInFlightIsNoDetachedWait1801: a handler on a dispatch
+// goroutine holds the connection's detach lock while it runs. Nothing has
+// detached, so Shutdown does what it did: a request on an idle keep-alive
+// connection, sent at once, is still answered.
+func TestShutdownRequestInFlightIsNoDetachedWait1801(t *testing.T) {
+	for _, c := range cells1768() {
+		t.Run(c.name, func(t *testing.T) {
+			const nSlow, nIdle = 8, 32
+			entered := make(chan struct{}, nSlow)
+			s, addr := start1768(t, c, celeris.Config{}, func(s *celeris.Server) {
+				s.GET("/slow", func(cx *celeris.Context) error {
+					entered <- struct{}{}
+					time.Sleep(800 * time.Millisecond)
+					return cx.String(200, "slow")
+				}).Async()
+				s.GET("/p", func(cx *celeris.Context) error { return cx.String(200, "ok") })
+			})
+			idle := make([]net.Conn, nIdle)
+			brs := make([]*bufio.Reader, nIdle)
+			ask := func(i int) bool {
+				if _, err := io.WriteString(idle[i], "GET /p HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+					return false
+				}
+				_ = idle[i].SetReadDeadline(time.Now().Add(3 * time.Second))
+				r, err := http.ReadResponse(brs[i], nil)
+				if err != nil {
+					return false
+				}
+				_, err = io.ReadAll(r.Body)
+				return err == nil && r.StatusCode == 200
+			}
+			for i := range idle {
+				idle[i] = dial1768(t, addr)
+				brs[i] = bufio.NewReader(idle[i])
+				if !ask(i) {
+					t.Fatalf("idle conn %d: no answer before the Shutdown", i)
+				}
+			}
+			var slow []*client1801
+			for range nSlow {
+				conn := dial1768(t, addr)
+				send1768(t, conn, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+				slow = append(slow, read1801(conn))
+			}
+			for range nSlow {
+				awaitStart1801(t, entered)
+			}
+			st := shutdown1801(s, 10*time.Second)
+			time.Sleep(80 * time.Millisecond)
+			served := 0
+			for i := range idle {
+				if ask(i) {
+					served++
+				}
+			}
+			t.Logf("%d of %d idle connections answered 80 ms into the Shutdown", served, nIdle)
+			if served == 0 {
+				t.Error("no request on an idle connection was answered: the reads stopped at once")
+			}
+			for i, cl := range slow {
+				raw, _, _ := cl.wait(t, 8*time.Second)
+				if a := parse1768(t, "GET", raw); a.body != "slow" {
+					t.Errorf("slow %d: %q", i, a.body)
+				}
+			}
+			st.wait(t, 10*time.Second)
+		})
+	}
+}

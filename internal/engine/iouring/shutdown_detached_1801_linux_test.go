@@ -204,6 +204,14 @@ func TestWaitedDetached1801(t *testing.T) {
 	}{
 		{"detached", func(*connState) {}, true},
 		{"lock held", func(cs *connState) { cs.detachMu.Lock() }, true},
+		{"lock held by a handler that has not detached", func(cs *connState) {
+			cs.detachMu.Lock()
+			cs.asyncRun = true
+		}, false},
+		{"lock held after a Detach on the dispatch goroutine", func(cs *connState) {
+			cs.detachMu.Lock()
+			cs.asyncRun, cs.asyncDetachUnlocked = true, true
+		}, true},
 		{"not detached", func(cs *connState) { cs.h1State.Detached.Store(false) }, false},
 		{"no lock", func(cs *connState) { cs.detachMu = nil }, false},
 		{"told", func(cs *connState) { cs.h1State.WSReady.Store(true) }, false},

@@ -32,7 +32,8 @@ import (
 // closed or hijacked. The state is read under detachMu, with TryLock: a
 // dispatch goroutine holds it across its handler and may rewrite h1State and
 // protocol (an h2c upgrade), and a Lock would park the loop behind it
-// (celeris#669). A held lock counts as waited. Loop thread.
+// (celeris#669). A held lock counts as waited, unless the holder is the
+// dispatch goroutine running a handler that has not detached. Loop thread.
 func waitedDetached(cs *connState) bool {
 	if cs.hijacked.Load() || cs.detachClosed || cs.peerClosed || cs.linger >= lingerActive ||
 		cs.asyncClosed.Load() {
@@ -43,7 +44,11 @@ func waitedDetached(cs *connState) bool {
 		return false // never detached: no lock, no detach
 	}
 	if !mu.TryLock() {
-		return true
+		// The dispatch goroutine holds the lock across a handler that has not
+		// detached: a request in progress, which the wait for those covers
+		// (h1InProgress). Counted here, any such request would start this
+		// wait's first turn on a server with nothing detached.
+		return !dispatchBusy(cs, nil)
 	}
 	defer mu.Unlock()
 	h := cs.h1State
