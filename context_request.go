@@ -150,6 +150,8 @@ func (c *Context) Header(key string) string {
 // Param returns the value of a URL parameter by name. The value of a catch-all
 // (*name) is the rest of the path with its leading slash: for /files/*rest,
 // "/a/b" at /files/a/b and "/" at /files/.
+//
+// The value is as the client sent it, percent-encoded. Decode it with [url.PathUnescape].
 func (c *Context) Param(key string) string {
 	if keptContextCheck {
 		c.panicIfKept("Param")
