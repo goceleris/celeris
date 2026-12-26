@@ -480,14 +480,18 @@ rewrite:
 // h1HeaderScan is the one walk a head writer that sends a Content-Length of its
 // own makes over the handler's fields before it writes: scanClose, a Connection
 // field says close (h1HeadersSayClose); scanCapital, a Content-Length is spelt
-// with a capital (celeris#1695 and the writer's one length).
+// with a capital (celeris#1695 and the writer's one length); scanCoding, there
+// is a Transfer-Encoding, which such a head does not send.
 //
-// "connection" has 10 bytes and "content-length" 14, the two lengths that are 14
-// with bit 2 set: one compare looks a field of another length past, and no
-// field is copied. The writer's own "content-length" is looked past here too.
+// scanned has a bit for each length of those three names, so one test looks a
+// field of another length past (a length of 32 or more that shares a bit is
+// told apart by h1ScanField), and no field is copied. The writer's own
+// "content-length" is looked past here too, and so is a name of 17 bytes that
+// does not begin with a t (x-ratelimit-limit), without a call.
 func h1HeaderScan(headers [][2]string) (found uint8) {
 	for i := range headers {
-		if len(headers[i][0])|4 != len("content-length") || headers[i][0] == "content-length" {
+		if scanned>>(uint(len(headers[i][0]))&31)&1 == 0 || headers[i][0] == "content-length" ||
+			len(headers[i][0]) == len("transfer-encoding") && headers[i][0][0]|0x20 != 't' {
 			continue
 		}
 		found |= h1ScanField(headers[i][0], headers[i][1])
@@ -495,9 +499,12 @@ func h1HeaderScan(headers [][2]string) (found uint8) {
 	return found
 }
 
+const scanned uint32 = 1<<len("connection") | 1<<len("content-length") | 1<<len("transfer-encoding")
+
 const (
 	scanClose uint8 = 1 << iota
 	scanCapital
+	scanCoding
 )
 
 // h1ScanField is h1HeaderScan for a field it has to look at.
@@ -511,8 +518,31 @@ func h1ScanField(name, value string) uint8 {
 		}
 	case strings.EqualFold(name, "content-length"):
 		return scanCapital
+	case strings.EqualFold(name, "transfer-encoding"):
+		return scanCoding
 	}
 	return 0
+}
+
+// withoutTransferEncoding returns headers without the Transfer-Encoding fields,
+// in any spelling: a response written whole, or a file, goes out with the
+// writer's Content-Length, and a client cannot read it under a coding the body
+// does not have. Out of line: only such a list comes here.
+//
+//go:noinline
+func withoutTransferEncoding(headers [][2]string) [][2]string {
+	out := make([][2]string, 0, len(headers))
+	for _, h := range headers {
+		if !strings.EqualFold(h[0], "transfer-encoding") {
+			out = append(out, h)
+		}
+	}
+	// As in stream.OneOfEach: a list of two that ends in content-length has its
+	// first field read as the content-type, so another field goes after it.
+	if len(out) == 2 && out[1][0] == "content-length" && !strings.EqualFold(out[0][0], "content-type") {
+		out[0], out[1] = out[1], out[0]
+	}
+	return out
 }
 
 // writerKnowsType reports whether WriteResponse has a whole content-type line
@@ -577,7 +607,7 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	// first is to be looked at: the second is "content-length".
 	var found uint8
 	if len(headers) == 2 && headers[1][0] == "content-length" {
-		if name := headers[0][0]; len(name)|4 == len("content-length") && name != "content-length" {
+		if name := headers[0][0]; scanned&(1<<(uint(len(name))&31)) != 0 && name != "content-length" {
 			found = h1ScanField(name, headers[0][1])
 		}
 	} else {
@@ -590,6 +620,9 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 	closing := a.closing(status, saying)
 	if closing && (status >= 200 || status < 100) { // an interim head's Connection (101: Upgrade) is the handler's
 		headers = withoutConnectionHeaders(headers)
+	}
+	if found&scanCoding != 0 {
+		headers = withoutTransferEncoding(headers)
 	}
 	// A Content-Length spelt with a capital: the list the head is written from
 	// carries one length (oneLength). Not the list of two whose first field is
@@ -791,6 +824,9 @@ func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, heade
 	}
 	if found&scanCapital != 0 {
 		headers = withoutCapitalLengths(headers)
+	}
+	if found&scanCoding != 0 {
+		headers = withoutTransferEncoding(headers)
 	}
 	if status == 200 {
 		buf = appendCachedStatus200Date(buf)
@@ -1820,6 +1856,11 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
+		// The writer frames the body: a Transfer-Encoding of the caller's, in any
+		// spelling, is not sent.
+		if len(h[0]) == len("transfer-encoding") && h[0][0]|0x20 == 't' && strings.EqualFold(h[0], "transfer-encoding") {
+			continue
+		}
 		if isDateName(h[0]) {
 			buf, h[0] = dropDateLine(buf), "date"
 		}
@@ -1883,6 +1924,11 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		// section 8.6); a 304 may keep one. The declared length is still held to
 		// at the handler's return (streamDeclared). celeris#1770.
 		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
+			continue
+		}
+		// The writer frames the body: a Transfer-Encoding of the caller's, in any
+		// spelling, is not sent.
+		if len(h[0]) == len("transfer-encoding") && h[0][0]|0x20 == 't' && strings.EqualFold(h[0], "transfer-encoding") {
 			continue
 		}
 		if isDateName(h[0]) {
@@ -2353,6 +2399,11 @@ func (a *h1ResponseAdapter) headWithLength(status int, headers [][2]string) erro
 	buf := appendStatusLine(a.respBuf[:0], status)
 	buf = appendCachedDate(buf)
 	for _, h := range headers {
+		// The writer frames the body: a Transfer-Encoding of the caller's, in any
+		// spelling, is not sent.
+		if len(h[0]) == len("transfer-encoding") && h[0][0]|0x20 == 't' && strings.EqualFold(h[0], "transfer-encoding") {
+			continue
+		}
 		if isDateName(h[0]) {
 			buf, h[0] = dropDateLine(buf), "date"
 		}
