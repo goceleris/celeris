@@ -15,8 +15,11 @@ STDLIB_IDS = frozenset({"stdhttp-h1", "stdhttp-h2", "stdhttp-hybrid"})
 
 
 def kind(entry):
-    """"framework", "lib" or "stdlib" for one entry of a summary.json "benchmarks" list."""
+    """"framework", "lib", "stdlib" or "baseline" for one entry of a summary.json "benchmarks" list."""
     name = entry["name"]
+    # celeris's own earlier release, published when a run has baseline=true: a control, not another framework
+    if entry.get("category") == "celeris-baseline":
+        return "baseline"
     if entry.get("category") == "celeris" or name.startswith("celeris"):
         return "framework"
     if name in STDLIB_IDS:

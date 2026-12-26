@@ -72,6 +72,10 @@ class Ranking(unittest.TestCase):
         self.assertEqual([fw for fw, _ in ranked], ["celeris", "fiber", "gin"])
         self.assertEqual(ranked[0][1][1], "celeris-epoll-h1-async")
 
+    def test_an_earlier_celeris_is_not_the_next_web_framework(self):
+        benchmarks = cell()["benchmarks"] + [entry("celeris-v1511-epoll-h1-async", "celeris-baseline", 1950.0, "celeris-baseline")]
+        self.assertEqual([fw for fw, _ in rank_web_frameworks(benchmarks, ROW)], ["celeris", "fiber", "gin"])
+
     def test_net_http_is_a_baseline_not_a_rank(self):
         benchmarks = cell()["benchmarks"]
         self.assertNotIn("stdhttp", [fw for fw, _ in rank_web_frameworks(benchmarks, ROW)])
