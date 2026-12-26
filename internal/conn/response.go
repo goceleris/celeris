@@ -68,6 +68,7 @@ func updateCachedDate() {
 	cp := make([]byte, len(b))
 	copy(cp, b)
 	cachedDatePtr.Store(&cp)
+	updateCachedH2Date(string(cp[len("date: ") : len(cp)-len("\r\n")]))
 
 	// Fused "HTTP/1.1 200 OK\r\ndate: ...\r\n" block.
 	var buf2 [96]byte
@@ -1070,6 +1071,7 @@ func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, he
 			enc.hpackBuf.Write(hpackStatus200)
 			enc.hpackBuf.Write(ctBlock)
 			appendHPACKContentLength(&enc.hpackBuf, headers[1][1])
+			appendCachedH2Date(&enc.hpackBuf)
 			headerBlock = enc.hpackBuf.Bytes()
 		}
 	}
@@ -1093,6 +1095,9 @@ func (a *h2InlineResponseAdapter) WriteResponse(s *stream.Stream, status int, he
 		headerBlock, err = enc.encodeHeaders(responseHeaders)
 		if err != nil {
 			return fmt.Errorf("HPACK encode error: %w", err)
+		}
+		if status >= 200 || status < 100 { // no date on a 1xx
+			headerBlock = enc.withDate()
 		}
 	}
 
@@ -1337,6 +1342,7 @@ func (a *h2ResponseAdapter) WriteResponse(s *stream.Stream, status int, headers 
 			enc.hpackBuf.Write(hpackStatus200)
 			enc.hpackBuf.Write(ctBlock)
 			appendHPACKContentLength(&enc.hpackBuf, headers[1][1])
+			appendCachedH2Date(&enc.hpackBuf)
 			headerBlock := enc.hpackBuf.Bytes()
 
 			endStream := len(body) == 0 || s.IsHEAD
@@ -1394,6 +1400,9 @@ func (a *h2ResponseAdapter) WriteResponse(s *stream.Stream, status int, headers 
 	if err != nil {
 		putH2StreamEncoder(enc)
 		return fmt.Errorf("HPACK encode error: %w", err)
+	}
+	if status >= 200 || status < 100 { // no date on a 1xx
+		headerBlock = enc.withDate()
 	}
 
 	endStream := len(body) == 0
@@ -2834,6 +2843,9 @@ func (a *h2ResponseAdapter) WriteHeaderUse(s *stream.Stream, gen uint64, status 
 	if err != nil {
 		putH2StreamEncoder(enc)
 		return fmt.Errorf("HPACK encode error: %w", err)
+	}
+	if status >= 200 { // no date on an interim head
+		headerBlock = enc.withDate()
 	}
 
 	maxFrame := a.peerMaxFrame()
