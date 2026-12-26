@@ -317,14 +317,16 @@ func TestBackpressureInboundSequenceIntegrity(t *testing.T) {
 						}
 					})
 				}
+				// The recorder (off unless CELERIS_STALLDIAG is set) ends after
+				// settle's bounded waits: this defer is registered first, so it
+				// runs last and no bound of the oracle starts late for it.
+				var sd *sdDiag
+				defer func() { sd.finish() }()
 				defer settle()
 
 				hostPort := strings.TrimSuffix(strings.TrimPrefix(addr, "ws://"), "/ws")
 				rig.setServer(hostPort)
-				// The recorder (off unless CELERIS_STALLDIAG=1). finish is
-				// deferred after settle, so it runs first on an early exit.
-				sd := sdStart(t, conns)
-				defer sd.finish()
+				sd = sdStart(t, conns)
 				stopWatch := rig.watch()
 				dialer := net.Dialer{Timeout: 3 * time.Second, Control: func(_, _ string, rc syscall.RawConn) error {
 					var serr error
@@ -503,20 +505,21 @@ func TestBackpressureInboundSequenceIntegrity(t *testing.T) {
 				}
 				wg.Wait()
 				stalls := stopWatch()
+				sd.quiet()
 
 				if dialFail.Load()+hsFail.Load() > 0 {
-					// celeris#633's closing rule also needs this process's
-					// close-stall figures, so they are printed and judged
-					// before the run ends here.
-					t.Logf("%s: dialFail=%d hsFail=%d clientCloseFail=%d closeTimeout=%d recvStalls=%d",
-						testName, dialFail.Load(), hsFail.Load(), clientCloseFail.Load(), closeTimeout.Load(), len(stalls))
-					wsoAssertNoStalls(t, testName, stalls)
+					// celeris#633's closing rule also needs the close-stall
+					// figures of a recorded process, so they are printed and
+					// judged before the run ends here.
+					if sd != nil {
+						t.Logf("%s: dialFail=%d hsFail=%d clientCloseFail=%d closeTimeout=%d recvStalls=%d",
+							testName, dialFail.Load(), hsFail.Load(), clientCloseFail.Load(), closeTimeout.Load(), len(stalls))
+						wsoAssertNoStalls(t, testName, stalls)
+					}
 					t.Fatalf("environment: %d dial/handshake failures", dialFail.Load()+hsFail.Load())
 				}
 
-				// Drain the handlers, then assert on settled counters. The
-				// recorder's watch ends before the server does.
-				sd.disarm()
+				// Drain the handlers, then assert on settled counters.
 				settle()
 
 				// The summary belongs AFTER settle(), not before it. Printed

@@ -123,6 +123,11 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 					}
 				},
 			})
+			// The recorder (off unless CELERIS_STALLDIAG is set) ends after the
+			// shutdown below: this defer is registered first, so it runs last
+			// and the shutdown's bound does not start late for it.
+			var sd *sdDiag
+			defer func() { sd.finish() }()
 			// Shutdown is asserted, not deferred: a set of paused zombie conns
 			// whose recv was never re-armed also blocks graceful engine
 			// shutdown, so an unbounded deferred shutdown turns the failure
@@ -172,10 +177,7 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 			hostPort := strings.TrimPrefix(addr, "ws://")
 			hostPort = strings.TrimSuffix(hostPort, "/ws")
 			rig.setServer(hostPort)
-			// The recorder (off unless CELERIS_STALLDIAG=1). Deferred after
-			// the shutdown defer above, so it ends before the loops exit.
-			sd := sdStart(t, conns)
-			defer sd.finish()
+			sd = sdStart(t, conns)
 			stopWatch := rig.watch()
 
 			var closedOK, closeTimeout, dialFail, hsFail, clientCloseFail, clientMisaligned, framesSent atomic.Int64
@@ -294,6 +296,7 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 			}
 			wg.Wait()
 			stalls := stopWatch()
+			sd.quiet()
 
 			t.Logf("%s: clientMisaligned=%d framesSent=%d (if misaligned>0 the client truncated; if 0 while protocol errors>0 the engine mis-delivered)",
 				kind, clientMisaligned.Load(), framesSent.Load())

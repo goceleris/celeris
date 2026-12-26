@@ -147,12 +147,13 @@ type sdDiag struct {
 	failures  atomic.Int64
 	connected chan struct{} // closed once attempts are over and their trace written
 
-	disarmed, finished bool
+	finished bool
 }
 
 // sdStart arms the recorder for one oracle subtest with conns connections.
-// Call it once the server listens and before the first dial, and defer
-// finish. It returns nil when the recorder is off; every method does nothing
+// Call it once the server listens and before the first dial. finish must be
+// deferred before anything with a time bound is, so that it runs after it, and
+// quiet called once the clients are done. It returns nil when the recorder is off; every method does nothing
 // on nil. A value of CELERIS_STALLDIAG it does not know fails the test, so
 // that a mistyped run is not taken for a recorded one. A failure to arm is
 // logged, never a verdict: the reader of the closing run counts only
@@ -421,14 +422,17 @@ func (d *sdDiag) dump(name string) {
 	d.dumps = append(d.dumps, fmt.Sprintf("%s bytes=%d took=%v err=%v", name, n, time.Since(start).Round(time.Millisecond), err))
 }
 
-// disarm ends the watch: the watcher process finishes a snapshot and its
-// trace request and exits. The trace recorder keeps running until finish.
-// Call it before the server shuts down.
-func (d *sdDiag) disarm() {
-	if d == nil || d.disarmed {
-		return
+// quiet stops new triggers: the clients are done, and a server shutting down
+// is not a stall. It waits for nothing.
+func (d *sdDiag) quiet() {
+	if d != nil && d.armed {
+		d.shm.armed.Store(0)
 	}
-	d.disarmed = true
+}
+
+// disarm ends the watcher process, letting it finish a snapshot and its trace
+// request, and waits for every trace being written.
+func (d *sdDiag) disarm() {
 	sdHandshakeHook = nil
 	<-d.connected
 	if !d.armed {
@@ -441,6 +445,7 @@ func (d *sdDiag) disarm() {
 	case <-time.After(60 * time.Second):
 		d.t.Logf("rec633: the watcher process did not end in 60s; killing it")
 		_ = d.cmd.Process.Kill()
+		<-d.reqDone // a trace it asked for may still be being written
 	}
 	_ = d.cmd.Wait()
 	sdActive.Store(nil)
