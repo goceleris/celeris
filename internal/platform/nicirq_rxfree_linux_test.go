@@ -134,7 +134,7 @@ func TestReportRealMSR1BootPlacementWarnsForCPU4(t *testing.T) {
 	if len(warns) != 1 {
 		t.Fatalf("want one Warn, got %d:\n%s", len(warns), strings.Join(lines, "\n"))
 	}
-	for _, w := range []string{"cpus=4 ", "CPU 4: enp1s0-8 (IRQ 167)", "/proc/irq/167/smp_affinity_list", "NIC interrupts on big.LITTLE hosts"} {
+	for _, w := range []string{"cpus=4 ", "CPU 4: enp1s0-8 (IRQ 167)", "/proc/irq/167/smp_affinity_list", "cpu-pinning#hosts-with-big-and-little-cores"} {
 		if !strings.Contains(warns[0], w) {
 			t.Errorf("Warn lacks %q:\n%s", w, warns[0])
 		}

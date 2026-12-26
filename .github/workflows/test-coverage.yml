@@ -1,7 +1,7 @@
 # Coverage: runs the unit suites of ci.yml's `unit` job -- the same packages,
 # the same exclusions, -race, and the runner's own memlock -- with a coverage
 # profile per module, and uploads each module to Codecov as its own flag
-# (celeris#690). It is informational: codecov.yml marks every status
+# (celeris#690). It is informational: .github/codecov.yml marks every status
 # informational, and this workflow is not a required check.
 #
 # The package selection is a copy of ci.yml's, which this workflow cannot
@@ -21,7 +21,7 @@
 # timing-bound, with RESULT-line tallies that the job checks. Instrumenting
 # them would risk what happened to websocket (next sentence) and add the
 # adaptive job's run time to every push, so they stay out of the profile,
-# and codecov.yml has no adaptive component (celeris#725).
+# and .github/codecov.yml has no adaptive component (celeris#725).
 # ci.yml runs only websocket's backpressure tests on GitHub-hosted runners,
 # and those are timing-bound: under coverage instrumentation
 # TestBackpressurePauseDoesNotCancelInflightSend failed on both engines
@@ -65,8 +65,8 @@ jobs:
     runs-on: ubuntu-latest
     # 45: each go test binary has its own -timeout, and a multi-package invocation can
     # run longer than that, so the step limits do not add up to a bound. At their own
-    # limits the steps are 600 s and 780 s (the root step's two invocations: the other
-    # packages, then ./test/server) and 4 x 120 s (middleware), 31 min. The job took
+    # limits the steps are 870 s and 900 s (the root step's two invocations: the other
+    # packages, then ./test/server) and 4 x 120 s (middleware), 37.5 min. The job took
     # 32.5 to 37.8 min on main on 24 Dec 2026 (runs 51498644976 to 51551596506), of
     # which the internal/engine/iouring step, 602 to 617 s, has since left it, as have
     # the binaries of internal/engine/epoll and middleware/sse in the root step
@@ -193,9 +193,11 @@ jobs:
           # .github/root-test-shards.txt took its 58 slowest tests out of the step below (it ran 612 to
           # 632 s of 780 s, 78 to 81 %, in runs 49186237460, 49205475145 and 49276841437). The limit stays at
           # 780 s until three runs on main show the new time (timeout-headroom.sh prints it; about 150 s of test
-          # time was left in it). The step limits add up to 31 min (600 + 780 + 4 x 120 s) inside the job's 45 (celeris#1762).
+          # time was left in it). The root cleanup for v1.6.0 moved the root package's exported-API tests here (465 to
+          # 593 s on a hosted runner), so the limit is 900 s, about 1.5 times that. The step limits add up to 37.5 min
+          # (870 + 900 + 4 x 120 s) inside the job's 45 (celeris#1762).
           # 26 Dec 2026: the root package took 412 to 578 s on main and one run hit 600 s, so its limit is
-          # 870 s, as in ci.yml. The step limits then add up to 36 min inside the job's 45.
+          # 870 s, as in ci.yml. The step limits then add up to 37.5 min inside the job's 45 (with the 900 s of the server step below).
           root_timeout=870
           # shellcheck disable=SC2086  # word-splitting is intentional -- `go test` wants one package per arg
           go test -race -count=1 -timeout="${root_timeout}s" -covermode=atomic -skip "$skip" \
@@ -207,7 +209,7 @@ jobs:
           # per package. A second profile of the same upload (the root upload below
           # names both files), so the upload count stays what codecov.yml waits for.
           # -p 1 is moot with one package; the skip regex is the same as above.
-          server_timeout=780
+          server_timeout=900
           go test -race -count=1 -timeout="${server_timeout}s" -covermode=atomic -skip "$skip" \
             -coverpkg=github.com/goceleris/celeris \
             -coverprofile="$RUNNER_TEMP/cover-root-server.out" "$COVER_SERVER_STEP" 2>&1 | tee /tmp/cover-server.log

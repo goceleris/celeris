@@ -515,7 +515,7 @@ Celeris is one of the [goceleris](https://github.com/goceleris) family:
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing, and pull-request guidelines.
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for development setup, testing, and pull-request guidelines.
 
 ## License
 
