@@ -32,10 +32,9 @@ var switchHoldHook atomic.Pointer[func(stage string)]
 // SetSwitchHoldHook makes every adaptive switch of this process run f while
 // it holds the engine's lock, at the points SwitchHoldBuild, SwitchHoldCommit
 // and SwitchHoldResumed (see switchHoldHook), until the returned function is
-// called,
-// which puts back what was set before, but only if this call's hook is still
-// the one installed. Tests only: the hook is process-wide, so a test that sets
-// it runs no other adaptive switch meanwhile.
+// called, which puts back what was set before, but only if this call's hook is
+// still the one installed. Tests only: the hook is process-wide, so a test
+// that sets it runs no other adaptive switch meanwhile.
 func SetSwitchHoldHook(f func(stage string)) (restore func()) {
 	var p *func(stage string)
 	if f != nil {

@@ -68,9 +68,10 @@ type Engine struct {
 	// listener wait (celeris#683) and runEvalLoop holds switchMu across
 	// evaluate, which writes log records through the configured Logger, and
 	// Metrics must sit behind neither (celeris#886). slotsMu is a leaf: only
-	// those two blocks and Metrics take it, and nothing is logged or called
-	// while it is held, so a Logger handler that calls Metrics (what
-	// Server.EngineInfo does) cannot deadlock on it.
+	// those two blocks, Metrics, Abandon and Shutdown's raiseSubEngineFlags
+	// take it, and nothing is logged or called while it is held, so a Logger
+	// handler that calls Metrics (what Server.EngineInfo does) cannot
+	// deadlock on it.
 	primary   engine.Engine // epoll  (nil until built when it is the lazy standby)
 	secondary engine.Engine // io_uring (nil until built when it is the lazy standby)
 	active    atomic.Pointer[engine.Engine]
@@ -1346,7 +1347,9 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// A Shutdown whose mark went up after the read before the resume (above)
 	// met this switch past the point where it gives itself up: the incoming
 	// engine is committed. Both engines were in their slots before that read,
-	// so Shutdown's first read of the slots found them and their flags are up.
+	// so Shutdown's first read of the slots finds them and raises their flags
+	// (the mark is up from Shutdown's first step; for the instant until that
+	// raise returns, a flag may not be up yet).
 	// Return now, without the listener wait (up to listenWaitBound), the
 	// outgoing engine's pause, the drains and the cooldown: Shutdown, waiting
 	// for e.mu, then stops both at once.
