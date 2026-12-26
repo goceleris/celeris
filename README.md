@@ -101,7 +101,7 @@ On `SIGTERM` the server stops accepting connections, finishes the requests in fl
 
 [figure: hero chart, filled from the cut-commit screen]
 
-The chart and the table show plaintext GET with 1024 connections, in requests per second, for the best configuration of each web framework. Libraries are not ranked. The amd64 run is dated [figure: run date, filled from the cut-commit screen].
+The chart and the table show plaintext GET with 1024 connections, in requests per second, for the best configuration of each web framework. The amd64 run is dated [figure: run date, filled from the cut-commit screen].
 
 On linux/amd64, celeris's best configuration ranks [figure: rank, filled from the cut-commit screen] of [figure: number of web frameworks, filled from the cut-commit screen] web frameworks. It serves [figure: ratio to net/http, filled from the cut-commit screen] times the requests of `net/http`. Its difference to the next web framework is [figure: margin to the next web framework, filled from the cut-commit screen].
 
