@@ -996,6 +996,8 @@ func (c *Context) ResponseHeaders() [][2]string {
 // SetResponseHeaders replaces all response headers. Used by caching middleware
 // to replay stored responses. The provided headers are copied; the caller
 // retains ownership of the slice.
+//
+// Give the names in lower case: a name with capitals is not matched with the headers the response methods set.
 func (c *Context) SetResponseHeaders(headers [][2]string) {
 	if keptContextCheck {
 		c.panicIfKept("SetResponseHeaders")
