@@ -25,6 +25,9 @@ TestMultishotRingSurvivesHijacks tier base has no multishot recv
 TestServerAsyncRouteDetachThenGoexitOnIOUring no usable io_uring at the base tier
 TestDetachedCloseAcrossAdaptiveSwitch1768 no usable io_uring at the base tier (the test switches epoll and io_uring)
 
+# It holds an adaptive switch between epoll and io_uring and asks Shutdown to say close; at the base tier the engine cannot switch to io_uring ("not exercised"). The step "celeris#1863 adaptive Shutdown during a switch" runs it at the high tier and forbids the skip.
+TestAdaptiveShutdownDuringSwitchSaysClose no usable io_uring at the base tier (the test switches epoll and io_uring)
+
 # Its io_uring leg needs the high tier (wdSkipUnlessIOUring): "no usable io_uring". The io_uring arms of the other TestWaitDrain tests are covered by the pattern above.
 TestWaitDrainAdaptiveSwitchMidStream no usable io_uring at the base tier
 
