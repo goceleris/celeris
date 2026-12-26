@@ -40,6 +40,8 @@ type dateCase struct {
 	// capital: a name with a capital reaches the writer as given. Not asked of
 	// the native engines on HTTP/2, which send the name on with its capital.
 	capital bool
+	// async: the route is marked Async, so its response is queued.
+	async bool
 }
 
 func dateCases(t *testing.T) []dateCase {
@@ -136,6 +138,8 @@ func dateCases(t *testing.T) []dateCase {
 		{name: "xml", h: blob(200, "application/xml")},
 		{name: "binary", h: blob(200, "application/octet-stream")},
 		{name: "othertype", h: blob(200, "text/csv")},
+		{name: "async-json", async: true, h: blob(200, "application/json")},
+		{name: "async-othertype", async: true, h: blob(200, "text/csv")},
 		{name: "morefields", h: func(c *celeris.Context) error {
 			c.SetHeader("vary", "accept")
 			return c.String(200, "ok")
@@ -194,10 +198,14 @@ func startDate(t *testing.T, eng celeris.EngineType, proto celeris.Protocol, cas
 			}
 			return h(ctx)
 		}
+		var route *celeris.Route
 		if c.method == "HEAD" {
-			s.HEAD("/"+c.name, wrapped)
+			route = s.HEAD("/"+c.name, wrapped)
 		} else {
-			s.GET("/"+c.name, wrapped)
+			route = s.GET("/"+c.name, wrapped)
+		}
+		if c.async {
+			route.Async()
 		}
 	}
 	// The second request is answered from the cache, with the headers the first
@@ -374,8 +382,6 @@ func TestDateHeader(t *testing.T) {
 				t.Run(name, func(t *testing.T) { checkOwnDate(t, h1Dates(t, addr, "GET", "/cached", false)) })
 			}
 		})
-		// On HTTP/2 the native engines send no Date of their own: a handler's
-		// is the only one there can be.
 		t.Run(eng.String()+"/h2", func(t *testing.T) {
 			addr := startDate(t, eng, celeris.H2C, cases)
 			for _, c := range cases {
@@ -388,9 +394,7 @@ func TestDateHeader(t *testing.T) {
 				}
 				if !c.always {
 					t.Run(c.name, func(t *testing.T) {
-						if dates := h2Dates(t, addr, method, "/"+c.name, false); !native || len(dates) != 0 {
-							checkEngineDate(t, dates)
-						}
+						checkEngineDate(t, h2Dates(t, addr, method, "/"+c.name, false))
 					})
 				}
 				t.Run(c.name+"/own", func(t *testing.T) { checkOwnDate(t, h2Dates(t, addr, method, "/"+c.name, true)) })

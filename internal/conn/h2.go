@@ -241,6 +241,10 @@ func (q *h2ShardedQueue) DrainTo(write func([]byte)) {
 type h2StreamEncoder struct {
 	hpackBuf bytes.Buffer
 	hpackEnc *hpack.Encoder
+	// hasDate is whether the headers of the last encodeHeaders call named a
+	// date (in any case): the walk that writes the fields looks for it, so
+	// withDate needs no second one.
+	hasDate bool
 }
 
 var h2StreamEncoderPool = sync.Pool{
@@ -302,6 +306,36 @@ func appendHPACKContentLength(buf *bytes.Buffer, value string) {
 	buf.WriteString(value)
 }
 
+// cachedH2DatePtr holds the HTTP/2 form of the date header, encoded once a
+// second with the HTTP/1.1 one: a literal without indexing under the static
+// table's name "date" (index 33, RFC 7541 Appendix A), so no connection's
+// dynamic table changes, and the value Huffman coded.
+var cachedH2DatePtr atomic.Pointer[[]byte]
+
+func updateCachedH2Date(value string) {
+	// Index 33 with a 4-bit prefix: 0x0f, 33-15. The value is shorter than 127.
+	b := make([]byte, 0, 3+len(value))
+	b = append(b, 0x0f, 0x12, 0x80|byte(hpack.HuffmanEncodeLength(value)))
+	b = hpack.AppendHuffmanString(b, value)
+	cachedH2DatePtr.Store(&b)
+}
+
+// appendCachedH2Date adds the date field to a response header block.
+func appendCachedH2Date(buf *bytes.Buffer) {
+	if p := cachedH2DatePtr.Load(); p != nil {
+		buf.Write(*p)
+	}
+}
+
+// withDate returns the block the last encodeHeaders call built, with the date
+// field added to it unless the handler set one.
+func (e *h2StreamEncoder) withDate() []byte {
+	if !e.hasDate {
+		appendCachedH2Date(&e.hpackBuf)
+	}
+	return e.hpackBuf.Bytes()
+}
+
 func getH2StreamEncoder() *h2StreamEncoder {
 	return h2StreamEncoderPool.Get().(*h2StreamEncoder)
 }
@@ -341,7 +375,11 @@ func (e *h2StreamEncoder) encodeHeaders(headers [][2]string) ([]byte, error) {
 		e.hpackEnc.SetMaxDynamicTableSize(0)
 	}
 	e.hpackBuf.Reset()
+	e.hasDate = false
 	for _, h := range headers {
+		if isDateName(h[0]) {
+			e.hasDate = true
+		}
 		if stream.MayBeConnectionSpecific(h[0]) && stream.ConnectionSpecific(h[0], h[1]) {
 			return e.encodeHeadersFiltered(headers)
 		}
@@ -364,7 +402,11 @@ func (e *h2StreamEncoder) encodeHeadersFiltered(headers [][2]string) ([]byte, er
 		e.hpackEnc.SetMaxDynamicTableSize(0)
 	}
 	e.hpackBuf.Reset()
+	e.hasDate = false
 	for _, h := range headers {
+		if isDateName(h[0]) {
+			e.hasDate = true
+		}
 		if stream.OmittedOverH2(headers, h[0], h[1]) {
 			continue
 		}
