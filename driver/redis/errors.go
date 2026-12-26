@@ -111,6 +111,14 @@ func (e *dialError) Unwrap() error { return e.err }
 // dialFailure marks a failed dial (dialFailureMark).
 func (e *dialError) dialFailure() {}
 
+// MarkerCause returns the dial's own error. It declares a dialError a marker
+// that only says where its cause failed, so that middleware/otel records the
+// cause's type as exception.type, as it did before dial errors were marked
+// (celeris#1619). The method is exported because an interface with an
+// unexported method cannot be met by a type of another package; the type
+// itself stays unexported.
+func (e *dialError) MarkerCause() error { return e.err }
+
 // netDialError is a dialError whose cause is a net.Error (a failed TCP
 // connect, a dial cut by its context). It is a net.Error with the cause's
 // Timeout and Temporary, so a caller's err.(net.Error) answers as it did for

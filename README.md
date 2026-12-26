@@ -344,7 +344,7 @@ io_uring needs Linux 5.19 or later: every cancel the engine submits uses the `IO
 
 ### Tuning environment variables
 
-The engines read these at startup. None is needed for normal operation; to run a single engine with no switching, set `Config.Engine` instead. The Stability column is the level [GOVERNANCE.md](GOVERNANCE.md#compatibility) defines: a **supported** variable keeps its name, values and effect within v1; an **experimental** one may change in a minor release, with a release note; an **unsupported** one may change or go away in any release.
+The engines read these at startup, and the Redis driver reads `CELERIS_REDIS_DIRECT_WAIT` when it first needs it. None is needed for normal operation; to run a single engine with no switching, set `Config.Engine` instead. The Stability column is the level [GOVERNANCE.md](GOVERNANCE.md#compatibility) defines: a **supported** variable keeps its name, values and effect within v1; an **experimental** one may change in a minor release, with a release note; an **unsupported** one may change or go away in any release.
 
 | Variable | Engine | Stability | Values (default in bold) | Effect |
 |----------|--------|-----------|--------------------------|--------|
@@ -354,6 +354,7 @@ The engines read these at startup. None is needed for normal operation; to run a
 | `CELERIS_IOURING_MULTISHOT_RECV` | io_uring | experimental | `1` (**unset: off**) | Multishot receive into a provided-buffer ring (high tier, 5.19+). Any value other than `1` leaves it off. |
 | `CELERIS_IOURING_PBUF_COUNT` | io_uring | experimental | positive integer (**1024**) | Provided-buffer-ring entries per worker; used only with multishot receive. Rounded up to a power of two and clamped to 1024–32768. `0`, a negative value or a non-integer keeps the default. |
 | `CELERIS_IOURING_FIXED_FILES` | io_uring | unsupported | **do not set** | Development only. Fixed-file support is incomplete ([#541](https://github.com/goceleris/celeris/issues/541)); enabling it makes connections read from unrelated descriptors. In this mode a handler's `Connection: close` does not end the connection (the response is sent and the client closes it), and the server's other closes linger with a fixed bound rather than one measured by delivery ([#1699](https://github.com/goceleris/celeris/issues/1699)). |
+| `CELERIS_REDIS_DIRECT_WAIT` | Redis driver | experimental | `netpoll`, `auto`, `block` (**unset: `auto` on Linux where measured, `netpoll` otherwise**) | How a direct-mode connection waits for a pipeline or `Tx` reply: parked in Go's netpoller, or in `poll(2)` on the calling thread. An unrecognized value means `netpoll`. |
 
 Variables named `CELERIS_DEBUG_*` and `CELERIS_ADAPTIVE_DEBUG` turn on diagnostic logging and measurement probes. They are for investigating a specific problem and are unsupported: not a stable interface.
 
