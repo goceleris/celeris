@@ -44,9 +44,8 @@
 #      arm64 Linux host it also shows this runner's layout effects.
 #
 # What it measures: the standard `testing.B` benchmarks of the router,
-# Context and handler chain (root bench_test.go; ./test/server holds the one
-# benchmark of the root package's tests that moved out of the root,
-# BenchmarkAutoNewConnRequest, with the helpers it shares), the HTTP/1 parser,
+# Context and handler chain (root bench_test.go; ./test/server holds the
+# benchmarks that use only the exported API), the HTTP/1 parser,
 # protocol detection, the HTTP/1 stream reset (BenchmarkResetH1Stream, in
 # internal/protocol/h2/stream), the core middleware chains (./middleware) and the
 # logger. Nothing in the benchmarks changed: CodSpeed's Go runner builds them

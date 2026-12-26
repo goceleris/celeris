@@ -383,7 +383,7 @@ func TestLogPinOutcomeNICIRQ(t *testing.T) {
 	// with IRQ 159 and not 6 and 8 with the vectors of enp49s0), and the README.
 	for _, w := range []string{"level=WARN", "serviced by CPUs that run no loop", "cpus=4 ", "CPU 4: enp1s0-8 (IRQ 167)",
 		"loop_cpus=0-1,6-11", "none was added",
-		"echo <one of 1,7,9-11> > /proc/irq/167/smp_affinity_list", `NIC interrupts on big.LITTLE hosts`} {
+		"echo <one of 1,7,9-11> > /proc/irq/167/smp_affinity_list", `cpu-pinning#hosts-with-big-and-little-cores`} {
 		if !strings.Contains(lines[1], w) {
 			t.Errorf("Warn line lacks %q:\n%s", w, lines[1])
 		}

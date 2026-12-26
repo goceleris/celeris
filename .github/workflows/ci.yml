@@ -1341,7 +1341,7 @@ jobs:
           # exists for). Every such file must belong to an entry. test/server's
           # race761_off_test.go is the one that holds no guard: it only sets a constant
           # (raceOn761 = false) that makes the large-response tests run full size.
-          # The root package's detach_race_off_linux_test.go is the same kind: it only
+          # test/server's detach_race_off_linux_test.go is the same kind: it only
           # sets detachRaceOn = false, and the test that reads it
           # (TestDetachAfterTakingTheWriterWhileAWriteIsParked) runs without -race in the
           # step "celeris#1577 native Detach-after-writer order" (celeris#1577).
@@ -1351,7 +1351,6 @@ jobs:
           while IFS= read -r f; do
             dir=$(dirname "$f")
             if [ "$dir" = test/server ]; then continue; fi
-            if [ "$f" = detach_race_off_linux_test.go ]; then continue; fi
             if [ -z "${listed[$dir]+set}" ]; then
               echo "$f is a //go:build !race test file of a package that the entries do not list"
               undiscovered=1
@@ -1447,7 +1446,7 @@ jobs:
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
           top='TestDetachAfterTakingTheWriterWhileAWriteIsParked'
-          go test -count=1 -timeout=300s -v -run "^${top}\$" . 2>&1 | tee /tmp/detach1577.log
+          go test -count=1 -timeout=300s -v -run "^${top}\$" ./test/server/ 2>&1 | tee /tmp/detach1577.log
           ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/detach1577.log || true)
           passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/detach1577.log || true)
           native=$(grep -cE "^    --- PASS: ${top}/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s) \(" /tmp/detach1577.log || true)
@@ -3116,8 +3115,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # The same -run as the single call, and -skip of half 1's pattern: the tests of the single call that half 1 did not run.
-          # ./test/server takes 259 to 266 s here and the root package 103 to 109 s; 450 s is 69 % over the first.
-          half2_timeout=450
+          # The root cleanup for v1.6.0 moved the root package's exported-API tests into ./test/server, this half's Detach and
+          # Stream tests among them: ./test/server is projected at about 520 s here (268 s plus 253 s of moved tests, from main's
+          # run 51836757010) and the root package at about 80 s. 780 s is 1.5 times the first.
+          half2_timeout=780
           CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half2_timeout}s" -v -run "$BASE_TIER_RUN" -skip "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-2.log
           echo "root and test/server, half 2 (-run '$BASE_TIER_RUN' -skip '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
           # The tally reads the two halves as one log: its min-pass and allow-list are the single call's.

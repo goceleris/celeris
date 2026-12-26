@@ -258,7 +258,7 @@ knowledge_base:
   code_guidelines:
     enabled: true
     filePatterns:
-      - "CONTRIBUTING.md"
+      - ".github/CONTRIBUTING.md"
       - "GOVERNANCE.md"
   learnings:
     scope: local

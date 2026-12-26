@@ -23,7 +23,7 @@ fixture() {
   cp "$repo"/.github/workflows/*.yml "$dir/$1/.github/workflows/"
   mkdir -p "$dir/$1/.github/actions/probe"
   printf 'name: probe\nruns:\n  using: composite\n  steps:\n    - run: echo ok\n      shell: bash\n' >"$dir/$1/.github/actions/probe/action.yml"
-  cp "$repo/CONTRIBUTING.md" "$dir/$1/"
+  cp "$repo/.github/CONTRIBUTING.md" "$dir/$1/.github/"
   # The requirements files of the Python tools (check 4), where there are any.
   find "$repo/.github" -name 'requirements*.txt' -type f | while IFS= read -r f; do
     mkdir -p "$dir/$1/$(dirname "${f#"$repo"/}")"
@@ -103,7 +103,7 @@ expect allow-before-directory 0
 
 # 2. golangci-lint versions.
 fixture doc-drift
-sedi 's#(golangci-lint\].*) v2\.[0-9]+,#\1 v2.99,#' "$dir/doc-drift/CONTRIBUTING.md"
+sedi 's#(golangci-lint\].*) v2\.[0-9]+,#\1 v2.99,#' "$dir/doc-drift/.github/CONTRIBUTING.md"
 expect doc-drift 1 "names golangci-lint 'v2.99'"
 
 fixture ci-two-versions

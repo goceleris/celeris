@@ -4,14 +4,382 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/goceleris/celeris/internal/engine"
+	"github.com/goceleris/celeris/internal/mono"
 	"github.com/goceleris/celeris/internal/protocol/h2/stream"
 )
+
+// ---- from busy_poll_optin_test.go ----
+
+// SO_BUSY_POLL is opt-in (celeris#1036): Config.SocketBusyPoll
+// reaches the engines through toResourceConfig, unset is off, and a value the
+// kernel cannot take is a start error (prepare), not a silent no-op.
+
+func TestSocketBusyPollWiring(t *testing.T) {
+	if got := (Config{}).toResourceConfig().WithDefaults().Resources.Resolve().SocketBusyPoll; got != 0 {
+		t.Errorf("an unset Config resolves SocketBusyPoll to %v, want 0 (off)", got)
+	}
+	const want = 37 * time.Microsecond
+	rc := Config{SocketBusyPoll: want}.toResourceConfig().WithDefaults()
+	if got := rc.Resources.Resolve().SocketBusyPoll; got != want {
+		t.Errorf("Config.SocketBusyPoll %v resolves to %v through toResourceConfig", want, got)
+	}
+}
+
+// TestSocketBusyPollRejectedValues goes through Server.prepare (what Start runs), so it also
+// proves toResourceConfig hands the raw value to Validate (a negative one
+// dropped by a "> 0" guard, as SocketRecvBuf's is, would pass).
+func TestSocketBusyPollRejectedValues(t *testing.T) {
+	for _, d := range []time.Duration{-1, -time.Microsecond, 100 * time.Nanosecond} {
+		s := New(Config{Engine: Std, Addr: "127.0.0.1:0", SocketBusyPoll: d})
+		_, err := s.prepare()
+		if err == nil {
+			t.Errorf("SocketBusyPoll %v: the server was prepared", d)
+			continue
+		}
+		if !strings.Contains(err.Error(), "config validation") || !strings.Contains(err.Error(), "socketBusyPoll") {
+			t.Errorf("SocketBusyPoll %v: error %q does not name config validation and socketBusyPoll", d, err)
+		}
+	}
+}
+
+// ---- from busy_poll_server_1228_test.go ----
+
+// celeris#1228: Server.SocketBusyPoll is what a driver opened WithEngine(srv)
+// takes as its SO_BUSY_POLL budget. It is the resolved Config.SocketBusyPoll of
+// a native engine, 0 (off) by default, and 0 for the std engine, which ignores
+// the option. It does not need the server to be started.
+func TestServerSocketBusyPoll(t *testing.T) {
+	const d = 37 * time.Microsecond
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want time.Duration
+	}{
+		{"default engine, unset", Config{}, 0},
+		{"epoll, unset", Config{Engine: Epoll}, 0},
+		{"epoll", Config{Engine: Epoll, SocketBusyPoll: d}, d},
+		{"io_uring", Config{Engine: IOUring, SocketBusyPoll: d}, d},
+		{"adaptive", Config{Engine: Adaptive, SocketBusyPoll: d}, d},
+		{"std ignores it", Config{Engine: Std, SocketBusyPoll: d}, 0},
+		{"negative is off", Config{Engine: Epoll, SocketBusyPoll: -d}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := New(tc.cfg).SocketBusyPoll(); got != tc.want {
+				t.Errorf("SocketBusyPoll() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// ---- from server_async_test.go ----
+
+// startMixedAsyncServer starts a std-engine server on a random loopback
+// port with a mix of sync and async routes, returning the base URL and a
+// shutdown func. The std engine runs every request on a net/http goroutine,
+// so .Async() is a documented no-op there — this test proves the per-route
+// API is wired end-to-end and harmless (correct responses) regardless of
+// the flag. The dispatch differential itself is covered by the H2 processor
+// tests (per-stream) and the probatorium cluster matrix (iouring/epoll).
+func startMixedAsyncServer(t *testing.T, cfg Config) (string, func()) {
+	t.Helper()
+	cfg.Engine = Std
+	s := New(cfg)
+
+	// Sync route (inherits server default when AsyncHandlers=false).
+	s.GET("/cpu", func(c *Context) error { return c.String(http.StatusOK, "cpu") })
+	// Explicit async route.
+	s.GET("/db", func(c *Context) error { return c.String(http.StatusOK, "db") }).Async()
+	// Explicit sync override (only meaningful when default is async).
+	s.GET("/cached", func(c *Context) error { return c.String(http.StatusOK, "cached") }).Sync()
+	// Param + async.
+	s.GET("/users/:id", func(c *Context) error {
+		return c.String(http.StatusOK, "user:%s", c.Param("id"))
+	}).Async()
+	// Group async + per-route override inside it.
+	api := s.Group("/api").Async()
+	api.GET("/products", func(c *Context) error { return c.String(http.StatusOK, "products") })
+	api.GET("/static", func(c *Context) error { return c.String(http.StatusOK, "static") }).Sync()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.StartWithListener(ln) }()
+
+	// Fails at once with Start's error if Start returns before the server
+	// is ready (celeris#706).
+	base := "http://" + waitServerStarted(t, s, done, 5*time.Second)
+	return base, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+	}
+}
+
+func getBody(t *testing.T, url string) (int, string) {
+	t.Helper()
+	code, body, err := getBodyErr(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	return code, body
+}
+
+// getBodyErr is getBody without t, for calls from a goroutine (t.Fatalf must
+// run on the test goroutine).
+func getBodyErr(url string) (int, string, error) {
+	// Bounded: a server that stops answering fails the test, not the job.
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), nil
+}
+
+// TestServerMixedAsync_CorrectResponses verifies every route shape
+// (sync, async, sync-override, param-async, group-async, group-override)
+// returns the right body on a sync-default server.
+func TestServerMixedAsync_CorrectResponses(t *testing.T) {
+	base, stop := startMixedAsyncServer(t, Config{AsyncHandlers: false})
+	defer stop()
+
+	cases := []struct{ path, want string }{
+		{"/cpu", "cpu"},
+		{"/db", "db"},
+		{"/cached", "cached"},
+		{"/users/42", "user:42"},
+		{"/api/products", "products"},
+		{"/api/static", "static"},
+	}
+	for _, tc := range cases {
+		code, body := getBody(t, base+tc.path)
+		if code != http.StatusOK {
+			t.Errorf("%s: status %d, want 200", tc.path, code)
+		}
+		if body != tc.want {
+			t.Errorf("%s: body %q, want %q", tc.path, body, tc.want)
+		}
+	}
+}
+
+// TestServerMixedAsync_AsyncDefault verifies the same route surface on an
+// async-default server (Config.AsyncHandlers=true) still returns correct
+// responses, including the .Sync() overrides.
+func TestServerMixedAsync_AsyncDefault(t *testing.T) {
+	base, stop := startMixedAsyncServer(t, Config{AsyncHandlers: true})
+	defer stop()
+
+	for _, tc := range []struct{ path, want string }{
+		{"/cpu", "cpu"}, {"/db", "db"}, {"/cached", "cached"},
+		{"/users/7", "user:7"}, {"/api/products", "products"}, {"/api/static", "static"},
+	} {
+		code, body := getBody(t, base+tc.path)
+		if code != http.StatusOK || body != tc.want {
+			t.Errorf("%s: got (%d,%q), want (200,%q)", tc.path, code, body, tc.want)
+		}
+	}
+}
+
+// TestServerMixedAsync_ConcurrentNoCrosstalk hammers sync + async routes
+// concurrently on the same server and asserts no response cross-talk
+// (every request gets exactly its route's body). Guards against shared
+// per-request state bleeding across the sync/async dispatch boundary.
+func TestServerMixedAsync_ConcurrentNoCrosstalk(t *testing.T) {
+	base, stop := startMixedAsyncServer(t, Config{AsyncHandlers: false})
+	defer stop()
+
+	routes := []struct{ path, want string }{
+		{"/cpu", "cpu"}, {"/db", "db"}, {"/users/99", "user:99"},
+		{"/api/products", "products"}, {"/api/static", "static"},
+	}
+	var wg sync.WaitGroup
+	var mismatches atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	// At most 32 requests in flight. 200 dials at once overflowed the darwin
+	// listen backlog, and the kernel reset some of them (celeris#890 item 53).
+	slots := make(chan struct{}, 32)
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			tc := routes[i%len(routes)]
+			code, body, err := getBodyErr(base + tc.path)
+			if err != nil {
+				errOnce.Do(func() { firstErr = err })
+			}
+			if err != nil || code != http.StatusOK || body != tc.want {
+				mismatches.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if n := mismatches.Load(); n != 0 {
+		t.Fatalf("%d concurrent responses mismatched their route (first transport error: %v)", n, firstErr)
+	}
+}
+
+// TestServerMixedAsync_KeepAliveMixedRoutes reuses a single keep-alive
+// connection across sync and async routes (the case that, on iouring/epoll,
+// exercises a conn touching both dispatch modes) and asserts ordering +
+// correctness.
+func TestServerMixedAsync_KeepAliveMixedRoutes(t *testing.T) {
+	base, stop := startMixedAsyncServer(t, Config{AsyncHandlers: false})
+	defer stop()
+
+	// Single connection, disable keep-alive pooling churn.
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1}}
+	seq := []struct{ path, want string }{
+		{"/cpu", "cpu"}, {"/db", "db"}, {"/cpu", "cpu"},
+		{"/users/1", "user:1"}, {"/api/static", "static"}, {"/api/products", "products"},
+	}
+	for i := 0; i < 3; i++ {
+		for _, tc := range seq {
+			resp, err := client.Get(base + tc.path)
+			if err != nil {
+				t.Fatalf("iter %d %s: %v", i, tc.path, err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(b) != tc.want {
+				t.Fatalf("iter %d %s: got (%d,%q), want (200,%q)", i, tc.path, resp.StatusCode, string(b), tc.want)
+			}
+		}
+	}
+	_ = fmt.Sprint
+}
+
+// ---- from server_start_wait_706_test.go ----
+
+// waitServerStarted waits until s, whose Start runs in a goroutine that sends
+// Start's error on done, accepts connections at its own address, and returns
+// that address.
+//
+// A Start that returns before the server is ready means it never will be, so
+// waitServerStarted fails at once with Start's error instead of polling out
+// the timeout and reporting a bare "not ready" that reads the same as a hang
+// (celeris#706). It puts the error back for the caller's shutdown, which may
+// receive from done too: done must be buffered, and Start sends on it once.
+// It probes s.Addr(), which only a server that started reports, rather than
+// the listener the caller handed over: the engines close and rebind that
+// listener, and a Start that fails before any engine runs closes it
+// (celeris#737), so a dial of it fails until the deadline and says nothing
+// about why.
+func waitServerStarted(tb testing.TB, s *Server, done chan error, timeout time.Duration) string {
+	tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		select {
+		case err := <-done:
+			done <- err
+			tb.Fatalf("server stopped before it was ready: Start returned %v", err)
+			return ""
+		default:
+		}
+		if a := s.Addr(); a != nil {
+			if c, err := net.DialTimeout("tcp", a.String(), 100*time.Millisecond); err == nil {
+				_ = c.Close()
+				return a.String()
+			}
+		}
+		if !time.Now().Before(deadline) {
+			tb.Fatalf("server not ready within %v, and Start has not returned", timeout)
+			return ""
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// fatalRecorder706 is a testing.TB whose Fatal and Fatalf record the message
+// and end the calling goroutine, as t.Fatal ends a test's, without failing
+// the test that owns it. Everything else goes to the embedded TB.
+type fatalRecorder706 struct {
+	testing.TB
+	mu     sync.Mutex
+	msg    string
+	failed bool
+}
+
+func (f *fatalRecorder706) Fatal(args ...any) { f.record(fmt.Sprint(args...)) }
+
+func (f *fatalRecorder706) Fatalf(format string, args ...any) {
+	f.record(fmt.Sprintf(format, args...))
+}
+
+func (f *fatalRecorder706) record(msg string) {
+	f.mu.Lock()
+	f.msg, f.failed = msg, true
+	f.mu.Unlock()
+	runtime.Goexit()
+}
+
+// TestWaitServerStartedFailsFastOnStartError pins waitServerStarted's
+// handling of a Start that returns before the server is ready (celeris#706):
+// it fails at once with Start's error, and leaves that error in done for the
+// caller's shutdown. The engine type is one no engine factory knows, so
+// Start fails at once with "unknown engine type".
+func TestWaitServerStartedFailsFastOnStartError(t *testing.T) {
+	s := New(Config{Engine: EngineType(250)})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	defer func() { _ = s.Shutdown(context.Background()) }()
+	done := make(chan error, 1)
+	go func() { done <- s.StartWithListenerAndContext(context.Background(), ln) }()
+
+	rec := &fatalRecorder706{TB: t}
+	start := time.Now()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		waitServerStarted(rec, s, done, 30*time.Second)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(90 * time.Second):
+		t.Fatal("harness: waitServerStarted neither returned nor failed within 90 s")
+	}
+	elapsed := time.Since(start)
+	rec.mu.Lock()
+	msg, failed := rec.msg, rec.failed
+	rec.mu.Unlock()
+	t.Logf("MW706WAIT helper=waitServerStarted failed=%v after=%v msg=%q", failed, elapsed.Round(time.Millisecond), msg)
+	if !failed {
+		t.Fatal("waitServerStarted reported ready a server whose Start failed")
+	}
+	if !strings.Contains(msg, "unknown engine type") || elapsed > 5*time.Second {
+		t.Fatalf("waitServerStarted failed after %v with %q; want Start's own error (unknown engine type), reported as soon as Start returns", elapsed.Round(time.Millisecond), msg)
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "unknown engine type") {
+			t.Fatalf("done holds %v after waitServerStarted, want Start's error", err)
+		}
+	default:
+		t.Fatal("waitServerStarted consumed Start's error: a caller's shutdown receiving from done would block for good")
+	}
+}
+
+// ---- from server_test.go ----
 
 func TestServerEngineInfo(t *testing.T) {
 	s := New(Config{})
@@ -1616,5 +1984,172 @@ func TestGroupAnyReturnsRoutes(t *testing.T) {
 		if r == nil {
 			t.Fatalf("group route[%d] is nil", i)
 		}
+	}
+}
+
+// ---- from start_time_1178_test.go ----
+
+// celeris#1178. A request's start is a stamp of the engines' clock, internal/mono's.
+// StartTime() is that instant as a time.Time: the TRUE wall time (the logger prints
+// it as the request's timestamp) with a monotonic reading (the logger, metrics and
+// otel take time.Since of it as the latency). A conversion that took the stamp for
+// a Unix time (time.Unix(0, ns)) is wrong by the distance between the two clocks,
+// which the skew canary makes an hour.
+func TestStartTimeIsTheTrueWallTimeOfTheRequestsStamp1178(t *testing.T) {
+	srv := New(Config{})
+	got := make(chan time.Time, 1)
+	srv.GET("/s", func(c *Context) error {
+		got <- c.StartTime()
+		return nil
+	})
+	adapter := &routerAdapter{server: srv}
+	s, _ := newTestStream("GET", "/s")
+	defer s.Release()
+	s.StartTimeNs = mono.Now() // what an engine does
+	before := time.Now()
+	if err := adapter.HandleStream(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case st := <-got:
+		if d := st.Sub(before); d < -time.Second || d > time.Second {
+			t.Errorf("StartTime() is %v from the real time of the request", d)
+		}
+		if age := time.Since(st); age < 0 || age > 5*time.Second {
+			t.Errorf("time.Since(StartTime()) = %v, want a few ms", age)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler did not run")
+	}
+}
+
+// BenchmarkStartTime1178 is StartTime() of a request an engine stamped: the lazy
+// conversion the logger, metrics and otel pay once per request.
+func BenchmarkStartTime1178(b *testing.B) {
+	b.ReportAllocs()
+	c := &Context{}
+	ns := mono.Now()
+	for range b.N {
+		c.startTime = time.Time{}
+		c.startTimeNs = ns
+		_ = c.StartTime()
+	}
+}
+
+// ---- from stepped_clock_1178_test.go ----
+
+// celeris#1178. A request's start is a stamp of the engines' clock (the native
+// engines set Stream.StartTimeNs from it). The latency handed to the metrics
+// collector, the elapsed time of the detach snapshot and Context.StartTime()
+// (which the logger, metrics and otel take their latency and timestamp from) must
+// not count a step of the wall clock during the request. The clock here is the
+// seam's: its wall reading steps by 75 s, its monotonic reading runs.
+
+// A step of the wall clock between the request's start and the end of its
+// detached handler is not part of the elapsed time of the detach snapshot, and
+// StartTime() is the request's true start: within a second of the real wall
+// time, and time.Since of it is the request's real age.
+func TestRequestLatencyIgnoresAStepOfTheWallClock1178(t *testing.T) {
+	var st mono.Stepper
+	defer mono.SetStepper(&st)()
+
+	srv := New(Config{})
+	type seen struct {
+		elapsed time.Duration
+		age     time.Duration
+		start   time.Time
+	}
+	got := make(chan seen, 1)
+	srv.GET("/d", func(c *Context) error {
+		c.OnRelease(func() {
+			s := seen{elapsed: -1}
+			if snap := c.detachSnap; snap != nil {
+				s.elapsed = snap.elapsed
+			}
+			s.start = c.StartTime()
+			s.age = time.Since(s.start)
+			got <- s
+		})
+		done := c.Detach()
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			st.Add(75 * time.Second) // the step, while the request is in flight
+			done()
+		}()
+		return nil
+	})
+	adapter := &routerAdapter{server: srv}
+
+	s, _ := newTestStream("GET", "/d")
+	defer s.Release()
+	s.StartTimeNs = mono.Now()
+	started := time.Now()
+	if err := adapter.HandleStream(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-got:
+		if r.elapsed < 20*time.Millisecond || r.elapsed > 5*time.Second {
+			t.Errorf("the detach snapshot's elapsed = %v, want about 20 ms (a step of 75 s is not request time)", r.elapsed)
+		}
+		if r.age < 0 || r.age > 5*time.Second {
+			t.Errorf("time.Since(StartTime()) = %v, want a few ms (the request's real age)", r.age)
+		}
+		if d := r.start.Sub(started); d < -time.Second || d > time.Second {
+			t.Errorf("StartTime() is %v from the real start of the request", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Context was not released")
+	}
+}
+
+// The latency the collector records (handler.go: mono.Now() - c.startTimeNs) is the
+// request's, whichever way the request was stamped: by an engine (Stream.StartTimeNs)
+// or by the fallback every HTTP/2 and std-engine request takes (mono.FromTime of a
+// time.Now() the handler takes). A step of the wall clock while the handler runs is
+// not part of it. The detach snapshot above is the detached path; this is the plain
+// one. (The fallback's c.startTime is a real time.Now(), so the context's own elapsed
+// time (time.Since) never counted a step; the collector's duration is what the flip
+// changes, and it is red against the wall clock.)
+func TestCollectorLatencyIgnoresAStepOfTheWallClock1178(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stamped bool
+	}{{"stamped-by-an-engine", true}, {"fallback", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var st mono.Stepper
+			defer mono.SetStepper(&st)()
+
+			srv := New(Config{})
+			srv.GET("/p", func(c *Context) error {
+				time.Sleep(20 * time.Millisecond)
+				st.Add(75 * time.Second) // the step, while the handler runs
+				return nil
+			})
+			adapter := &routerAdapter{server: srv}
+			s, _ := newTestStream("GET", "/p")
+			defer s.Release()
+			if tc.stamped {
+				s.StartTimeNs = mono.Now()
+			}
+			before := srv.Collector().Snapshot()
+			if err := adapter.HandleStream(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
+			snap := srv.Collector().Snapshot()
+			if snap.RequestsTotal != before.RequestsTotal+1 {
+				t.Fatalf("the collector recorded %d requests, want 1", snap.RequestsTotal-before.RequestsTotal)
+			}
+			// The request took about 20 ms: its bucket's upper bound is well under a
+			// second. 75 s lands in the last bucket (bound 5 s, the overflow).
+			for i, n := range snap.LatencyBuckets {
+				if n <= before.LatencyBuckets[i] {
+					continue
+				}
+				if i >= len(snap.BucketBounds) || snap.BucketBounds[i] >= 1 {
+					t.Errorf("the request was recorded in latency bucket %d (bounds %v): a step of 75 s is not request time", i, snap.BucketBounds)
+				}
+			}
+		})
 	}
 }
