@@ -52,8 +52,8 @@
 //
 // Current limitations: TLS is not yet supported (use sslmode=disable behind a
 // VPC/loopback/sidecar); authentication is limited to trust, cleartext, MD5,
-// and SCRAM-SHA-256 without channel binding; there is no LISTEN/NOTIFY,
-// pipeline mode, or replica routing.
+// and SCRAM-SHA-256 without channel binding. NOTIFY works, and there is no
+// LISTEN or pipeline mode. There is no replica routing.
 //
 // # Platforms
 //
