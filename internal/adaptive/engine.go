@@ -99,8 +99,23 @@ type Engine struct {
 	abandoned atomic.Bool
 	standbyMu sync.Mutex
 	standbys  []engine.Engine
-	frozen    atomic.Bool
-	logger    *slog.Logger
+	// shutdownCtx is the ctx of the latest Shutdown, stored FIRST in Shutdown,
+	// before any lock, and never cleared (an Engine is not reused after
+	// Shutdown). It is the mark that a shutdown has begun, read without e.mu:
+	// Shutdown raises the sub-engines' flags (every HTTP/1 response says
+	// Connection: close, celeris#884) right after storing it, from the slots
+	// read under slotsMu and the standbys read under standbyMu, never waiting
+	// for e.mu, which a switch can hold for seconds. The two places that can
+	// put an engine where Shutdown's reads miss it read the mark after they
+	// have put it there: buildAndStartStandby under standbyMu, after it records
+	// a standby (it then raises that standby's flag itself), and performSwitch
+	// before it commits (it then gives the switch up). Either Shutdown's read
+	// finds the engine or that read finds the mark, as with abandoned above.
+	// The ctx is the budget each sub-engine's Shutdown is handed, the same one
+	// Shutdown hands them later. Cold: read by Shutdown and by a switch only.
+	shutdownCtx atomic.Pointer[context.Context]
+	frozen      atomic.Bool
+	logger      *slog.Logger
 
 	// startType is the engine type chosen for the eager start engine. The
 	// standby is the other type; buildStandby constructs it on demand.
@@ -939,7 +954,17 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 		return nil, fmt.Errorf("%s standby not started: the engine was abandoned", wantType.String())
 	}
 	e.standbys = append(e.standbys, built)
+	// After the record and under the same lock: a Shutdown that stored its mark
+	// before this read finds the mark here, and one that stores it after reads
+	// the list after this record (see shutdownCtx).
+	shutCtx := e.shutdownCtx.Load()
 	e.standbyMu.Unlock()
+	if shutCtx != nil {
+		// A shutdown has begun: this standby says close from its first response.
+		// Outside standbyMu, before its Listen: a sub-engine's Shutdown only
+		// raises its flag and keeps the budget; io_uring's takes its own lock.
+		_ = built.Shutdown(*shutCtx)
+	}
 	listenErr := make(chan error, 1)
 	wg.Go(func() {
 		lerr := built.Listen(ctx)
@@ -1050,6 +1075,12 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// Shutdown sets the flag under mu, so either this switch finished before the
 	// snapshot or it sees the flag.
 	if e.shuttingDown {
+		return
+	}
+	// Nor once a Shutdown has begun and not yet taken mu (it waits behind this
+	// switch, or is on its way): it has raised the flags of the engines it could
+	// reach without mu (shutdownCtx).
+	if e.shutdownCtx.Load() != nil {
 		return
 	}
 	// The same for a Shutdown that gave up on its ctx and cancelled Listen's
@@ -1237,6 +1268,20 @@ func (e *Engine) performSwitchFor(fault bool) {
 		return
 	}
 
+	// A Shutdown has begun (its mark, shutdownCtx, is up): the switch ends here,
+	// before anything is resumed or committed, and the engine that was active
+	// stays so. Read after the incoming engine was put in its slot (a standby
+	// built above is published before this read), so either this read finds
+	// the mark or Shutdown's read of the slots finds that engine and raises its
+	// flag. Its flag is raised here too (idempotent), and it is stopped with
+	// the rest by Shutdown, which waits for e.mu; a standby built a moment ago
+	// is left in the port's group until then, answering close.
+	if p := e.shutdownCtx.Load(); p != nil {
+		e.freezeState.Unlock()
+		_ = newActive.Shutdown(*p)
+		return
+	}
+
 	// Resume new active BEFORE pausing old — this creates a brief overlap
 	// where both engines listen (via SO_REUSEPORT), which is correct. The
 	// alternative (pause first) creates a window where NEITHER listens,
@@ -1297,6 +1342,17 @@ func (e *Engine) performSwitchFor(fault bool) {
 	// Active has been committed — release freezeState so concurrent
 	// driver acquireDriverFD calls observe the new active and proceed.
 	e.freezeState.Unlock()
+
+	// A Shutdown whose mark went up after the read before the resume (above)
+	// met this switch past the point where it gives itself up: the incoming
+	// engine is committed. Both engines were in their slots before that read,
+	// so Shutdown's first read of the slots found them and their flags are up.
+	// Return now, without the listener wait (up to listenWaitBound), the
+	// outgoing engine's pause, the drains and the cooldown: Shutdown, waiting
+	// for e.mu, then stops both at once.
+	if e.shutdownCtx.Load() != nil {
+		return
+	}
 
 	// celeris#683: the resume above returns before the incoming engine's loops
 	// have listened. Where the outgoing engine's pause does not linger, wait for
@@ -1488,6 +1544,14 @@ func (e *Engine) Abandon() {
 // io_uring return nil). A ctx that ends after Listen has unwound does not
 // change the result: that Shutdown finished.
 func (e *Engine) Shutdown(ctx context.Context) error {
+	// First, before any lock: the mark, then the sub-engines' shutdown flags
+	// (every HTTP/1 response from then on carries Connection: close,
+	// celeris#884), raised without waiting for e.mu, which a switch holds for
+	// its whole run (a standby build waits up to 5 s for its bind): a response
+	// written in that wait used to go out keep-alive. See shutdownCtx.
+	e.shutdownCtx.Store(&ctx)
+	e.raiseSubEngineFlags(ctx)
+
 	// An engine shut down without ever being started still holds its port
 	// (celeris#616); an engine that was started gives it back when Listen
 	// returns, which this Shutdown makes happen, and also here.
@@ -1495,16 +1559,9 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 
 	cancel, _ := e.listenHandles()
 
-	// The sub-engines raise their shutdown flags (every HTTP/1 response from then
-	// on carries Connection: close, celeris#884) in their Shutdown below, which
-	// runs once lockForShutdown has e.mu: a switch that holds it (a standby build
-	// waits up to 5 s for its bind) delays the flags, and the sub-engines cannot be
-	// reached without it (e.primary and e.secondary are what e.mu guards, and the
-	// standby may not exist yet). A response written in that wait is keep-alive; a
-	// Shutdown that gives the lock up cancels Listen's context, which every loop
-	// and worker turns into the flag too.
-	//
-	// Hand ctx to the sub-engines before the cancel below stops them:
+	// Hand ctx to the sub-engines before the cancel below stops them (again:
+	// raiseSubEngineFlags has handed it to every engine it could reach; the
+	// call below also reaches one a switch published since):
 	// epoll's Shutdown makes it the budget of the send drain its loops run
 	// as they stop (celeris#760), and after the cancel it would come too
 	// late. Both sub-engines' Shutdown does nothing else, and they are
@@ -1565,6 +1622,48 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		return errors.Join(ctxErr, err)
 	}
 	return err
+}
+
+// raiseSubEngineFlags is Shutdown's first step after the mark (shutdownCtx):
+// it hands ctx to every sub-engine it can reach without e.mu, through their
+// Shutdown, which raises the sub-engine's shutdown flag and keeps ctx as its
+// drain budget (epoll: two atomic stores; io_uring: the same, then its own
+// lock, which no holder keeps across a wait). It reads the two slots under
+// slotsMu and every standby a switch has recorded under standbyMu, as Abandon
+// does, each lock let go before any sub-engine is called, so no new lock order
+// arises and nothing waits for e.mu. A sub-engine's Shutdown may run twice
+// (here and once Shutdown has e.mu, and again in stopSubEngines) or on one a
+// switch is building, has given up, or paused: it only raises the flag, which
+// is never lowered, so that is harmless.
+//
+// No sub-engine serves without the flag past this point: a standby recorded
+// before the read of standbys is in the list, and one recorded after it raises
+// its own flag (buildAndStartStandby reads the mark under standbyMu after it
+// records, before its Listen starts). A switch that has not resumed its
+// incoming engine when the mark goes up gives itself up (performSwitch reads
+// the mark before it resumes and commits). The narrow gap left is a switch
+// whose read of the mark before the resume came just before the mark went up:
+// it goes on to resume and commit the incoming engine, in the few steps
+// between that read and active.Store (the resume preparation, the listener
+// watch and the resume). That engine's flag is up all the same (it was in its
+// slot before that read, so the read of the slots here finds it); the switch
+// reads the mark again right after its commit and returns at once, so
+// Shutdown, waiting for e.mu, stops both engines without waiting for the rest
+// of the switch.
+func (e *Engine) raiseSubEngineFlags(ctx context.Context) {
+	e.slotsMu.Lock()
+	primary, secondary := e.primary, e.secondary
+	e.slotsMu.Unlock()
+	e.standbyMu.Lock()
+	subs := make([]engine.Engine, 0, 2+len(e.standbys))
+	subs = append(subs, primary, secondary)
+	subs = append(subs, e.standbys...)
+	e.standbyMu.Unlock()
+	for _, sub := range subs {
+		if sub != nil {
+			_ = sub.Shutdown(ctx)
+		}
+	}
 }
 
 // stopSubEngines stops what Shutdown's snapshot holds.

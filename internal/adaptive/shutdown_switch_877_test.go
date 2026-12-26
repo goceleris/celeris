@@ -251,21 +251,22 @@ func TestShutdownHonoursCtxWhileSwitchBuildsStandby886(t *testing.T) {
 			}
 		}
 	}
-	waitFor("the active sub-engine's Shutdown", func() bool { n, _ := active.state(); return n > 0 })
-	waitFor("the standby's Shutdown", func() bool { n, _ := lazy.state(); return n > 0 })
-	waitFor("e.mu to be free", func() bool {
-		if e.mu.TryLock() {
-			e.mu.Unlock()
-			return true
+	// The late shutdown's own stop of the sub-engines, counted past the calls
+	// that come before it: the active gets one when Shutdown raises the flags
+	// (before any lock) and one from the late stop; the standby gets one where
+	// its build records it and finds the mark, one where the switch finds the
+	// mark before its commit and gives itself up, and one from the late stop
+	// (it is in its slot by then).
+	waitFor("the late shutdown's stop of the active sub-engine", func() bool { n, _ := active.state(); return n >= 2 })
+	waitFor("the late shutdown's stop of the standby", func() bool { n, _ := lazy.state(); return n >= 3 })
+	waitFor("the late shutdown to set shuttingDown under e.mu", func() bool {
+		if !e.mu.TryLock() {
+			return false
 		}
-		return false
+		shutting := e.shuttingDown
+		e.mu.Unlock()
+		return shutting
 	})
-	e.mu.Lock()
-	shutting := e.shuttingDown
-	e.mu.Unlock()
-	if !shutting {
-		t.Error("shuttingDown is not set after the late shutdown ran: a later switch would build a standby nothing shuts down")
-	}
 	before := builds.Load()
 	e.ForceSwitch()
 	if got := builds.Load(); got != before {
