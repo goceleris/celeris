@@ -100,9 +100,16 @@ func waitRecorded1774(t *testing.T, srv *Server, want uint64) observe.Snapshot {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
+		// The collector counts a request before its error, and its latency
+		// bucket last: once the buckets hold want, a snapshot taken after that
+		// has the errors too.
 		snap := srv.Collector().Snapshot()
-		if snap.RequestsTotal >= want {
-			return snap
+		var recorded uint64
+		for _, n := range snap.LatencyBuckets {
+			recorded += n
+		}
+		if recorded >= want {
+			return srv.Collector().Snapshot()
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the request was not recorded within 5 s (requests=%d)", snap.RequestsTotal)
