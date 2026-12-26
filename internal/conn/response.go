@@ -112,6 +112,49 @@ func isDateName(name string) bool {
 	return len(name) == len("date") && load32LE(name, 0)|0x20202020 == 'd'|'a'<<8|'t'<<16|'e'<<24
 }
 
+// oneLength is the list WriteResponse writes a head from when headers names
+// Content-Length with a capital, so that the head carries one. The writer's own
+// is the field named "content-length" in the list, or the one it adds for the
+// body: a response that is not a HEAD's and gets one of those leaves the
+// capital ones out. On a HEAD every length is a declared one, chosen as
+// stream.OneOfEach chooses: the first, or a later one where the first is "0".
+// ok is false where the list stays as it is: the writer adds no length (a
+// status without content and no body). Out of line: only such a list comes here.
+//
+//go:noinline
+func (a *h1ResponseAdapter) oneLength(status int, headers [][2]string, bodyLen int) (out [][2]string, ok bool) {
+	pick, own := -1, false
+	for i, h := range headers {
+		if !strings.EqualFold(h[0], "content-length") {
+			continue
+		}
+		own = own || h[0] == "content-length"
+		if pick < 0 || headers[pick][1] == "0" {
+			pick = i
+		}
+	}
+	if !a.isHEAD && !own && bodyLen == 0 && !mustFrameEmptyBody(status) {
+		return nil, false
+	}
+	out = make([][2]string, 0, len(headers))
+	for i, h := range headers {
+		switch {
+		case !strings.EqualFold(h[0], "content-length"):
+			out = append(out, h)
+		case a.isHEAD && i == pick:
+			out = append(out, [2]string{"content-length", h[1]})
+		case !a.isHEAD && h[0] == "content-length":
+			out = append(out, h)
+		}
+	}
+	// As in stream.OneOfEach: a list of two that ends in content-length has its
+	// first field read as the content-type, so another field goes after it.
+	if len(out) == 2 && out[1][0] == "content-length" && !strings.EqualFold(out[0][0], "content-type") {
+		out[0], out[1] = out[1], out[0]
+	}
+	return out, true
+}
+
 // dropDateLine removes the date line of the response head in buf. A writer
 // calls it before it appends a date field of the handler's, under the name
 // "date" whatever the handler wrote, so the line it removes is the writer's own,
@@ -487,6 +530,11 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 			if isDateName(name) {
 				buf, name = dropDateLine(buf), "date"
 			}
+			if len(name) == len("content-length") && name != "content-length" && strings.EqualFold(name, "content-length") {
+				if list, ok := a.oneLength(status, headers, len(body)); ok {
+					return a.WriteResponse(nil, status, list, body)
+				}
+			}
 			buf = append(buf, name...)
 			buf = append(buf, ": "...)
 			buf = append(buf, headers[0][1]...)
@@ -503,11 +551,17 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 		// each (celeris#1811). Nothing of it has left buf by then.
 		hasContentLength, hasContentType := false, false
 		for _, h := range headers {
-			if h[0] == "content-length" {
-				if hasContentLength {
-					return a.WriteResponse(nil, status, stream.OneOfEach(headers, a.isHEAD), body)
+			if len(h[0]) == len("content-length") {
+				if h[0] == "content-length" {
+					if hasContentLength {
+						return a.WriteResponse(nil, status, stream.OneOfEach(headers, a.isHEAD), body)
+					}
+					hasContentLength = true
+				} else if h[0][0]|0x20 == 'c' && strings.EqualFold(h[0], "content-length") {
+					if list, ok := a.oneLength(status, headers, len(body)); ok {
+						return a.WriteResponse(nil, status, list, body)
+					}
 				}
-				hasContentLength = true
 			}
 			if h[0] == "content-type" {
 				if hasContentType {
@@ -608,7 +662,7 @@ func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, heade
 	for {
 		hasContentType, twice := false, false
 		for _, h := range headers {
-			if h[0] == "content-length" {
+			if len(h[0]) == len("content-length") && (h[0] == "content-length" || strings.EqualFold(h[0], "content-length")) {
 				continue
 			}
 			if h[0] == "content-type" {
