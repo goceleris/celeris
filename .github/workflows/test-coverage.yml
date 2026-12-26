@@ -194,7 +194,9 @@ jobs:
           # 632 s of 780 s, 78 to 81 %, in runs 49186237460, 49205475145 and 49276841437). The limit stays at
           # 780 s until three runs on main show the new time (timeout-headroom.sh prints it; about 150 s of test
           # time was left in it). The step limits add up to 31 min (600 + 780 + 4 x 120 s) inside the job's 45 (celeris#1762).
-          root_timeout=600
+          # 26 Dec 2026: the root package took 412 to 578 s on main and one run hit 600 s, so its limit is
+          # 870 s, as in ci.yml. The step limits then add up to 36 min inside the job's 45.
+          root_timeout=870
           # shellcheck disable=SC2086  # word-splitting is intentional -- `go test` wants one package per arg
           go test -race -count=1 -timeout="${root_timeout}s" -covermode=atomic -skip "$skip" \
             -coverprofile="$RUNNER_TEMP/cover-root.out" $pkgs 2>&1 | tee /tmp/cover-root.log
