@@ -191,7 +191,7 @@ and the `middleware/...` packages (the four nested modules `compress`,
     driver test addresses such as `CELERIS_PG_DSN`, and the numbered
     ones such as `CELERIS_589_*`).
 
-The tuning variables the engines read at startup (the README's
+The tuning variables the engines and the drivers read (the README's
 [table](README.md#tuning-environment-variables) says what each does):
 
 | Variable | Level |
@@ -204,6 +204,7 @@ The tuning variables the engines read at startup (the README's
 | `CELERIS_IOURING_FIXED_FILES` | unsupported |
 | `CELERIS_ADAPTIVE_DEBUG` | unsupported |
 | `CELERIS_DEBUG_*` | unsupported |
+| `CELERIS_REDIS_DIRECT_WAIT` | experimental |
 
 A supported variable keeps its name, its documented values and their
 effect. An experimental one may change or go away in a minor release, with
