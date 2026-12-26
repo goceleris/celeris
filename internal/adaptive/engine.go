@@ -911,6 +911,9 @@ func (e *Engine) buildAndStartStandby(wantType engine.EngineType) (engine.Engine
 	if err != nil {
 		return nil, fmt.Errorf("build %s standby: %w", wantType.String(), err)
 	}
+	if h := switchHoldHook.Load(); h != nil {
+		(*h)(SwitchHoldBuild) // tests only (SetSwitchHoldHook)
+	}
 
 	// celeris#656: the standby gets its own child context so that one this
 	// function gives up on is stopped. It used to run under the Listen context
@@ -1203,6 +1206,10 @@ func (e *Engine) performSwitchFor(fault bool) {
 		newStandby = e.secondary
 	}
 
+	if h := switchHoldHook.Load(); h != nil {
+		(*h)(SwitchHoldCommit) // tests only (SetSwitchHoldHook)
+	}
+
 	// Re-acquire freezeState for the commit and RE-CHECK driverFDs: a driver
 	// may have registered during the build window above. If so, abort — but the
 	// freshly-built standby stays cached for the next attempt. Pause its accept
@@ -1277,6 +1284,9 @@ func (e *Engine) performSwitchFor(fault bool) {
 		}
 	}
 
+	if h := switchHoldHook.Load(); h != nil {
+		(*h)(SwitchHoldResumed) // tests only (SetSwitchHoldHook)
+	}
 	eng := newActive
 	e.active.Store(&eng)
 	e.switchesTotal.Add(1)
