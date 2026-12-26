@@ -225,7 +225,7 @@ func logIRQUncovered(log *slog.Logger, engine string, plan CPUPlan) {
 	}
 	hint := fmt.Sprintf("No loop of this server runs on CPU(s) %s, which service(s) the interrupt(s) above, and none was added; "+
 		"the interrupt is the host's. %s One observation on one host, not a guarantee; "+
-		"see the README, \"NIC interrupts on big.LITTLE hosts\".",
+		"see https://goceleris.dev/docs/cpu-pinning#hosts-with-big-and-little-cores.",
 		FormatCPUs(plan.IRQUncovered), action)
 	log.Warn(engine+": NIC interrupt vectors are serviced by CPUs that run no loop",
 		"cpus", FormatCPUs(plan.IRQUncovered), "detail", strings.Join(parts, "; "),

@@ -117,7 +117,7 @@ The benchmark runs on dedicated x86-64 and arm64 machines, with [loadgen](https:
 - Compatibility: from v1.6.0, the promise in [GOVERNANCE.md](GOVERNANCE.md#compatibility) covers the exported API outside `internal` packages, except packages marked experimental or beta. A minor or patch release does not break code that uses that API as documented, with the exceptions of the Go 1 promise. CI [checks the exported API](api/).
 - Beta: the PostgreSQL, Redis and memcached clients and `middleware/websocket`. Their API and behaviour may change in a minor release, and the release notes list every change. Middleware stores that take a beta type follow the same level.
 - Supported types: each client has a page, for [PostgreSQL](https://goceleris.dev/docs/postgres-types), [Redis](https://goceleris.dev/docs/redis-replies) and [memcached](https://goceleris.dev/docs/memcached-behavior).
-- Maturity: celeris is a young project with [one maintainer](MAINTAINERS.md). Benchmark it with your own workload.
+- Maturity: celeris is a young project with [one maintainer](.github/MAINTAINERS.md). Benchmark it with your own workload.
 - Testing: each pull request to `main` gets lint, tests, conformance suites and a build. Separately, [probatorium](https://github.com/goceleris/probatorium) runs celeris on dedicated x86-64 and arm64 machines against malformed traffic, connection churn and faults. See [where its results are](https://github.com/goceleris/probatorium#where-the-latest-results-live).
 
 ## What's new in v1.6.0
@@ -137,7 +137,7 @@ These can change whether you adopt celeris. The documentation's [Known limits](h
 
 ## Contributing and governance
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute, and [GOVERNANCE.md](GOVERNANCE.md) sets out roles, releases and the compatibility promise. Related projects are [loadgen](https://github.com/goceleris/loadgen), [probatorium](https://github.com/goceleris/probatorium) and [docs](https://github.com/goceleris/docs), the source of [goceleris.dev](https://goceleris.dev).
+[CONTRIBUTING.md](.github/CONTRIBUTING.md) says how to contribute, and [GOVERNANCE.md](GOVERNANCE.md) sets out roles, releases and the compatibility promise. Related projects are [loadgen](https://github.com/goceleris/loadgen), [probatorium](https://github.com/goceleris/probatorium) and [docs](https://github.com/goceleris/docs), the source of [goceleris.dev](https://goceleris.dev).
 
 ## License
 

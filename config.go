@@ -258,9 +258,9 @@ type Config struct {
 	// were not seen after the interrupt was moved onto a CPU with a loop (one
 	// host, one observation); an automatic extra loop on the little CPU was
 	// tried and rejected because it raised tail latency on other workloads.
-	// Moving the interrupt is the host operator's call (README, "NIC interrupts
-	// on big.LITTLE hosts"). Hosts whose CPUs are alike read no
-	// NIC file.
+	// Moving the interrupt is the host operator's call (see
+	// https://goceleris.dev/docs/cpu-pinning#hosts-with-big-and-little-cores). Hosts whose CPUs are alike
+	// read no NIC file.
 	Workers int
 
 	// WorkloadHint tells the Adaptive engine how many connections to expect. It
@@ -1033,8 +1033,8 @@ type Config struct {
 	// promotion expires. A thread that cgo code called from an inline handler
 	// creates (pthread_create) inherits the pin the same way. Threads Go
 	// starts itself do not. On a host whose CPUs differ in capacity (arm64
-	// big.LITTLE) the loops pin to the non-little CPUs only (README, "CPU
-	// pinning").
+	// big.LITTLE) the loops pin to the non-little CPUs only (see
+	// https://goceleris.dev/docs/cpu-pinning).
 	//
 	// AsyncHandlers is the SERVER-LEVEL default. Individual routes and
 	// groups can override it per handler with [Route.Async] /

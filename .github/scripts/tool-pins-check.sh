@@ -82,7 +82,7 @@ fi
 
 # 2. golangci-lint: CONTRIBUTING.md against ci.yml.
 ci=$(grep -E '^[[:space:]]+version: v2\.[0-9]+[[:space:]]*$' "$root/.github/workflows/ci.yml" | awk '{print $2}' | sort -u)
-doc=$(grep -E 'golangci-lint' "$root/CONTRIBUTING.md" | grep -oE 'v2\.[0-9]+' | sort -u)
+doc=$(grep -E 'golangci-lint' "$root/.github/CONTRIBUTING.md" | grep -oE 'v2\.[0-9]+' | sort -u)
 if [ -z "$ci" ] || [ "$(echo "$ci" | wc -l)" -ne 1 ]; then
   bad "ci.yml's golangci-lint-action steps must pin exactly one 'version: v2.N' (found: $(echo "$ci" | paste -sd' ' -))"
 elif [ "$doc" != "$ci" ]; then

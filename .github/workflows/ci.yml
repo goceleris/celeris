@@ -340,6 +340,31 @@ jobs:
             echo "(a skip is not coverage: did this runner fund fewer than three io_uring workers?)"
             exit 1
           fi
+      # celeris#1863: TestAdaptiveShutdownDuringSwitchSaysClose holds an adaptive
+      # switch with the engine's lock and asks Shutdown to say close on every
+      # response. Its to-epoll/build cells start the adaptive engine on io_uring, and
+      # that needs two io_uring workers: the runner's 8 MiB memlock funds one, so
+      # the root step of job unit-root lets those two cells skip by name (its allow-list).
+      # Here memlock is raised and the test must RUN and PASS with all twelve
+      # cells PASS by name and no SKIP line (a skip is not coverage).
+      - name: celeris#1863 adaptive Shutdown during a switch (memlock raised, skipping forbidden)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          echo "memlock (KiB): $(ulimit -l)"
+          go test -race -count=1 -timeout=600s -v -run '^TestAdaptiveShutdownDuringSwitchSaysClose$' . 2>&1 | tee /tmp/c1863.log
+          passed=$(grep -cE '^--- PASS: TestAdaptiveShutdownDuringSwitchSaysClose \(' /tmp/c1863.log || true)
+          cells=$(grep -cE '^[[:space:]]+--- PASS: TestAdaptiveShutdownDuringSwitchSaysClose/(to-iouring|to-epoll)/(commit|build|resumed)/(sync|async) \(' /tmp/c1863.log || true)
+          failed=$(grep -cE '^[[:space:]]*--- FAIL: ' /tmp/c1863.log || true)
+          skipped=$("$GITHUB_WORKSPACE"/.github/scripts/skip-count.sh /tmp/c1863.log)
+          echo "celeris#1863: top-level PASS $passed (want 1), cells PASS $cells (want 12), FAIL lines $failed, SKIP lines $skipped (want 0)"
+          if [ "$passed" -ne 1 ] || [ "$cells" -ne 12 ] || [ "$failed" -ne 0 ] || [ "$skipped" -ne 0 ]; then
+            echo "expected TestAdaptiveShutdownDuringSwitchSaysClose to PASS with all twelve cells PASS by name and no SKIP line"
+            echo "(a skip is not coverage: did this runner fund fewer than two io_uring workers?)"
+            exit 1
+          fi
       # celeris#1573: the give-back tests of the shutdown drain and the pause pass
       # (limiter_giveback_1573_linux_test.go) run an engine of two io_uring workers
       # with Config.MaxConns set. The runner's 8 MiB memlock funds one worker, so
@@ -1319,7 +1344,7 @@ jobs:
           # exists for). Every such file must belong to an entry. test/server's
           # race761_off_test.go is the one that holds no guard: it only sets a constant
           # (raceOn761 = false) that makes the large-response tests run full size.
-          # The root package's detach_race_off_linux_test.go is the same kind: it only
+          # test/server's detach_race_off_linux_test.go is the same kind: it only
           # sets detachRaceOn = false, and the test that reads it
           # (TestDetachAfterTakingTheWriterWhileAWriteIsParked) runs without -race in the
           # step "celeris#1577 native Detach-after-writer order" (celeris#1577).
@@ -1329,7 +1354,6 @@ jobs:
           while IFS= read -r f; do
             dir=$(dirname "$f")
             if [ "$dir" = test/server ]; then continue; fi
-            if [ "$f" = detach_race_off_linux_test.go ]; then continue; fi
             if [ -z "${listed[$dir]+set}" ]; then
               echo "$f is a //go:build !race test file of a package that the entries do not list"
               undiscovered=1
@@ -1425,7 +1449,7 @@ jobs:
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           echo "memlock (KiB): $(ulimit -l), CPUs: $(nproc)"
           top='TestDetachAfterTakingTheWriterWhileAWriteIsParked'
-          go test -count=1 -timeout=300s -v -run "^${top}\$" . 2>&1 | tee /tmp/detach1577.log
+          go test -count=1 -timeout=300s -v -run "^${top}\$" ./test/server/ 2>&1 | tee /tmp/detach1577.log
           ran=$(grep -cE "^=== RUN   ${top}\$" /tmp/detach1577.log || true)
           passed=$(grep -cE "^--- PASS: ${top} \(" /tmp/detach1577.log || true)
           native=$(grep -cE "^    --- PASS: ${top}/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s) \(" /tmp/detach1577.log || true)
@@ -1624,6 +1648,12 @@ jobs:
           #     their inline cells need three io_uring workers and the runner's 8 MiB
           #     funds one; the step "celeris#1573 late writes with io_uring's workers"
           #     below runs them with memlock raised and forbids the skip.
+          #   * TestAdaptiveShutdownDuringSwitchSaysClose/to-epoll/build/sync and /async
+          #     (celeris#1863): they start the adaptive engine on io_uring, which it only
+          #     does where memlock funds two workers; the runner's 8 MiB funds one, so
+          #     it starts on epoll and they skip ("the server started on epoll"). The
+          #     step "celeris#1863 adaptive Shutdown during a switch" of job `unit` runs
+          #     the whole test with memlock raised and forbids the skip.
           #   * TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener
           #     (internal/capweight): it copies SYNs through a raw socket and skips
           #     ("PREMISE: no raw socket (CAP_NET_RAW)") where the user has no CAP_NET_RAW,
@@ -1638,7 +1668,7 @@ jobs:
           # too. That is safe only while this step excludes /engine/iouring$ (the
           # pkgs line above; the step after it runs that package with its own list).
           # A name added here allows that name in every package this step runs.
-          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener|TestVanishedPeerIsClosed'
+          allowed='TestAdaptiveSettledRouteRetime592/iouring/settled|TestAdaptiveSettledRouteRetime592/iouring/negctrl_async|TestAdaptiveSettledRouteRetime592/iouring/negctrl_learning|TestRouteAdaptive_SettleReopenCost|TestWriteBufBackpressureClosesSlowConsumer|TestProbeDrainReadFloodLatency885|TestBrokerFanOutFormatsOnce|TestRingBufferAppendAllocs|TestSlowClientSendNonFullQueueAllocs|TestSlowClientDropPathAllocs888|TestPauseAcceptServesDeferredIdleConnectionsSynackRetriesZero|TestPauseAcceptNoGuardLosesAtSynackRetriesZero|TestProbeNonLinux|TestValidateEngineRequiresLinux|TestDetachAfterTakingTheWriterWhileAWriteIsParked/(epoll|iouring|adaptive)/h1/WriteTimeout=(-1ns|1s)|TestShutdownTimeoutLateWriteRoutes/(io_uring|adaptive)|TestAdaptiveShutdownDuringSwitchSaysClose/to-epoll/build/(sync|async)|TestCapWeightKernelSteersARetransmittedSYNAndTheFinalACKToTheFirstListener|TestVanishedPeerIsClosed'
           required='TestSendfileEndToEndLargeFile|TestSendfileHEADNoBody|TestSendfileRangeRequest|TestSendfileSubThresholdFallback'
           want=$(( $(tr '|' '\n' <<<"$required" | wc -l) ))
           ran=$(grep -cE "^=== RUN   (${required})\$" /tmp/root.log || true)
@@ -3088,8 +3118,10 @@ jobs:
           echo "memlock (KiB): $(ulimit -l), CELERIS_MAX_IOURING_TIER=$CELERIS_MAX_IOURING_TIER"
           start=$SECONDS
           # The same -run as the single call, and -skip of half 1's pattern: the tests of the single call that half 1 did not run.
-          # ./test/server takes 259 to 266 s here and the root package 103 to 109 s; 450 s is 69 % over the first.
-          half2_timeout=450
+          # The root cleanup for v1.6.0 moved the root package's exported-API tests into ./test/server, this half's Detach and
+          # Stream tests among them: ./test/server is projected at about 520 s here (268 s plus 253 s of moved tests, from main's
+          # run 51836757010) and the root package at about 80 s. 780 s is 1.5 times the first.
+          half2_timeout=780
           CELERIS_REQUIRE_DUALSTACK=1 CELERIS_REQUIRE_ZONED_PEER=1 go test -p 1 -race -count=1 -timeout="${half2_timeout}s" -v -run "$BASE_TIER_RUN" -skip "$BASE_TIER_HALF1" . ./test/server 2>&1 | tee /tmp/base-root-2.log
           echo "root and test/server, half 2 (-run '$BASE_TIER_RUN' -skip '$BASE_TIER_HALF1'), at the base tier took $((SECONDS - start)) s"
           # The tally reads the two halves as one log: its min-pass and allow-list are the single call's.

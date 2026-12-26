@@ -51,8 +51,10 @@ func openListenDone(t *testing.T, e *Engine) (release func()) {
 
 // TestShutdownReturnsCtxErrWhenListenUnwindsLate886 is path 2: Shutdown has
 // the lock, Listen does not unwind within ctx. It must return ctx's error, and
-// must still have stopped the sub-engines (Shutdown calls each sub twice: once
-// to hand over the budget, once in stopSubEngines after the join).
+// must still have stopped the sub-engines (Shutdown calls each sub three times:
+// first, before any lock, to raise its flag (raiseSubEngineFlags), then under
+// the snapshot to hand over the budget, and once in stopSubEngines after the
+// join).
 func TestShutdownReturnsCtxErrWhenListenUnwindsLate886(t *testing.T) {
 	e, active, _, _ := newShutdownWindowEngine(t, nil)
 	standby := newTrackedSub(engine.IOUring)
@@ -72,11 +74,11 @@ func TestShutdownReturnsCtxErrWhenListenUnwindsLate886(t *testing.T) {
 	if took >= 2*time.Second {
 		t.Errorf("Shutdown took %v, want about its 100ms deadline", took)
 	}
-	if n, _ := active.state(); n != 2 {
-		t.Errorf("primary got %d Shutdown calls, want 2 (the sub-engines are stopped after ctx ended)", n)
+	if n, _ := active.state(); n != 3 {
+		t.Errorf("primary got %d Shutdown calls, want 3 (the sub-engines are stopped after ctx ended)", n)
 	}
-	if n, _ := standby.state(); n != 2 {
-		t.Errorf("standby got %d Shutdown calls, want 2", n)
+	if n, _ := standby.state(); n != 3 {
+		t.Errorf("standby got %d Shutdown calls, want 3", n)
 	}
 	if e.listenCtx.Err() == nil {
 		t.Error("the Listen context was not cancelled")
@@ -122,8 +124,8 @@ func TestShutdownNilWhenListenUnwindsInTime886(t *testing.T) {
 	if err := e.Shutdown(ctx); err != nil {
 		t.Errorf("Shutdown returned %v with Listen unwinding in time, want nil", err)
 	}
-	if n, _ := active.state(); n != 2 {
-		t.Errorf("primary got %d Shutdown calls, want 2", n)
+	if n, _ := active.state(); n != 3 {
+		t.Errorf("primary got %d Shutdown calls, want 3", n)
 	}
 }
 

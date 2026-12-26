@@ -34,7 +34,7 @@ form — ask in an issue or a PR thread if you think you qualify.
 Maintainers have *admin* access. They cut releases, own
 [`.github/CODEOWNERS`](.github/CODEOWNERS), manage the `contributors` team,
 and are the final reviewers for the areas they own. The current maintainer
-is **@FumingPower3925** (see [MAINTAINERS.md](MAINTAINERS.md)).
+is **@FumingPower3925** (see [MAINTAINERS.md](.github/MAINTAINERS.md)).
 
 ## How changes get merged
 
