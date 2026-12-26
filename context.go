@@ -1078,7 +1078,14 @@ func (c *Context) resetExtended() {
 	c.streamTakenOnly = false
 	c.handlerFailed = false
 	c.donePanicked = false
-	c.streamUsed.Store(false)
+	// Loaded first, as beforeSend below: a request that used no StreamWriter and
+	// registered no function stores nothing. A store of the value already there
+	// gives no reader anything to wait for, and what another goroutine must see
+	// of this release, it sees through the writer's refusal (endStreamWriters
+	// above) and through the pool.
+	if c.streamUsed.Load() {
+		c.streamUsed.Store(false)
+	}
 	c.detached = false
 	c.detachGen = 0
 	c.detachDone = nil
@@ -1093,7 +1100,9 @@ func (c *Context) resetExtended() {
 	// reset clears it too; here for a SetRequestID made in the gap, which
 	// marks the Context extended (celeris#1598).
 	c.requestID = ""
-	c.beforeSend.Store(nil)
+	if c.beforeSend.Load() != nil {
+		c.beforeSend.Store(nil)
+	}
 	c.beforeSendChain = nil
 	c.extended = false
 }
