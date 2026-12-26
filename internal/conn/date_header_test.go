@@ -108,3 +108,72 @@ func TestFileHeadHasTheHandlersDate(t *testing.T) {
 		}
 	}
 }
+
+// A caller's header names reach the writers as given (StreamWriter.WriteHeader,
+// Context.SetResponseHeaders): a Date in any case is the handler's, and the
+// response still has one.
+func TestHandlersDateInAnyCase(t *testing.T) {
+	const own = "Tue, 15 Nov 1994 08:12:31 GMT"
+	whole := func(isHEAD bool, extra ...[2]string) func([][2]string) string {
+		return func(headers [][2]string) string {
+			var out []byte
+			a := &h1ResponseAdapter{keepAlive: true, isHEAD: isHEAD}
+			a.write = func(b []byte) { out = append(out, b...) }
+			if err := a.WriteResponse(nil, 200, append(append([][2]string{}, headers...), extra...), nil); err != nil {
+				t.Fatal(err)
+			}
+			return string(out)
+		}
+	}
+	streamed := func(isHEAD bool, extra ...[2]string) func([][2]string) string {
+		return func(headers [][2]string) string {
+			var out []byte
+			a := &h1ResponseAdapter{keepAlive: true, isHEAD: isHEAD}
+			a.write = func(b []byte) { out = append(out, b...) }
+			if err := a.WriteHeader(nil, 200, append(append([][2]string{}, headers...), extra...)); err != nil {
+				t.Fatal(err)
+			}
+			return string(out)
+		}
+	}
+	length := [2]string{"content-length", "3"}
+	writers := map[string]func([][2]string) string{
+		"whole": whole(false),
+		// With one date field this is a list of two that ends in content-length.
+		"whole, a length last": whole(false, length),
+		"file": func(headers [][2]string) string {
+			a := &h1ResponseAdapter{keepAlive: true}
+			return string(a.appendFileResponseHead(nil, 200, headers, 3))
+		},
+		"stream":             streamed(false),
+		"stream HEAD":        streamed(true),
+		"stream HEAD length": streamed(true, length),
+	}
+	for name, headers := range map[string][][2]string{
+		"Date":           {{"Date", own}},
+		"DATE":           {{"DATE", own}},
+		"dAtE":           {{"dAtE", own}},
+		"Date then date": {{"Date", "x"}, {"date", own}},
+		"date then DATE": {{"date", "x"}, {"DATE", own}},
+		"Date twice":     {{"Date", "x"}, {"x-a", "1"}, {"Date", own}},
+	} {
+		for writer, write := range writers {
+			head := write(headers)
+			if got := dateFields(head); len(got) != 1 || got[0] != own {
+				t.Errorf("%s, %s: date lines %q in %q", writer, name, got, head)
+			}
+		}
+	}
+	// Four letters that are not the name leave the engine's date where it was.
+	for _, other := range []string{"datf", "Dave", "vary", "ETag", "dat_"} {
+		for writer, write := range writers {
+			head := write([][2]string{{other, own}})
+			if got := dateFields(head); len(got) != 1 || got[0] == own {
+				t.Errorf("%s, %s: date lines %q in %q", writer, other, got, head)
+			}
+			if !strings.Contains(head, "\r\n"+other+": "+own+"\r\n") {
+				t.Errorf("%s: the %s field is missing from %q", writer, other, head)
+			}
+		}
+	}
+}

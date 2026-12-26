@@ -37,6 +37,9 @@ type dateCase struct {
 	always bool
 	// native: only the native HTTP/1 writer is asked for this one.
 	native bool
+	// capital: a name with a capital reaches the writer as given. Not asked of
+	// the native engines on HTTP/2, which send the name on with its capital.
+	capital bool
 }
 
 func dateCases(t *testing.T) []dateCase {
@@ -62,7 +65,71 @@ func dateCases(t *testing.T) []dateCase {
 		}
 		return sw.Close()
 	}
-	return []dateCase{
+	// The two ways a name reaches a writer as the caller spelt it
+	// (Context.SetHeader lower-cases its name).
+	set := func(write celeris.HandlerFunc) celeris.HandlerFunc {
+		return func(c *celeris.Context) error {
+			c.SetResponseHeaders([][2]string{{"Date", ownDate}})
+			return write(c)
+		}
+	}
+	given := func(body bool, fields ...[2]string) celeris.HandlerFunc {
+		return func(c *celeris.Context) error {
+			sw := c.StreamWriter()
+			if err := sw.WriteHeader(200, fields); err != nil {
+				return err
+			}
+			if body {
+				if _, err := sw.Write([]byte("ok")); err != nil {
+					return err
+				}
+			}
+			return sw.Close()
+		}
+	}
+	const older = "Mon, 14 Nov 1994 08:12:31 GMT"
+	capitals := []dateCase{
+		// Written whole.
+		{name: "set-blob", h: set(blob(200, "text/plain"))},
+		{name: "set-nocontent", h: set(func(c *celeris.Context) error { return c.NoContent(204) })},
+		// A list of two that ends in content-length.
+		{name: "set-headlength", method: "HEAD", h: func(c *celeris.Context) error {
+			c.SetResponseHeaders([][2]string{{"DATE", ownDate}, {"content-length", "5"}})
+			return c.NoContent(200)
+		}},
+		{name: "set-buffered", h: func(c *celeris.Context) error {
+			c.BufferResponse()
+			if err := set(blob(200, "text/plain"))(c); err != nil {
+				return err
+			}
+			return c.FlushResponse()
+		}},
+		{name: "set-file", h: set(func(c *celeris.Context) error { return c.File(small) })},
+		{name: "set-headfile", method: "HEAD", h: set(func(c *celeris.Context) error { return c.File(small) })},
+		{name: "set-largefile", h: set(func(c *celeris.Context) error { return c.File(large) })},
+		// The head of a stream: from the Context's list, then from the caller's.
+		{name: "set-stream", h: set(stream)},
+		{name: "given-stream", h: given(true, [2]string{"Date", ownDate})},
+		{name: "given-detached", h: func(c *celeris.Context) error {
+			done := c.Detach()
+			defer done()
+			return given(true, [2]string{"Date", ownDate})(c)
+		}},
+		{name: "given-headlength", method: "HEAD", h: given(false, [2]string{"content-length", "5"}, [2]string{"Date", ownDate})},
+		{name: "given-headnolength", method: "HEAD", h: given(false, [2]string{"Date", ownDate})},
+		// The last of two, whatever their case.
+		{name: "set-twice", native: true, h: func(c *celeris.Context) error {
+			c.SetResponseHeaders([][2]string{{"Date", older}, {"DATE", ownDate}})
+			return c.String(200, "ok")
+		}},
+		{name: "given-twice", native: true, h: given(true, [2]string{"date", older}, [2]string{"Date", ownDate})},
+	}
+	for i := range capitals {
+		capitals[i].always = true
+		// A given head is lower-cased for HTTP/2 (celeris#1777).
+		capitals[i].capital = !strings.HasPrefix(capitals[i].name, "given-")
+	}
+	return append(capitals, []dateCase{
 		{name: "json", h: blob(200, "application/json")},
 		{name: "plain", h: blob(200, "text/plain")},
 		{name: "html", h: blob(200, "text/html; charset=utf-8")},
@@ -106,7 +173,7 @@ func dateCases(t *testing.T) []dateCase {
 			c.AddHeader("date", ownDate)
 			return c.String(200, "ok")
 		}},
-	}
+	}...)
 }
 
 func startDate(t *testing.T, eng celeris.EngineType, proto celeris.Protocol, cases []dateCase) string {
@@ -312,7 +379,7 @@ func TestDateHeader(t *testing.T) {
 		t.Run(eng.String()+"/h2", func(t *testing.T) {
 			addr := startDate(t, eng, celeris.H2C, cases)
 			for _, c := range cases {
-				if c.native {
+				if c.native || (c.capital && native) {
 					continue
 				}
 				method := c.method

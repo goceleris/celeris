@@ -105,11 +105,19 @@ func appendCachedDate(buf []byte) []byte {
 	return append(buf, crlf...)
 }
 
+// isDateName reports whether name is "date" in any case: a caller's names reach
+// the HTTP/1.1 writers as given (StreamWriter.WriteHeader, SetResponseHeaders).
+// The length is compared first, so a name of another length costs that compare.
+func isDateName(name string) bool {
+	return len(name) == len("date") && load32LE(name, 0)|0x20202020 == 'd'|'a'<<8|'t'<<16|'e'<<24
+}
+
 // dropDateLine removes the date line of the response head in buf. A writer
-// calls it before it appends a date field of the handler's, so the line it
-// removes is the writer's own, or an earlier one of the handler's: a response
-// has one Date, the handler's, the last one if it set several, as it has one
-// Content-Type (celeris#1811). Out of line: only such a response comes here.
+// calls it before it appends a date field of the handler's, under the name
+// "date" whatever the handler wrote, so the line it removes is the writer's own,
+// or an earlier one of the handler's: a response has one Date, the handler's,
+// the last one if it set several, as it has one Content-Type (celeris#1811).
+// Out of line: only such a response comes here.
 //
 //go:noinline
 func dropDateLine(buf []byte) []byte {
@@ -475,10 +483,11 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 			buf = append(buf, ctOctet...)
 		default:
 			// A list of two that the handler built may lead with its date.
-			if headers[0][0] == "date" {
-				buf = dropDateLine(buf)
+			name := headers[0][0]
+			if isDateName(name) {
+				buf, name = dropDateLine(buf), "date"
 			}
-			buf = append(buf, headers[0][0]...)
+			buf = append(buf, name...)
 			buf = append(buf, ": "...)
 			buf = append(buf, headers[0][1]...)
 			buf = append(buf, crlf...)
@@ -523,8 +532,8 @@ func (a *h1ResponseAdapter) WriteResponse(_ *stream.Stream, status int, headers 
 					continue
 				}
 			}
-			if h[0] == "date" {
-				buf = dropDateLine(buf)
+			if isDateName(h[0]) {
+				buf, h[0] = dropDateLine(buf), "date"
 			}
 			// Headers here are pre-validated CRLF-free: SetHeader/AddHeader
 			// sanitize at set time; SetHeaderTrust/AppendRespHeader push
@@ -626,9 +635,9 @@ func (a *h1ResponseAdapter) appendFileResponseHead(buf []byte, status int, heade
 					continue
 				}
 			}
-			if h[0] == "date" {
+			if isDateName(h[0]) {
 				n := len(buf)
-				buf = dropDateLine(buf)
+				buf, h[0] = dropDateLine(buf), "date"
 				if !dated { // the line that went was the writer's, before start
 					start, dated = start-(n-len(buf)), true
 				}
@@ -1614,8 +1623,8 @@ func (a *h1ResponseAdapter) WriteHeader(_ *stream.Stream, status int, headers []
 		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
-		if h[0] == "date" {
-			buf = dropDateLine(buf)
+		if isDateName(h[0]) {
+			buf, h[0] = dropDateLine(buf), "date"
 		}
 		// Same invariant as WriteResponse: headers reach this path
 		// pre-validated by celeris.Context's Set methods.
@@ -1679,8 +1688,8 @@ func (a *h1ResponseAdapter) countedHeader(status int, headers [][2]string) error
 		if status != 304 && len(h[0]) == len("content-length") && strings.EqualFold(h[0], "content-length") {
 			continue
 		}
-		if h[0] == "date" {
-			buf = dropDateLine(buf)
+		if isDateName(h[0]) {
+			buf, h[0] = dropDateLine(buf), "date"
 		}
 		// Same invariant as WriteResponse: headers reach this path
 		// pre-validated by celeris.Context's Set methods.
@@ -2147,8 +2156,8 @@ func (a *h1ResponseAdapter) headWithLength(status int, headers [][2]string) erro
 	buf := appendStatusLine(a.respBuf[:0], status)
 	buf = appendCachedDate(buf)
 	for _, h := range headers {
-		if h[0] == "date" {
-			buf = dropDateLine(buf)
+		if isDateName(h[0]) {
+			buf, h[0] = dropDateLine(buf), "date"
 		}
 		buf = append(buf, h[0]...)
 		buf = append(buf, ": "...)
