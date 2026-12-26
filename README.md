@@ -86,7 +86,7 @@ func main() {
 }
 ```
 
-On `SIGTERM` the server stops accepting connections, finishes the requests in flight and returns. `ShutdownTimeout` is the deadline for that, 30 seconds unless you set it. [Graceful shutdown](https://goceleris.dev/docs/graceful-shutdown) says what each connection gets, and [Known limits](#known-limits) has the exception for `Detach`.
+On `SIGTERM` the server stops accepting connections, finishes the requests in flight and returns. `ShutdownTimeout` is the deadline for that, 30 seconds unless you set it. [Graceful shutdown](https://goceleris.dev/docs/graceful-shutdown) says what each connection gets.
 
 ## Why celeris
 
@@ -101,16 +101,16 @@ On `SIGTERM` the server stops accepting connections, finishes the requests in fl
 
 [figure: hero chart, filled from the cut-commit screen]
 
-The chart and the table show plaintext GET with 1024 connections, in requests per second, for the best configuration of each framework. The amd64 run is dated [figure: run date, filled from the cut-commit screen].
+The chart and the table show plaintext GET with 1024 connections, in requests per second, for the best configuration of each web framework. Libraries are not ranked. The amd64 run is dated [figure: run date, filled from the cut-commit screen].
 
-On linux/amd64, celeris's best configuration ranks [figure: rank, filled from the cut-commit screen] of [figure: number of frameworks, filled from the cut-commit screen]. It serves [figure: ratio to net/http, filled from the cut-commit screen] times the requests of `net/http`. Its difference to the next server is [figure: margin to the next server, filled from the cut-commit screen].
+On linux/amd64, celeris's best configuration ranks [figure: rank, filled from the cut-commit screen] of [figure: number of web frameworks, filled from the cut-commit screen] web frameworks. It serves [figure: ratio to net/http, filled from the cut-commit screen] times the requests of `net/http`. Its difference to the next web framework is [figure: margin to the next web framework, filled from the cut-commit screen].
 
-| Platform | celeris, best configuration | next server overall | `net/http` |
+| Platform | celeris, best configuration | next web framework | `net/http` |
 |---|---|---|---|
 | linux/amd64 | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] |
 | linux/arm64 | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] | [figure: filled from the cut-commit screen] |
 
-The benchmark runs on dedicated x86-64 and arm64 machines, with [loadgen](https://github.com/goceleris/loadgen) on a separate host. These figures are throughput and rank no server by latency. Read [how they are made](https://goceleris.dev/methodology) and [the full results](https://goceleris.dev/benchmarks), which cover the other scenarios. Costs against v1.5.11 are under [Known limits](#known-limits).
+The benchmark runs on dedicated x86-64 and arm64 machines, with [loadgen](https://github.com/goceleris/loadgen) on a separate host. These figures are throughput and rank no server by latency. Read [how they are made](https://goceleris.dev/methodology) and [the full results](https://goceleris.dev/benchmarks), which cover the other scenarios.
 
 ## Status and stability
 
@@ -133,46 +133,7 @@ These can change whether you adopt celeris. The documentation's [Known limits](h
 - The Linux engines serve cleartext only. For HTTPS, put a proxy in front, or give a TLS listener to a `Std` server. [#446](https://github.com/goceleris/celeris/issues/446)
 - Linux is the production platform. macOS and Windows run the `Std` engine, for development and testing.
 - The database clients have no TLS. PostgreSQL refuses `sslmode=require` and stricter, Redis refuses a `rediss://` address, and memcached has no TLS option. Use a private network or a local TLS proxy. [#1550](https://github.com/goceleris/celeris/issues/1550)
-- On the Linux engines over HTTP/1.1, `Shutdown` does not wait for a request you took over with `Detach`. A response still being written is cut. [#1801](https://github.com/goceleris/celeris/issues/1801)
-- On the Linux engines over HTTP/1.1, a silent SSE or WebSocket reader goes unnoticed until the kernel's send buffer is full. `Config.SocketSendBuf` makes that buffer smaller. [#1512](https://github.com/goceleris/celeris/issues/1512)
-- An idle server on the Linux engines uses more CPU than the same server on `net/http` or `Std`. [#1478](https://github.com/goceleris/celeris/issues/1478)
-- At light load, tail latency on the Linux engines can be higher than on `Std`. It was measured for WebSocket echo on arm64, and is not settled for HTTP. p99 against `Std`: [figure: WebSocket echo p99 ratio on arm64, filled from a light-load run against Std on the cut commit]. Where this matters more than peak throughput, use `Std`. [#1318](https://github.com/goceleris/celeris/issues/1318), [#1380](https://github.com/goceleris/celeris/issues/1380)
-- On arm64 the memcached rows are behind fasthttp's. Ratio: [figure: memcached rows against fasthttp's on arm64, filled from the cut-commit screen]. [#857](https://github.com/goceleris/celeris/issues/857)
-
-Changes against v1.5.11, each measured on the release commit:
-
-- Simple GET on amd64: [figure: throughput and p99 against v1.5.11, filled from a paired run with v1.5.11 on the cut commit]. Busy polling of accepted sockets is off by default, and [`Config.SocketBusyPoll`](https://pkg.go.dev/github.com/goceleris/celeris#Config) turns it on.
-- Simple GET on arm64: [figure: throughput, median latency and p99 against v1.5.11, filled from a paired run with v1.5.11 on the cut commit].
-- WebSocket echo on amd64: [figure: throughput and p99 against v1.5.11, filled from a paired run with v1.5.11 on the cut commit].
-- WebSocket echo on arm64: [figure: throughput and p99 against v1.5.11, filled from a paired run with v1.5.11 on the cut commit].
-- PostgreSQL read on a native `Pool`, amd64: [figure: throughput and p99 against v1.5.11, filled from a paired run with v1.5.11 on the cut commit].
-
-## Tuning environment variables
-
-The engines read these at startup, and the Redis driver reads `CELERIS_REDIS_DIRECT_WAIT` when it first needs it. You need none of them in normal operation. To run one engine with no switching, set `Config.Engine`.
-
-The Stability column uses the levels in [GOVERNANCE.md](GOVERNANCE.md#compatibility). A supported variable keeps its name, values and effect within v1. An experimental one may change in a minor release, with a release note. An unsupported one may change or go away in any release.
-
-| Variable | Engine | Stability | Values | Effect |
-|---|---|---|---|---|
-| `CELERIS_ADAPTIVE_START` | Adaptive | supported | `epoll`, `iouring`, `auto`. Unset is `auto`. | Chooses the engine `Adaptive` starts on, and does not turn off switching at run time. An unknown value means `auto`. `iouring` is a request: if that engine cannot be built, `Adaptive` logs a warning and starts on epoll. |
-| `CELERIS_MAX_IOURING_TIER` | io_uring | supported | `optional`, `high`, `base`, `none`. Unset is the detected tier. | Caps the io_uring feature tier below the kernel's, to exercise fallback paths. Any other non-empty value counts as `none`. At `none` io_uring is unavailable, and `Adaptive` neither starts on it nor switches to it on its own. With `CELERIS_ADAPTIVE_START=iouring` it still tries io_uring first, logs one warning and stays on epoll. The detected kernel version is not capped. |
-| `CELERIS_IOURING_SEND_ZC` | io_uring | supported | `on`, `1`, `true`, `off`, `0`, `false`, `auto`. Unset is `auto`. | Zero-copy send. `auto` enables it where the startup probe finds it working, and `on` cannot enable it where the probe failed. An unknown value means `auto`, with a warning only where the probe passed. |
-| `CELERIS_IOURING_MULTISHOT_RECV` | io_uring | experimental | `1`. Unset is off. | Multishot receive into a provided-buffer ring, on the high tier from Linux 5.19. Any other value leaves it off. |
-| `CELERIS_IOURING_PBUF_COUNT` | io_uring | experimental | A positive integer. Unset is 1024. | Provided-buffer ring entries per worker, used only with multishot receive. The value is rounded up to a power of two, from 1024 to 32768. `0`, a negative value or a non-integer keeps the default. |
-| `CELERIS_IOURING_FIXED_FILES` | io_uring | unsupported | Do not set. | Development only, see the warning below. |
-| `CELERIS_REDIS_DIRECT_WAIT` | Redis driver | experimental | `netpoll`, `auto`, `block`. Unset is `auto` on Linux where measured, `netpoll` otherwise. | How a direct-mode connection waits for a pipeline or `Tx` reply: in Go's netpoller, or in `poll(2)` on the calling thread. An unknown value means `netpoll`. |
-
-> [!WARNING]
-> Do not set `CELERIS_IOURING_FIXED_FILES`. Fixed-file support is incomplete, and connections read from unrelated descriptors, [#541](https://github.com/goceleris/celeris/issues/541).
->
-> In this mode a handler's `Connection: close` also leaves the client to close the connection. The server's other closes linger for a fixed bound, not one measured by delivery, [#1699](https://github.com/goceleris/celeris/issues/1699).
-
-Variables named `CELERIS_DEBUG_*` and `CELERIS_ADAPTIVE_DEBUG` turn on diagnostic logging and measurement probes. They are for investigating one problem, and are unsupported.
-
-## NIC interrupts on big.LITTLE hosts
-
-On a Linux host whose CPUs differ in capacity, the server can warn that a network interrupt is handled by a CPU that runs no event loop. [CPU pinning](https://goceleris.dev/docs/cpu-pinning) says what the warning means and how to move the interrupt.
+- At light load, tail latency on the Linux engines can be higher than on `Std`. Where that matters more than throughput, use `Std`.
 
 ## Contributing and governance
 
