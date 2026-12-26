@@ -1260,6 +1260,12 @@ func (l *Loop) onPeerHalfClose(fd int) {
 	if cs == nil || cs.detachClosed || cs.asyncClosed.Load() {
 		return
 	}
+	// A request that reached the dispatch goroutine with the FIN may not have
+	// run yet: the conn is left to the goroutine, as in readEnd (celeris#1855).
+	// One whose handler holds the lock is owed below.
+	if cs.leaveReadEndToDispatch() {
+		return
+	}
 	mu := cs.detachMu
 	if mu != nil && !mu.TryLock() {
 		if dispatchBusy(cs, &cs.relinkOwed) {
@@ -2052,8 +2058,7 @@ func (l *Loop) drainRead(fd int, now int64) {
 			return
 		}
 		if n == 0 {
-			// Surface peer-close (EOF) to detached middleware.
-			l.closeOnReadEnd(fd, cs, errPeerClosed)
+			l.readEnd(fd, cs) // celeris#1855
 			return
 		}
 
@@ -2882,6 +2887,113 @@ func (l *Loop) closingDrainBound() time.Duration {
 		return wt
 	}
 	return closingDrainFloor
+}
+
+// readEnd is drainRead's end of the stream: a read returned 0, so the client
+// has finished sending. It may well still be reading (a half-close), so a
+// request that has arrived is answered, and the conn closed after it, as
+// io_uring and std do (celeris#1855): one still to be served by the dispatch
+// goroutine by leaving the conn to it (leaveReadEndToDispatch); a response with
+// bytes queued by closeWhenFlushed, which reads no more and is bounded by the
+// WriteTimeout stall bound. A conn owed nothing is closed at once, and so is a
+// detached request that is not done, for which the end of reading is how its
+// producer learns that the client left (celeris#1800). HTTP/2 is closed as
+// before. A reset or a read error does not come here. Loop thread.
+//
+//go:noinline
+func (l *Loop) readEnd(fd int, cs *connState) {
+	if cs.asyncClosed.Load() {
+		// A close already decided goes its own way. Every later wakeup of the
+		// edge-triggered socket (EPOLLOUT too) reports the end of reading
+		// again, and must not close ahead of the queued drain.
+		if !cs.closeDecided() {
+			l.closeOnReadEnd(fd, cs, errPeerClosed)
+		}
+		return
+	}
+	if cs.leaveReadEndToDispatch() {
+		// For a handler that detaches after this, as closeOnReadEnd parks it
+		// for one that holds detachMu.
+		if cs.closeErr == nil {
+			cs.closeErr = errPeerClosed
+		}
+		return
+	}
+	if l.responseQueued(cs) {
+		l.closeWhenFlushed(cs)
+		return
+	}
+	l.closeOnReadEnd(fd, cs, errPeerClosed)
+}
+
+// responseQueued reports whether cs, with no handler running, has bytes of an
+// HTTP/1.1 response still to send that a half-close does not end: a response of
+// a request that is not detached, or of a detached one that is done. Read under
+// detachMu, taken as closeOnReadEnd takes it: a running handler holds it, and
+// waiting for it would park the loop, and every conn on it, until the handler
+// returned (celeris#669); closeOnReadEnd leaves that close to closeConn's
+// deferral, so the answer is no. Loop thread.
+func (l *Loop) responseQueued(cs *connState) bool {
+	if mu := cs.detachMu; mu != nil {
+		if !mu.TryLock() {
+			if dispatchBusy(cs, nil) {
+				return false
+			}
+			mu.Lock()
+		}
+		defer mu.Unlock()
+	}
+	h := cs.h1State
+	if cs.hijacked.Load() || cs.detachClosed || cs.protocol != engine.HTTP1 || h == nil ||
+		(h.Detached.Load() && h.IdleDeadlineNs.Load() != stream.IdleDeadlineCloseWhenSent) {
+		return false
+	}
+	return csWritePending(cs)
+}
+
+// leaveReadEndToDispatch is asked when the client has finished sending. With a
+// request the dispatch goroutine has still to serve that closeConn would close
+// over, the conn is left to it, which closes it once it has served what arrived
+// (readEnded, celeris#1855), and it reports true: input queued for it, or input
+// taken whose handler does not hold detachMu. False otherwise: a conn already
+// closing, no goroutine, one parked with nothing to do, a handler that has
+// detached, and one that holds detachMu with nothing queued behind it, which
+// closeConn waits for as before. Loop thread.
+func (cs *connState) leaveReadEndToDispatch() bool {
+	if cs.asyncCond.L == nil || cs.asyncClosed.Load() {
+		return false
+	}
+	cs.asyncInMu.Lock()
+	defer cs.asyncInMu.Unlock()
+	if !cs.asyncRun || cs.asyncDetachUnlocked {
+		return false
+	}
+	if len(cs.asyncInBuf) == 0 {
+		if cs.asyncParked {
+			return false
+		}
+		if mu := cs.detachMu; mu != nil {
+			if !mu.TryLock() {
+				return false
+			}
+			mu.Unlock()
+		}
+	}
+	cs.readEnded = true
+	return true
+}
+
+// closeDecided reports, for a conn whose asyncClosed is set, whether its close
+// is already on its way: owed to the dispatch goroutine, or queued by one that
+// has gone. Not so while a goroutine that set the flag itself is still there (an
+// abort that is logging). Loop thread.
+func (cs *connState) closeDecided() bool {
+	if cs.asyncCond.L == nil {
+		return true
+	}
+	cs.asyncInMu.Lock()
+	defer cs.asyncInMu.Unlock()
+	return cs.closeOwed || !cs.asyncRun
 }
 
 // closeOnReadEnd is drainRead's read-error and EOF branch: flush what is
@@ -4130,6 +4242,18 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds, method, path stri
 		}
 		cs.asyncParked = true
 		for len(cs.asyncInBuf) == 0 && !cs.asyncClosed.Load() && !cs.asyncQuiesce.Load() {
+			if cs.readEnded {
+				// What arrived before the client finished sending is served:
+				// close, as the error exits below do (celeris#1855). The loop
+				// sends what is queued first (drainDetachQueue).
+				cs.asyncParked = false
+				cs.asyncClosed.Store(true)
+				cs.endDispatch() // enqueued below: that is the hand-back
+				holds.asyncInMu = false
+				cs.asyncInMu.Unlock()
+				l.enqueueDetach(cs)
+				return
+			}
 			if revert {
 				// Nothing is queued, the conn is not closing and no transplant
 				// is quiescing it (this loop's condition, read under the lock):
@@ -4290,10 +4414,19 @@ func (l *Loop) serveAsync(cs *connState, holds *dispatchHolds, method, path stri
 				cs.asyncInMu.Unlock()
 			} else {
 				cs.asyncInMu.Lock()
+				// A client that finished sending with its upgrade request sends
+				// nothing more, and no read says so again: close, as for a
+				// failed switch, after what is queued (celeris#1855).
+				ended := cs.readEnded
+				if ended {
+					cs.asyncClosed.Store(true)
+				}
 				cs.asyncInBuf = cs.asyncInBuf[:0]
 				cs.endDispatch() // enqueued below: that is the hand-back
 				cs.asyncInMu.Unlock()
-				cs.asyncH2Promoted.Store(true)
+				if !ended {
+					cs.asyncH2Promoted.Store(true)
+				}
 			}
 			l.enqueueDetach(cs)
 			return

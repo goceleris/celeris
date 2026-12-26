@@ -57,10 +57,12 @@ type reread936Handler struct {
 	hijacked chan struct{} // closed when the first Hijack has returned
 	gate     chan struct{} // nil: /hj hijacks at once
 	once     atomic.Bool
+	entered  chan struct{} // closed when /hj's handler has started
+	enter    atomic.Bool
 }
 
 func newReread936Handler(gated bool) *reread936Handler {
-	h := &reread936Handler{hijacked: make(chan struct{})}
+	h := &reread936Handler{hijacked: make(chan struct{}), entered: make(chan struct{})}
 	if gated {
 		h.gate = make(chan struct{})
 	}
@@ -75,6 +77,9 @@ func (h *reread936Handler) HandleStream(ctx context.Context, s *stream.Stream) e
 		hj, ok := s.ResponseWriter.(stream.Hijacker)
 		if !ok {
 			return fmt.Errorf("response writer %T cannot hijack", s.ResponseWriter)
+		}
+		if h.enter.CompareAndSwap(false, true) {
+			close(h.entered)
 		}
 		if h.gate != nil {
 			select {
@@ -463,6 +468,18 @@ func TestHijackedDescriptorIsNotWrittenAfterReadEnd936(t *testing.T) {
 	}
 	testHookCloseOnReadEnd.Store(&hook)
 	t.Cleanup(func() { testHookCloseOnReadEnd.Store(nil) })
+	// The loop reads on past the hand-off only once /hj's handler runs, so
+	// under detachMu, with /ok's reply still queued. A read end met before the
+	// handler has the lock leaves the close to the dispatch goroutine, and
+	// closeOnReadEnd never runs (celeris#1855).
+	handoff := func(int, *connState) {
+		select {
+		case <-h.entered:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	testHookAsyncHandoff.Store(&handoff)
+	t.Cleanup(func() { testHookAsyncHandoff.Store(nil) })
 
 	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {

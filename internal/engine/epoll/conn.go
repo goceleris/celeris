@@ -543,6 +543,12 @@ type connState struct {
 	// again, on the loop thread, with the lock free.
 	closeOwed bool
 
+	// readEnded (guarded by asyncInMu) records that the read side ended (a
+	// read returned 0) while the dispatch goroutine still had a request to
+	// serve: it closes the conn once it has served what arrived
+	// (celeris#1855). Reset on release.
+	readEnded bool
+
 	// closeErr (loop-thread-only) is the I/O error a drainRead branch met
 	// while a running handler held detachMu. That branch used to flush and
 	// deliver it to OnError under the lock before closing; it now leaves
@@ -683,6 +689,7 @@ func releaseConnState(cs *connState) {
 	cs.closeOwed = false
 	cs.closeErr = nil
 	cs.relinkOwed = false
+	cs.readEnded = false
 	cs.relinkPending = false
 	cs.halfCloseOwed = false
 	cs.gen = 0
