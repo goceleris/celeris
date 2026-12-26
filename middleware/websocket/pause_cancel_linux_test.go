@@ -123,6 +123,11 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 					}
 				},
 			})
+			// The recorder (off unless CELERIS_STALLDIAG is set) ends after the
+			// shutdown below: this defer is registered first, so it runs last
+			// and the shutdown's bound does not start late for it.
+			var sd *sdDiag
+			defer func() { sd.finish() }()
 			// Shutdown is asserted, not deferred: a set of paused zombie conns
 			// whose recv was never re-armed also blocks graceful engine
 			// shutdown, so an unbounded deferred shutdown turns the failure
@@ -172,6 +177,7 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 			hostPort := strings.TrimPrefix(addr, "ws://")
 			hostPort = strings.TrimSuffix(hostPort, "/ws")
 			rig.setServer(hostPort)
+			sd = sdStart(t, conns)
 			stopWatch := rig.watch()
 
 			var closedOK, closeTimeout, dialFail, hsFail, clientCloseFail, clientMisaligned, framesSent atomic.Int64
@@ -196,17 +202,24 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
+					begun := time.Now()
 					c, err := dialer.Dial("tcp", hostPort)
 					if err != nil {
+						sd.failed("dial", i, begun, dialer.Timeout, err)
+						sd.attempted()
 						dialFail.Add(1)
 						return
 					}
 					cl := rig.client(c)
 					defer rig.closeClient(cl, c)
+					begun = time.Now()
 					if err := cl.handshake(c, hostPort); err != nil {
+						sd.failed("hs", i, begun, wsHandshakeTimeout, err)
+						sd.attempted()
 						hsFail.Add(1)
 						return
 					}
+					sd.attempted()
 					wrote := 0
 					writeSome := func(deadline time.Duration) (int, error) {
 						_ = c.SetWriteDeadline(time.Now().Add(deadline))
@@ -283,6 +296,7 @@ func TestBackpressurePauseDoesNotCancelInflightSend(t *testing.T) {
 			}
 			wg.Wait()
 			stalls := stopWatch()
+			sd.quiet()
 
 			t.Logf("%s: clientMisaligned=%d framesSent=%d (if misaligned>0 the client truncated; if 0 while protocol errors>0 the engine mis-delivered)",
 				kind, clientMisaligned.Load(), framesSent.Load())
@@ -384,6 +398,9 @@ func wsHandshake(c net.Conn, hostPort string) error {
 	return wsHandshakePath(c, hostPort, "/ws")
 }
 
+// wsHandshakeTimeout is the deadline of the whole upgrade.
+const wsHandshakeTimeout = 5 * time.Second
+
 // wsHandshakePath is wsHandshake for a request target other than "/ws" (the
 // backpressure oracles put their join key in the query).
 func wsHandshakePath(c net.Conn, hostPort, path string) error {
@@ -391,8 +408,11 @@ func wsHandshakePath(c net.Conn, hostPort, path string) error {
 	_, _ = rand.Read(key)
 	req := "GET " + path + " HTTP/1.1\r\nHost: " + hostPort + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + base64.StdEncoding.EncodeToString(key) + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(wsHandshakeTimeout))
 	defer func() { _ = c.SetDeadline(time.Time{}) }()
+	if h := sdHandshakeHook; h != nil {
+		h() // an injected fault, to prove the recorder
+	}
 	if _, err := c.Write([]byte(req)); err != nil {
 		return err
 	}

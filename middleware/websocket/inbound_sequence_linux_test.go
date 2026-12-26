@@ -317,10 +317,16 @@ func TestBackpressureInboundSequenceIntegrity(t *testing.T) {
 						}
 					})
 				}
+				// The recorder (off unless CELERIS_STALLDIAG is set) ends after
+				// settle's bounded waits: this defer is registered first, so it
+				// runs last and no bound of the oracle starts late for it.
+				var sd *sdDiag
+				defer func() { sd.finish() }()
 				defer settle()
 
 				hostPort := strings.TrimSuffix(strings.TrimPrefix(addr, "ws://"), "/ws")
 				rig.setServer(hostPort)
+				sd = sdStart(t, conns)
 				stopWatch := rig.watch()
 				dialer := net.Dialer{Timeout: 3 * time.Second, Control: func(_, _ string, rc syscall.RawConn) error {
 					var serr error
@@ -334,8 +340,11 @@ func TestBackpressureInboundSequenceIntegrity(t *testing.T) {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
+						begun := time.Now()
 						c, err := dialer.Dial("tcp", hostPort)
 						if err != nil {
+							sd.failed("dial", connID, begun, dialer.Timeout, err)
+							sd.attempted()
 							dialFail.Add(1)
 							clientFailed[connID].Store(true)
 							return
@@ -343,11 +352,15 @@ func TestBackpressureInboundSequenceIntegrity(t *testing.T) {
 						cl := rig.client(c)
 						connPort[connID].Store(int64(cl.port))
 						defer rig.closeClient(cl, c)
+						begun = time.Now()
 						if err := cl.handshake(c, hostPort); err != nil {
+							sd.failed("hs", connID, begun, wsHandshakeTimeout, err)
+							sd.attempted()
 							hsFail.Add(1)
 							clientFailed[connID].Store(true)
 							return
 						}
+						sd.attempted()
 
 						m := [4]byte{0x11, 0x22, 0x33, 0x44}
 						encode := func(seq uint64) []byte {
@@ -492,8 +505,17 @@ func TestBackpressureInboundSequenceIntegrity(t *testing.T) {
 				}
 				wg.Wait()
 				stalls := stopWatch()
+				sd.quiet()
 
 				if dialFail.Load()+hsFail.Load() > 0 {
+					// celeris#633's closing rule also needs the close-stall
+					// figures of a recorded process, so they are printed and
+					// judged before the run ends here.
+					if sd != nil {
+						t.Logf("%s: dialFail=%d hsFail=%d clientCloseFail=%d closeTimeout=%d recvStalls=%d",
+							testName, dialFail.Load(), hsFail.Load(), clientCloseFail.Load(), closeTimeout.Load(), len(stalls))
+						wsoAssertNoStalls(t, testName, stalls)
+					}
 					t.Fatalf("environment: %d dial/handshake failures", dialFail.Load()+hsFail.Load())
 				}
 
