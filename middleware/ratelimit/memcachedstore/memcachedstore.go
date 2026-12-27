@@ -16,9 +16,15 @@
 // Under heavy contention on a single key the store admits at most Burst plus
 // RPS times the elapsed time while the key stays cached; with a small Burst it
 // can admit less, because refill that accrues while the bucket is already full
-// is dropped; and a call that exhausts its CAS retries returns an error instead
-// of a decision. A store error, including an exhausted CAS retry, is answered
-// with a 500 and is not a rate-limit decision.
+// is dropped; and an Allow call that exhausts its CAS retries is denied, not
+// failed: it admits nothing, so the limit still holds, and the caller is
+// answered with a 429 and a reset time one token's refill away. Such calls
+// are counted in [Store.ExhaustedTotal]. The cost is that a key many callers
+// race for can be throttled below its limit (the more callers, the more calls
+// lose every round); for a key like that use the in-memory or the Redis store,
+// which have no CAS loop. A store error, a failed round trip to memcached, a
+// protocol fault or a key the protocol refuses, is still returned and answered
+// with a 500: it is not a rate-limit decision.
 package memcachedstore
 
 import (
@@ -40,9 +46,9 @@ import (
 // when N goroutines race for a burst of B tokens, losers retry
 // through every winning CAS before they see an empty bucket, so
 // retries scale with N, not with B. 24 retries absorbs ~20×-burst
-// contention without starvation. Exhausted calls return
-// (false, err) — safe-by-default since a CAS limiter over-throttles
-// under contention but never under-throttles.
+// contention without starvation. An exhausted Allow is denied (see Allow):
+// a CAS limiter over-throttles under contention but never under-throttles,
+// and contention alone never fails an Allow.
 const maxCASRetries = 24
 
 // Options configure the memcached-backed rate limit store.
@@ -69,6 +75,9 @@ type Store struct {
 	burst   int
 	ttl     time.Duration
 	retries atomic.Uint64 // total CAS retries across all calls
+	// exhausted counts the Allow calls that used all their CAS attempts and
+	// were denied.
+	exhausted atomic.Uint64
 }
 
 var (
@@ -133,7 +142,12 @@ func decodeBucket(raw []byte) (bucketState, error) {
 	}, nil
 }
 
-// Allow implements [ratelimit.Store].
+// Allow implements [ratelimit.Store]. A call that loses every one of its CAS
+// attempts to other callers on the same key is denied (false, 0, a reset time
+// one token's refill away, nil) and counted in [Store.ExhaustedTotal]: it did
+// not take a token, so the limit still holds, and it is not an error. An error
+// is returned only for a fault of the store (the round trip to memcached or its
+// reply) or a key the protocol refuses.
 func (s *Store) Allow(key string) (bool, int, time.Time, error) {
 	ctx := context.Background()
 	full := s.prefix + key
@@ -208,13 +222,24 @@ func (s *Store) Allow(key string) (bool, int, time.Time, error) {
 		return allowed, int(state.tokens), resetAt, nil
 	}
 
-	// Fell through retry cap. Deny the request — safer under
-	// contention than allowing a potentially-overdrawn bucket.
-	return false, 0, time.Time{}, fmt.Errorf("ratelimit/memcachedstore: CAS loop exhausted after %d attempts on key %q", maxCASRetries+1, key)
+	// Fell through the retry cap: every attempt lost its CAS to another caller
+	// on this key. Deny, with a decision and not an error, so the caller gets a
+	// 429 and not a 500; nothing was taken from the bucket, so a denial cannot
+	// admit more than the limit.
+	s.exhausted.Add(1)
+	// now was read before up to 25 round trips: take the time again, so the
+	// reset time is one token's refill from the moment of the denial.
+	if t := time.Now().UnixNano(); t > now {
+		now = t
+	}
+	return false, 0, time.Unix(0, now+int64(1e9/s.rps)), nil
 }
 
 // Undo implements [ratelimit.StoreUndo]. Returns one token to the
-// bucket, capped at Burst. Uses the same CAS loop as Allow.
+// bucket, capped at Burst. Uses the same CAS loop as Allow. An Undo that loses
+// every attempt returns an error and the token is not returned: the bucket
+// stays lower, never higher, so a lost refund cannot admit more than the limit
+// (the middleware discards the error).
 func (s *Store) Undo(key string) error {
 	ctx := context.Background()
 	full := s.prefix + key
@@ -260,3 +285,9 @@ func isCASRetry(err error) bool {
 // RetriesTotal returns the number of CAS retries observed since
 // construction. Useful for monitoring contention.
 func (s *Store) RetriesTotal() uint64 { return s.retries.Load() }
+
+// ExhaustedTotal returns the number of Allow calls since construction that
+// lost all their CAS attempts and were denied (see [Store.Allow]). A value that
+// grows means a key is raced for by more callers than the store can serve: it
+// can be throttled below its limit.
+func (s *Store) ExhaustedTotal() uint64 { return s.exhausted.Load() }

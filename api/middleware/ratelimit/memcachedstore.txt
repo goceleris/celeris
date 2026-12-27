@@ -4,6 +4,7 @@
 # Built for: every configuration (api/README.md).
 func New(*github.com/goceleris/celeris/driver/memcached.Client, Options) (*Store, error)
 method (*Store) Allow(string) (bool, int, time.Time, error)
+method (*Store) ExhaustedTotal() uint64
 method (*Store) RetriesTotal() uint64
 method (*Store) Undo(string) error
 type Options struct

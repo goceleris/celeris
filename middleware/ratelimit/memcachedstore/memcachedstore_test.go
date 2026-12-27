@@ -233,8 +233,8 @@ const (
 )
 
 // runSustained hammers one key from callers goroutines for d. It returns
-// how many calls were allowed and how many returned an error (retry cap
-// exhausted).
+// how many calls were allowed and how many returned an error (a store fault:
+// a call that loses every CAS round is denied, not failed).
 func runSustained(t *testing.T, s *Store, key string, callers int, d time.Duration) (allowed, errs int64) {
 	t.Helper()
 	var a, e atomic.Int64
