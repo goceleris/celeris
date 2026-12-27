@@ -184,12 +184,10 @@ type Config struct {
 	// [Server.EngineInfo] (on the adaptive engine, the sum over its two
 	// engines), and the engine logs one line saying how many it started and
 	// why. [Config.MaxConns] is server-wide and does not follow the count.
-	// Measured on one such host (arm64, 8 big and 4 little CPUs) at full load
-	// with plain GETs, against v1.5.11, which ran 12 loops on all 12 CPUs:
-	// Adaptive serves 1.10 times the requests per second at 256 connections, as
-	// many at 512 and 0.94 times at 1,024. Epoll serves 0.95, 0.92 and 0.90
-	// times. A request costs 21 to 36 % less CPU. A Workers above the count of
-	// big CPUs changed the rate by 3 % at most at 512 and 1,024 connections.
+	// On hosts with fast and slow cores the default can serve fewer requests
+	// than one loop per core.
+	// https://goceleris.dev/docs/cpu-pinning#hosts-with-big-and-little-cores
+	// has the figures.
 	//
 	// With Workers unset on that kind of host, and a default count of at least one
 	// loop for each non-little CPU (a lower GOMAXPROCS, such as the default under
