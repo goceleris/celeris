@@ -191,8 +191,9 @@ and the `middleware/...` packages (the four nested modules `compress`,
     driver test addresses such as `CELERIS_PG_DSN`, and the numbered
     ones such as `CELERIS_589_*`).
 
-The tuning variables the engines and the drivers read (the README's
-[table](README.md#tuning-environment-variables) says what each does):
+The tuning variables the engines and the drivers read (the
+[engines page](https://goceleris.dev/docs/engines) of the docs says what
+the supported ones do):
 
 | Variable | Level |
 |---|---|
