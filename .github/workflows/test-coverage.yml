@@ -246,7 +246,7 @@ jobs:
       # This workflow is not a required check, so nothing is blocked, but
       # whoever sweeps main after a merge should expect it (celeris#725).
       - name: Upload root
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-root.out,${{ runner.temp }}/cover-root-server.out
           flags: root
@@ -255,7 +255,7 @@ jobs:
           fail_ci_if_error: true
           use_oidc: true
       - name: Upload middleware/compress
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-compress.out
           flags: compress
@@ -264,7 +264,7 @@ jobs:
           fail_ci_if_error: true
           use_oidc: true
       - name: Upload middleware/metrics
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-metrics.out
           flags: metrics
@@ -273,7 +273,7 @@ jobs:
           fail_ci_if_error: true
           use_oidc: true
       - name: Upload middleware/otel
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-otel.out
           flags: otel
@@ -282,7 +282,7 @@ jobs:
           fail_ci_if_error: true
           use_oidc: true
       - name: Upload middleware/protobuf
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-protobuf.out
           flags: protobuf
@@ -364,7 +364,7 @@ jobs:
             [ "$blocks" -gt 0 ]
           done
       - name: Upload root (package halves)
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-half-1.out,${{ runner.temp }}/cover-half-2.out
           flags: root
@@ -430,7 +430,7 @@ jobs:
           echo "cover-root-$SHARD.out: $blocks blocks"
           [ "$blocks" -gt 0 ]
       - name: Upload root (shard)
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ runner.temp }}/cover-root-${{ matrix.shard }}.out
           flags: root
