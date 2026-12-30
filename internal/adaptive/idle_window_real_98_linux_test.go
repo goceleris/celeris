@@ -124,7 +124,7 @@ func TestIdleWindowHoldsUnderEgressBytes98(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if _, err := io.WriteString(c, "GET /events-big HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestIdleWindowHoldsUnderIngressBytes98(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	payload := bytes.Repeat([]byte("z"), 4096)
