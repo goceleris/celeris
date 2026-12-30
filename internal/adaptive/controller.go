@@ -55,8 +55,11 @@ import (
 // is the reading kept, and TestControllerSwitchPointFollowsTheStartedLoops886
 // pins the switch points. The load-driven switch back (12 per loop) is on in
 // production on the epoll-start path (loadDownRevert and connSwitchEnabled),
-// so on a host of 8 loops it fires under 96 connections and on one of 16 loops
-// under 192, counted over the ACTIVE sub-engine only (see evaluate).
+// so on a host of 8 loops it needs fewer than 96 connections and on one of 16
+// loops fewer than 192, counted over the ACTIVE sub-engine only (see
+// evaluate), AND an idle window (see defaultIdleWindow): without the window
+// two ticks under those counts were enough, and a 5 s gap between two requests
+// sent a server that had moved to io_uring back to epoll.
 
 type controllerState struct {
 	activeIsPrimary bool
@@ -113,6 +116,15 @@ type controllerState struct {
 	// lets an up switch through. Last field, in the padding after the bool above,
 	// so no other field of the struct moves.
 	lastRecommendedFault bool
+
+	// The idle baseline (observeIdle): the time from which the activity since
+	// has stayed at or under the floors, and the cumulative request and byte
+	// counts of both sub-engines at that time. idleOK is false until the first
+	// observation after a switch (recordSwitch) or while the window is off.
+	idleBase  time.Time
+	idleReqs  uint64
+	idleBytes uint64
+	idleOK    bool
 }
 
 // resumeBackoff is how long evaluate recommends no switch after one was aborted
@@ -120,6 +132,23 @@ type controllerState struct {
 // growing: an engine that is erroring is retried every resumeBackoff at the
 // latest (never every tick, never stopped for good).
 const resumeBackoff = 30 * time.Second
+
+// The idle window of the switch back (v1.6.0). A server on
+// io_uring goes back to epoll only after it has been IDLE for defaultIdleWindow:
+// over that time, summed over both sub-engines, no more than idleMaxRequestsPerSec
+// requests a second and idleMaxBytesPerSec payload bytes a second on average.
+// So a gap between requests, the 5 s between two benchmark cells, and load that
+// is still running never send it back, which is what v1.5.11 did (it stayed on
+// io_uring), and a server that has really gone quiet is back on epoll as at
+// start. The floors let a health check or a probe every few seconds count as
+// idle: under them the window would never close and the switch back would be off.
+// All three are SOFT figures chosen by reasoning (60 s is twelve times the 5 s
+// gap and twice the cooldown), not measured.
+const (
+	defaultIdleWindow     = 60 * time.Second
+	idleMaxRequestsPerSec = 1.0
+	idleMaxBytesPerSec    = 16 << 10
+)
 
 // A failed lazy standby build backs off for standbyBuildBackoffBase, doubling
 // with each consecutive failure up to standbyBuildBackoffMax (celeris#656).
@@ -151,7 +180,7 @@ type controller struct {
 	// Production sets it true ONLY on the epoll-start path with io_uring viable
 	// and a non-h2c protocol: there, a sustained high-concurrency ramp should
 	// promote NEW connections to io_uring (it wins ≥~24 conns/worker for h1
-	// small payloads), and a sustained fall of the load sends new connections
+	// small payloads), and a sustained idle (idleWindow) sends new connections
 	// back to epoll. It is false when io_uring is the start engine (nothing
 	// better to switch up to, and so no switch back to undo), when io_uring is
 	// unviable, or for h2c. The always-on error-revert below is independent of
@@ -165,9 +194,20 @@ type controller struct {
 	// served there. Driver FDs freeze the controller instead, see evaluate. The
 	// always-on error-revert is independent of this flag. The switch back is
 	// also held while the active io_uring engine got no async-cancel answer
-	// (asyncCancelBlocksSwitchBack). newController defaults it true and New()
+	// (asyncCancelBlocksSwitchBack). It also needs the server to have been idle
+	// for idleWindow (observeIdle). newController defaults it true and New()
 	// leaves it so.
 	loadDownRevert bool
+
+	// idleWindow is how long the server must stay idle (see defaultIdleWindow)
+	// before the load-driven switch back is recommended. Zero turns the window
+	// off: the switch back then needs only sustainTicks ticks under
+	// downThreshold, as in 528964e6. newController leaves it zero so the
+	// conns-per-worker unit tests exercise the thresholds alone; New() sets the
+	// production value with loadDownRevert.
+	idleWindow            time.Duration
+	idleMaxRequestsPerSec float64
+	idleMaxBytesPerSec    float64
 
 	logger *slog.Logger
 }
@@ -207,6 +247,9 @@ func newController(primary, secondary engine.Engine, sampler TelemetrySampler, l
 // refinements); the frozen check, oscillation lock and cooldown gate it.
 func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	c.state.faultSwitch = false
+	// The idle baseline moves on every tick, frozen or not, in cooldown or not:
+	// it measures what the server did, not what the controller may do.
+	c.observeIdle(now)
 	if frozen {
 		return false
 	}
@@ -312,7 +355,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.upTicks = 0
 			return false
 		}
-		if c.evaluateDown(snap, cpw) {
+		if c.evaluateDown(now, snap, cpw) {
 			c.state.lastRecommendedFault = false
 			return true
 		}
@@ -392,12 +435,16 @@ func (c *controller) asyncCancelBlocksSwitchBack(active engine.Engine) bool {
 // evaluateDown runs while io_uring is active and considers a revert to epoll
 // for load. The error-rate safety revert is decided in evaluate, above every
 // load check, so it is not repeated here.
-func (c *controller) evaluateDown(snap TelemetrySnapshot, cpw float64) bool {
+func (c *controller) evaluateDown(now time.Time, snap TelemetrySnapshot, cpw float64) bool {
 	if cpw < c.downThreshold {
 		c.state.downTicks++
-		if c.state.downTicks >= c.sustainTicks {
+		if c.state.downTicks >= c.sustainTicks && c.idleLongEnough(now) {
 			c.state.upTicks = 0
-			c.logSwitch("io_uring", "epoll", "sustained low load", cpw, snap)
+			reason := "sustained low load"
+			if c.idleWindow > 0 {
+				reason = "sustained idle"
+			}
+			c.logSwitch("io_uring", "epoll", reason, cpw, snap)
 			return true
 		}
 	} else {
@@ -405,6 +452,58 @@ func (c *controller) evaluateDown(snap TelemetrySnapshot, cpw float64) bool {
 	}
 	c.state.upTicks = 0
 	return false
+}
+
+// activityTotals is the cumulative request count and payload byte count
+// (BytesRead + BytesWritten) of both sub-engines. The standby counts: after an
+// up switch the keep-alive connections that stayed on epoll are still served by
+// it, and a detached WebSocket or SSE connection moves bytes without a request.
+// A lazy standby slot that is not built yet is nil.
+func (c *controller) activityTotals() (reqs, bytes uint64) {
+	for _, e := range [2]engine.Engine{c.primary, c.secondary} {
+		if e == nil {
+			continue
+		}
+		m := e.Metrics()
+		reqs += m.RequestCount
+		bytes += m.BytesRead + m.BytesWritten
+	}
+	return reqs, bytes
+}
+
+// observeIdle moves the idle baseline. It runs once a tick, and only while it
+// can matter: the idle window is on and io_uring is the active engine. The
+// baseline is the last moment the activity since it exceeded the floors times
+// the time elapsed; the server has been idle for now minus the baseline. The
+// state is one time and two counts, no ring of samples.
+func (c *controller) observeIdle(now time.Time) {
+	st := &c.state
+	if c.idleWindow <= 0 || !c.loadDownRevert || !c.connSwitchEnabled || c.activeEngine().Type() != engine.IOUring {
+		st.idleOK = false
+		return
+	}
+	reqs, bytes := c.activityTotals()
+	if !st.idleOK {
+		st.idleBase, st.idleReqs, st.idleBytes, st.idleOK = now, reqs, bytes, true
+		return
+	}
+	elapsed := now.Sub(st.idleBase).Seconds()
+	if elapsed <= 0 {
+		return
+	}
+	if float64(satSub(reqs, st.idleReqs)) > c.idleMaxRequestsPerSec*elapsed ||
+		float64(satSub(bytes, st.idleBytes)) > c.idleMaxBytesPerSec*elapsed {
+		st.idleBase, st.idleReqs, st.idleBytes = now, reqs, bytes
+	}
+}
+
+// idleLongEnough reports whether the server has been idle for the whole window.
+// With the window off (zero) it is always true.
+func (c *controller) idleLongEnough(now time.Time) bool {
+	if c.idleWindow <= 0 {
+		return true
+	}
+	return c.state.idleOK && now.Sub(c.state.idleBase) >= c.idleWindow
 }
 
 func (c *controller) activeEngine() engine.Engine {
@@ -452,6 +551,7 @@ func (c *controller) recordSwitch(now time.Time) {
 	c.state.lastSwitch = now
 	c.state.upTicks = 0
 	c.state.downTicks = 0
+	c.state.idleOK = false // the idle window runs from the first tick after a switch
 
 	c.state.switchTimes[c.state.switchIdx%len(c.state.switchTimes)] = now
 	c.state.switchIdx++

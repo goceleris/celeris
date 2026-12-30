@@ -31,11 +31,16 @@ type EngineType engine.EngineType
 const (
 	// Adaptive runs on Epoll or IOUring and can switch between them (default on
 	// Linux). Where io_uring can run, a server that starts on epoll switches to
-	// it when many connections are open on each event loop, and back to epoll
-	// when their number falls. Traffic that averages 8 KiB or more per request
-	// does not cause the switch to io_uring. A server that starts on io_uring,
-	// or whose Protocol is H2C, does not switch for load. When io_uring fails
-	// at a high rate, Adaptive goes back to epoll.
+	// it when many connections are open on each event loop. It goes back to
+	// epoll only after the server has been idle for 60 seconds: at most one
+	// request a second and 16 KiB a second on average over that time, so a
+	// health check every few seconds counts as idle, with fewer than 12
+	// connections open on each event loop. A short gap, a quiet moment between
+	// requests, or load that is still running does not send it back. Traffic
+	// that averages 8 KiB or more per request does not cause the switch to
+	// io_uring. A server that starts on io_uring, or whose Protocol is H2C,
+	// does not switch for load. When io_uring fails at a high rate, Adaptive
+	// goes back to epoll at once.
 	// With [Config.MaxConns] set, a switch driven by load waits while the limit
 	// is reached (including when idle connections have reached it and no client
 	// is waiting) and happens once a slot is free: the engine it leaves cannot

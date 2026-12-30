@@ -66,6 +66,10 @@ func TestNewTurnsTheSwitchBackOn98(t *testing.T) {
 			if !e.ctrl.loadDownRevert {
 				t.Error("New left loadDownRevert false: the switch back to epoll is off in production")
 			}
+			if e.ctrl.idleWindow != defaultIdleWindow || e.ctrl.idleMaxRequestsPerSec != 1 || e.ctrl.idleMaxBytesPerSec != 16<<10 {
+				t.Errorf("New left the idle window at %v (%v req/s, %v B/s), want %v (1 req/s, 16 KiB/s)",
+					e.ctrl.idleWindow, e.ctrl.idleMaxRequestsPerSec, e.ctrl.idleMaxBytesPerSec, defaultIdleWindow)
+			}
 			t.Logf("start=%v connSwitchEnabled=%v loadDownRevert=%v", e.startType, e.ctrl.connSwitchEnabled, e.ctrl.loadDownRevert)
 			// The load-driven switches belong to a server that starts on epoll and
 			// is not h2c. Where io_uring cannot be built the start falls back to

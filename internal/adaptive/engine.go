@@ -46,8 +46,9 @@ var (
 //
 // Lifecycle: the engine starts on epoll under the default policy, promotes
 // NEW connections to io_uring once a sustained high-concurrency ramp develops,
-// and sends new connections back to epoll when the load falls under the down
-// threshold (a switch moves where new connections land: HTTP/1 keep-alives at
+// and sends new connections back to epoll after a sustained idle (60 s at no
+// more than one request and 16 KiB a second, under the down threshold of
+// connections: a switch moves where new connections land: HTTP/1 keep-alives at
 // a clean request boundary follow it, and the connections that do not stay on
 // the engine that holds them and keep being served). Live switching is the
 // most complex path in this package and has historically been the source of
@@ -646,12 +647,18 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		ioUringViable(profile, cfg) &&
 		cfg.Protocol != engine.H2C
 	// The load-driven switch back to epoll is on, within connSwitchEnabled's
-	// scope: new connections return to epoll when the load of the active
-	// io_uring engine falls under the down threshold (12 per loop, sustained,
-	// after the cooldown), while the always-on io_uring error-revert also
-	// returns us to epoll. Idle HTTP/1.1 keep-alive connections are handed to
-	// epoll. The others stay on io_uring and are served there.
+	// scope: new connections return to epoll when the active io_uring engine
+	// has been idle for the idle window (below) with fewer than 12 connections
+	// per loop, after the cooldown, while the always-on io_uring error-revert
+	// also returns us to epoll. Idle HTTP/1.1 keep-alive connections are handed
+	// to epoll. The others stay on io_uring and are served there.
 	e.ctrl.loadDownRevert = true
+	// ... but only after a sustained idle (controller.go defaultIdleWindow), not
+	// two low ticks: a gap between requests or cells, and load that is still
+	// running, leave the server on io_uring, as v1.5.11 did.
+	e.ctrl.idleWindow = defaultIdleWindow
+	e.ctrl.idleMaxRequestsPerSec = idleMaxRequestsPerSec
+	e.ctrl.idleMaxBytesPerSec = idleMaxBytesPerSec
 
 	e.active.Store(&startEngine)
 	e.portHold.Store(hold)
