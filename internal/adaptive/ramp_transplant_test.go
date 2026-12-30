@@ -46,6 +46,15 @@ func newRampAdaptive(t *testing.T, h stream.Handler, cfg resource.Config) (*Engi
 	// policy.
 	e.ctrl.evalInterval = 40 * time.Millisecond
 	e.ctrl.cooldown = 0
+	// The ramp judges the transplant in both directions, not when the switch back
+	// fires: its low phases keep a few hundred connections sending requests, which
+	// is above the production idle floor, so with the production window the
+	// controller would never go back while the load runs (as designed). The idle
+	// window is made trivially met here; the rule itself is judged by
+	// idle_window_retune_linux_test.go and idle_window_real_98_linux_test.go.
+	e.ctrl.idleWindow = 500 * time.Millisecond
+	e.ctrl.idleMaxRequestsPerSec = 1e9
+	e.ctrl.idleMaxBytesPerSec = 1e12
 	if afterNew886 != nil {
 		afterNew886(e)
 	}
