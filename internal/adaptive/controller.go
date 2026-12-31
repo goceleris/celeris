@@ -21,13 +21,13 @@ import (
 //     threshold for sustainTicks consecutive ticks, OR snap immediately when
 //     conns/worker crosses the heavy-load high-watermark (the fast path). The
 //     up threshold depends on the shape of the load (upPoint): 24 under 1000
-//     requests a second, and from 1000 up 12 for a small request and response, 2
-//     for a request that carries a body (at least 2 KiB read per request) 1.9 and
-//     for a connection per request (churn) 2.
+//     requests a second, and from 1000 up 12 for a small request and response,
+//     1.9 for a request that carries a body (at least 2 KiB read per request)
+//     and 2 for a connection per request (churn).
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
 //     down threshold for sustainTicks ticks, and only after the idle window
 //     (defaultIdleWindow). The generic up point (12) equals the down threshold
-//     and the post-4k and churn up points (2) are under it, so there is no
+//     and the post-4k and churn up points (1.9 and 2) are under it, so there is no
 //     hysteresis band: flapping is bounded by the idle window, the cooldown and
 //     the oscillation lock below.
 //   - Large-payload workloads (avg bytes/req above largePayloadBytes) are
@@ -119,8 +119,8 @@ type controllerState struct {
 	// the oscillation lock expires; the one reader is the lock check in evaluate:
 	// a lock that follows an error revert holds epoll too (no up switch back onto
 	// the engine that just erred), while a lock that follows a load-driven switch
-	// lets an up switch through. Last field, in the padding after the bool above,
-	// so no other field of the struct moves.
+	// lets an up switch through. Kept in the padding after the bool above, so the
+	// fields before it do not move; the idle ring follows it.
 	lastRecommendedFault bool
 
 	// The idle ring (observeIdle): one sample a tick of the cumulative request
@@ -191,7 +191,7 @@ type controller struct {
 	cooldown     time.Duration
 
 	upThreshold       float64 // conns/worker: epoll → io_uring
-	downThreshold     float64 // conns/worker: io_uring → epoll (hysteresis low edge)
+	downThreshold     float64 // conns/worker: io_uring → epoll (the switch back also needs the idle window)
 	highWatermark     float64 // conns/worker: heavy-load fast-path snap
 	largePayloadBytes float64 // avg bytes/req above which io_uring is suppressed
 	errorRevertRate   float64 // io_uring fault rate (see revertErrors) above which we revert to epoll
@@ -214,8 +214,8 @@ type controller struct {
 	// UP switch (epoll→io_uring) and, with loadDownRevert, the switch back.
 	// Production sets it true ONLY on the epoll-start path with io_uring viable
 	// and a non-h2c protocol: there, a sustained high-concurrency ramp should
-	// promote NEW connections to io_uring (it wins ≥~24 conns/worker for h1
-	// small payloads), and a sustained idle (idleWindow) sends new connections
+	// promote NEW connections to io_uring (it wins from ~12 conns/worker for h1
+	// small payloads above 1000 requests a second, 24 below), and a sustained idle (idleWindow) sends new connections
 	// back to epoll. It is false when io_uring is the start engine (nothing
 	// better to switch up to, and so no switch back to undo), when io_uring is
 	// unviable, or for h2c. The always-on error-revert below is independent of
@@ -350,7 +350,7 @@ func (c *controller) upPoint(snap TelemetrySnapshot) float64 {
 // refinements); the frozen check, oscillation lock and cooldown gate it.
 func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	c.state.faultSwitch = false
-	// The idle baseline moves on every tick, frozen or not, in cooldown or not:
+	// The idle ring takes a sample every tick, frozen or not, in cooldown or not:
 	// it measures what the server did, not what the controller may do.
 	c.observeIdle(now)
 	if frozen {
@@ -392,8 +392,10 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	// The connections counted are the ACTIVE engine's, per loop it started
 	// (ConnsPerWorker). Connections a paused engine still holds (keep-alives that
 	// stayed on it, HTTP/2, h2c, WebSocket, SSE and other detached connections)
-	// are not counted and never hold the switch back: it moves where new
-	// connections land, not the ones that exist. A price is known and
+	// are not in that count: it moves where new connections land, not the ones
+	// that exist. Their traffic is still activity for the idle window
+	// (activityTotals sums both sub-engines), so clients that keep sending
+	// hold the switch back. A price is known and
 	// unmeasured: keep-alives still on the standby when the up switch lands are
 	// not in the count either.
 	//

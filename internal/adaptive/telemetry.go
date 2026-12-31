@@ -58,7 +58,10 @@ type TelemetrySnapshot struct {
 	// last interval: the request side alone (headers and body). The shape
 	// classes of the up switch (controller.go upPoint) read it to tell a
 	// request that carries a body from one that carries a large response, which
-	// BytesPerReq, read plus written, cannot. 0 when the interval had no request.
+	// BytesPerReq, read plus written, cannot. Like BytesPerReq it is per "request"
+	// as the engines count them: RequestCount counts data receives, so a request
+	// that arrives in several receives reads less per receive, and pipelined
+	// requests in one receive read more. 0 when the interval had no request.
 	BytesReadPerReq float64
 	// ErrorDelta is the interval's growth of each Error* bucket of
 	// EngineMetrics, indexed like errorBucketNames. Unlike ErrorRate it keeps

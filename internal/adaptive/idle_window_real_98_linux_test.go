@@ -25,12 +25,12 @@ import (
 //   - traffic above the floor holds the server on io_uring for three windows:
 //     HTTP requests (which the request counter sees), an SSE stream that only
 //     writes (egress bytes: BytesWritten, through the detached inline write),
-//     and a WebSocket that only sends (ingress bytes: BytesRead, which carry no
-//     request);
+//     and a WebSocket that only sends (ingress bytes: BytesRead; each frame it
+//     receives also counts as a receive in the request counter);
 //   - when the traffic goes quiet but the connections stay OPEN, the controller
 //     switches back within a window and a few ticks, and the open connection is
-//     served after the switch: a quiet WebSocket or SSE stream never blocks the
-//     switch back, and a switch back never strands it.
+//     served after the switch: a quiet WebSocket or SSE stream (under the floors)
+//     does not hold the switch back, and a switch back never strands it.
 
 const idleWindow98 = 3 * time.Second
 

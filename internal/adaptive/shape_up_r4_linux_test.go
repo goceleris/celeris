@@ -78,7 +78,7 @@ func TestShapeUpPointsR4(t *testing.T) {
 		{"under the floor at 24", with(shapeSnap(24), func(s *TelemetrySnapshot) { s.ThroughputRPS = 999 }), 2},
 		{"under the floor at 48 (fast path)", with(shapeSnap(48), func(s *TelemetrySnapshot) { s.ThroughputRPS = 0 }), 1},
 		{"at the floor, 1000 rps", with(shapeSnap(12), func(s *TelemetrySnapshot) { s.ThroughputRPS = 1000 }), 2},
-		// post-4k: at least 2 KiB read per request, point 2
+		// post-4k: at least 2 KiB read per request, point 1.9
 		{"post-4k just under 1.9", post4k(1.89), 0},
 		{"post-4k at 1.9", post4k(1.9), 2},
 		{"post-4k at 2", post4k(2), 2},
@@ -163,7 +163,7 @@ func TestSamplerFillsBytesReadPerReqR4(t *testing.T) {
 // load, then quiet, repeated for an hour of simulated seconds) with the
 // production cooldown (30 s), idle window (60 s) and the oscillation lock
 // (3 switches in 5 minutes lock for 5 minutes) must switch at most 36 times an
-// hour, whatever the shape and so whatever the up point (12, 2, 2), and must
+// hour, whatever the shape and so whatever the up point (12, 1.9, 2), and must
 // serve each burst on io_uring once the burst is long enough to have switched.
 func TestShapeCyclesStayWithinTheFlappingBoundR4(t *testing.T) {
 	post4k := TelemetrySnapshot{ThroughputRPS: 20000, BytesPerReq: 4350, BytesReadPerReq: 4200, AcceptRate: 10}
@@ -182,7 +182,7 @@ func TestShapeCyclesStayWithinTheFlappingBoundR4(t *testing.T) {
 		{"post-4k at 1.9, bursts every 100 s", post4k, 1.9, 100, 5},
 		{"generic at 12, bursts every 40 s", generic, 12, 40, 5},
 		// the worst periodic case found by simulation: a burst long enough to pass the
-		// cooldown, then just over the idle window of quiet, exactly the bound
+		// cooldown, then just over the idle window of quiet: 35, one under the bound
 		{"generic at 12, 17 s bursts every 106 s", generic, 12, 106, 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -111,8 +111,7 @@ func TestIdleWindowLoadAboveTheFloorIsNeverIdle(t *testing.T) {
 	}
 }
 
-// A busy WebSocket or SSE connection sends bytes and no request: the bytes keep
-// the window shut.
+// A busy WebSocket or SSE connection moves bytes: they keep the window shut.
 func TestIdleWindowBusyStreamBytesAreNotIdle(t *testing.T) {
 	e, _, active, _ := newIdleWindowController(t)
 	if got := run(e, time.Now(), 600, func(int) { addActivity(active, 0, 100<<10) }); got != -1 {
@@ -120,8 +119,9 @@ func TestIdleWindowBusyStreamBytesAreNotIdle(t *testing.T) {
 	}
 }
 
-// A stream under the byte floor is idle, and the switch back does not wait for
-// a connection to close: an open, quiet WebSocket never blocks it.
+// A stream under the byte and request floors is idle, and the switch back does
+// not wait for a connection to close: an open WebSocket that sends almost
+// nothing does not hold it (one that keeps sending above the floors does).
 func TestIdleWindowQuietStreamDoesNotBlock(t *testing.T) {
 	e, _, active, _ := newIdleWindowController(t)
 	got := run(e, time.Now(), 120, func(i int) {
@@ -143,8 +143,8 @@ func TestIdleWindowSumsBothEngines(t *testing.T) {
 	}
 }
 
-// 12 to 24 connections per loop is the hysteresis zone: idle there does not send
-// the server back, as before.
+// 12 connections per loop or more on the active engine: idle there does not
+// send the server back, as before.
 func TestIdleWindowNeedsFewConnections(t *testing.T) {
 	e, sampler, _, _ := newIdleWindowController(t)
 	sampler.Set(engine.IOUring, TelemetrySnapshot{ConnsPerWorker: 16})
