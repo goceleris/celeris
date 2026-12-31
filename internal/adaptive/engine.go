@@ -634,7 +634,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// Enable the conns-per-worker switches ONLY on the epoll-start path with
 	// io_uring viable and a non-h2c protocol. Rationale from the sweep:
 	//   - When we START on epoll (the new default), a sustained high-concurrency
-	//     ramp should promote NEW connections to io_uring (it wins ≥~24 conns/
+	//     ramp should promote NEW connections to io_uring (it wins from ~12 conns/
 	//     worker for h1 small payloads). The switch routes new SYNs, and drains
 	//     idle HTTP/1 keep-alives at a clean request boundary onto io_uring; the
 	//     other conns stay on epoll and are served there.
@@ -659,6 +659,8 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	e.ctrl.idleWindow = defaultIdleWindow
 	e.ctrl.idleMaxRequestsPerSec = idleMaxRequestsPerSec
 	e.ctrl.idleMaxBytesPerSec = idleMaxBytesPerSec
+	// The up point depends on the shape of the load (controller.go upPoint).
+	e.ctrl.enableShapeUpPoints()
 
 	e.active.Store(&startEngine)
 	e.portHold.Store(hold)

@@ -54,6 +54,12 @@ type TelemetrySnapshot struct {
 	// large-payload threshold the workload is link-bound — the engines tie
 	// — so the controller suppresses an io_uring switch to avoid churn.
 	BytesPerReq float64
+	// BytesReadPerReq is the average number of bytes READ per request over the
+	// last interval: the request side alone (headers and body). The shape
+	// classes of the up switch (controller.go upPoint) read it to tell a
+	// request that carries a body from one that carries a large response, which
+	// BytesPerReq, read plus written, cannot. 0 when the interval had no request.
+	BytesReadPerReq float64
 	// ErrorDelta is the interval's growth of each Error* bucket of
 	// EngineMetrics, indexed like errorBucketNames. Unlike ErrorRate it keeps
 	// ErrorSendPeerGone: it exists so a switch can be attributed to a bucket
@@ -283,6 +289,7 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 			deltaErrs := satSub(revertErrors(m), revertErrors(prev))
 			deltaAccepts := satSub(m.AcceptCount, prev.AcceptCount)
 			deltaBytes := satSub(m.BytesRead+m.BytesWritten, prev.BytesRead+prev.BytesWritten)
+			deltaRead := satSub(m.BytesRead, prev.BytesRead)
 			snap.ThroughputRPS = float64(deltaReqs) / elapsed
 			snap.AcceptRate = float64(deltaAccepts) / elapsed
 			snap.ErrorDelta = errorDeltas(&m, &prev)
@@ -290,6 +297,7 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 			snap.ErrorRate, snap.RateDenominator = faultRate(deltaErrs, deltaReqs, snap.ConnSeconds)
 			if deltaReqs > 0 {
 				snap.BytesPerReq = float64(deltaBytes) / float64(deltaReqs)
+				snap.BytesReadPerReq = float64(deltaRead) / float64(deltaReqs)
 			}
 		}
 	}

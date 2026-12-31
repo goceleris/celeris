@@ -19,7 +19,11 @@ import (
 // Policy:
 //   - On epoll, switch UP to io_uring when conns/worker sustains the up
 //     threshold for sustainTicks consecutive ticks, OR snap immediately when
-//     conns/worker crosses the heavy-load high-watermark (the fast path).
+//     conns/worker crosses the heavy-load high-watermark (the fast path). The
+//     up threshold depends on the shape of the load (upPoint): 24 under 1000
+//     requests a second, and above that 12 for a small request and response, 2
+//     for a request that carries a body (4 KiB read per request) and 2 for a
+//     connection per request (churn).
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
 //     down threshold for sustainTicks ticks. The down threshold sits well
 //     under the up threshold so the band between them is a hysteresis zone
@@ -175,6 +179,19 @@ type controller struct {
 	errorRevertRate   float64 // io_uring fault rate (see revertErrors) above which we revert to epoll
 	sustainTicks      int     // consecutive ticks required for a normal switch
 
+	// The shape-dependent up points (v1.6.0 retune, see upPoint). A zero
+	// genericUpThreshold turns the whole table off and upThreshold alone is the
+	// up point, as in 528964e6; newController leaves it off so the older tests
+	// exercise the 24 and 48 alone, and enableShapeUpPoints (called by New) sets
+	// the production values. The constants come from the epoll against io_uring
+	// curves run on msa2-server (16 loops) and msr1 (8 loops).
+	genericUpThreshold  float64 // conns/worker: up point of a small-payload workload at or above shapeRPSFloor
+	post4kUpThreshold   float64 // conns/worker: up point of a request that carries a body (post4kMinReadBytes)
+	churnUpThreshold    float64 // conns/worker: up point of a connection-per-request workload (churnMaxReqsPerConn)
+	shapeRPSFloor       float64 // requests/s below which only upThreshold (24) and highWatermark (48) apply
+	post4kMinReadBytes  float64 // bytes READ per request from which a request is the post-4k class
+	churnMaxReqsPerConn float64 // requests per accepted connection under which a load is the churn class
+
 	// connSwitchEnabled gates the two LOAD-driven switches, the conns-per-worker
 	// UP switch (epoll→io_uring) and, with loadDownRevert, the switch back.
 	// Production sets it true ONLY on the epoll-start path with io_uring viable
@@ -239,6 +256,69 @@ func newController(primary, secondary engine.Engine, sampler TelemetrySampler, l
 			activeIsPrimary: true,
 		},
 	}
+}
+
+// The production shape constants (see controller.genericUpThreshold). Per loop
+// the active sub-engine started, the same unit as every other threshold here.
+const (
+	// genericUpThreshold: io_uring is ahead of epoll, or ties, from 12
+	// connections per loop on both hosts for a small request and a small
+	// response, and a build left on epoll from 12 is 4 to 5 per cent under v1.5.11
+	// on msa2-server for the StreamWriter rows (candidate epoll over fresh v1.5.11
+	// epoll 0.962 at 12, 0.953 at 16).
+	defaultGenericUpThreshold = 12.0
+	// post-4k (a 4 KiB request body): io_uring is ahead from 1 connection per
+	// loop on msa2-server and ties at 2 and 4 on msr1; 2 is the lowest point.
+	defaultPost4kUpThreshold = 2.0
+	// churn (one request per connection, closed after it): io_uring is ahead at 1
+	// to 2 per loop on msa2-server and at every count on msr1.
+	defaultChurnUpThreshold = 2.0
+	// defaultShapeRPSFloor keeps an idle keep-alive pool and a streaming
+	// workload (a few long requests) on the old points: the lowest load that must
+	// switch is 15,271 requests/s (msr1 driver-pg-read-range), the idle and paced
+	// rows of the acceptance run are 0.1 to 1.
+	defaultShapeRPSFloor = 1000.0
+	// defaultPost4kMinReadBytes: bytes READ per request, request side only, so a
+	// large response does not classify as a body (the 8 KiB read+written limit,
+	// largePayloadBytes, is checked first and unchanged).
+	defaultPost4kMinReadBytes = 2048.0
+	// defaultChurnMaxReqsPerConn: a connection that carries fewer than two requests.
+	defaultChurnMaxReqsPerConn = 2.0
+)
+
+// enableShapeUpPoints sets the production shape constants. New calls it; the
+// older tests leave the table off.
+func (c *controller) enableShapeUpPoints() {
+	c.genericUpThreshold = defaultGenericUpThreshold
+	c.post4kUpThreshold = defaultPost4kUpThreshold
+	c.churnUpThreshold = defaultChurnUpThreshold
+	c.shapeRPSFloor = defaultShapeRPSFloor
+	c.post4kMinReadBytes = defaultPost4kMinReadBytes
+	c.churnMaxReqsPerConn = defaultChurnMaxReqsPerConn
+}
+
+// upPoint is the conns per loop at which a sustained switch up is recommended
+// for this snapshot. The 8 KiB read+written limit and the fast path are not
+// part of it: evaluateUp checks the limit first and the fast path stays 48.
+//
+// With the table off, or under shapeRPSFloor requests a second, it is
+// upThreshold (24), as before. Above the floor it is the lowest of the classes
+// the snapshot is in: churn (fewer than churnMaxReqsPerConn requests per accepted
+// connection), post-4k (at least post4kMinReadBytes read per request), and the
+// generic point otherwise. Never above upThreshold. A pure function of one
+// snapshot, no state, no setter: nothing can change a class from outside.
+func (c *controller) upPoint(snap TelemetrySnapshot) float64 {
+	if c.genericUpThreshold <= 0 || snap.ThroughputRPS < c.shapeRPSFloor {
+		return c.upThreshold
+	}
+	p := c.genericUpThreshold
+	if c.churnUpThreshold > 0 && snap.AcceptRate > 0 && snap.ThroughputRPS < c.churnMaxReqsPerConn*snap.AcceptRate {
+		p = min(p, c.churnUpThreshold)
+	}
+	if c.post4kUpThreshold > 0 && snap.BytesReadPerReq >= c.post4kMinReadBytes {
+		p = min(p, c.post4kUpThreshold)
+	}
+	return min(p, c.upThreshold)
 }
 
 // evaluate decides whether a switch is warranted given the current load. It
@@ -386,7 +466,7 @@ func (c *controller) evaluateUp(snap TelemetrySnapshot, cpw float64) bool {
 		c.state.downTicks = 0
 		c.logSwitch("epoll", "io_uring", "heavy-load fast path", cpw, snap)
 		return true
-	case !largePayload && cpw >= c.upThreshold:
+	case !largePayload && cpw >= c.upPoint(snap):
 		c.state.upTicks++
 		c.state.downTicks = 0
 		if c.state.upTicks >= c.sustainTicks {
