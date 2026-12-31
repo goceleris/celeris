@@ -71,9 +71,9 @@ func TestNewTurnsTheSwitchBackOn98(t *testing.T) {
 					e.ctrl.idleWindow, e.ctrl.idleMaxRequestsPerSec, e.ctrl.idleMaxBytesPerSec, defaultIdleWindow)
 			}
 			c := e.ctrl
-			if c.genericUpThreshold != 12 || c.post4kUpThreshold != 2 || c.churnUpThreshold != 2 || c.shapeRPSFloor != 1000 ||
+			if c.genericUpThreshold != 12 || c.post4kUpThreshold != 1.9 || c.churnUpThreshold != 2 || c.shapeRPSFloor != 1000 ||
 				c.post4kMinReadBytes != 2048 || c.churnMaxReqsPerConn != 2 || c.upThreshold != 24 || c.highWatermark != 48 {
-				t.Errorf("New left the shape table at generic %v post-4k %v churn %v floor %v read %v reqs/conn %v (up %v fast %v), want 12 2 2 1000 2048 2 (24 48)",
+				t.Errorf("New left the shape table at generic %v post-4k %v churn %v floor %v read %v reqs/conn %v (up %v fast %v), want 12 1.9 2 1000 2048 2 (24 48)",
 					c.genericUpThreshold, c.post4kUpThreshold, c.churnUpThreshold, c.shapeRPSFloor, c.post4kMinReadBytes, c.churnMaxReqsPerConn, c.upThreshold, c.highWatermark)
 			}
 			t.Logf("start=%v connSwitchEnabled=%v loadDownRevert=%v", e.startType, e.ctrl.connSwitchEnabled, e.ctrl.loadDownRevert)

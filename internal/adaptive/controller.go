@@ -22,8 +22,8 @@ import (
 //     conns/worker crosses the heavy-load high-watermark (the fast path). The
 //     up threshold depends on the shape of the load (upPoint): 24 under 1000
 //     requests a second, and from 1000 up 12 for a small request and response, 2
-//     for a request that carries a body (at least 2 KiB read per request) and 2
-//     for a connection per request (churn).
+//     for a request that carries a body (at least 2 KiB read per request) 1.9 and
+//     for a connection per request (churn) 2.
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
 //     down threshold for sustainTicks ticks, and only after the idle window
 //     (defaultIdleWindow). The generic up point (12) equals the down threshold
@@ -123,15 +123,28 @@ type controllerState struct {
 	// so no other field of the struct moves.
 	lastRecommendedFault bool
 
-	// The idle baseline (observeIdle): the time from which the activity since
-	// has stayed at or under the floors, and the cumulative request and byte
-	// counts of both sub-engines at that time. idleOK is false until the first
-	// observation after a switch (recordSwitch) or while the window is off.
-	idleBase  time.Time
-	idleReqs  uint64
-	idleBytes uint64
-	idleOK    bool
+	// The idle ring (observeIdle): one sample a tick of the cumulative request
+	// and payload byte counts of both sub-engines, the newest idleN of them, so
+	// the activity of the LAST idleWindow can be read (idleLongEnough). Written
+	// and read under switchMu, like the rest of this struct. idleOK is false
+	// until the first observation after a switch (recordSwitch) or while the
+	// window is off.
+	idleRing [idleRingLen]idleSample
+	idleHead int // next slot to write
+	idleN    int // samples held, at most idleRingLen
+	idleOK   bool
 }
+
+// idleSample is the cumulative activity of both sub-engines at one tick.
+type idleSample struct {
+	t           time.Time
+	reqs, bytes uint64
+}
+
+// idleRingLen is the most samples the ring holds: one a second for the 60 s
+// window plus slack. A ring too short for the window (a test with finer steps)
+// finds no sample old enough, so the server reads not idle: the safe side.
+const idleRingLen = 128
 
 // resumeBackoff is how long evaluate recommends no switch after one was aborted
 // because the incoming engine could not prepare its listeners. Fixed, not
@@ -143,10 +156,13 @@ const resumeBackoff = 30 * time.Second
 // io_uring goes back to epoll only after it has been IDLE for defaultIdleWindow:
 // over that time, summed over both sub-engines, no more than idleMaxRequestsPerSec
 // requests a second and idleMaxBytesPerSec payload bytes a second on average.
-// So a gap between requests, the 5 s between two benchmark cells, and load that
-// is still running never send it back, which is what v1.5.11 did (it stayed on
-// io_uring), and a server that has really gone quiet is back on epoll as at
-// start. The floors let a health check or a probe every few seconds count as
+// The window slides: it is the last defaultIdleWindow, so a long idle builds no
+// credit for load that starts after it. Traffic of any kind counts as activity,
+// WebSocket and HTTP/2 pings included (RequestCount is the engines' data
+// receives). So a gap between requests, the 5 s between two benchmark cells, load
+// that is still running and clients that keep pinging never send it back, which
+// is what v1.5.11 did (it stayed on io_uring), and a server whose open
+// connections send nothing is back on epoll as at start. The floors let a health check or a probe every few seconds count as
 // idle: under them the window would never close and the switch back would be off.
 // All three are SOFT figures chosen by reasoning (60 s is twelve times the 5 s
 // gap and twice the cooldown), not measured.
@@ -271,8 +287,11 @@ const (
 	defaultGenericUpThreshold = 12.0
 	// post-4k (a 4 KiB request body): io_uring is ahead from 1 connection per
 	// loop on msa2-server; on msr1 there is no loss at 2 and 4 (the floors there
-	// are 26 and 22 per cent, so unresolved, not shown equal); 2 is the lowest point.
-	defaultPost4kUpThreshold = 2.0
+	// are 26 and 22 per cent, so unresolved, not shown equal). The point is 1.9:
+	// no measured count lies between 1.9 and 2, and 32 connections on 16 loops
+	// (exactly 2.0, the cell the point exists for) is then off the edge, where one
+	// connection short would reset the count.
+	defaultPost4kUpThreshold = 1.9
 	// churn (one request per connection, closed after it): io_uring is ahead at 1
 	// to 2 per loop on msa2-server and at every count on msr1.
 	defaultChurnUpThreshold = 2.0
@@ -557,11 +576,11 @@ func (c *controller) activityTotals() (reqs, bytes uint64) {
 	return reqs, bytes
 }
 
-// observeIdle moves the idle baseline. It runs once a tick, and only while it
-// can matter: the idle window is on and io_uring is the active engine. The
-// baseline is the last moment the activity since it exceeded the floors times
-// the time elapsed; the server has been idle for now minus the baseline. The
-// state is one time and two counts, no ring of samples.
+// observeIdle records one activity sample a tick. It runs once a tick, and only
+// while it can matter: the idle window is on and io_uring is the active engine.
+// The server is idle when, over the last idleWindow, it did no more than the
+// floors allow on average: a window that slides, so a long idle builds no credit
+// for load that starts after it (idleLongEnough reads the ring).
 func (c *controller) observeIdle(now time.Time) {
 	st := &c.state
 	if c.idleWindow <= 0 || !c.loadDownRevert || !c.connSwitchEnabled || c.activeEngine().Type() != engine.IOUring {
@@ -570,26 +589,42 @@ func (c *controller) observeIdle(now time.Time) {
 	}
 	reqs, bytes := c.activityTotals()
 	if !st.idleOK {
-		st.idleBase, st.idleReqs, st.idleBytes, st.idleOK = now, reqs, bytes, true
-		return
+		st.idleHead, st.idleN, st.idleOK = 0, 0, true
 	}
-	elapsed := now.Sub(st.idleBase).Seconds()
-	if elapsed <= 0 {
-		return
-	}
-	if float64(satSub(reqs, st.idleReqs)) > c.idleMaxRequestsPerSec*elapsed ||
-		float64(satSub(bytes, st.idleBytes)) > c.idleMaxBytesPerSec*elapsed {
-		st.idleBase, st.idleReqs, st.idleBytes = now, reqs, bytes
+	st.idleRing[st.idleHead] = idleSample{t: now, reqs: reqs, bytes: bytes}
+	st.idleHead = (st.idleHead + 1) % idleRingLen
+	if st.idleN < idleRingLen {
+		st.idleN++
 	}
 }
 
-// idleLongEnough reports whether the server has been idle for the whole window.
-// With the window off (zero) it is always true.
-func (c *controller) idleLongEnough(now time.Time) bool {
+// idleLongEnough reports whether the server has been idle for the whole window:
+// the newest sample is at least idleWindow after a sample the ring still holds,
+// and the requests and payload bytes between that sample and the newest are no
+// more than the floors times the time between them. The reference is the newest
+// sample that is at least idleWindow old, so the interval is the last window
+// (up to one tick more). With the window off (zero) it is always true.
+func (c *controller) idleLongEnough(_ time.Time) bool {
 	if c.idleWindow <= 0 {
 		return true
 	}
-	return c.state.idleOK && now.Sub(c.state.idleBase) >= c.idleWindow
+	st := &c.state
+	if !st.idleOK || st.idleN < 2 {
+		return false
+	}
+	at := func(k int) idleSample { return st.idleRing[(st.idleHead-1-k+2*idleRingLen)%idleRingLen] } // k = 0 is the newest
+	end := at(0)
+	for k := 1; k < st.idleN; k++ {
+		s := at(k)
+		age := end.t.Sub(s.t)
+		if age < c.idleWindow {
+			continue
+		}
+		secs := age.Seconds()
+		return float64(satSub(end.reqs, s.reqs)) <= c.idleMaxRequestsPerSec*secs &&
+			float64(satSub(end.bytes, s.bytes)) <= c.idleMaxBytesPerSec*secs
+	}
+	return false
 }
 
 func (c *controller) activeEngine() engine.Engine {

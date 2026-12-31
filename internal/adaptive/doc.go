@@ -5,11 +5,15 @@
 //
 // The adaptive [Engine] starts one sub-engine and builds the other when a
 // switch first needs it. The controller samples the active engine and switches
-// on its connections per event loop, with a lower limit (12) for the switch back than the up limit (24 under 1000 requests a second, 12, or 2 for a request with a body or a connection per request above it), and only after an idle window.
-// It goes back to epoll only after the server has been idle for 60 seconds (at
-// most one request and 16 KiB a second on average, counted over both
-// sub-engines, with fewer than 12 connections per event loop), so a gap between
-// requests or cells and load that is still running leave it on io_uring. It
+// on its connections per event loop: it switches up at 12 per loop for a small
+// request and response, at 1.9 for a request that carries a body and at 2 for a
+// connection per request (from 1000 requests a second), and at 24 below that
+// rate. It goes back to epoll only when the server has been idle for the last 60
+// seconds (at most one request and 16 KiB a second on average, counted over
+// both sub-engines, with fewer than 12 connections per event loop). Traffic of
+// any kind, including WebSocket and HTTP/2 pings, counts as activity, so a gap
+// between requests or cells and load that is still running leave it on io_uring,
+// as do clients that keep pinging. It
 // also goes back to epoll when the error rate of io_uring is high. After
 // three switches within five minutes, the controller stops load-driven switches
 // down to epoll for at least five minutes. An error-rate revert to epoll still

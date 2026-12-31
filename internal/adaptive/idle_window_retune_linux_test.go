@@ -196,3 +196,91 @@ func TestIdleWindowDefaultsOffInTheFixture(t *testing.T) {
 		t.Fatalf("newController idleWindow = %v, want 0 (New sets the production value)", e.ctrl.idleWindow)
 	}
 }
+
+// The idle window is the LAST idleWindow, not the time since a baseline: a long
+// idle builds no credit for load that starts after it.
+func TestIdleWindowBuildsNoCreditForLaterLoad(t *testing.T) {
+	e, _, active, _ := newIdleWindowController(t)
+	t0 := time.Now()
+	// two hours of nothing
+	for i := 0; i < 7200; i++ {
+		e.ctrl.observeIdle(t0.Add(time.Duration(i) * time.Second))
+	}
+	if !e.ctrl.idleLongEnough(t0) {
+		t.Fatal("two hours of nothing must read idle")
+	}
+	// then 50 requests a second: three seconds of it is over the 1 a second
+	// average of the last minute, whatever came before
+	for i := 0; i < 3; i++ {
+		addActivity(active, 50, 50*300)
+		e.ctrl.observeIdle(t0.Add(time.Duration(7200+i) * time.Second))
+	}
+	if e.ctrl.idleLongEnough(t0) {
+		t.Fatal("150 requests in the last minute read idle: the allowance of the long idle was carried over")
+	}
+}
+
+// A small burst inside a quiet minute is idle (at most one request a second on
+// average over the window); a bigger one is not, and is idle once it has left
+// the window.
+func TestIdleWindowSlidesOverABurst(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reqs     uint64
+		idleAt60 bool
+		idleAt75 bool
+	}{
+		{"50 requests", 50, true, true},
+		{"200 requests", 200, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _, active, _ := newIdleWindowController(t)
+			t0 := time.Now()
+			for i := 0; i <= 80; i++ {
+				if i == 5 {
+					addActivity(active, tc.reqs, tc.reqs*300)
+				}
+				e.ctrl.observeIdle(t0.Add(time.Duration(i) * time.Second))
+				if i == 60 {
+					if got := e.ctrl.idleLongEnough(t0); got != tc.idleAt60 {
+						t.Errorf("%s: idle at 60 s = %v, want %v", tc.name, got, tc.idleAt60)
+					}
+				}
+				if i == 75 {
+					if got := e.ctrl.idleLongEnough(t0); got != tc.idleAt75 {
+						t.Errorf("%s: idle at 75 s = %v, want %v", tc.name, got, tc.idleAt75)
+					}
+				}
+			}
+		})
+	}
+}
+
+// SSE keep-alives are egress: no request, a few bytes a second per stream. Under
+// the byte floor (16 KiB a second on average over the window, here 10 KiB a
+// second, say 100 streams with a 100 byte comment each second) the server reads
+// idle; over it (20 KiB a second) it does not.
+func TestIdleWindowSSEKeepAlivesUnderTheByteFloorAreIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bytesPerSec uint64
+		idle        bool
+	}{
+		{"100 streams, 100 B a second each", 10 << 10, true},
+		{"200 streams, 100 B a second each", 20 << 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _, active, _ := newIdleWindowController(t)
+			t0 := time.Now()
+			for i := 0; i <= 90; i++ {
+				met := active.Metrics()
+				met.BytesWritten += tc.bytesPerSec // egress only: no request, nothing read
+				active.SetMetrics(met)
+				e.ctrl.observeIdle(t0.Add(time.Duration(i) * time.Second))
+			}
+			if got := e.ctrl.idleLongEnough(t0); got != tc.idle {
+				t.Errorf("idle = %v with %d bytes a second of SSE keep-alives, want %v", got, tc.bytesPerSec, tc.idle)
+			}
+		})
+	}
+}

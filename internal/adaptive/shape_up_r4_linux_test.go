@@ -11,8 +11,8 @@ import (
 
 // R4 (v1.6.0 retune): the epoll to io_uring up point depends on the shape of
 // the load, read from one telemetry snapshot. Production values: 12 conns per
-// loop for a small-payload workload above 1000 requests/s, 2 for a post-4k
-// class (at least 2 KiB read per request) and for a churn class (under 2
+// loop for a small-payload workload above 1000 requests/s, 1.9 for a post-4k
+// class (at least 2 KiB read per request), 2 for a churn class (under 2
 // requests per accepted connection), 24 below the request-rate floor, 48 for
 // the fast path, and the 8 KiB read+written limit checked first. The tests
 // drive evaluate with a synthetic snapshot, so the field read is the one
@@ -79,10 +79,11 @@ func TestShapeUpPointsR4(t *testing.T) {
 		{"under the floor at 48 (fast path)", with(shapeSnap(48), func(s *TelemetrySnapshot) { s.ThroughputRPS = 0 }), 1},
 		{"at the floor, 1000 rps", with(shapeSnap(12), func(s *TelemetrySnapshot) { s.ThroughputRPS = 1000 }), 2},
 		// post-4k: at least 2 KiB read per request, point 2
-		{"post-4k just under 2", post4k(1.9), 0},
+		{"post-4k just under 1.9", post4k(1.89), 0},
+		{"post-4k at 1.9", post4k(1.9), 2},
 		{"post-4k at 2", post4k(2), 2},
 		{"post-4k at 2 under the floor", with(post4k(2), func(s *TelemetrySnapshot) { s.ThroughputRPS = 999 }), 0},
-		{"post-4k lower edge: 2048 read per request", with(post4k(2), func(s *TelemetrySnapshot) { s.BytesReadPerReq = 2048 }), 2},
+		{"post-4k lower edge: 2048 read per request", with(post4k(1.9), func(s *TelemetrySnapshot) { s.BytesReadPerReq = 2048 }), 2},
 		{"just under the post-4k lower edge: generic", with(post4k(2), func(s *TelemetrySnapshot) { s.BytesReadPerReq, s.BytesPerReq = 2047, 2300 }), 0},
 		{"a 4 KiB RESPONSE is not post-4k (small read, large written)", with(shapeSnap(2), func(s *TelemetrySnapshot) { s.BytesPerReq = 4300 }), 0},
 		{"a 4 KiB response at the generic point", with(shapeSnap(12), func(s *TelemetrySnapshot) { s.BytesPerReq = 4300 }), 2},
@@ -129,7 +130,7 @@ func TestShapeUpPointsOffKeepsTheOldPointsR4(t *testing.T) {
 func TestShapeUpPointsProductionValuesR4(t *testing.T) {
 	c := newController(newMockEngine(engine.Epoll), newMockEngine(engine.IOUring), newSyntheticSampler(), testLogger())
 	c.enableShapeUpPoints()
-	if c.genericUpThreshold != 12 || c.post4kUpThreshold != 2 || c.churnUpThreshold != 2 ||
+	if c.genericUpThreshold != 12 || c.post4kUpThreshold != 1.9 || c.churnUpThreshold != 2 ||
 		c.shapeRPSFloor != 1000 || c.post4kMinReadBytes != 2048 || c.churnMaxReqsPerConn != 2 {
 		t.Errorf("production shape constants: generic %v post-4k %v churn %v floor %v post-4k read %v churn reqs/conn %v",
 			c.genericUpThreshold, c.post4kUpThreshold, c.churnUpThreshold, c.shapeRPSFloor, c.post4kMinReadBytes, c.churnMaxReqsPerConn)
@@ -176,9 +177,9 @@ func TestShapeCyclesStayWithinTheFlappingBoundR4(t *testing.T) {
 		burst  int     // seconds of load in each burst
 	}{
 		{"generic at 12", generic, 12, 70, 5},
-		{"post-4k at 2", post4k, 2, 70, 5},
+		{"post-4k at 1.9", post4k, 1.9, 70, 5},
 		{"churn at 2", churn, 2, 70, 5},
-		{"post-4k at 2, bursts every 100 s", post4k, 2, 100, 5},
+		{"post-4k at 1.9, bursts every 100 s", post4k, 1.9, 100, 5},
 		{"generic at 12, bursts every 40 s", generic, 12, 40, 5},
 		// the worst periodic case found by simulation: a burst long enough to pass the
 		// cooldown, then just over the idle window of quiet, exactly the bound
