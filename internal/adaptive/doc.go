@@ -5,7 +5,7 @@
 //
 // The adaptive [Engine] starts one sub-engine and builds the other when a
 // switch first needs it. The controller samples the active engine and switches
-// on its connections per event loop, with a higher limit for up than for down.
+// on its connections per event loop, with a lower limit (12) for the switch back than the up limit (24 under 1000 requests a second, 12, or 2 for a request with a body or a connection per request above it), and only after an idle window.
 // It goes back to epoll only after the server has been idle for 60 seconds (at
 // most one request and 16 KiB a second on average, counted over both
 // sub-engines, with fewer than 12 connections per event loop), so a gap between

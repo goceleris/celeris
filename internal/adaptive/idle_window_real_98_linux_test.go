@@ -159,10 +159,12 @@ func TestIdleWindowHoldsUnderEgressBytes98(t *testing.T) {
 	}
 }
 
-// Ingress bytes without requests: a WebSocket sends 4 KiB frames 20 times a
-// second (80 KiB a second) to a handler that discards them, so the server writes
-// nothing back. Then the sender stops; the connection stays open and answers a
-// ping after the switch back.
+// Ingress traffic with nothing written back: a WebSocket sends 4 KiB frames 20
+// times a second (80 KiB a second) to a handler that discards them, so the
+// server writes nothing back. Each frame counts as a receive (the engines'
+// RequestCount) and as bytes, so both floors are over: this shows that ingress
+// holds the window, not that bytes alone do. Then the sender stops; the
+// connection stays open and answers a ping after the switch back.
 func TestIdleWindowHoldsUnderIngressBytes98(t *testing.T) {
 	r := idleRig98(t)
 	c, br, err := dialWS98(r, "/wsink")

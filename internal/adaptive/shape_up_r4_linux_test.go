@@ -173,12 +173,16 @@ func TestShapeCyclesStayWithinTheFlappingBoundR4(t *testing.T) {
 		snap   TelemetrySnapshot
 		cpw    float64 // connections per loop of the load phase: the shape's up point
 		period int     // seconds from one burst to the next
+		burst  int     // seconds of load in each burst
 	}{
-		{"generic at 12", generic, 12, 70},
-		{"post-4k at 2", post4k, 2, 70},
-		{"churn at 2", churn, 2, 70},
-		{"post-4k at 2, bursts every 100 s", post4k, 2, 100},
-		{"generic at 12, bursts every 40 s", generic, 12, 40},
+		{"generic at 12", generic, 12, 70, 5},
+		{"post-4k at 2", post4k, 2, 70, 5},
+		{"churn at 2", churn, 2, 70, 5},
+		{"post-4k at 2, bursts every 100 s", post4k, 2, 100, 5},
+		{"generic at 12, bursts every 40 s", generic, 12, 40, 5},
+		// the worst periodic case found by simulation: a burst long enough to pass the
+		// cooldown, then just over the idle window of quiet, exactly the bound
+		{"generic at 12, 17 s bursts every 106 s", generic, 12, 106, 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The controller alone, on the test's own clock: performSwitch records a
@@ -196,7 +200,7 @@ func TestShapeCyclesStayWithinTheFlappingBoundR4(t *testing.T) {
 			switches, burstsOnIOUring, bursts := 0, 0, 0
 			for s := 0; s < 3600; s++ {
 				now := t0.Add(time.Duration(s) * time.Second)
-				loadPhase := s%tc.period < 5
+				loadPhase := s%tc.period < tc.burst
 				if s%tc.period == 0 {
 					bursts++
 				}
@@ -212,7 +216,7 @@ func TestShapeCyclesStayWithinTheFlappingBoundR4(t *testing.T) {
 					c.recordSwitch(now)
 					switches++
 				}
-				if loadPhase && s%tc.period == 4 && c.activeEngine().Type() == engine.IOUring {
+				if loadPhase && s%tc.period == tc.burst-1 && c.activeEngine().Type() == engine.IOUring {
 					burstsOnIOUring++
 				}
 			}

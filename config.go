@@ -31,7 +31,9 @@ type EngineType engine.EngineType
 const (
 	// Adaptive runs on Epoll or IOUring and can switch between them (default on
 	// Linux). Where io_uring can run, a server that starts on epoll switches to
-	// it when many connections are open on each event loop. It goes back to
+	// it when connections build up on each event loop: 12 per loop for a small
+	// request and response, 2 for a request that carries a body or a connection
+	// per request (from 1000 requests a second), 24 below that. It goes back to
 	// epoll only after the server has been idle for 60 seconds: at most one
 	// request a second and 16 KiB a second on average over that time, so a
 	// health check every few seconds counts as idle, with fewer than 12

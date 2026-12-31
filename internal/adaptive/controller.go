@@ -21,13 +21,15 @@ import (
 //     threshold for sustainTicks consecutive ticks, OR snap immediately when
 //     conns/worker crosses the heavy-load high-watermark (the fast path). The
 //     up threshold depends on the shape of the load (upPoint): 24 under 1000
-//     requests a second, and above that 12 for a small request and response, 2
-//     for a request that carries a body (4 KiB read per request) and 2 for a
-//     connection per request (churn).
+//     requests a second, and from 1000 up 12 for a small request and response, 2
+//     for a request that carries a body (at least 2 KiB read per request) and 2
+//     for a connection per request (churn).
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
-//     down threshold for sustainTicks ticks. The down threshold sits well
-//     under the up threshold so the band between them is a hysteresis zone
-//     that prevents flapping.
+//     down threshold for sustainTicks ticks, and only after the idle window
+//     (defaultIdleWindow). The generic up point (12) equals the down threshold
+//     and the post-4k and churn up points (2) are under it, so there is no
+//     hysteresis band: flapping is bounded by the idle window, the cooldown and
+//     the oscillation lock below.
 //   - Large-payload workloads (avg bytes/req above largePayloadBytes) are
 //     link-bound — the engines tie — so an io_uring switch is suppressed to
 //     avoid pointless churn.
@@ -268,7 +270,8 @@ const (
 	// epoll 0.962 at 12, 0.953 at 16).
 	defaultGenericUpThreshold = 12.0
 	// post-4k (a 4 KiB request body): io_uring is ahead from 1 connection per
-	// loop on msa2-server and ties at 2 and 4 on msr1; 2 is the lowest point.
+	// loop on msa2-server; on msr1 there is no loss at 2 and 4 (the floors there
+	// are 26 and 22 per cent, so unresolved, not shown equal); 2 is the lowest point.
 	defaultPost4kUpThreshold = 2.0
 	// churn (one request per connection, closed after it): io_uring is ahead at 1
 	// to 2 per loop on msa2-server and at every count on msr1.
@@ -301,7 +304,8 @@ func (c *controller) enableShapeUpPoints() {
 // for this snapshot. The 8 KiB read+written limit and the fast path are not
 // part of it: evaluateUp checks the limit first and the fast path stays 48.
 //
-// With the table off, or under shapeRPSFloor requests a second, it is
+// With the table off, or under shapeRPSFloor requests a second (the floor itself
+// counts as above it), it is
 // upThreshold (24), as before. Above the floor it is the lowest of the classes
 // the snapshot is in: churn (fewer than churnMaxReqsPerConn requests per accepted
 // connection), post-4k (at least post4kMinReadBytes read per request), and the
@@ -537,7 +541,9 @@ func (c *controller) evaluateDown(now time.Time, snap TelemetrySnapshot, cpw flo
 // activityTotals is the cumulative request count and payload byte count
 // (BytesRead + BytesWritten) of both sub-engines. The standby counts: after an
 // up switch the keep-alive connections that stayed on epoll are still served by
-// it, and a detached WebSocket or SSE connection moves bytes without a request.
+// it, and a detached WebSocket or SSE connection moves bytes: RequestCount counts
+// the engines' data receives, so each frame it receives counts as one request
+// here, and a heartbeat counts as activity.
 // A lazy standby slot that is not built yet is nil.
 func (c *controller) activityTotals() (reqs, bytes uint64) {
 	for _, e := range [2]engine.Engine{c.primary, c.secondary} {
