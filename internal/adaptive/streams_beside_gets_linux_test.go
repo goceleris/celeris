@@ -231,9 +231,15 @@ func TestStreamsBesideGETsStayOnEpoll(t *testing.T) {
 	if got := nonMovable(t, r.ae); got != streams {
 		t.Fatalf("NonMovableConns = %d, want the %d streams", got, streams)
 	}
-	if r.controllerSwitches(sbgHold) {
+	before, t0 := r.requests(), time.Now()
+	switched := r.controllerSwitches(sbgHold)
+	rate := float64(r.requests()-before) / time.Since(t0).Seconds()
+	if switched {
 		t.Fatalf("the server switched to io_uring on %d streams and %d GETs (%d raw a loop, %d movable a loop)",
 			streams, gets, (streams+gets)/sbgWorkers, gets/sbgWorkers)
+	}
+	if rate < 1000 {
+		t.Fatalf("the GET clients made %.0f requests a second over the hold: under 1000 the point is 24 and the arm judges nothing", rate)
 	}
 	for i, n := range counts {
 		if n.Load() == 0 {

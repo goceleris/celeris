@@ -508,7 +508,7 @@ func TestNonMovableCounterOnARunningEngine(t *testing.T) {
 	}
 }
 
-// nmEndingHandler detaches, answers with a body the kernel takes whole, and
+// nmEndingHandler detaches, answers with a body small enough for the socket buffers, and
 // marks the conn to be closed once sent when the test says so (end), as the
 // goroutine of a stream the server ends does.
 type nmEndingHandler struct {
@@ -553,7 +553,7 @@ func TestLingeringDetachedConnIsBoundedResidual(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	_ = ln.Close()
-	h := &nmEndingHandler{body: []byte(strings.Repeat("x", 64<<10)), end: make(chan struct{})}
+	h := &nmEndingHandler{body: []byte(strings.Repeat("x", 1<<10)), end: make(chan struct{})}
 	e, err := New(resource.Config{
 		Addr: addr, Protocol: engine.HTTP1, Resources: resource.Resources{Workers: 2},
 	}, h)
@@ -582,8 +582,8 @@ func TestLingeringDetachedConnIsBoundedResidual(t *testing.T) {
 	if _, err := c.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	// The client reads nothing and sends no FIN: the kernel takes the whole
-	// answer, and the conn lingers once the server ends it.
+	// The client reads nothing and sends no FIN: the small answer fits the socket
+	// buffers, and the conn lingers once the server ends it.
 	waitNM(t, e, 1, "the stream detached")
 	close(h.end)
 	start := time.Now()

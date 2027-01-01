@@ -28,8 +28,9 @@ import (
 //     would MOVE: the open connections less detached streams (WebSocket, SSE)
 //     and HTTP/2 connections, which stay on epoll and are served there
 //     (TelemetrySnapshot.MovableConnsPerWorker). A server that holds only
-//     such connections at a high count never switches up, as there would be
-//     nothing to move.
+//     such connections at a high count never switches up: its open
+//     connections would all stay on epoll, and only new ones would land on
+//     io_uring.
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
 //     down threshold for sustainTicks ticks, and only after the idle window
 //     (defaultIdleWindow). This one counts every open connection of the
