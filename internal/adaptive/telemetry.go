@@ -110,6 +110,24 @@ func (s TelemetrySnapshot) MovableConnsPerWorker() float64 {
 // without it, a unit test's mock among them, has nothing counted out.
 type nonMovableCounter interface{ NonMovableConns() int64 }
 
+// nonMovableOf is how many of the active open connections of e a switch cannot
+// move: 0 for an engine that does not say, else its count clamped into [0,
+// active]. It is read AFTER the engine's Metrics (which gave active), and the
+// two reads are not one instant, so it can be off by the connections that
+// opened or closed between them, for one tick. A stream that opens between the
+// reads makes the movable count read low (the side that switches less). A
+// connection that closes between them makes it read high, because the count
+// drops when the close starts and the open-connection gauge when it ends. The
+// clamp keeps the movable count at or under the raw count, so the error is
+// bounded by what the switch up counted before it left the streams out.
+func nonMovableOf(e engine.Engine, active int64) int64 {
+	nm, ok := e.(nonMovableCounter)
+	if !ok {
+		return 0
+	}
+	return min(max(nm.NonMovableConns(), 0), max(active, 0))
+}
+
 // errorBucketNames is every Error* bucket of EngineMetrics that
 // engine.FillErrorClasses fills, ErrorCount (their sum) excluded, in the order
 // of errorDeltas, with the attribute name the controller logs each under.
@@ -321,12 +339,7 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 	// worker count is still zero.
 	snap.ConnsPerWorker = float64(m.ActiveConnections) / float64(max(m.Workers, 1))
 	snap.Workers = max(m.Workers, 1)
-	// The non-movable count is read AFTER Metrics and clamped into [0,
-	// ActiveConnections]. A stream that opened between the two reads makes the
-	// movable count read one low for a tick, the side that switches less.
-	if nm, ok := e.(nonMovableCounter); ok {
-		snap.NonMovableConnections = min(max(nm.NonMovableConns(), 0), max(m.ActiveConnections, 0))
-	}
+	snap.NonMovableConnections = nonMovableOf(e, m.ActiveConnections)
 
 	prev, hasPrev := s.prevMetrics[et]
 	prevT, hasT := s.prevTime[et]

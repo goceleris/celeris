@@ -122,7 +122,7 @@ func (r *sbgRig) streams(n int, stop <-chan struct{}) []*atomic.Int64 {
 		if _, err := io.WriteString(c, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			r.t.Fatalf("stream write: %v", err)
 		}
-		n := counts[i]
+		cnt := counts[i]
 		go func() {
 			defer func() { _ = c.Close() }()
 			go func() { <-stop; _ = c.Close() }()
@@ -133,7 +133,7 @@ func (r *sbgRig) streams(n int, stop <-chan struct{}) []*atomic.Int64 {
 					return
 				}
 				if strings.HasPrefix(line, "id:") {
-					n.Add(1)
+					cnt.Add(1)
 				}
 			}
 		}()
@@ -289,7 +289,12 @@ func TestStreamsBesideEnoughGETsSwitchAndAreServed(t *testing.T) {
 	if got := epollEng.(interface{ NonMovableConns() int64 }).NonMovableConns(); got != streams {
 		t.Errorf("after the switch the epoll engine counts %d non-movable connections, want the %d streams (none moved, none closed)", got, streams)
 	}
-	if got := r.ae.ActiveEngine().Metrics().ActiveConnections; got < int64(gets)*3/4 {
-		t.Errorf("io_uring holds %d connections after the switch, want most of the %d GET connections", got, gets)
+	// The GET connections move at their request boundaries: poll for most of them.
+	var got int64
+	for dl := time.Now().Add(15 * time.Second); time.Now().Before(dl); time.Sleep(100 * time.Millisecond) {
+		if got = r.ae.ActiveEngine().Metrics().ActiveConnections; got >= int64(gets)*3/4 {
+			return
+		}
 	}
+	t.Errorf("io_uring holds %d connections 15 s after the switch, want most of the %d GET connections", got, gets)
 }

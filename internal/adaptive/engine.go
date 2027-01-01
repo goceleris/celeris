@@ -885,16 +885,13 @@ func (e *Engine) logTickDebug(now time.Time, shouldSwitch bool) {
 	act := e.ctrl.activeEngine()
 	m := act.Metrics()
 	cpw := float64(m.ActiveConnections) / float64(max(m.Workers, 1))
-	movableCPW := cpw
-	if nm, ok := act.(nonMovableCounter); ok {
-		// The same figure the up decision compared (telemetry.go, Sample).
-		movableCPW = TelemetrySnapshot{
-			ActiveConnections:     m.ActiveConnections,
-			NonMovableConnections: min(max(nm.NonMovableConns(), 0), max(m.ActiveConnections, 0)),
-			Workers:               max(m.Workers, 1),
-			ConnsPerWorker:        cpw,
-		}.MovableConnsPerWorker()
-	}
+	// The same figure the up decision compared (telemetry.go, Sample).
+	movableCPW := TelemetrySnapshot{
+		ActiveConnections:     m.ActiveConnections,
+		NonMovableConnections: nonMovableOf(act, m.ActiveConnections),
+		Workers:               max(m.Workers, 1),
+		ConnsPerWorker:        cpw,
+	}.MovableConnsPerWorker()
 	cdRemain := time.Duration(0)
 	if !e.ctrl.state.lastSwitch.IsZero() {
 		if d := e.ctrl.cooldown - now.Sub(e.ctrl.state.lastSwitch); d > 0 {

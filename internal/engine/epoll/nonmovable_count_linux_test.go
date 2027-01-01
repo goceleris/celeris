@@ -84,16 +84,13 @@ func TestNonMovableCloseTakesTheCountBackOnce(t *testing.T) {
 			l, cs, local := rig.l, rig.cs, rig.local
 			_, n := nmLoop(l)
 			l.async = true
-			l.detachedCount = 1 // another detached conn is live on this loop
+			l.detachedCount = 1 // one detached conn is live on this loop: this one, or another
 			n.Store(1)
 			cs.asyncRun = false
 			cs.asyncPromoted.Store(true)
 			cs.h1State.Detached.Store(true)
 			cs.asyncDetachPending = !tc.counted
 			cs.detachCounted = tc.counted
-			if tc.counted {
-				n.Store(1) // this conn is the one counted
-			}
 			l.closeConn(local)
 			if l.closeCount.Load() != 1 {
 				t.Fatalf("PREMISE: closeConn did not close the conn (closeCount=%d)", l.closeCount.Load())
@@ -239,7 +236,7 @@ func TestNonMovableCounterRace(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			l := &Loop{nonMovable: &e.metrics.nonMovableConns}
+			l := &Loop{nonMovable: &e.nonMovableConns}
 			for j := 0; j < pairs; j++ {
 				l.addNonMovable(1)
 				l.addNonMovable(-1)
@@ -449,6 +446,17 @@ func TestNonMovableH2AndUpgradedAreCountedOut(t *testing.T) {
 				t.Errorf("after the drain: NonMovableConns = %d, want %d", got, k+j+d)
 			}
 			e.StopTransplant()
+
+			// The close of a real h2 connection gives its count back (closeConnAfter,
+			// removeH2Conn), prior knowledge and upgraded alike; then the streams'.
+			for _, c := range held[:k+j] {
+				_ = c.Close()
+			}
+			waitNM(t, e, d, "the h2c and upgraded connections closed")
+			for _, c := range held[k+j : k+j+d] {
+				_ = c.Close()
+			}
+			waitNM(t, e, 0, "the streams closed")
 		})
 	}
 }
@@ -457,39 +465,47 @@ func TestNonMovableH2AndUpgradedAreCountedOut(t *testing.T) {
 // half by a reset: the counter is the number of live streams once they are all
 // open and 0 at the end.
 func TestNonMovableCounterOnARunningEngine(t *testing.T) {
-	const streams, workers = 256, 8
-	e, addr := startNMEngine(t, false, 4)
-	conns := make([]net.Conn, streams)
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := w; i < streams; i += workers {
-				c, err := dialStream(addr)
-				if err != nil {
-					t.Errorf("open stream %d: %v", i, err)
-					return
+	for _, async := range []bool{false, true} {
+		name := "sync"
+		if async {
+			name = "async"
+		}
+		t.Run(name, func(t *testing.T) {
+			const streams, workers = 256, 8
+			e, addr := startNMEngine(t, async, 4)
+			conns := make([]net.Conn, streams)
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := w; i < streams; i += workers {
+						c, err := dialStream(addr)
+						if err != nil {
+							t.Errorf("open stream %d: %v", i, err)
+							return
+						}
+						conns[i] = c
+					}
+				}()
+			}
+			wg.Wait()
+			waitNM(t, e, streams, "all streams open")
+			for i, c := range conns {
+				if c == nil {
+					continue
 				}
-				conns[i] = c
+				if i%2 == 1 {
+					if tc, ok := c.(*net.TCPConn); ok {
+						_ = tc.SetLinger(0) // a reset, not a FIN
+					}
+				}
+				_ = c.Close()
 			}
-		}()
+			waitNM(t, e, 0, "all streams closed")
+			waitActive(t, e, 0, "all streams closed")
+		})
 	}
-	wg.Wait()
-	waitNM(t, e, streams, "all streams open")
-	for i, c := range conns {
-		if c == nil {
-			continue
-		}
-		if i%2 == 1 {
-			if tc, ok := c.(*net.TCPConn); ok {
-				_ = tc.SetLinger(0) // a reset, not a FIN
-			}
-		}
-		_ = c.Close()
-	}
-	waitNM(t, e, 0, "all streams closed")
-	waitActive(t, e, 0, "all streams closed")
 }
 
 // nmEndingHandler detaches, answers with a body the kernel takes whole, and

@@ -33,10 +33,11 @@ import (
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
 //     down threshold for sustainTicks ticks, and only after the idle window
 //     (defaultIdleWindow). This one counts every open connection of the
-//     io_uring engine: it has no count of the ones it could not hand back. The generic up point (12) equals the down threshold
-//     and the post-4k and churn up points (1.9 and 2) are under it, so there is no
-//     hysteresis band: flapping is bounded by the idle window, the cooldown and
-//     the oscillation lock below.
+//     io_uring engine: it has no count of the ones it could not hand back.
+//     The generic up point (12) equals the down threshold and the post-4k and
+//     churn up points (1.9 and 2) are under it, so there is no hysteresis
+//     band: flapping is bounded by the idle window, the cooldown and the
+//     oscillation lock below.
 //   - Large-payload workloads (avg bytes/req above largePayloadBytes) are
 //     link-bound — the engines tie — so an io_uring switch is suppressed to
 //     avoid pointless churn.

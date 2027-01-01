@@ -8,7 +8,9 @@
 // on its connections per event loop: it switches up at 12 per loop for a small
 // request and response, at 1.9 for a request that reads at least 2 KiB, and at 2 for a
 // connection per request (from 1000 requests a second), and at 24 below that
-// rate. It goes back to epoll only when the server has been idle for the last 60
+// rate. Only the connections a switch can move are counted: WebSocket and SSE
+// streams and HTTP/2 (h2c) connections stay on epoll and do not count, so a
+// server that holds only such connections never switches up. It goes back to epoll only when the server has been idle for the last 60
 // seconds (at most one request and 16 KiB a second on average, counted over
 // both sub-engines, with fewer than 12 connections per event loop). Traffic of
 // any kind, including WebSocket and HTTP/2 pings, counts as activity, so a gap

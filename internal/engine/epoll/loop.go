@@ -460,9 +460,9 @@ type Loop struct {
 
 // addNonMovable moves the engine-wide count of connections that a switch
 // cannot move. It is called only where a connection joins or leaves the
-// detached or HTTP/2 ledger, and from the loop thread of that connection, so
-// its balance never goes below zero. It is never called per request, read or
-// message.
+// detached or HTTP/2 ledger, and from the loop thread of that connection, each
+// join before the matching leave, so the sum over the loops is balanced. It is
+// never called per request, read or message.
 func (l *Loop) addNonMovable(d int64) {
 	if l.nonMovable != nil {
 		l.nonMovable.Add(d)
