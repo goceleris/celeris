@@ -41,10 +41,21 @@ type TelemetrySnapshot struct {
 	// the live sampler's CPUMonitor; zero when no monitor is wired.
 	CPUUtilization float64
 	// ConnsPerWorker is ActiveConnections divided by the engine's worker
-	// count. This is the PRIMARY load signal driving engine selection:
-	// epoll and io_uring tie at low conns/worker, but io_uring pulls ahead
-	// and keeps scaling above ~20/worker while epoll plateaus.
+	// count: every open connection, whatever it is. This is the PRIMARY load
+	// signal driving engine selection: epoll and io_uring tie at low
+	// conns/worker, but io_uring pulls ahead and keeps scaling above
+	// ~20/worker while epoll plateaus. The switch UP does not decide on this
+	// figure but on MovableConnsPerWorker; the switch back does decide on it.
 	ConnsPerWorker float64
+	// NonMovableConnections is how many of ActiveConnections a switch cannot
+	// move off the sampled engine: detached streams (WebSocket, SSE), HTTP/2
+	// and h2c connections. They stay where they are and are served there, so
+	// they are no reason to move the server to the other engine. 0 when the
+	// engine does not say (a fake engine, an engine that has no such count).
+	NonMovableConnections int64
+	// Workers is the divisor of ConnsPerWorker (the loops the sampled engine
+	// started). 0 in a snapshot built by hand.
+	Workers int
 	// AcceptRate is the new-connection arrival rate (accepts/sec) over the
 	// last sampling interval, derived like ThroughputRPS. A secondary load
 	// signal: a high accept rate indicates connection churn.
@@ -71,6 +82,33 @@ type TelemetrySnapshot struct {
 	// of an engine, which has no baseline.
 	ErrorDelta [len(errorBucketNames)]uint64
 }
+
+// MovableConnections is ActiveConnections less NonMovableConnections: the
+// connections a switch would move. Never below 0.
+func (s TelemetrySnapshot) MovableConnections() int64 {
+	if s.NonMovableConnections <= 0 {
+		return s.ActiveConnections
+	}
+	return max(s.ActiveConnections-s.NonMovableConnections, 0)
+}
+
+// MovableConnsPerWorker is MovableConnections divided by Workers: the load the
+// switch UP decides on, because only these connections change engine. It is
+// computed from whole connections, not by subtracting two floats, so that a
+// count exactly on a threshold reads exactly on it. It equals ConnsPerWorker
+// when nothing is counted out, and in a snapshot built by hand that sets only
+// ConnsPerWorker.
+func (s TelemetrySnapshot) MovableConnsPerWorker() float64 {
+	if s.NonMovableConnections <= 0 || s.Workers <= 0 {
+		return s.ConnsPerWorker
+	}
+	return float64(s.MovableConnections()) / float64(s.Workers)
+}
+
+// nonMovableCounter is what an engine that can tell how many of its open
+// connections a switch cannot move offers (the epoll engine does). An engine
+// without it, a unit test's mock among them, has nothing counted out.
+type nonMovableCounter interface{ NonMovableConns() int64 }
 
 // errorBucketNames is every Error* bucket of EngineMetrics that
 // engine.FillErrorClasses fills, ErrorCount (their sum) excluded, in the order
@@ -282,6 +320,13 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 	// prior sample. max(Workers, 1) guards the pre-Listen window where the
 	// worker count is still zero.
 	snap.ConnsPerWorker = float64(m.ActiveConnections) / float64(max(m.Workers, 1))
+	snap.Workers = max(m.Workers, 1)
+	// The non-movable count is read AFTER Metrics and clamped into [0,
+	// ActiveConnections]. A stream that opened between the two reads makes the
+	// movable count read one low for a tick, the side that switches less.
+	if nm, ok := e.(nonMovableCounter); ok {
+		snap.NonMovableConnections = min(max(nm.NonMovableConns(), 0), max(m.ActiveConnections, 0))
+	}
 
 	prev, hasPrev := s.prevMetrics[et]
 	prevT, hasT := s.prevTime[et]

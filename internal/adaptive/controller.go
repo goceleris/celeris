@@ -23,10 +23,17 @@ import (
 //     up threshold depends on the shape of the load (upPoint): 24 under 1000
 //     requests a second, and from 1000 up 12 for a small request and response,
 //     1.9 for a request that carries a body (at least 2 KiB read per request)
-//     and 2 for a connection per request (churn).
+//     and 2 for a connection per request (churn). Every one of these points,
+//     the fast path included, is compared with the connections the switch
+//     would MOVE: the open connections less detached streams (WebSocket, SSE)
+//     and HTTP/2 connections, which stay on epoll and are served there
+//     (TelemetrySnapshot.MovableConnsPerWorker). A server that holds only
+//     such connections at a high count never switches up, as there would be
+//     nothing to move.
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
 //     down threshold for sustainTicks ticks, and only after the idle window
-//     (defaultIdleWindow). The generic up point (12) equals the down threshold
+//     (defaultIdleWindow). This one counts every open connection of the
+//     io_uring engine: it has no count of the ones it could not hand back. The generic up point (12) equals the down threshold
 //     and the post-4k and churn up points (1.9 and 2) are under it, so there is no
 //     hysteresis band: flapping is bounded by the idle window, the cooldown and
 //     the oscillation lock below.
@@ -389,15 +396,20 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		return false
 	}
 
-	// The connections counted are the ACTIVE engine's, per loop it started
-	// (ConnsPerWorker). Connections a paused engine still holds (keep-alives that
-	// stayed on it, HTTP/2, h2c, WebSocket, SSE and other detached connections)
-	// are not in that count: it moves where new connections land, not the ones
-	// that exist. Their traffic is still activity for the idle window
+	// The connections counted are the ACTIVE engine's, per loop it started. The
+	// switch moves the connections that are between requests (keep-alives) and
+	// new connections land on the other engine; detached streams (WebSocket,
+	// SSE) and HTTP/2 and h2c connections stay where they are. The switch up
+	// therefore counts what the switch would move and leaves those out
+	// (MovableConnsPerWorker); the switch back counts every connection of the
+	// io_uring engine. Connections a paused engine still holds are in neither
+	// count, but their traffic is still activity for the idle window
 	// (activityTotals sums both sub-engines), so clients that keep sending
-	// hold the switch back. A price is known and
-	// unmeasured: keep-alives still on the standby when the up switch lands are
-	// not in the count either.
+	// hold the switch back. Connections that cannot move for a passing reason
+	// (a request still being read, a response still being sent) are counted in;
+	// a detached stream the server has just ended is counted in until its close
+	// finishes. Keep-alives still on the standby when the up switch lands are
+	// not in the count.
 	//
 	// Sample on EVERY tick that gets this far, before any of the celeris#656
 	// backoff below can return: liveSampler is delta-based against the previous
@@ -405,7 +417,14 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	// window to the whole skipped span and smears a fresh error burst across it.
 	active := c.activeEngine()
 	snap := c.sampler.Sample(active)
-	cpw := snap.ConnsPerWorker
+	// Two counts, on purpose. The switch UP decides on what it would move: the
+	// open connections less detached streams and HTTP/2 connections, which stay
+	// on epoll whatever happens (MovableConnsPerWorker). The switch BACK decides
+	// on every open connection of the io_uring engine (ConnsPerWorker): io_uring
+	// has no such count, and the raw count is the side that keeps the server on
+	// io_uring longer.
+	rawCPW := snap.ConnsPerWorker
+	upCPW := snap.MovableConnsPerWorker()
 
 	if active.Type() == engine.IOUring {
 		// Safety error-revert is ALWAYS active, independent of connSwitchEnabled
@@ -428,7 +447,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.upTicks = 0
 			c.state.faultSwitch = true
 			c.state.lastRecommendedFault = true
-			c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
+			c.logSwitch("io_uring", "epoll", "error-rate safety revert", snap)
 			return true
 		}
 		if inLock {
@@ -460,7 +479,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.upTicks = 0
 			return false
 		}
-		if c.evaluateDown(now, snap, cpw) {
+		if c.evaluateDown(now, snap, rawCPW) {
 			c.state.lastRecommendedFault = false
 			return true
 		}
@@ -470,7 +489,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	if !c.connSwitchEnabled {
 		return false
 	}
-	if c.evaluateUp(snap, cpw) {
+	if c.evaluateUp(snap, upCPW) {
 		c.state.lastRecommendedFault = false
 		return true
 	}
@@ -478,6 +497,9 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 }
 
 // evaluateUp runs while epoll is active and considers a switch UP to io_uring.
+// cpw is the movable count per loop (TelemetrySnapshot.MovableConnsPerWorker):
+// every up point, the fast path and the shape table alike, is compared with the
+// connections the switch would move, not with the streams that stay on epoll.
 func (c *controller) evaluateUp(snap TelemetrySnapshot, cpw float64) bool {
 	// Large payloads are link-bound: the engines tie, so never switch up.
 	// Keep upTicks pinned at zero so a later small-payload burst restarts the
@@ -489,13 +511,13 @@ func (c *controller) evaluateUp(snap TelemetrySnapshot, cpw float64) bool {
 		// Heavy-load fast path: snap immediately on a single tick.
 		c.state.upTicks++
 		c.state.downTicks = 0
-		c.logSwitch("epoll", "io_uring", "heavy-load fast path", cpw, snap)
+		c.logSwitch("epoll", "io_uring", "heavy-load fast path", snap)
 		return true
 	case !largePayload && cpw >= c.upPoint(snap):
 		c.state.upTicks++
 		c.state.downTicks = 0
 		if c.state.upTicks >= c.sustainTicks {
-			c.logSwitch("epoll", "io_uring", "sustained high load", cpw, snap)
+			c.logSwitch("epoll", "io_uring", "sustained high load", snap)
 			return true
 		}
 	default:
@@ -549,7 +571,7 @@ func (c *controller) evaluateDown(now time.Time, snap TelemetrySnapshot, cpw flo
 			if c.idleWindow > 0 {
 				reason = "sustained idle"
 			}
-			c.logSwitch("io_uring", "epoll", reason, cpw, snap)
+			c.logSwitch("io_uring", "epoll", reason, snap)
 			return true
 		}
 	} else {
@@ -636,13 +658,20 @@ func (c *controller) activeEngine() engine.Engine {
 	return c.secondary
 }
 
-func (c *controller) logSwitch(from, to, reason string, cpw float64, snap TelemetrySnapshot) {
-	args := make([]any, 0, 18+2*len(errorBucketNames))
+// logSwitch logs a recommended switch. conns_per_worker is the raw figure (every
+// open connection per loop); movable_conns_per_worker is the one the switch up
+// compared (it equals the raw figure when nothing is counted out), with the
+// connections it left out and kept in alongside.
+func (c *controller) logSwitch(from, to, reason string, snap TelemetrySnapshot) {
+	args := make([]any, 0, 24+2*len(errorBucketNames))
 	args = append(args,
 		"from", from,
 		"to", to,
 		"reason", reason,
-		"conns_per_worker", cpw,
+		"conns_per_worker", snap.ConnsPerWorker,
+		"movable_conns_per_worker", snap.MovableConnsPerWorker(),
+		"non_movable_connections", max(snap.NonMovableConnections, 0),
+		"movable_connections", snap.MovableConnections(),
 		"bytes_per_req", snap.BytesPerReq,
 		"error_rate", snap.ErrorRate,
 		"rate_denominator", snap.RateDenominator,

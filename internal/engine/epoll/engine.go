@@ -88,6 +88,13 @@ type Engine struct {
 		// which every loop publishes as a delta so the sum is what the
 		// engine still holds against a drain.
 		sweep sweepCounters
+		// nonMovableConns is the number of open connections that a switch to
+		// the other engine cannot move: detached streams (WebSocket, SSE) and
+		// HTTP/2 connections. It mirrors the loops' detached and h2 ledgers, is
+		// changed only when a connection joins or leaves one of them (never
+		// per request, read or message), and is read once a second by the
+		// adaptive controller.
+		nonMovableConns atomic.Int64
 	}
 	// asyncRoutes is the static AsyncRoutes count snapshotted at
 	// construction from the handler's AsyncRouteCount (#300 G3).
@@ -352,6 +359,7 @@ func (e *Engine) Listen(ctx context.Context) error {
 		l.transplantStranded = &e.metrics.transplantStranded
 		l.transplantAdoptRefused = &e.metrics.transplantAdoptRefused
 		l.sweepCnt = &e.metrics.sweep
+		l.nonMovable = &e.metrics.nonMovableConns
 		l.loopSlot = e.loopWatch.Slot()
 		l.h2cfg.LoopWatch = e.loopWatch
 		l.pause = &e.pause
@@ -625,6 +633,16 @@ func (e *Engine) loopSnapshot() []*Loop {
 	loops := e.loops
 	e.mu.Unlock()
 	return loops
+}
+
+// NonMovableConns returns how many open connections a switch to another
+// engine would leave on this one: detached streams (WebSocket, SSE) and
+// HTTP/2 connections. The adaptive controller subtracts it from the open
+// connection count before it decides to switch up, so that streams that would
+// stay on this engine do not count as load the switch would move. It is a
+// plain atomic read and is safe to call from any goroutine.
+func (e *Engine) NonMovableConns() int64 {
+	return e.metrics.nonMovableConns.Load()
 }
 
 // Metrics returns a snapshot of engine metrics.

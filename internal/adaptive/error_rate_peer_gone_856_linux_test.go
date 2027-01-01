@@ -311,7 +311,7 @@ func TestBucketDeltaIsPerIntervalAndSaturates886(t *testing.T) {
 	snap := s.Sample(iou)
 	var buf bytes.Buffer
 	c := newController(iou, newMockEngine(engine.Epoll), newSyntheticSampler(), slog.New(slog.NewJSONHandler(&buf, nil)))
-	c.logSwitch("io_uring", "epoll", "error-rate safety revert", 0, snap)
+	c.logSwitch("io_uring", "epoll", "error-rate safety revert", snap)
 	line := switchLine856(t, &buf)
 	if got := line["error_send"]; got != float64(5) {
 		t.Errorf("error_send = %v, want 5 (45 now, 40 at the last sample)", got)
