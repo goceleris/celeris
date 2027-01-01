@@ -46,8 +46,9 @@ var (
 //
 // Lifecycle: the engine starts on epoll under the default policy, promotes
 // NEW connections to io_uring once a sustained high-concurrency ramp develops,
-// and sends new connections back to epoll when the load falls under the down
-// threshold (a switch moves where new connections land: HTTP/1 keep-alives at
+// and sends new connections back to epoll after a sustained idle (60 s at no
+// more than one request and 16 KiB a second, under the down threshold of
+// connections: a switch moves where new connections land: HTTP/1 keep-alives at
 // a clean request boundary follow it, and the connections that do not stay on
 // the engine that holds them and keep being served). Live switching is the
 // most complex path in this package and has historically been the source of
@@ -633,7 +634,7 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 	// Enable the conns-per-worker switches ONLY on the epoll-start path with
 	// io_uring viable and a non-h2c protocol. Rationale from the sweep:
 	//   - When we START on epoll (the new default), a sustained high-concurrency
-	//     ramp should promote NEW connections to io_uring (it wins ≥~24 conns/
+	//     ramp should promote NEW connections to io_uring (it wins from ~12 conns/
 	//     worker for h1 small payloads). The switch routes new SYNs, and drains
 	//     idle HTTP/1 keep-alives at a clean request boundary onto io_uring; the
 	//     other conns stay on epoll and are served there.
@@ -646,12 +647,20 @@ func New(cfg resource.Config, handler stream.Handler, cpuMon engine.CPUMonitor) 
 		ioUringViable(profile, cfg) &&
 		cfg.Protocol != engine.H2C
 	// The load-driven switch back to epoll is on, within connSwitchEnabled's
-	// scope: new connections return to epoll when the load of the active
-	// io_uring engine falls under the down threshold (12 per loop, sustained,
-	// after the cooldown), while the always-on io_uring error-revert also
-	// returns us to epoll. Idle HTTP/1.1 keep-alive connections are handed to
-	// epoll. The others stay on io_uring and are served there.
+	// scope: new connections return to epoll when the active io_uring engine
+	// has been idle for the idle window (below) with fewer than 12 connections
+	// per loop, after the cooldown, while the always-on io_uring error-revert
+	// also returns us to epoll. Idle HTTP/1.1 keep-alive connections are handed
+	// to epoll. The others stay on io_uring and are served there.
 	e.ctrl.loadDownRevert = true
+	// ... but only after a sustained idle (controller.go defaultIdleWindow), not
+	// two low ticks: a gap between requests or cells, and load that is still
+	// running, leave the server on io_uring, as v1.5.11 did.
+	e.ctrl.idleWindow = defaultIdleWindow
+	e.ctrl.idleMaxRequestsPerSec = idleMaxRequestsPerSec
+	e.ctrl.idleMaxBytesPerSec = idleMaxBytesPerSec
+	// The up point depends on the shape of the load (controller.go upPoint).
+	e.ctrl.enableShapeUpPoints()
 
 	e.active.Store(&startEngine)
 	e.portHold.Store(hold)
@@ -876,6 +885,13 @@ func (e *Engine) logTickDebug(now time.Time, shouldSwitch bool) {
 	act := e.ctrl.activeEngine()
 	m := act.Metrics()
 	cpw := float64(m.ActiveConnections) / float64(max(m.Workers, 1))
+	// The same figure the up decision compared (telemetry.go, Sample).
+	movableCPW := TelemetrySnapshot{
+		ActiveConnections:     m.ActiveConnections,
+		NonMovableConnections: nonMovableOf(act, m.ActiveConnections),
+		Workers:               max(m.Workers, 1),
+		ConnsPerWorker:        cpw,
+	}.MovableConnsPerWorker()
 	cdRemain := time.Duration(0)
 	if !e.ctrl.state.lastSwitch.IsZero() {
 		if d := e.ctrl.cooldown - now.Sub(e.ctrl.state.lastSwitch); d > 0 {
@@ -892,6 +908,7 @@ func (e *Engine) logTickDebug(now time.Time, shouldSwitch bool) {
 		"active_conns", m.ActiveConnections,
 		"workers", m.Workers,
 		"cpw", cpw,
+		"movable_cpw", movableCPW,
 		"bytes_total", m.BytesRead+m.BytesWritten,
 		"up_ticks", e.ctrl.state.upTicks,
 		"down_ticks", e.ctrl.state.downTicks,

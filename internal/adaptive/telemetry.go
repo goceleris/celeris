@@ -41,10 +41,21 @@ type TelemetrySnapshot struct {
 	// the live sampler's CPUMonitor; zero when no monitor is wired.
 	CPUUtilization float64
 	// ConnsPerWorker is ActiveConnections divided by the engine's worker
-	// count. This is the PRIMARY load signal driving engine selection:
-	// epoll and io_uring tie at low conns/worker, but io_uring pulls ahead
-	// and keeps scaling above ~20/worker while epoll plateaus.
+	// count: every open connection, whatever it is. This is the PRIMARY load
+	// signal driving engine selection: epoll and io_uring tie at low
+	// conns/worker, but io_uring pulls ahead and keeps scaling above
+	// ~20/worker while epoll plateaus. The switch UP does not decide on this
+	// figure but on MovableConnsPerWorker; the switch back does decide on it.
 	ConnsPerWorker float64
+	// NonMovableConnections is how many of ActiveConnections a switch cannot
+	// move off the sampled engine: detached streams (WebSocket, SSE), HTTP/2
+	// and h2c connections. They stay where they are and are served there, so
+	// they are no reason to move the server to the other engine. 0 when the
+	// engine does not say (a fake engine, an engine that has no such count).
+	NonMovableConnections int64
+	// Workers is the divisor of ConnsPerWorker (the loops the sampled engine
+	// started). 0 in a snapshot built by hand.
+	Workers int
 	// AcceptRate is the new-connection arrival rate (accepts/sec) over the
 	// last sampling interval, derived like ThroughputRPS. A secondary load
 	// signal: a high accept rate indicates connection churn.
@@ -54,6 +65,15 @@ type TelemetrySnapshot struct {
 	// large-payload threshold the workload is link-bound — the engines tie
 	// — so the controller suppresses an io_uring switch to avoid churn.
 	BytesPerReq float64
+	// BytesReadPerReq is the average number of bytes READ per request over the
+	// last interval: the request side alone (headers and body). The shape
+	// classes of the up switch (controller.go upPoint) read it to tell a
+	// request that carries a body from one that carries a large response, which
+	// BytesPerReq, read plus written, cannot. Like BytesPerReq it is per "request"
+	// as the engines count them: RequestCount counts data receives, so a request
+	// that arrives in several receives reads less per receive, and pipelined
+	// requests in one receive read more. 0 when the interval had no request.
+	BytesReadPerReq float64
 	// ErrorDelta is the interval's growth of each Error* bucket of
 	// EngineMetrics, indexed like errorBucketNames. Unlike ErrorRate it keeps
 	// ErrorSendPeerGone: it exists so a switch can be attributed to a bucket
@@ -61,6 +81,51 @@ type TelemetrySnapshot struct {
 	// with the "engine switch recommended" line. All zero on the first sample
 	// of an engine, which has no baseline.
 	ErrorDelta [len(errorBucketNames)]uint64
+}
+
+// MovableConnections is ActiveConnections less NonMovableConnections: the
+// connections a switch would move. Never below 0.
+func (s TelemetrySnapshot) MovableConnections() int64 {
+	if s.NonMovableConnections <= 0 {
+		return s.ActiveConnections
+	}
+	return max(s.ActiveConnections-s.NonMovableConnections, 0)
+}
+
+// MovableConnsPerWorker is MovableConnections divided by Workers: the load the
+// switch UP decides on, because only these connections change engine. It is
+// computed from whole connections, not by subtracting two floats, so that a
+// count exactly on a threshold reads exactly on it. It equals ConnsPerWorker
+// when nothing is counted out, and in a snapshot built by hand that sets only
+// ConnsPerWorker.
+func (s TelemetrySnapshot) MovableConnsPerWorker() float64 {
+	if s.NonMovableConnections <= 0 || s.Workers <= 0 {
+		return s.ConnsPerWorker
+	}
+	return float64(s.MovableConnections()) / float64(s.Workers)
+}
+
+// nonMovableCounter is what an engine that can tell how many of its open
+// connections a switch cannot move offers (the epoll engine does). An engine
+// without it, a unit test's mock among them, has nothing counted out.
+type nonMovableCounter interface{ NonMovableConns() int64 }
+
+// nonMovableOf is how many of the active open connections of e a switch cannot
+// move: 0 for an engine that does not say, else its count clamped into [0,
+// active]. It is read AFTER the engine's Metrics (which gave active), and the
+// two reads are not one instant, so it can be off by the connections that
+// opened or closed between them, for one tick. A stream that opens between the
+// reads makes the movable count read low (the side that switches less). A
+// connection that closes between them makes it read high, because the count
+// drops when the close starts and the open-connection gauge when it ends. The
+// clamp keeps the movable count at or under the raw count, so the error is
+// bounded by what the switch up counted before it left the streams out.
+func nonMovableOf(e engine.Engine, active int64) int64 {
+	nm, ok := e.(nonMovableCounter)
+	if !ok {
+		return 0
+	}
+	return min(max(nm.NonMovableConns(), 0), max(active, 0))
 }
 
 // errorBucketNames is every Error* bucket of EngineMetrics that
@@ -273,6 +338,8 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 	// prior sample. max(Workers, 1) guards the pre-Listen window where the
 	// worker count is still zero.
 	snap.ConnsPerWorker = float64(m.ActiveConnections) / float64(max(m.Workers, 1))
+	snap.Workers = max(m.Workers, 1)
+	snap.NonMovableConnections = nonMovableOf(e, m.ActiveConnections)
 
 	prev, hasPrev := s.prevMetrics[et]
 	prevT, hasT := s.prevTime[et]
@@ -283,6 +350,7 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 			deltaErrs := satSub(revertErrors(m), revertErrors(prev))
 			deltaAccepts := satSub(m.AcceptCount, prev.AcceptCount)
 			deltaBytes := satSub(m.BytesRead+m.BytesWritten, prev.BytesRead+prev.BytesWritten)
+			deltaRead := satSub(m.BytesRead, prev.BytesRead)
 			snap.ThroughputRPS = float64(deltaReqs) / elapsed
 			snap.AcceptRate = float64(deltaAccepts) / elapsed
 			snap.ErrorDelta = errorDeltas(&m, &prev)
@@ -290,6 +358,7 @@ func (s *liveSampler) Sample(e engine.Engine) TelemetrySnapshot {
 			snap.ErrorRate, snap.RateDenominator = faultRate(deltaErrs, deltaReqs, snap.ConnSeconds)
 			if deltaReqs > 0 {
 				snap.BytesPerReq = float64(deltaBytes) / float64(deltaReqs)
+				snap.BytesReadPerReq = float64(deltaRead) / float64(deltaReqs)
 			}
 		}
 	}

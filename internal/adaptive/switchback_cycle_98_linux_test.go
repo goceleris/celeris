@@ -119,6 +119,42 @@ func startRig98(t *testing.T) *rig98 {
 		}
 	}}))
 
+	// Two routes for idle_window_real_98_linux_test.go: an SSE stream that sends
+	// 4 KiB events while eventsBig98 is set and one byte otherwise (egress only),
+	// and a WebSocket that reads and discards (ingress only), answering "ping".
+	s.GET("/events-big", sse.New(sse.Config{HeartbeatInterval: -1, Handler: func(c *sse.Client) {
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		big := strings.Repeat("y", 4096)
+		for i := 1; ; i++ {
+			select {
+			case <-c.Context().Done():
+				return
+			case <-tick.C:
+			}
+			data := "x"
+			if eventsBig98.Load() {
+				data = big
+			}
+			if err := c.Send(sse.Event{ID: strconv.Itoa(i), Data: data}); err != nil {
+				return
+			}
+		}
+	}}))
+	s.GET("/wsink", websocket.New(websocket.Config{Handler: func(c *websocket.Conn) {
+		for {
+			mt, msg, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if string(msg) == "ping" {
+				if err := c.WriteMessage(mt, []byte("pong")); err != nil {
+					return
+				}
+			}
+		}
+	}}))
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.StartWithContext(ctx) }()
@@ -205,6 +241,7 @@ func (r *rig98) forceUp() {
 // fails unless the switch count went up by exactly one without a ForceSwitch.
 func controllerSwitchBack98(t *testing.T, r *rig98, within time.Duration) time.Duration {
 	t.Helper()
+	idleTrivial98(r)
 	before := r.ae.Metrics().AdaptiveSwitches
 	rejected := r.ae.SwitchRejectedCount()
 	r.ae.TuneControllerForTest(0)
@@ -226,6 +263,17 @@ func controllerSwitchBack98(t *testing.T, r *rig98, within time.Duration) time.D
 	}
 	time.Sleep(hold98) // the outgoing io_uring's linger and more
 	return took
+}
+
+// idleTrivial98 makes the idle window of the switch back trivially met: a 1 s
+// window and floors no pump of these tests reaches. The tests of this file
+// judge what a switch back does to a live connection (served before, during and
+// after), not when the controller fires it, and their pumps send a request every
+// 50 ms, which is above the production floor of one request a second: with the
+// production window they would wait for an idle that their own pumps prevent.
+// The rule itself is judged by idle_window_real_98_linux_test.go.
+func idleTrivial98(r *rig98) {
+	r.ae.SetIdleForTest(time.Second, 1e9, 1e12)
 }
 
 // ---------------------------------------------------------------------------
@@ -837,6 +885,7 @@ func TestNoSwitchBackWhileLoadStaysHighAfterUpSwitch98(t *testing.T) {
 	t.Logf("%d of %d keep-alives on io_uring, threshold %d on %d loops", onIOU, conns, threshold, loops)
 
 	switches := r.ae.Metrics().AdaptiveSwitches
+	idleTrivial98(r) // the held load is what is under test here, not the idle window
 	r.ae.TuneControllerForTest(0)
 	r.ae.UnfreezeSwitching()
 	end := time.Now().Add(12 * time.Second) // twelve ticks, six times the sustain

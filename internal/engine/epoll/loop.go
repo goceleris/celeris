@@ -451,6 +451,22 @@ type Loop struct {
 	// gate, at the end of the struct, so that no other field moves. Loop-thread-only.
 	handOver deferlinger.HandOver
 	gate     *engine.CloseGate
+	// nonMovable is the engine-wide count of connections a switch cannot
+	// move (see Engine.NonMovableConns). It mirrors detachedCount and h2Conns
+	// across all loops. Declared last, cold, so that no other field moves;
+	// nil in a Loop built by hand, which addNonMovable tolerates.
+	nonMovable *atomic.Int64
+}
+
+// addNonMovable moves the engine-wide count of connections that a switch
+// cannot move. It is called only where a connection joins or leaves the
+// detached or HTTP/2 ledger, and from the loop thread of that connection, each
+// join before the matching leave, so the sum over the loops is balanced. It is
+// never called per request, read or message.
+func (l *Loop) addNonMovable(d int64) {
+	if l.nonMovable != nil {
+		l.nonMovable.Add(d)
+	}
 }
 
 func newLoop(id, cpuID int, handler stream.Handler,
@@ -3500,6 +3516,7 @@ func (l *Loop) initProtocol(cs *connState) {
 						// of a conn with detachCounted set, so the sync path relies on this leaving it
 						// false (#889 item 48).
 						l.detachedCount--
+						l.addNonMovable(-1)
 						cs.detachCounted = false
 					}
 				}()
@@ -3519,6 +3536,7 @@ func (l *Loop) initProtocol(cs *connState) {
 			// EPOLL_CTL_ADD touches the loop's epoll set.
 			if !l.async {
 				l.detachedCount++
+				l.addNonMovable(1)
 				cs.detachCounted = true
 				counted = true
 			} else {
@@ -3819,6 +3837,7 @@ func (l *Loop) initProtocol(cs *connState) {
 		cs.h2State = conn.NewH2State(l.handler, l.h2cfg, cs.writeFn, l.wakeFD)
 		cs.h2State.SetRemoteAddr(cs.remoteAddr)
 		l.h2Conns = append(l.h2Conns, cs.fd)
+		l.addNonMovable(1)
 	}
 }
 
@@ -3834,6 +3853,7 @@ func (l *Loop) switchToH2(cs *connState, writeFn func([]byte)) error {
 		return err
 	}
 	l.h2Conns = append(l.h2Conns, cs.fd)
+	l.addNonMovable(1)
 	return nil
 }
 
@@ -4743,6 +4763,7 @@ func (l *Loop) drainDetachQueue() {
 		if cs.asyncH2Promoted.Load() {
 			cs.asyncH2Promoted.Store(false)
 			l.h2Conns = append(l.h2Conns, cs.fd)
+			l.addNonMovable(1)
 			cs.relinkPending = false // celeris#669: back on the dirty list
 			// A peer half-close owed while the handler ran (celeris#885): made
 			// now, after the h2Conns bookkeeping so a close finds the entry it
@@ -4764,6 +4785,7 @@ func (l *Loop) drainDetachQueue() {
 			// Once per conn, whatever enqueued it again (#889 item 34).
 			if !cs.detachCounted {
 				l.detachedCount++
+				l.addNonMovable(1)
 				cs.detachCounted = true
 			}
 			if l.wakeFD.FD() < 0 {
@@ -5137,6 +5159,7 @@ func (l *Loop) removeH2Conn(fd int) {
 		if f == fd {
 			l.h2Conns[i] = l.h2Conns[len(l.h2Conns)-1]
 			l.h2Conns = l.h2Conns[:len(l.h2Conns)-1]
+			l.addNonMovable(-1)
 			return
 		}
 	}
@@ -6129,6 +6152,7 @@ func (l *Loop) closeConnAfter(fd int, drained bool) {
 			cs.detachCounted = false
 			if l.detachedCount > 0 {
 				l.detachedCount--
+				l.addNonMovable(-1)
 			}
 		}
 	}

@@ -19,11 +19,26 @@ import (
 // Policy:
 //   - On epoll, switch UP to io_uring when conns/worker sustains the up
 //     threshold for sustainTicks consecutive ticks, OR snap immediately when
-//     conns/worker crosses the heavy-load high-watermark (the fast path).
+//     conns/worker crosses the heavy-load high-watermark (the fast path). The
+//     up threshold depends on the shape of the load (upPoint): 24 under 1000
+//     requests a second, and from 1000 up 12 for a small request and response,
+//     1.9 for a request that carries a body (at least 2 KiB read per request)
+//     and 2 for a connection per request (churn). Every one of these points,
+//     the fast path included, is compared with the connections the switch
+//     would MOVE: the open connections less detached streams (WebSocket, SSE)
+//     and HTTP/2 connections, which stay on epoll and are served there
+//     (TelemetrySnapshot.MovableConnsPerWorker). A server that holds only
+//     such connections at a high count never switches up: its open
+//     connections would all stay on epoll, and only new ones would land on
+//     io_uring.
 //   - On io_uring, revert DOWN to epoll when conns/worker sustains BELOW the
-//     down threshold for sustainTicks ticks. The down threshold sits well
-//     under the up threshold so the band between them is a hysteresis zone
-//     that prevents flapping.
+//     down threshold for sustainTicks ticks, and only after the idle window
+//     (defaultIdleWindow). This one counts every open connection of the
+//     io_uring engine: it has no count of the ones it could not hand back.
+//     The generic up point (12) equals the down threshold and the post-4k and
+//     churn up points (1.9 and 2) are under it, so there is no hysteresis
+//     band: flapping is bounded by the idle window, the cooldown and the
+//     oscillation lock below.
 //   - Large-payload workloads (avg bytes/req above largePayloadBytes) are
 //     link-bound — the engines tie — so an io_uring switch is suppressed to
 //     avoid pointless churn.
@@ -55,8 +70,11 @@ import (
 // is the reading kept, and TestControllerSwitchPointFollowsTheStartedLoops886
 // pins the switch points. The load-driven switch back (12 per loop) is on in
 // production on the epoll-start path (loadDownRevert and connSwitchEnabled),
-// so on a host of 8 loops it fires under 96 connections and on one of 16 loops
-// under 192, counted over the ACTIVE sub-engine only (see evaluate).
+// so on a host of 8 loops it needs fewer than 96 connections and on one of 16
+// loops fewer than 192, counted over the ACTIVE sub-engine only (see
+// evaluate), AND an idle window (see defaultIdleWindow): without the window
+// two ticks under those counts were enough, and a 5 s gap between two requests
+// sent a server that had moved to io_uring back to epoll.
 
 type controllerState struct {
 	activeIsPrimary bool
@@ -110,16 +128,58 @@ type controllerState struct {
 	// the oscillation lock expires; the one reader is the lock check in evaluate:
 	// a lock that follows an error revert holds epoll too (no up switch back onto
 	// the engine that just erred), while a lock that follows a load-driven switch
-	// lets an up switch through. Last field, in the padding after the bool above,
-	// so no other field of the struct moves.
+	// lets an up switch through. Kept in the padding after the bool above, so the
+	// fields before it do not move; the idle ring follows it.
 	lastRecommendedFault bool
+
+	// The idle ring (observeIdle): one sample a tick of the cumulative request
+	// and payload byte counts of both sub-engines, the newest idleN of them, so
+	// the activity of the LAST idleWindow can be read (idleLongEnough). Written
+	// and read under switchMu, like the rest of this struct. idleOK is false
+	// until the first observation after a switch (recordSwitch) or while the
+	// window is off.
+	idleRing [idleRingLen]idleSample
+	idleHead int // next slot to write
+	idleN    int // samples held, at most idleRingLen
+	idleOK   bool
 }
+
+// idleSample is the cumulative activity of both sub-engines at one tick.
+type idleSample struct {
+	t           time.Time
+	reqs, bytes uint64
+}
+
+// idleRingLen is the most samples the ring holds: one a second for the 60 s
+// window plus slack. A ring too short for the window (a test with finer steps)
+// finds no sample old enough, so the server reads not idle: the safe side.
+const idleRingLen = 128
 
 // resumeBackoff is how long evaluate recommends no switch after one was aborted
 // because the incoming engine could not prepare its listeners. Fixed, not
 // growing: an engine that is erroring is retried every resumeBackoff at the
 // latest (never every tick, never stopped for good).
 const resumeBackoff = 30 * time.Second
+
+// The idle window of the switch back (v1.6.0). A server on
+// io_uring goes back to epoll only after it has been IDLE for defaultIdleWindow:
+// over that time, summed over both sub-engines, no more than idleMaxRequestsPerSec
+// requests a second and idleMaxBytesPerSec payload bytes a second on average.
+// The window slides: it is the last defaultIdleWindow, so a long idle builds no
+// credit for load that starts after it. Traffic of any kind counts as activity,
+// WebSocket and HTTP/2 pings included (RequestCount is the engines' data
+// receives). So a gap between requests, the 5 s between two benchmark cells, load
+// that is still running and clients that keep pinging never send it back, which
+// is what v1.5.11 did (it stayed on io_uring), and a server whose open
+// connections send nothing is back on epoll as at start. The floors let a health check or a probe every few seconds count as
+// idle: under them the window would never close and the switch back would be off.
+// All three are SOFT figures chosen by reasoning (60 s is twelve times the 5 s
+// gap and twice the cooldown), not measured.
+const (
+	defaultIdleWindow     = 60 * time.Second
+	idleMaxRequestsPerSec = 1.0
+	idleMaxBytesPerSec    = 16 << 10
+)
 
 // A failed lazy standby build backs off for standbyBuildBackoffBase, doubling
 // with each consecutive failure up to standbyBuildBackoffMax (celeris#656).
@@ -140,18 +200,31 @@ type controller struct {
 	cooldown     time.Duration
 
 	upThreshold       float64 // conns/worker: epoll → io_uring
-	downThreshold     float64 // conns/worker: io_uring → epoll (hysteresis low edge)
+	downThreshold     float64 // conns/worker: io_uring → epoll (the switch back also needs the idle window)
 	highWatermark     float64 // conns/worker: heavy-load fast-path snap
 	largePayloadBytes float64 // avg bytes/req above which io_uring is suppressed
 	errorRevertRate   float64 // io_uring fault rate (see revertErrors) above which we revert to epoll
 	sustainTicks      int     // consecutive ticks required for a normal switch
 
+	// The shape-dependent up points (v1.6.0 retune, see upPoint). A zero
+	// genericUpThreshold turns the whole table off and upThreshold alone is the
+	// up point, as in 528964e6; newController leaves it off so the older tests
+	// exercise the 24 and 48 alone, and enableShapeUpPoints (called by New) sets
+	// the production values. The constants come from the epoll against io_uring
+	// curves run on msa2-server (16 loops) and msr1 (8 loops).
+	genericUpThreshold  float64 // conns/worker: up point of a small-payload workload at or above shapeRPSFloor
+	post4kUpThreshold   float64 // conns/worker: up point of a request that carries a body (post4kMinReadBytes)
+	churnUpThreshold    float64 // conns/worker: up point of a connection-per-request workload (churnMaxReqsPerConn)
+	shapeRPSFloor       float64 // requests/s below which only upThreshold (24) and highWatermark (48) apply
+	post4kMinReadBytes  float64 // bytes READ per request from which a request is the post-4k class
+	churnMaxReqsPerConn float64 // requests per accepted connection under which a load is the churn class
+
 	// connSwitchEnabled gates the two LOAD-driven switches, the conns-per-worker
 	// UP switch (epoll→io_uring) and, with loadDownRevert, the switch back.
 	// Production sets it true ONLY on the epoll-start path with io_uring viable
 	// and a non-h2c protocol: there, a sustained high-concurrency ramp should
-	// promote NEW connections to io_uring (it wins ≥~24 conns/worker for h1
-	// small payloads), and a sustained fall of the load sends new connections
+	// promote NEW connections to io_uring (it wins from ~12 conns/worker for h1
+	// small payloads above 1000 requests a second, 24 below), and a sustained idle (idleWindow) sends new connections
 	// back to epoll. It is false when io_uring is the start engine (nothing
 	// better to switch up to, and so no switch back to undo), when io_uring is
 	// unviable, or for h2c. The always-on error-revert below is independent of
@@ -165,9 +238,20 @@ type controller struct {
 	// served there. Driver FDs freeze the controller instead, see evaluate. The
 	// always-on error-revert is independent of this flag. The switch back is
 	// also held while the active io_uring engine got no async-cancel answer
-	// (asyncCancelBlocksSwitchBack). newController defaults it true and New()
+	// (asyncCancelBlocksSwitchBack). It also needs the server to have been idle
+	// for idleWindow (observeIdle). newController defaults it true and New()
 	// leaves it so.
 	loadDownRevert bool
+
+	// idleWindow is how long the server must stay idle (see defaultIdleWindow)
+	// before the load-driven switch back is recommended. Zero turns the window
+	// off: the switch back then needs only sustainTicks ticks under
+	// downThreshold, as in 528964e6. newController leaves it zero so the
+	// conns-per-worker unit tests exercise the thresholds alone; New() sets the
+	// production value with loadDownRevert.
+	idleWindow            time.Duration
+	idleMaxRequestsPerSec float64
+	idleMaxBytesPerSec    float64
 
 	logger *slog.Logger
 }
@@ -201,12 +285,83 @@ func newController(primary, secondary engine.Engine, sampler TelemetrySampler, l
 	}
 }
 
+// The production shape constants (see controller.genericUpThreshold). Per loop
+// the active sub-engine started, the same unit as every other threshold here.
+const (
+	// genericUpThreshold: io_uring is ahead of epoll, or ties, from 12
+	// connections per loop on both hosts for a small request and a small
+	// response, and a build left on epoll from 12 is 4 to 5 per cent under v1.5.11
+	// on msa2-server for the StreamWriter rows (candidate epoll over fresh v1.5.11
+	// epoll 0.962 at 12, 0.953 at 16).
+	defaultGenericUpThreshold = 12.0
+	// post-4k (a 4 KiB request body): io_uring is ahead from 1 connection per
+	// loop on msa2-server; on msr1 there is no loss at 2 and 4 (the floors there
+	// are 26 and 22 per cent, so unresolved, not shown equal). The point is 1.9:
+	// no measured count lies between 1.9 and 2, and 32 connections on 16 loops
+	// (exactly 2.0, the cell the point exists for) is then off the edge, where one
+	// connection short would reset the count.
+	defaultPost4kUpThreshold = 1.9
+	// churn (one request per connection, closed after it): io_uring is ahead at 1
+	// to 2 per loop on msa2-server and at every count on msr1.
+	defaultChurnUpThreshold = 2.0
+	// defaultShapeRPSFloor keeps an idle keep-alive pool and a streaming
+	// workload (a few long requests) on the old points: the lowest load that must
+	// switch is 15,271 requests/s (msr1 driver-pg-read-range), the idle and paced
+	// rows of the acceptance run are 0.1 to 1.
+	defaultShapeRPSFloor = 1000.0
+	// defaultPost4kMinReadBytes: bytes READ per request, request side only, so a
+	// large response does not classify as a body (the 8 KiB read+written limit,
+	// largePayloadBytes, is checked first and unchanged).
+	defaultPost4kMinReadBytes = 2048.0
+	// defaultChurnMaxReqsPerConn: a connection that carries fewer than two requests.
+	defaultChurnMaxReqsPerConn = 2.0
+)
+
+// enableShapeUpPoints sets the production shape constants. New calls it; the
+// older tests leave the table off.
+func (c *controller) enableShapeUpPoints() {
+	c.genericUpThreshold = defaultGenericUpThreshold
+	c.post4kUpThreshold = defaultPost4kUpThreshold
+	c.churnUpThreshold = defaultChurnUpThreshold
+	c.shapeRPSFloor = defaultShapeRPSFloor
+	c.post4kMinReadBytes = defaultPost4kMinReadBytes
+	c.churnMaxReqsPerConn = defaultChurnMaxReqsPerConn
+}
+
+// upPoint is the conns per loop at which a sustained switch up is recommended
+// for this snapshot. The 8 KiB read+written limit and the fast path are not
+// part of it: evaluateUp checks the limit first and the fast path stays 48.
+//
+// With the table off, or under shapeRPSFloor requests a second (the floor itself
+// counts as above it), it is
+// upThreshold (24), as before. Above the floor it is the lowest of the classes
+// the snapshot is in: churn (fewer than churnMaxReqsPerConn requests per accepted
+// connection), post-4k (at least post4kMinReadBytes read per request), and the
+// generic point otherwise. Never above upThreshold. A pure function of one
+// snapshot, no state, no setter: nothing can change a class from outside.
+func (c *controller) upPoint(snap TelemetrySnapshot) float64 {
+	if c.genericUpThreshold <= 0 || snap.ThroughputRPS < c.shapeRPSFloor {
+		return c.upThreshold
+	}
+	p := c.genericUpThreshold
+	if c.churnUpThreshold > 0 && snap.AcceptRate > 0 && snap.ThroughputRPS < c.churnMaxReqsPerConn*snap.AcceptRate {
+		p = min(p, c.churnUpThreshold)
+	}
+	if c.post4kUpThreshold > 0 && snap.BytesReadPerReq >= c.post4kMinReadBytes {
+		p = min(p, c.post4kUpThreshold)
+	}
+	return min(p, c.upThreshold)
+}
+
 // evaluate decides whether a switch is warranted given the current load. It
 // returns true when the engine should switch to its standby. The decision is
 // driven entirely by conns-per-worker (with payload-size and error-rate
 // refinements); the frozen check, oscillation lock and cooldown gate it.
 func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	c.state.faultSwitch = false
+	// The idle ring takes a sample every tick, frozen or not, in cooldown or not:
+	// it measures what the server did, not what the controller may do.
+	c.observeIdle(now)
 	if frozen {
 		return false
 	}
@@ -243,13 +398,20 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 		return false
 	}
 
-	// The connections counted are the ACTIVE engine's, per loop it started
-	// (ConnsPerWorker). Connections a paused engine still holds (keep-alives that
-	// stayed on it, HTTP/2, h2c, WebSocket, SSE and other detached connections)
-	// are not counted and never hold the switch back: it moves where new
-	// connections land, not the ones that exist. A price is known and
-	// unmeasured: keep-alives still on the standby when the up switch lands are
-	// not in the count either.
+	// The connections counted are the ACTIVE engine's, per loop it started. The
+	// switch moves the connections that are between requests (keep-alives) and
+	// new connections land on the other engine; detached streams (WebSocket,
+	// SSE) and HTTP/2 and h2c connections stay where they are. The switch up
+	// therefore counts what the switch would move and leaves those out
+	// (MovableConnsPerWorker); the switch back counts every connection of the
+	// io_uring engine. Connections a paused engine still holds are in neither
+	// count, but their traffic is still activity for the idle window
+	// (activityTotals sums both sub-engines), so clients that keep sending
+	// hold the switch back. Connections that cannot move for a passing reason
+	// (a request still being read, a response still being sent) are counted in;
+	// a detached stream the server has just ended is counted in until its close
+	// finishes. Keep-alives still on the standby when the up switch lands are
+	// not in the count.
 	//
 	// Sample on EVERY tick that gets this far, before any of the celeris#656
 	// backoff below can return: liveSampler is delta-based against the previous
@@ -257,7 +419,14 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	// window to the whole skipped span and smears a fresh error burst across it.
 	active := c.activeEngine()
 	snap := c.sampler.Sample(active)
-	cpw := snap.ConnsPerWorker
+	// Two counts, on purpose. The switch UP decides on what it would move: the
+	// open connections less detached streams and HTTP/2 connections, which stay
+	// on epoll whatever happens (MovableConnsPerWorker). The switch BACK decides
+	// on every open connection of the io_uring engine (ConnsPerWorker): io_uring
+	// has no such count, and the raw count is the side that keeps the server on
+	// io_uring longer.
+	rawCPW := snap.ConnsPerWorker
+	upCPW := snap.MovableConnsPerWorker()
 
 	if active.Type() == engine.IOUring {
 		// Safety error-revert is ALWAYS active, independent of connSwitchEnabled
@@ -280,7 +449,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.upTicks = 0
 			c.state.faultSwitch = true
 			c.state.lastRecommendedFault = true
-			c.logSwitch("io_uring", "epoll", "error-rate safety revert", cpw, snap)
+			c.logSwitch("io_uring", "epoll", "error-rate safety revert", snap)
 			return true
 		}
 		if inLock {
@@ -312,7 +481,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 			c.state.upTicks = 0
 			return false
 		}
-		if c.evaluateDown(snap, cpw) {
+		if c.evaluateDown(now, snap, rawCPW) {
 			c.state.lastRecommendedFault = false
 			return true
 		}
@@ -322,7 +491,7 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 	if !c.connSwitchEnabled {
 		return false
 	}
-	if c.evaluateUp(snap, cpw) {
+	if c.evaluateUp(snap, upCPW) {
 		c.state.lastRecommendedFault = false
 		return true
 	}
@@ -330,6 +499,9 @@ func (c *controller) evaluate(now time.Time, frozen bool) bool {
 }
 
 // evaluateUp runs while epoll is active and considers a switch UP to io_uring.
+// cpw is the movable count per loop (TelemetrySnapshot.MovableConnsPerWorker):
+// every up point, the fast path and the shape table alike, is compared with the
+// connections the switch would move, not with the streams that stay on epoll.
 func (c *controller) evaluateUp(snap TelemetrySnapshot, cpw float64) bool {
 	// Large payloads are link-bound: the engines tie, so never switch up.
 	// Keep upTicks pinned at zero so a later small-payload burst restarts the
@@ -341,13 +513,13 @@ func (c *controller) evaluateUp(snap TelemetrySnapshot, cpw float64) bool {
 		// Heavy-load fast path: snap immediately on a single tick.
 		c.state.upTicks++
 		c.state.downTicks = 0
-		c.logSwitch("epoll", "io_uring", "heavy-load fast path", cpw, snap)
+		c.logSwitch("epoll", "io_uring", "heavy-load fast path", snap)
 		return true
-	case !largePayload && cpw >= c.upThreshold:
+	case !largePayload && cpw >= c.upPoint(snap):
 		c.state.upTicks++
 		c.state.downTicks = 0
 		if c.state.upTicks >= c.sustainTicks {
-			c.logSwitch("epoll", "io_uring", "sustained high load", cpw, snap)
+			c.logSwitch("epoll", "io_uring", "sustained high load", snap)
 			return true
 		}
 	default:
@@ -392,18 +564,92 @@ func (c *controller) asyncCancelBlocksSwitchBack(active engine.Engine) bool {
 // evaluateDown runs while io_uring is active and considers a revert to epoll
 // for load. The error-rate safety revert is decided in evaluate, above every
 // load check, so it is not repeated here.
-func (c *controller) evaluateDown(snap TelemetrySnapshot, cpw float64) bool {
+func (c *controller) evaluateDown(now time.Time, snap TelemetrySnapshot, cpw float64) bool {
 	if cpw < c.downThreshold {
 		c.state.downTicks++
-		if c.state.downTicks >= c.sustainTicks {
+		if c.state.downTicks >= c.sustainTicks && c.idleLongEnough(now) {
 			c.state.upTicks = 0
-			c.logSwitch("io_uring", "epoll", "sustained low load", cpw, snap)
+			reason := "sustained low load"
+			if c.idleWindow > 0 {
+				reason = "sustained idle"
+			}
+			c.logSwitch("io_uring", "epoll", reason, snap)
 			return true
 		}
 	} else {
 		c.state.downTicks = 0
 	}
 	c.state.upTicks = 0
+	return false
+}
+
+// activityTotals is the cumulative request count and payload byte count
+// (BytesRead + BytesWritten) of both sub-engines. The standby counts: after an
+// up switch the keep-alive connections that stayed on epoll are still served by
+// it, and a detached WebSocket or SSE connection moves bytes: RequestCount counts
+// the engines' data receives, so each frame it receives counts as one request
+// here, and a heartbeat counts as activity.
+// A lazy standby slot that is not built yet is nil.
+func (c *controller) activityTotals() (reqs, bytes uint64) {
+	for _, e := range [2]engine.Engine{c.primary, c.secondary} {
+		if e == nil {
+			continue
+		}
+		m := e.Metrics()
+		reqs += m.RequestCount
+		bytes += m.BytesRead + m.BytesWritten
+	}
+	return reqs, bytes
+}
+
+// observeIdle records one activity sample a tick. It runs once a tick, and only
+// while it can matter: the idle window is on and io_uring is the active engine.
+// The server is idle when, over the last idleWindow, it did no more than the
+// floors allow on average: a window that slides, so a long idle builds no credit
+// for load that starts after it (idleLongEnough reads the ring).
+func (c *controller) observeIdle(now time.Time) {
+	st := &c.state
+	if c.idleWindow <= 0 || !c.loadDownRevert || !c.connSwitchEnabled || c.activeEngine().Type() != engine.IOUring {
+		st.idleOK = false
+		return
+	}
+	reqs, bytes := c.activityTotals()
+	if !st.idleOK {
+		st.idleHead, st.idleN, st.idleOK = 0, 0, true
+	}
+	st.idleRing[st.idleHead] = idleSample{t: now, reqs: reqs, bytes: bytes}
+	st.idleHead = (st.idleHead + 1) % idleRingLen
+	if st.idleN < idleRingLen {
+		st.idleN++
+	}
+}
+
+// idleLongEnough reports whether the server has been idle for the whole window:
+// the newest sample is at least idleWindow after a sample the ring still holds,
+// and the requests and payload bytes between that sample and the newest are no
+// more than the floors times the time between them. The reference is the newest
+// sample that is at least idleWindow old, so the interval is the last window
+// (up to one tick more). With the window off (zero) it is always true.
+func (c *controller) idleLongEnough(_ time.Time) bool {
+	if c.idleWindow <= 0 {
+		return true
+	}
+	st := &c.state
+	if !st.idleOK || st.idleN < 2 {
+		return false
+	}
+	at := func(k int) idleSample { return st.idleRing[(st.idleHead-1-k+2*idleRingLen)%idleRingLen] } // k = 0 is the newest
+	end := at(0)
+	for k := 1; k < st.idleN; k++ {
+		s := at(k)
+		age := end.t.Sub(s.t)
+		if age < c.idleWindow {
+			continue
+		}
+		secs := age.Seconds()
+		return float64(satSub(end.reqs, s.reqs)) <= c.idleMaxRequestsPerSec*secs &&
+			float64(satSub(end.bytes, s.bytes)) <= c.idleMaxBytesPerSec*secs
+	}
 	return false
 }
 
@@ -414,13 +660,20 @@ func (c *controller) activeEngine() engine.Engine {
 	return c.secondary
 }
 
-func (c *controller) logSwitch(from, to, reason string, cpw float64, snap TelemetrySnapshot) {
-	args := make([]any, 0, 18+2*len(errorBucketNames))
+// logSwitch logs a recommended switch. conns_per_worker is the raw figure (every
+// open connection per loop); movable_conns_per_worker is the one the switch up
+// compared (it equals the raw figure when nothing is counted out), with the
+// connections it left out and kept in alongside.
+func (c *controller) logSwitch(from, to, reason string, snap TelemetrySnapshot) {
+	args := make([]any, 0, 24+2*len(errorBucketNames))
 	args = append(args,
 		"from", from,
 		"to", to,
 		"reason", reason,
-		"conns_per_worker", cpw,
+		"conns_per_worker", snap.ConnsPerWorker,
+		"movable_conns_per_worker", snap.MovableConnsPerWorker(),
+		"non_movable_connections", max(snap.NonMovableConnections, 0),
+		"movable_connections", snap.MovableConnections(),
 		"bytes_per_req", snap.BytesPerReq,
 		"error_rate", snap.ErrorRate,
 		"rate_denominator", snap.RateDenominator,
@@ -452,6 +705,7 @@ func (c *controller) recordSwitch(now time.Time) {
 	c.state.lastSwitch = now
 	c.state.upTicks = 0
 	c.state.downTicks = 0
+	c.state.idleOK = false // the idle window runs from the first tick after a switch
 
 	c.state.switchTimes[c.state.switchIdx%len(c.state.switchTimes)] = now
 	c.state.switchIdx++
